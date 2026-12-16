@@ -43,7 +43,7 @@ export function NewWork({ project, checklist = true }: { project: Project; check
 }
 
 /** Opens the project's new task in Chat, as Work with a new pull request, or without asking for one. */
-export function draftNewKind(ui: UiStore, projectId: string, pr: boolean): void {
+function draftNewKind(ui: UiStore, projectId: string, pr: boolean): void {
   const prev = ui.draft(projectId, null)?.review;
   // Only New pull request asks for one; New task goes back to what the project does.
   if (pr || prev?.github?.type === "new_pr") {

@@ -148,7 +148,10 @@ it("copies one of Øphio's skills to edit, and keeps that copy when a newer vers
   expect(within(sheet).queryByRole("button", { name: "Customize" })).toBeNull();
   expect(within(sheet).getByRole("button", { name: "Edit its file" })).toBeTruthy();
   expect(within(sheet).getByText("Øphio has a newer version of this skill")).toBeTruthy();
-  fireEvent.click(within(sheet).getByRole("button", { name: "Keep mine" })); await tick(); await tick();
+  fireEvent.click(within(sheet).getByRole("button", { name: "Keep mine" }));
+  // One answer at a time: the other can't be sent while the first is on its way.
+  expect(within(sheet).getByRole<HTMLButtonElement>("button", { name: "Use the new version" }).disabled).toBe(true);
+  await tick(); await tick();
   expect(host.files[ids.rootOphio]![path]).toBe(mine);
   sheet = await about();
   expect(within(sheet).queryByText("Øphio has a newer version of this skill")).toBeNull();

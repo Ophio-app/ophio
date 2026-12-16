@@ -2,7 +2,8 @@
 use crate::{
     BotToken, ChannelState, Endpoints, Error, Result,
     config::validate_endpoint,
-    core::{ChatIo, Core, Incoming, Message, Route, person_name},
+    core::{Button, ChatIo, Core, Incoming, Message, Route, person_name, split_message_with},
+    delivery::{Deliveries, Part, PartTransport},
     http::{Http, Pace, backoff},
     recovery::{Failure, Scope, Status, skip_refused},
 };
@@ -22,56 +23,36 @@ use zeroize::Zeroizing;
 
 pub(crate) struct Discord {
     http: Http,
+    deliveries: Deliveries,
     interactions: Mutex<HashMap<String, (String, String, tokio::time::Instant)>>,
 }
 impl Discord {
     pub(crate) fn new(http: Http) -> Self {
         Self {
             http,
+            deliveries: Deliveries::default(),
             interactions: Mutex::new(HashMap::new()),
         }
     }
     async fn deliver(&self, chat: &str, id: Option<&str>, message: Message) -> Result<String> {
-        let chunks = discord_chunks(&message.text);
-        let mut first = None;
-        for (index, chunk) in chunks.iter().enumerate() {
-            let body = json!({"content":chunk,"allowed_mentions":{"parse":[]},"flags":4,"components":if index==0 && !message.buttons.is_empty() {vec![json!({"type":1,"components":message.buttons.iter().map(|b|json!({"type":2,"style":2,"label":b.label,"custom_id":b.data})).collect::<Vec<_>>()})]}else{Vec::new()}});
-            let interaction = if let Some(id) = id {
-                let mut map = self.interactions.lock().await;
-                map.retain(|_, (_, _, at)| at.elapsed() < Duration::from_secs(14 * 60));
-                map.get(id).cloned()
-            } else {
-                None
-            };
-            let (method, path) = if index == 0 && id.is_some() {
-                (
-                    Method::PATCH,
-                    match interaction {
-                        Some((app, token, _)) => {
-                            format!("webhooks/{app}/{token}/messages/@original")
-                        }
-                        None => format!("channels/{chat}/messages/{}", id.unwrap_or_default()),
-                    },
-                )
-            } else {
-                (Method::POST, format!("channels/{chat}/messages"))
-            };
-            // The rest of a message already partly posted follows it rather
-            // than give way, so a retry never posts its first part twice.
-            let pace = if index == 0 { Pace::Yield } else { Pace::Wait };
-            let value = self
-                .http
-                .request(method, &path, &format!("messages:{chat}"), Some(body), pace)
-                .await?;
-            if index == 0 {
-                first = Some(
-                    id.map(str::to_owned)
-                        .or_else(|| value["id"].as_str().map(str::to_owned))
-                        .ok_or(Error::PlatformProtocol)?,
-                );
-            }
-        }
-        first.ok_or(Error::PlatformProtocol)
+        let route = format!("messages:{chat}");
+        let chunks = split_message_with(&message.text, 2000, |c| {
+            c.len_utf16() + usize::from(discord_escapes(c))
+        });
+        self.deliveries
+            .deliver(
+                chat,
+                id,
+                None,
+                chunks,
+                &DiscordReply {
+                    discord: self,
+                    chat,
+                    route: &route,
+                    buttons: &message.buttons,
+                },
+            )
+            .await
     }
     pub(crate) async fn acknowledge(&self, event: &Value) -> Result<String> {
         let id = event["id"].as_str().ok_or(Error::PlatformProtocol)?;
@@ -131,6 +112,66 @@ impl Discord {
         Ok(id)
     }
 }
+struct DiscordReply<'a> {
+    discord: &'a Discord,
+    chat: &'a str,
+    route: &'a str,
+    buttons: &'a [Button],
+}
+impl PartTransport for DiscordReply<'_> {
+    async fn write(&self, part: Part<'_>) -> Result<Option<String>> {
+        let chat = self.chat;
+        let (id, first, text) = match part {
+            Part::Write { id, first, text } => (id, first, text),
+            Part::Delete(id) => {
+                let result = self
+                    .discord
+                    .http
+                    .request(
+                        Method::DELETE,
+                        &format!("channels/{chat}/messages/{id}"),
+                        self.route,
+                        None,
+                        Pace::Wait,
+                    )
+                    .await;
+                // A replay after an already completed delete is harmless.
+                return match result {
+                    Ok(_) | Err(Error::Http(404)) => Ok(None),
+                    Err(error) => Err(error),
+                };
+            }
+        };
+        let body = json!({"content":discord_text(text),"allowed_mentions":{"parse":[]},"flags":4,"components":if first && !self.buttons.is_empty() {vec![json!({"type":1,"components":self.buttons.iter().map(|b|json!({"type":2,"style":2,"label":b.label,"custom_id":b.data})).collect::<Vec<_>>()})]}else{Vec::new()}});
+        let (method, path) = if let Some(id) = id {
+            let interaction = if first {
+                let mut map = self.discord.interactions.lock().await;
+                map.retain(|_, (_, _, at)| at.elapsed() < Duration::from_secs(14 * 60));
+                map.get(id).cloned()
+            } else {
+                None
+            };
+            let path = match interaction {
+                Some((app, token, _)) => format!("webhooks/{app}/{token}/messages/@original"),
+                None => format!("channels/{chat}/messages/{id}"),
+            };
+            (Method::PATCH, path)
+        } else {
+            (Method::POST, format!("channels/{chat}/messages"))
+        };
+        let pace = if first { Pace::Yield } else { Pace::Wait };
+        let value = self
+            .discord
+            .http
+            .request(method, &path, self.route, Some(body), pace)
+            .await?;
+        Ok(value["id"]
+            .as_str()
+            .filter(|s| snowflake(s))
+            .map(str::to_owned))
+    }
+}
+
 #[async_trait]
 impl ChatIo for Discord {
     async fn send(&self, chat: &str, message: Message) -> Result<String> {
@@ -149,39 +190,20 @@ fn valid_segment(s: &str) -> bool {
 fn snowflake(s: &str) -> bool {
     !s.is_empty() && s.len() <= 32 && s.bytes().all(|b| b.is_ascii_digit())
 }
-/// Prevent mentions, links, markdown formatting and embeds from turning untrusted
-/// harness titles/effect descriptions into active platform content.
+fn discord_escapes(c: char) -> bool {
+    "\\`*_~|>[]()#".contains(c)
+}
+/// Prevent markdown formatting and links from turning titles/effects into
+/// platform content. Delivery also disables mentions and embeds.
 pub(crate) fn discord_text(s: &str) -> String {
     let mut out = String::new();
     for c in s.chars() {
-        if "\\`*_~|>[]()#".contains(c) {
+        if discord_escapes(c) {
             out.push('\\');
         }
         out.push(c);
     }
     out
-}
-fn discord_chunks(text: &str) -> Vec<String> {
-    let mut chunks = Vec::new();
-    let mut chunk = String::new();
-    let mut units = 0;
-    for c in text.chars() {
-        let escaped = discord_text(&c.to_string());
-        let length = escaped.encode_utf16().count();
-        if units + length > 2000 {
-            chunks.push(std::mem::take(&mut chunk));
-            units = 0;
-        }
-        chunk.push_str(&escaped);
-        units += length;
-    }
-    if !chunk.is_empty() {
-        chunks.push(chunk);
-    }
-    if chunks.is_empty() {
-        chunks.push(" ".into());
-    }
-    chunks
 }
 pub(crate) async fn run(
     core: Arc<Core>,
@@ -232,7 +254,8 @@ async fn run_inner(
         .as_str()
         .filter(|s| snowflake(s))
         .ok_or(Error::PlatformProtocol)?;
-    register(io.as_ref(), app).await?;
+    // Check the daily session allowance before registering commands: while it
+    // is spent, every restart would otherwise post all the commands again.
     let gateway_info = io
         .http
         .request(Method::GET, "gateway/bot", "gateway", None, Pace::Wait)
@@ -240,6 +263,7 @@ async fn run_inner(
     if gateway_info["session_start_limit"]["remaining"].as_u64() == Some(0) {
         return Err(Error::Http(429));
     }
+    register(io.as_ref(), app).await?;
     let (tx, mut rx) = mpsc::channel::<Value>(128);
     let processor = {
         let core = core.clone();

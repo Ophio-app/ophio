@@ -146,7 +146,7 @@ latency guarantees; a backend must qualify cancellation and release semantics.
 `BridgeConfig::new(executable, socket)` uses the port-defined environment names
 for a per-run token and socket. Tokens are random, persisted only as hashes,
 and revoked before Stop attempts native interruption. `spawn_config(run)` is
-available as a Hub method and a module helper. The bridge requires a fresh
+a Hub method. The bridge requires a fresh
 observation after a lease generation change. Permission and human requests
 become approvals and await an explicit decision or Stop. The server name is
 `computer` and the unqualified permission tool is `permission_prompt`; the

@@ -119,7 +119,7 @@ export class SimLibraryWorkflows {
             scope: p.scope,
             everywhere: !p.projectId,
             project_id: p.projectId ?? null,
-            harness: p.scope === "Claude Code" || p.scope.endsWith(" plugin") || p.path === "CLAUDE.md" ? "claude_code" : p.path === "AGENTS.md" ? "codex" : null,
+            harness: p.scope === "Claude Code" || p.scope.endsWith(" plugin") || p.path === "CLAUDE.md" ? "claude_code" : p.path === "AGENTS.md" ? "codex" : p.path === "GEMINI.md" || p.path.startsWith(".agents/") ? "antigravity" : null,
             size: new TextEncoder().encode(text).length,
             modified_at: null,
             host_path: `${this.host.roots.find((r) => r.root_id === p.rootId)!.host_path}/${p.path}`,
@@ -169,7 +169,7 @@ export class SimLibraryWorkflows {
               });
         if (root)
           for (const path of [
-            task?.harness === "codex" ? "AGENTS.md" : "CLAUDE.md",
+            ...(harness === "antigravity" ? ["GEMINI.md", "AGENTS.md"] : [harness === "codex" ? "AGENTS.md" : "CLAUDE.md"]),
             "docs/guides/release.md",
             "docs/retry-policy.md",
           ]) {
@@ -201,7 +201,7 @@ export class SimLibraryWorkflows {
         const project = this.host.projects.find(
           (p) => p.project_id === q.project_id,
         );
-        if (project && task?.harness !== "codex")
+        if (project && harness === "claude_code")
           sources.push({
             label: "Project settings",
             root_id: null,
@@ -214,6 +214,35 @@ export class SimLibraryWorkflows {
             current_revision: null,
             revision_at_start: null,
           });
+        if (project && harness === "antigravity")
+          for (const [label, hostPath] of [
+            ["CLI settings", "/home/sam/.gemini/antigravity-cli/settings.json"] as const,
+            ["Antigravity plugin switches", "/home/sam/.gemini/config/config.json"] as const,
+            ...this.host.roots.flatMap((r) => Object.keys(this.host.files[r.root_id] ?? {}).flatMap<readonly [string, string]>((path) => {
+              if (!this.host.library.isNativeSetting(r.root_id, path)) return [];
+              const hostPath = `${r.host_path}/${path}`;
+              if (hostPath.startsWith("/home/sam/.gemini/config/projects/"))
+                return [["Antigravity project settings", hostPath] as const];
+              if (hostPath.includes("/hooks/") && (hostPath.startsWith(`${project.host_path}/`) || hostPath.startsWith("/home/sam/.gemini/config/")))
+                return [["Antigravity hook", hostPath] as const];
+              return [];
+            })),
+            ...["hooks.json", "mcp_config.json", "plugins.json", "skills.json"].map(
+              (name) => [name, `${project.host_path}/.agents/${name}`] as const,
+            ),
+          ])
+            sources.push({
+              label,
+              root_id: null,
+              path: null,
+              host_path: hostPath,
+              harness,
+              scope: "settings",
+              state: "discovered",
+              loaded_reported: false,
+              current_revision: null,
+              revision_at_start: null,
+            });
         for (const source of sources) if (source.host_path && this.host.disabled.has(source.host_path) && source.state !== "missing") {
           source.disabled = true; source.state = "not_applied";
         }
@@ -267,11 +296,11 @@ export class SimLibraryWorkflows {
     if (c.command === "library_restore") {
       const saved = this.trash.get(c.trash_id);
       if (!saved) return fail("Deleted file is no longer available.");
-      this.host.library.assertWrite(saved.item.root_id);
+      const path = c.copy_path ?? saved.item.path;
+      this.host.library.assertWrite(saved.item.root_id, path);
       if (saved.item.revision !== c.base_revision)
         return fail("Deleted file revision changed.");
-      const path = c.copy_path ?? saved.item.path,
-        files = this.host.files[saved.item.root_id];
+      const files = this.host.files[saved.item.root_id];
       if (!files || files[path] !== undefined)
         return fail(
           "A file already exists here. Restore as a copy with a different name.",

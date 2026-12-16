@@ -28,6 +28,7 @@ import { Screen } from "../../shell/Screen";
 import { hideKeyboard, useCrampedLayout, useKeyboardOpen, useSidewaysLayout, useTightLayout } from "../../shell/keyboard";
 import type { RouteProps } from "../types";
 import { useLocalText } from "./local";
+import { showTerminals } from "./parts";
 import { useVisible } from "./useControl";
 import { ConnectionNote } from "./Feedback";
 import { terminalKey } from "./keys";
@@ -181,8 +182,7 @@ export default function Terminal({ route }: RouteProps<"terminal">) {
     if (visible && closeRequested.current && terminalEnd?.closedAt !== undefined) {
       closeRequested.current = false;
       setClose(false);
-      ui.reset("control");
-      requestAnimationFrame(() => document.getElementById("control-terminals")?.scrollIntoView({ block: "start" }));
+      showTerminals(ui);
     }
   }, [visible, terminalEnd?.closedAt, ui]);
 

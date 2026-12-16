@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useEffect, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
+import { useEffect, useId, useImperativeHandle, useLayoutEffect, useRef, useState, type Ref } from "react";
 import { useBackLayer } from "../../design/back";
 import { useKeyboardOpen } from "../../shell/keyboard";
 import { Button } from "../../design/Button";
@@ -19,10 +19,11 @@ export interface LiveKeyboardHandle {
 
 /** A private, ephemeral IME bridge. It is not a draft or a copy of the remote
  * field. Only committed edits are sent, in order, after each preceding ack. */
-export function LiveKeyboard({ targetId, enabled, send, onClose, bridge }: {
+export function LiveKeyboard({ targetId, enabled, pasteSupported = true, send, onClose, bridge }: {
   bridge?: Ref<LiveKeyboardHandle>;
   targetId: string;
   enabled: boolean;
+  pasteSupported?: boolean;
   send: (action: InputAction, signal: AbortSignal) => Promise<boolean>;
   onClose: () => void;
 }) {
@@ -35,18 +36,22 @@ export function LiveKeyboard({ targetId, enabled, send, onClose, bridge }: {
   const [selected, setSelected] = useState<Record<string, 1 | 2>>({});
   const [more, setMore] = useState(false);
   const [paste, setPaste] = useState<string | null>(null);
+  const pasteReasonId = useId();
+  const pasteTooLarge = paste !== null && new TextEncoder().encode(paste).length > 65_536;
   const [note, setNote] = useState<string | null>(null);
   const [busy, setBusy] = useState(false);
   const queue = useRef<InputAction[]>([]);
   const controller = useRef(new AbortController());
   const running = useRef(false);
+  /** The explicit insertion still waiting for its acknowledgement. */
+  const inserting = useRef<string | null>(null);
   const current = useRef({ send, enabled });
   current.current = { send, enabled };
   const focus = () => input.current?.focus({ preventScroll: true });
   const resetText = () => { known.current = ""; if (composing.current) cancelledComposition.current = true; composing.current = false; if (input.current) input.current.value = ""; };
   const cancel = () => {
     controller.current.abort(); controller.current = new AbortController();
-    queue.current = []; running.current = false; resetText(); setBusy(false);
+    queue.current = []; running.current = false; inserting.current = null; resetText(); setBusy(false);
   };
   const clearModifiers = () => { modifiers.current = {}; setSelected({}); };
   const stop = (message: string) => { cancel(); clearModifiers(); setNote(message); };
@@ -60,7 +65,13 @@ export function LiveKeyboard({ targetId, enabled, send, onClose, bridge }: {
       let ok = false;
       try { ok = current.current.enabled && await current.current.send(action, token.signal); } catch { /* A failed send is never retried. */ }
       if (token.signal.aborted) return;
-      if (!ok) { stop("Typing stopped. Check the picture before typing again. Nothing will be sent again automatically."); return; }
+      if (inserting.current === JSON.stringify(action)) inserting.current = null;
+      if (!ok) {
+        stop(action.action === "paste"
+          ? "Check the picture before trying to paste again."
+          : "Typing stopped. Check the picture before typing again. Nothing will be sent again automatically.");
+        return;
+      }
     }
     running.current = false; setBusy(false);
   };
@@ -71,10 +82,16 @@ export function LiveKeyboard({ targetId, enabled, send, onClose, bridge }: {
   };
   useImperativeHandle(bridge, () => ({ insert: (action) => {
     if (!current.current.enabled) return false;
+    // A repeated tap on "Type it" while the code is still on its way must not
+    // type the code twice.
+    const same = JSON.stringify(action);
+    if (inserting.current === same) return true;
     // Drop unsent edits, but let the current action settle before inserting.
     // A failure also drops this insertion; nothing overtakes an uncertain key.
     queue.current = []; resetText(); clearModifiers();
-    return enqueue([action]);
+    if (!enqueue([action])) return false;
+    inserting.current = same;
+    return true;
   } }));
   const consume = () => {
     modifiers.current = Object.fromEntries(Object.entries(modifiers.current).filter(([, state]) => state === 2));
@@ -103,7 +120,12 @@ export function LiveKeyboard({ targetId, enabled, send, onClose, bridge }: {
     if (inputType === "deleteContentBackward") { chord("Backspace"); return; }
     if (inputType === "deleteContentForward") { chord("Delete"); return; }
     if (value === known.current) return;
-    if (value.length > 8192) { stop("Use Paste for long text. This typing buffer was cleared without sending it."); return; }
+    if (value.length > 8192) {
+      stop(pasteSupported
+        ? "Use Paste for long text. This typing buffer was cleared without sending it."
+        : "That text was too long to type at once. Try shorter parts.");
+      return;
+    }
     const before = known.current;
     if (inputType === "insertReplacementText" && !before) {
       stop("The typing location changed. This correction was not sent; check the computer before continuing."); return;
@@ -156,6 +178,7 @@ export function LiveKeyboard({ targetId, enabled, send, onClose, bridge }: {
     if (!enabled) setNote("Typing is paused until control and the picture are current.");
     return () => { controller.current.abort(); queue.current = []; known.current = ""; };
   }, [enabled, targetId]);
+  useEffect(() => { if (!pasteSupported) setPaste(null); }, [pasteSupported]);
   useEffect(() => {
     const moved = (event: PointerEvent) => {
       if ((event.target as Element)?.closest?.(".picture-stage")) {
@@ -186,23 +209,28 @@ export function LiveKeyboard({ targetId, enabled, send, onClose, bridge }: {
           event.preventDefault(); chord(event.key === "Escape" ? "Esc" : event.key);
         } else if (event.key.length === 1 && Object.keys(modifiers.current).length) { event.preventDefault(); chord(event.key); }
       }}
-      onPaste={(event) => { event.preventDefault(); cancel(); setPaste(event.clipboardData.getData("text/plain")); }} />
+      onPaste={(event) => {
+        event.preventDefault();
+        if (pasteSupported) { cancel(); setPaste(event.clipboardData.getData("text/plain")); }
+      }} />
     <div className="live-keyboard__bar" role="group" aria-label="Extra keys" onPointerDown={(event) => { if ((event.target as Element).closest("button")) event.preventDefault(); }}>
       {EXTRA.map(label => <button key={label} type="button" className="live-key" disabled={!enabled} aria-label={label} aria-pressed={MODIFIERS.includes(label) ? !!selected[label] : undefined} data-locked={selected[label] === 2 || undefined} onClick={() => key(label)}>{label}{selected[label] === 2 && <span className="live-key__lock" aria-label="locked">●</span>}</button>)}
       <button type="button" className="live-key" aria-expanded={more} onClick={() => { setMore(!more); focus(); }}>More</button>
-      <button type="button" className="live-key" onClick={() => { cancel(); setPaste(""); }}>Paste</button>
+      <button type="button" className="live-key" disabled={!pasteSupported} aria-describedby={pasteSupported ? undefined : pasteReasonId} onClick={() => { cancel(); setPaste(""); }}>Paste</button>
       <button type="button" className="live-key" onClick={onClose}>Hide keyboard</button>
     </div>
     {Object.keys(selected).length > 0 && <p className="fine live-keyboard__status" role="status">{Object.entries(selected).map(([label, state]) => `${label} ${state === 2 ? "locked" : "next key"}`).join(" · ")}<button type="button" onPointerDown={event => event.preventDefault()} onClick={() => { clearModifiers(); focus(); }}>Clear</button></p>}
+    {!pasteSupported && <p id={pasteReasonId} className="fine live-keyboard__status">Paste isn’t available here.</p>}
     {note && <p className="fine live-keyboard__status" role="status">{note}</p>}
     {more && <div className="live-keyboard__more" onPointerDown={event => { if ((event.target as Element).closest("button")) event.preventDefault(); }}>
       <div className="live-keyboard__shortcuts" role="group" aria-label="Shortcuts">{CHORDS.map(label => <button className="live-key" key={label} type="button" disabled={!enabled} onClick={() => { resetText(); if (enqueue([keyChord(label)])) consume(); focus(); }}>{label}</button>)}</div>
       <div className="live-keyboard__shortcuts" role="group" aria-label="More keys">{MORE.map(label => <button className="live-key" key={label} type="button" disabled={!enabled} onClick={() => key(label)}>{label}</button>)}</div>
     </div>}
-    {paste !== null && <div className="live-keyboard__paste">
+    {pasteSupported && paste !== null && <div className="live-keyboard__paste">
       <label>Text to paste<textarea aria-label="Text to paste" value={paste} onChange={event => setPaste(event.target.value)} autoComplete="off" autoCorrect="off" autoCapitalize="off" spellCheck={false} rows={2} /></label>
       <p className="fine">Replaces the computer’s clipboard and sends its paste shortcut to the focused app. This text is not saved on the phone.</p>
-      <Button disabled={!enabled || !paste || busy} onClick={() => { if (enqueue([{ action: "paste", text: paste }])) { setPaste(null); focus(); } }}>Paste on computer</Button>
+      {pasteTooLarge && <p className="fine" role="status">Paste can send up to 64 KB of text. Try a shorter piece.</p>}
+      <Button disabled={!enabled || !paste || busy || pasteTooLarge} onClick={() => { if (enqueue([{ action: "paste", text: paste }])) { setPaste(null); focus(); } }}>Paste on computer</Button>
       <Button variant="quiet" onClick={() => { setPaste(null); focus(); }}>Cancel paste</Button>
     </div>}
     {!keyboardOpen && <button className="live-keyboard__resume" type="button" onClick={focus}>Show phone keyboard</button>}

@@ -105,6 +105,9 @@ pub(crate) struct Desktop {
     pub program: Option<String>,
     /// Shown in app lists (not NoDisplay).
     pub listed: bool,
+    /// Opened inside a terminal (Terminal=true), as Vim or a file manager
+    /// for the terminal is.
+    pub terminal: bool,
     pub fingerprint: u64,
 }
 fn unescape(value: &str) -> String {
@@ -252,6 +255,7 @@ pub(crate) fn desktops(
                     mime_types: list(fields.get("MimeType")),
                     program: fields.get("Exec").and_then(|e| program(e)),
                     listed: fields.get("NoDisplay") != Some(&"true"),
+                    terminal: fields.get("Terminal") == Some(&"true"),
                     fingerprint: fingerprint(&text),
                 });
             }

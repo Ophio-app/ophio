@@ -22,7 +22,9 @@ import tarfile
 import zipfile
 
 from release_common import ROOT, ReleaseError
-from source_candidate import HOME_EXAMPLE_USERS, HOME_USER, PRIVATE_KEY, private_terms, redact
+from source_candidate import (
+    HOME_EXAMPLE_USERS, HOME_USER, PRIVATE_KEY, PrivatePolicy, load_private_policy, redact,
+)
 
 # Nested archives are opened up to this depth; deeper ones are a finding.
 DEPTH = 4
@@ -58,31 +60,33 @@ def content_rules(data: bytes, private: re.Pattern[str]) -> set[str]:
     return rules
 
 
-def shown_path(name: str, private: re.Pattern[str]) -> str:
+def shown_path(name: str, private: PrivatePolicy) -> str:
     # Home paths need masking even when their user isn't a private term.
     shown = HOME_USER.sub(b"[home]", redact(name, private).encode()).decode()
     return "".join(c if c.isprintable() else repr(c)[1:-1] for c in shown)
 
 
-def scan_bytes(name: str, data: bytes, private: re.Pattern[str], depth: int = 0,
+def scan_bytes(name: str, data: bytes, private: PrivatePolicy, depth: int = 0,
                *, member_name: str | None = None) -> list[dict]:
     shown = shown_path(name, private)
+    terms = private.terms
+    assert terms is not None
     hits: list[dict] = []
     # Only this level's own name: its parents were checked on the way in.
     own_name = name if member_name is None else member_name
-    if private.search(own_name):
+    if terms.search(own_name):
         hits.append({"path": shown, "rule": "private-term-in-name"})
-    if "absolute-home-path" in content_rules(own_name.encode(), private):
+    if "absolute-home-path" in content_rules(own_name.encode(), terms):
         hits.append({"path": shown, "rule": "absolute-home-path"})
     # The envelope matters too: ZIP comments, extra fields and APK signing
     # blocks are outside extracted files. UTF-16 strings occur in Android
     # resources and native binaries, at either byte alignment.
-    rules = content_rules(data, private)
+    rules = content_rules(data, terms)
     if b"\0" in data:
         for encoding in ("utf-16le", "utf-16be"):
             for offset in (0, 1):
                 text = data[offset:].decode(encoding, errors="ignore")
-                rules.update(content_rules(text.encode(), private))
+                rules.update(content_rules(text.encode(), terms))
     hits.extend({"path": shown, "rule": rule} for rule in sorted(rules))
     try:
         inner = members(name, data)
@@ -142,8 +146,7 @@ def members(name: str, data: bytes) -> Iterator[tuple[str, bytes]] | None:
 
 
 def scan(paths: list[Path], root: Path = ROOT) -> list[dict]:
-    private = private_terms(root, required=True)
-    assert private is not None
+    private = load_private_policy(root, required=True)
     hits = []
     for path in paths:
         try:

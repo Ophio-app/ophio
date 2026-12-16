@@ -11,14 +11,14 @@
         android:dataExtractionRules="@xml/data_extraction_rules"
         android:enableOnBackInvokedCallback="true"
         android:icon="@mipmap/ic_launcher"
-        android:label="@string/app_name"
+        android:label="${appLabel}"
         android:theme="@style/Theme.phone_shell"
         android:usesCleartextTraffic="${usesCleartextTraffic}">
         <activity
             android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode|fontScale|density"
             android:windowSoftInputMode="adjustResize"
             android:launchMode="singleTask"
-            android:label="@string/main_activity_title"
+            android:label="${mainActivityLabel}"
             android:name=".MainActivity"
             android:exported="true">
             <intent-filter>

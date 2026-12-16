@@ -641,6 +641,12 @@ async fn text_is_typed_and_sent() {
     keys.push(key(KeyCode::Enter));
     let mut ui = tui(keys, size);
     assert_eq!(ui.ask(&folder(), None).await, text("one threefour"));
+    // A space of more than one byte, as pasted from a web page, once
+    // panicked the screen.
+    let mut keys = vec![Got::Event(Event::Paste("one\u{a0}two".into()))];
+    keys.extend([ctrl('w'), key(KeyCode::Enter)]);
+    let mut ui = tui(keys, size);
+    assert_eq!(ui.ask(&folder(), None).await, text("one"));
 
     // Esc clears what was typed; with nothing typed, it sends nothing.
     let mut keys = typed("oops");

@@ -2,7 +2,7 @@
 import { taskActivity, taskStatus } from "./taskActivity";
 import { Bot } from "lucide-react";
 import { shallowEqual, useHost, useUi, useLink } from "../../app/context";
-import { Markdown } from "../../design/Markdown";
+import { ExternalMarkdown } from "../../app/Markdown";
 import { Age } from "../../design/Age";
 import { Empty, Section } from "../../design/ListRow";
 import { CapabilityNote, Notice } from "../../design/Notice";
@@ -22,10 +22,10 @@ import {
   AttentionList,
   listedAttention,
   ConnectionNote,
-  StopTask,
   TaskPermissionNote,
   useOpenTask,
 } from "./shared";
+import { StopTask } from "../control/StopTask";
 import { AgentChildren, liveChild } from "./AgentChildren";
 import { OutsideAgents } from "./OutsideAgents";
 import { ReadinessCheck } from "./ReadinessCheck";
@@ -34,8 +34,8 @@ import "./agents.css";
 
 export default function Agents(_: RouteProps<"agents">) {
   const projectId = useUi((s) => s.projectId);
-  const unavailable = useHost(s => s.harnesses.filter(h => (h.kind === "claude_code" || h.kind === "codex") && h.capabilities.start_run.state !== "available"), shallowEqual);
-  const hasCatalog = useHost(s => s.harnesses.some(h => h.kind === "claude_code" || h.kind === "codex"));
+  const unavailable = useHost(s => s.harnesses.filter(h => (h.integration === "managed") && h.capabilities.start_run.state !== "available"), shallowEqual);
+  const hasCatalog = useHost(s => s.harnesses.some(h => h.integration === "managed"));
   const checkedAt = useHost(s => s.readiness?.checked_at);
   const recent = useHost((s) => projectId ? recentAgentTasks(projectTasks(s, projectId), s.runs) : [], shallowEqual);
   const tasks = useHost(
@@ -114,7 +114,7 @@ function AgentTask({ task, recent = false }: { task: Task; recent?: boolean }) {
           : receiptHeadline(task, run)}
         {!online && <> · last reported <Age at={activity?.at ?? task.updated_at} suffix=" ago" /></>}
       </p>
-      {recent && run?.outcome?.summary && <Markdown className="work-muted" text={run.outcome.summary} />}
+      {recent && run?.outcome?.summary && <ExternalMarkdown className="work-muted" text={run.outcome.summary} />}
       {harness && harness.integration !== "managed" && (
         <Notice title="Observed only">The computer reports this agent’s activity. This connection does not manage its work or provide Stop.</Notice>
       )}

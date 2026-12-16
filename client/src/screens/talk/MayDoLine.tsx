@@ -26,6 +26,7 @@ import { switchesToWork } from "./approvalWays";
 import { offersSwitch, switchLabel } from "./SwitchToWorkChip";
 import { otherHolder, switchToWork } from "./switchToWork";
 import "./mayDo.css";
+import { updateAction } from "../../app/updates";
 
 /** A request to open a task's controls, kept until its screen takes it. */
 type Request = { taskId: string; at: number };
@@ -127,7 +128,7 @@ function MayDoDetail({ task, onClose }: { task: Task; onClose: () => void }) {
       await reviewPlan(app, task);
       onClose();
     } catch (e) {
-      toast(describeError(e, app.profile.name), { tone: "stop" });
+      toast(describeError(e, app.profile.name), { tone: "stop", action: updateAction(e, app.ui) });
     } finally {
       setBusy(false);
     }
@@ -142,7 +143,7 @@ function MayDoDetail({ task, onClose }: { task: Task; onClose: () => void }) {
       onClose();
       if (holder) toast(`Switched to Work. It waits in Next up while ${holder.title ? `“${holder.title}”` : "another task"} changes ${place}.`);
     } catch (e) {
-      toast(describeError(e, app.profile.name), { tone: "stop" });
+      toast(describeError(e, app.profile.name), { tone: "stop", action: updateAction(e, app.ui) });
     } finally {
       setBusy(false);
     }

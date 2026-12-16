@@ -16,6 +16,7 @@ import { useApp, useHost, useLink, describeError } from "../../app/context";
 import { Button } from "../../design/Button";
 import { ListRow } from "../../design/ListRow";
 import { CapabilityNote, Notice, availabilityText } from "../../design/Notice";
+import { PicturePreview } from "../../design/PictureViewer";
 import { Sheet } from "../../design/Sheet";
 import { Age } from "../../design/Age";
 import type { ControlTarget } from "../../protocol/types";
@@ -387,35 +388,27 @@ function Thumbnail({
   selected: boolean;
   onClick(): void;
 }) {
-  const { url } = useSourceUrl(s);
+  const isImage = s.mediaType.startsWith("image/");
+  // A clip shows its icon, so its bytes aren't read and hashed for a picture.
+  const { url } = useSourceUrl(isImage ? s : undefined);
+  const pictureUrl = isImage ? url : null;
+  const origin = originWords(s);
+  const description = `Source ${s.key}: ${origin}`;
   return (
-    <button
-      className={`an-source${selected ? " is-selected" : ""}`}
-      aria-pressed={selected}
-      onClick={onClick}
-      aria-label={`Source ${s.key}: ${originWords(s)}`}
-    >
-      {url && s.mediaType.startsWith("image/") ? (
-        <img src={url} alt="" />
-      ) : (
-        <>
-          {s.mediaType.startsWith("video/") ? (
-            <Film aria-hidden />
-          ) : (
-            <ImageOff aria-hidden />
-          )}
-        </>
-      )}
-      <span className="an-source__text">
-        <strong>
-          {s.key}
-          {s.included === false && s.mediaType.startsWith("image/")
-            ? " · excluded"
-            : ""}
-        </strong>
-        <span title={originWords(s)}>{originWords(s)}</span>
-        <Age at={s.capturedAt} suffix=" ago" />
-      </span>
-    </button>
+    <div className={`an-source-card${selected ? " is-selected" : ""}`}>
+      {pictureUrl && <PicturePreview src={pictureUrl} alt={description}
+        buttonClassName="an-source__preview" imageClassName="an-source__still" />}
+      <button type="button" className="an-source" aria-pressed={selected} onClick={onClick} aria-label={description}>
+        {!pictureUrl && (isImage ? <ImageOff aria-hidden /> : <Film aria-hidden />)}
+        <span className="an-source__text">
+          <strong>
+            {s.key}
+            {s.included === false && isImage ? " · excluded" : ""}
+          </strong>
+          <span title={origin}>{origin}</span>
+          <Age at={s.capturedAt} suffix=" ago" />
+        </span>
+      </button>
+    </div>
   );
 }

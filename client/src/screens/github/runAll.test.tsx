@@ -91,7 +91,10 @@ it("asks once who fixes them, then fixes every issue the agent can take, sorting
   // #219 starts at once; the Sort runs beside it, read-only, with the reviewer.
   expect(fixFor(219)?.state).toMatch(/dispatching|working/);
   const sort = tasks().find((t) => t.github?.link.type === "triage")!;
-  expect([sort.mode, sort.harness, sort.model]).toEqual(["plan", saved.review_with!.harness, saved.review_with!.model]);
+  // Codex can't run read-only here, so Antigravity reviews and sorts, on its
+  // default model.
+  expect(saved.review_with).toMatchObject({ harness: "antigravity", model: null });
+  expect([sort.mode, sort.harness, sort.model]).toEqual(["plan", "antigravity", "gemini-3.8-flash"]);
   expect(card().getByRole("heading").textContent).toBe("Fixing #219");
   expect(card().getByRole("button", { name: "Pause" })).toBeTruthy();
   expect(card().getByRole("button", { name: "Stop…" })).toBeTruthy();

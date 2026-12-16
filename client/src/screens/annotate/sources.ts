@@ -145,6 +145,23 @@ export async function captureSource(
   targetId: string,
   watchedAt?: number,
 ): Promise<SourceDraft> {
+  const { blob, artifact, provenance } = await verifiedCapture(ctx, targetId);
+  return importSource(
+    store,
+    id,
+    {
+      blob,
+      mediaType: artifact.media_type,
+      capturedAt: provenance.captureGeometry.captured_at,
+      origin: provenance.origin,
+    },
+    { artifactId: artifact.artifact_id, watchedAt, ...provenance },
+  );
+}
+
+/** A guide reviews the same original bytes as markup, without creating a
+ * second, persistent draft on the phone. */
+export async function verifiedCapture(ctx: AnnotationContext, targetId: string, signal?: AbortSignal) {
   const target = ctx.session.state
     .get()
     .targets.find((t) => t.target_id === targetId);
@@ -159,7 +176,9 @@ export async function captureSource(
     throw new SourceError("The computer hasn’t confirmed a capture.");
   const a = captured.artifact;
   const provenance = captureProvenance(a, targetId, target.geometry.revision);
+  signal?.throwIfAborted();
   const result = await download(ctx, {
+    signal,
     source: { kind: "artifact", artifact_id: a.artifact_id },
     label: `Get capture of ${target.label}`,
   });
@@ -167,17 +186,7 @@ export async function captureSource(
     throw new SourceError(
       "The capture’s fingerprint changed. Capture it again.",
     );
-  return importSource(
-    store,
-    id,
-    {
-      blob: result.blob,
-      mediaType: a.media_type,
-      capturedAt: provenance.captureGeometry.captured_at,
-      origin: provenance.origin,
-    },
-    { artifactId: a.artifact_id, watchedAt, ...provenance },
-  );
+  return { blob: result.blob, artifact: a, provenance };
 }
 export function previewCaptureWords(origin: SourceOrigin): string | null {
   return origin.kind === "preview_capture"

@@ -6,7 +6,7 @@
 // who has it at the top, the hands at one side, the view and Stop at the other.
 // Hidden, a handle keeps Show controls and the running tasks' Stops in reach.
 
-import { useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
+import { useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore, type ReactNode } from "react";
 import {
   ArrowLeft,
   EyeOff,
@@ -16,6 +16,7 @@ import {
   Move,
   Pointer,
   Scan,
+  ScanSearch,
   SlidersHorizontal,
   Smartphone,
   Square,
@@ -72,8 +73,9 @@ export function RailButton({ except }: { except?: string }) {
   </button>;
 }
 
-export function FullControl({ tools, title, owner, task, safety, canInput, onKeyboard, keyboard, onJev, voice, tilt, onTilt, notices }: {
+export function FullControl({ tools, portrait, title, owner, task, safety, canInput, onKeyboard, keyboard, onJev, onGuide, voice, tilt, onTilt, notices }: {
   tools: PictureTools;
+  portrait: boolean;
   title: string;
   owner: OwnershipInfo;
   /** The task driving this display, whose Stop stays on the overlay. */
@@ -86,6 +88,7 @@ export function FullControl({ tools, title, owner, task, safety, canInput, onKey
   keyboard?: ReactNode;
   /** Hands the display to Jev, when the computer offers voice control. */
   onJev?: () => void;
+  onGuide?: () => void;
   /** Talk to voice control while it holds the display. */
   voice?: ReactNode;
   tilt: boolean;
@@ -94,6 +97,11 @@ export function FullControl({ tools, title, owner, task, safety, canInput, onKey
 }) {
   const { ui } = useApp();
   const [hidden, setHidden] = useState(false);
+  const [revealedWhileZoomed, setRevealedWhileZoomed] = useState(false);
+  const zoomedPortrait = portrait && tools.zoom > 1;
+  useEffect(() => {
+    if (!zoomedPortrait) setRevealedWhileZoomed(false);
+  }, [zoomedPortrait]);
   const keyboardPanel = useRef<HTMLDivElement>(null);
   const typing = !!keyboard;
   useLayoutEffect(() => {
@@ -121,6 +129,7 @@ export function FullControl({ tools, title, owner, task, safety, canInput, onKey
   const hands = <>
     {voice}
     {onKeyboard && <Tool icon={KeyboardIcon} label="Keyboard" short="Keys" onClick={onKeyboard} />}
+    {onGuide && <Tool icon={ScanSearch} label="Show me" short="Guide" onClick={onGuide} />}
     {onJev && <Tool icon={Mic} label={`Let Jev control ${title}`} short="Jev" onClick={onJev} />}
   </>;
   const pointer = canInput && <>
@@ -136,7 +145,10 @@ export function FullControl({ tools, title, owner, task, safety, canInput, onKey
     <Tool icon={ZoomIn} label="Zoom in" short="In" disabled={tools.zoom >= 4} onClick={tools.zoomIn} />
     <Tool icon={Smartphone} label="Tilt to pan" short="Tilt" pressed={tilt} onClick={onTilt} />
   </>;
-  const hide = <Tool icon={EyeOff} label="Hide controls" short="Hide" onClick={() => setHidden(true)} />;
+  const hide = <Tool icon={EyeOff} label="Hide controls" short="Hide" onClick={() => {
+    if (zoomedPortrait) setRevealedWhileZoomed(false);
+    else setHidden(true);
+  }} />;
   const notes = <div className="full-notices">{notices}{tools.notice}</div>;
 
   if (typing) return <div className="full-overlay full-overlay--typing">
@@ -152,13 +164,17 @@ export function FullControl({ tools, title, owner, task, safety, canInput, onKey
     <div ref={keyboardPanel} className="full-keyboard">{keyboard}</div>
   </div>;
 
-  if (hidden)
+  if (hidden || (zoomedPortrait && !revealedWhileZoomed))
     return <div className="full-overlay full-overlay--hidden">
       {notes}
+      {(task || canInput || voice) && <div className="full-hidden-safety">{stop}{(canInput || voice) && safety}</div>}
       <div className="full-handle" role="group" aria-label="Controls hidden">
-        <RailButton />
+        <RailButton except={task?.task_id} />
         <button type="button" className="full-tool full-tool--round" aria-label="Show controls" title="Show controls"
-          onClick={() => setHidden(false)}><SlidersHorizontal aria-hidden /></button>
+          onClick={() => {
+            setHidden(false);
+            if (zoomedPortrait) setRevealedWhileZoomed(true);
+          }}><SlidersHorizontal aria-hidden /></button>
       </div>
     </div>;
 

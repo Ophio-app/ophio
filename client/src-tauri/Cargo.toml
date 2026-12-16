@@ -9,7 +9,7 @@ unsafe_code = "deny"
 
 [package]
 name = "phone-shell"
-version = "0.3.0"
+version = "0.4.0"
 description = "Phone client native shell"
 edition = "2024"
 rust-version = "1.92"
@@ -26,6 +26,7 @@ tauri-build = { version = "=2.7.0", features = [] }
 [dependencies]
 protocol = { path = "../../crates/protocol" }
 ports = { path = "../../crates/ports" }
+push = { path = "../../crates/push" }
 tauri = { version = "=2.12.0", features = [] }
 tauri-plugin-device = { path = "plugins/device" }
 tauri-plugin-opener = "=2.6.0"
@@ -41,7 +42,7 @@ tokio = { version = "1.53.0", features = ["rt-multi-thread", "macros", "sync", "
 tokio-util = { version = "0.7.18", features = ["rt"] }
 tokio-tungstenite = { version = "0.29.0", default-features = false, features = ["handshake"] }
 futures-util = { version = "0.3.32", features = ["sink"] }
-ed25519-dalek = { version = "2.2.0", features = ["zeroize"] }
+ed25519-dalek = { version = "3.0.0", features = ["zeroize"] }
 zeroize = { version = "1.9.0", features = ["derive"] }
 url = "2.5.7"
 hyper = { version = "1.8.1", features = ["client", "server", "http1"] }
@@ -49,6 +50,7 @@ hyper-util = { version = "0.1.20", features = ["tokio"] }
 http-body-util = "0.1.3"
 bytes = "1.11.1"
 tracing = "0.1.44"
+socket2 = "0.6.5"
 
 [target.'cfg(target_os = "android")'.dependencies]
 jni = "0.21.1"

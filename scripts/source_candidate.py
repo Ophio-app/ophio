@@ -5,7 +5,11 @@
 from __future__ import annotations
 
 import argparse
+from bisect import bisect_left, bisect_right
+from collections.abc import Iterator
+from dataclasses import dataclass
 import fnmatch
+from functools import cache
 import hashlib
 import json
 from pathlib import Path, PurePosixPath
@@ -17,24 +21,6 @@ import tempfile
 import tomllib
 
 from release_common import ROOT, ReleaseError
-
-# A fixed legacy-name fingerprint is not the name itself. Check every byte
-# window so substrings, mixed case and names embedded in paths remain detected.
-# The private Git-only term list supplies further names for trusted audits.
-LEGACY_NAME_LENGTH = 10
-LEGACY_NAME_SHA256 = "8f32baa49f0aab4e383e8df94b827415706382ab36a80de0bb2c08d9746d8cce"
-
-
-def legacy_name_offsets(data: bytes):
-    lowered = data.lower()
-    for offset in range(len(lowered) - LEGACY_NAME_LENGTH + 1):
-        if (hashlib.sha256(lowered[offset:offset + LEGACY_NAME_LENGTH]).hexdigest()
-                == LEGACY_NAME_SHA256):
-            yield offset
-
-
-def has_legacy_name(data: bytes) -> bool:
-    return next(legacy_name_offsets(data), None) is not None
 
 HOME_PREFIX = ("/" + "home/").encode()
 MAC_HOME_PREFIX = ("/" + "Users/").encode()
@@ -83,13 +69,44 @@ SPDX = b"SPDX-License-Identifier: Apache-2.0"
 HOME_EXAMPLE_USERS = frozenset({b"sam", b"you"})
 
 
-def private_terms(root: Path, *, required: bool = False) -> re.Pattern[str] | None:
-    """Load private terms from Git metadata, never from committed source.
+@dataclass(frozen=True, repr=False)
+class Fingerprint:
+    length: int
+    digest: bytes
 
-    Contributors may run a local audit without the list. Official audits and
-    exports must request it and fail closed when it is absent or empty. A UTF-8
-    byte-order mark at the start is ignored, before parsing comments and terms.
-    """
+    def offsets(self, data: bytes) -> Iterator[int]:
+        # Check every byte window, including substrings inside longer words.
+        lowered = data.lower()
+        for offset in range(len(lowered) - self.length + 1):
+            if hashlib.sha256(lowered[offset:offset + self.length]).digest() == self.digest:
+                yield offset
+
+    def matches(self, data: bytes) -> bool:
+        return next(self.offsets(data), None) is not None
+
+    def path_spans(self, path: str) -> list[tuple[int, int]]:
+        # Paths also use Unicode lowercase, as in the filename check. Map the
+        # matching byte windows back to whole characters in the original path.
+        offsets = list(self.offsets(path.lower().encode("utf-8")))
+        if not offsets or path.isascii():
+            return [(start, start + self.length) for start in offsets]
+        boundaries = [0]
+        for char in path:
+            boundaries.append(boundaries[-1] + len(char.lower().encode("utf-8")))
+        return [
+            (bisect_right(boundaries, start) - 1, bisect_left(boundaries, start + self.length))
+            for start in offsets
+        ]
+
+
+@dataclass(frozen=True, repr=False)
+class PrivatePolicy:
+    terms: re.Pattern[str] | None = None
+    fingerprint: Fingerprint | None = None
+
+
+def load_private_policy(root: Path, *, required: bool = False) -> PrivatePolicy:
+    """Load Git-only policy once per audit; official runs require literal terms."""
     common = subprocess.check_output(
         ["git", "rev-parse", "--git-common-dir"], cwd=root, encoding="utf-8"
     ).strip()
@@ -98,36 +115,57 @@ def private_terms(root: Path, *, required: bool = False) -> re.Pattern[str] | No
     except FileNotFoundError:
         if required:
             raise ReleaseError("Required private-term list is missing") from None
-        return None
-    terms = [
-        term.strip()
-        for term in lines.splitlines()
-        if term.strip() and not term.lstrip().startswith("#")
-    ]
+        return PrivatePolicy()
+    except (OSError, UnicodeError):
+        raise ReleaseError("Could not read the private-term list") from None
+    terms = []
+    fingerprint = None
+    for line in lines.splitlines():
+        line = line.strip()
+        if re.match(r"#\s*fingerprint-sha256\b", line):
+            directive = re.fullmatch(
+                r"#\s*fingerprint-sha256\s+([1-9][0-9]{0,3})\s+([0-9a-fA-F]{64})", line
+            )
+            if not directive or int(directive[1]) > 1024 or fingerprint is not None:
+                raise ReleaseError("Invalid or repeated private fingerprint directive")
+            fingerprint = Fingerprint(int(directive[1]), bytes.fromhex(directive[2]))
+        elif line and not line.startswith("#"):
+            terms.append(line)
     if not terms:
         if required:
             raise ReleaseError("Required private-term list is empty")
-        return None
+        return PrivatePolicy(fingerprint=fingerprint)
     alternatives = "|".join(map(re.escape, sorted(terms, key=len, reverse=True)))
-    return re.compile(rf"(?<![^\W_])(?:{alternatives})(?![^\W_])", re.IGNORECASE)
+    pattern = re.compile(rf"(?<![^\W_])(?:{alternatives})(?![^\W_])", re.IGNORECASE)
+    return PrivatePolicy(terms=pattern, fingerprint=fingerprint)
 
 
-def redact(path: str, private: re.Pattern[str] | None) -> str:
-    """Mask both Git-only terms and the fixed legacy marker in reported paths."""
-    raw = (private.sub("[private]", path) if private else path).encode("utf-8")
-    offsets = list(legacy_name_offsets(raw))
-    if not offsets:
-        return raw.decode("utf-8")
-    masked = bytearray()
+@cache
+def direct_inspection_policy(root: Path) -> PrivatePolicy:
+    """Keep fingerprint coverage for callers that inspect individual files."""
+    if not (root / ".git").exists():  # A source tarball need not be a Git checkout.
+        return PrivatePolicy()
+    # Direct callers historically opted into literal-term checks separately.
+    return PrivatePolicy(fingerprint=load_private_policy(root).fingerprint)
+
+
+def redact(path: str, private: PrivatePolicy) -> str:
+    """Mask matches on the original path, including overlapping matches."""
+    spans = private.fingerprint.path_spans(path) if private.fingerprint else []
+    if private.terms:
+        spans.extend(match.span() for match in private.terms.finditer(path))
+    merged: list[tuple[int, int]] = []
+    for start, end in sorted(spans):
+        if merged and start < merged[-1][1]:
+            merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+        else:
+            merged.append((start, end))
+    masked = []
     cursor = 0
-    for offset in offsets:
-        if offset < cursor:
-            continue
-        masked.extend(raw[cursor:offset])
-        masked.extend(b"[private]")
-        cursor = offset + LEGACY_NAME_LENGTH
-    masked.extend(raw[cursor:])
-    return masked.decode("utf-8")
+    for start, end in merged:
+        masked.extend((path[cursor:start], "[private]"))
+        cursor = end
+    return "".join((*masked, path[cursor:]))
 
 
 def work_item_name(part: str) -> bool:
@@ -149,7 +187,7 @@ def inspect(
     data: bytes,
     exemptions: list[dict],
     home_examples: frozenset[bytes] = frozenset(),
-    private: re.Pattern[str] | None = None,
+    private: PrivatePolicy | None = None,
 ) -> list[dict]:
     """Return every location/rule, without echoing potentially private content.
 
@@ -159,6 +197,9 @@ def inspect(
     matched, and a path that contains one is reported with the term masked.
     """
     home_examples = home_examples & HOME_EXAMPLE_USERS
+    if private is None:
+        private = direct_inspection_policy(ROOT)
+    fingerprint, terms = private.fingerprint, private.terms
     hits = []
     shown = redact(path, private)
 
@@ -183,9 +224,9 @@ def inspect(
         for p in parts
     ):
         hit("review-notes")
-    if has_legacy_name(lower.encode()):
+    if fingerprint and fingerprint.matches(lower.encode("utf-8")):
         hit("internal-codename-filename")
-    if private and private.search(path):
+    if terms and terms.search(path):
         hit("private-term")
     if any(work_item_name(p) for p in parts):
         hit("work-item-filename")
@@ -194,7 +235,7 @@ def inspect(
     if PurePosixPath(lower).suffix in {".keystore", ".jks", ".p12", ".pfx", ".key"}:
         hit("key-material-filename")
     for number, line in enumerate(data.splitlines(), 1):
-        if has_legacy_name(line):
+        if fingerprint and fingerprint.matches(line):
             hit("internal-codename-content", number)
         if any(m[1] not in home_examples for m in HOME_USER.finditer(line)):
             hit("absolute-home-path", number)
@@ -203,7 +244,7 @@ def inspect(
         if PRIVATE_REFERENCE.search(line):
             hit("private-tree-reference", number)
         text = line.decode("utf-8", "replace")
-        if private and private.search(text):
+        if terms and terms.search(text):
             hit("private-term", number)
         if BUILD_NOTE.search(text):
             hit("build-process-note", number)
@@ -323,7 +364,7 @@ def verify_archive_commit(
 
 def audit_archive(
     archive: tarfile.TarFile,
-    private: re.Pattern[str] | None = None,
+    private: PrivatePolicy = PrivatePolicy(),
     *,
     omit_workflows: bool = False,
 ) -> list[dict]:
@@ -390,7 +431,7 @@ def audit_archive(
 
 def audit(root: Path, revision: str = "HEAD", *, require_private_terms: bool = False) -> tuple[str, list[dict]]:
     revision = resolve_revision(root, revision)
-    private = private_terms(root, required=require_private_terms)
+    private = load_private_policy(root, required=require_private_terms)
     with tempfile.TemporaryDirectory(prefix="source-candidate-") as directory:
         archive_path = Path(directory) / "source.tar"
         committed = write_archive(root, revision, archive_path)

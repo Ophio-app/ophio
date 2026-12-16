@@ -376,7 +376,7 @@ pub fn repository(url: &str) -> String {
 /// has no commits yet, and nothing at all when it couldn't be read.
 fn default_now(url: &str) -> Option<Option<String>> {
     let out = Command::new("git")
-        .args(["ls-remote", "--symref", url, "HEAD"])
+        .args(["ls-remote", "--symref", "--", url, "HEAD"])
         .env("GIT_TERMINAL_PROMPT", "0")
         .stdin(Stdio::null())
         .stderr(Stdio::null())
@@ -395,16 +395,31 @@ fn default_now(url: &str) -> Option<Option<String>> {
     }))
 }
 
-/// The pre-push check: `pre-push <default branch> <repository> <remote>
-/// <url>`, with git's list of refs on standard input. Pushes go to the
-/// run's repository only, and not to its default branch as it was when the
-/// run began nor as it is now.
+/// What a scheduled run is told when it pushes: it holds no GitHub
+/// credentials, and its commits stay on this computer.
+pub const SCHEDULED_PUSH: &str = "Øphio: push refused. A scheduled run doesn't push: commit on your branch and finish. Your commits stay on this computer, and the run's summary shows the person where they are.";
+
+/// Whether the pre-push check's `args` are a scheduled run's, `--none`
+/// first, which pushes nothing itself.
+pub fn pushes_nothing(args: &[String]) -> bool {
+    args.first().is_some_and(|a| a == "--none")
+}
+
+/// The pre-push check: `pre-push [--none] <default branch> <repository>
+/// <remote> <url>`, with git's list of refs on standard input. Pushes go
+/// to the run's repository only, and not to its default branch as it was
+/// when the run began nor as it is now; with `--none`, a scheduled run's,
+/// nowhere.
 pub fn pre_push(args: Vec<OsString>) -> ExitCode {
     let args: Vec<String> = args
         .iter()
         .map(|a| a.to_string_lossy().into_owned())
         .collect();
-    let [default_branch, repo, _remote, url] = args.as_slice() else {
+    if pushes_nothing(&args) {
+        eprintln!("{SCHEDULED_PUSH}");
+        return ExitCode::FAILURE;
+    }
+    let [default_branch, repo, _remote, url] = &args[..] else {
         eprintln!("Øphio: push refused; the pre-push check couldn't tell where it goes.");
         return ExitCode::FAILURE;
     };
@@ -612,6 +627,25 @@ mod tests {
             ),
             PushCheck::Refuse(_)
         ));
+    }
+
+    #[test]
+    fn a_scheduled_run_pushes_nothing_itself() {
+        let args = |a: &[&str]| a.iter().map(|s| (*s).to_owned()).collect::<Vec<_>>();
+        assert!(pushes_nothing(&args(&[
+            "--none",
+            "main",
+            "https://github.com/o/r",
+            "origin",
+            "x"
+        ])));
+        assert!(!pushes_nothing(&args(&[
+            "main",
+            "https://github.com/o/r",
+            "origin",
+            "x"
+        ])));
+        assert!(!pushes_nothing(&[]));
     }
 
     #[test]

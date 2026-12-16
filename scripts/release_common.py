@@ -57,6 +57,8 @@ def release_environment(
 
     public_build_check(root)
     environment = dict(os.environ)
+    if not personal_signing():
+        environment.pop("OPHIO_PERSONAL_CERT_SHA256", None)
     target_key = (
         "CARGO_TARGET_"
         + TARGET_TRIPLES[artifact].upper().replace("-", "_")
@@ -251,7 +253,7 @@ APK_SCHEMES = (0x7109871A, 0xF05368C0, 0x1B93AD61)
 def _rust_tokens(source: str) -> list[str]:
     """Lex enough Rust to keep comments and literal contents out of pin lookup.
 
-    This is not a Rust evaluator: only plain literal pins and a fixed choice are supported.
+    This is not a Rust evaluator: only the companion's fixed declarations are supported.
     Keep whole string/character literals as tokens, including raw/byte/C strings,
     and handle nested block comments rather than stripping comments with a regex.
     """
@@ -306,6 +308,7 @@ def _rust_tokens(source: str) -> list[str]:
 
 
 # How the companion chooses its pin; crates/companion/build.rs sets the cfg.
+PERSONAL_CERTIFICATE_SOURCE = _rust_tokens('::core::env!("OPHIO_COMPILED_PERSONAL_CERT_SHA256");')
 CERTIFICATE_CHOICE = [
     "if", ":", ":", "core", ":", ":", "cfg", "!", "(", "ophio_personal_signing", ")",
     "{", "PERSONAL_CERT_SHA256", "}", "else", "{", "PUBLIC_CERT_SHA256", "}",
@@ -321,10 +324,9 @@ def personal_signing() -> bool:
     return mode == "1"
 
 
-def companion_certificates(root: Path = ROOT) -> tuple[str, str]:
-    """The public and personal pins in the companion source, read from their
-    unique literal declarations, never a comment or string example, with the
-    companion's choice between them checked to be the expected one."""
+def companion_certificates(root: Path = ROOT) -> tuple[str, str | None]:
+    """Check the companion's exact trust declarations. Only a personal build
+    takes a second fingerprint from the build environment."""
     source = (root / "crates/companion/src/phone/mod.rs").read_text(encoding="utf-8")
     tokens = _rust_tokens(source)
     names = ("PUBLIC_CERT_SHA256", "PERSONAL_CERT_SHA256", "RELEASE_CERT_SHA256")
@@ -356,20 +358,27 @@ def companion_certificates(root: Path = ROOT) -> tuple[str, str]:
         if tokens[at:at + 4] != [":", "&", "str", "="]:
             raise ReleaseError(f"The companion's {name} must be a &str constant")
         values[name] = at + 4
-    pins = []
-    for name in names[:2]:
-        at = values[name]
-        literal = re.fullmatch(r'"([0-9a-f]{64})"', tokens[at]) if at < len(tokens) else None
-        if not literal or tokens[at + 1:at + 2] != [";"]:
-            raise ReleaseError(f"The companion's {name} must be a lowercase SHA-256 literal")
-        pins.append(literal[1])
+    at = values["PUBLIC_CERT_SHA256"]
+    literal = re.fullmatch(r'"([0-9a-f]{64})"', tokens[at]) if at < len(tokens) else None
+    if not literal or tokens[at + 1:at + 2] != [";"]:
+        raise ReleaseError("The companion's PUBLIC_CERT_SHA256 must be a lowercase SHA-256 literal")
+    public = literal[1]
+    at = values["PERSONAL_CERT_SHA256"]
+    if tokens[at:at + len(PERSONAL_CERTIFICATE_SOURCE)] != PERSONAL_CERTIFICATE_SOURCE:
+        raise ReleaseError("The companion's PERSONAL_CERT_SHA256 must come from the build script")
     at = values["RELEASE_CERT_SHA256"]
     end = at + len(CERTIFICATE_CHOICE)
     if tokens[at:end] != CERTIFICATE_CHOICE or tokens[end:end + 1] != [";"]:
-        raise ReleaseError("The companion must choose RELEASE_CERT_SHA256 between its two literal pins")
-    public, personal = pins
+        raise ReleaseError("The companion must choose RELEASE_CERT_SHA256 between its two pins")
+    if not personal_signing():
+        return public, None
+    if os.environ.get("OPHIO_PUBLIC_RELEASE") == "1":
+        raise ReleaseError("A public build cannot trust the personal development key; unset OPHIO_PERSONAL_SIGNING")
+    personal = os.environ.get("OPHIO_PERSONAL_CERT_SHA256", "")
+    if not re.fullmatch(r"[0-9a-f]{64}", personal):
+        raise ReleaseError("OPHIO_PERSONAL_CERT_SHA256 must be 64 lowercase hex characters")
     if public == personal:
-        raise ReleaseError("The companion's public and personal pins must differ")
+        raise ReleaseError("OPHIO_PERSONAL_CERT_SHA256 must differ from the public certificate")
     return public, personal
 
 
@@ -377,7 +386,7 @@ def release_certificate(root: Path = ROOT) -> str:
     """The certificate this build's companion trusts: the public pin, or the
     personal one for a build made with OPHIO_PERSONAL_SIGNING=1."""
     public, personal = companion_certificates(root)
-    return personal if personal_signing() else public
+    return personal or public
 
 
 def require_executable_trust(executable: bytes, root: Path = ROOT) -> None:
@@ -386,13 +395,20 @@ def require_executable_trust(executable: bytes, root: Path = ROOT) -> None:
     Release binaries contain the selected certificate's ASCII hex text, not
     the unused pin. Check the exact bytes that the archive will carry.
     """
-    selected = release_certificate(root)
     public, personal = companion_certificates(root)
-    other = personal if selected == public else public
-    if selected.encode("ascii") not in executable or other.encode("ascii") in executable:
+    selected = personal or public
+    # Public builders need not know any development fingerprint. A personal
+    # companion always names the development app in its Android launch command.
+    forbidden = [public.encode("ascii")] if personal else [b"app.ophio.dev/app.ophio.MainActivity"]
+    if not personal:
+        # Also reject a known development pin, without trusting it or requiring it.
+        dev = os.environ.get("OPHIO_PERSONAL_CERT_SHA256", "")
+        if dev != public and re.fullmatch(r"[0-9a-f]{64}", dev):
+            forbidden.append(dev.encode("ascii"))
+    if selected.encode("ascii") not in executable or any(marker in executable for marker in forbidden):
         raise ReleaseError(
             "The companion executable was built with a different signing setting; "
-            "rebuild it with the same OPHIO_PERSONAL_SIGNING value used for packaging"
+            "rebuild it with the same OPHIO_PERSONAL_SIGNING and certificate settings used for packaging"
         )
 
 
@@ -473,34 +489,15 @@ def _phone_app_input(root: Path) -> tuple[Path, bytes, str, bool] | None:
     return path, path.read_bytes(), release_certificate(root), public
 
 
-def _check_phone_signers(data: bytes, certificate: str, root: Path) -> None:
+def _check_phone_signers(data: bytes, certificate: str) -> None:
     signers = apk_signers(data)
     if not signers:
         raise ReleaseError("The phone app has no release signer")
     other = [signer for signer in signers if signer != certificate]
-    if other and not personal_signing() and other[0] == companion_certificates(root)[1]:
-        raise ReleaseError(
-            f"The phone app is signed with {other[0]}, the personal development key, "
-            "which only a personal build trusts; set OPHIO_PERSONAL_SIGNING=1 for one"
-        )
+    if other and not personal_signing() and other[0] == os.environ.get("OPHIO_PERSONAL_CERT_SHA256"):
+        raise ReleaseError("The phone app uses your development certificate; set OPHIO_PERSONAL_SIGNING=1 for a personal build")
     if other:
         raise ReleaseError(f"The phone app is signed with {other[0]}, not Øphio's release key")
-
-
-def phone_app(root: Path = ROOT) -> Path | None:
-    """Legacy personal-build path lookup; a source path is not a verified copy.
-
-    Public archives must consume phone_app_bytes so replacing the input after
-    verification cannot substitute unverified bytes into the archive.
-    """
-    app = _phone_app_input(root)
-    if app is None:
-        return None
-    path, data, certificate, public = app
-    if public:
-        raise ReleaseError("Public packaging must consume verified phone_app_bytes, not a source path")
-    _check_phone_signers(data, certificate, root)
-    return path
 
 
 def phone_app_bytes(root: Path = ROOT) -> bytes | None:
@@ -517,7 +514,7 @@ def phone_app_bytes(root: Path = ROOT) -> bytes | None:
         return None
     _, data, certificate, public = app
     if not public:
-        _check_phone_signers(data, certificate, root)
+        _check_phone_signers(data, certificate)
         return data
     selected = os.environ.get("OPHIO_ANDROID_BUILD_TOOLS", "")
     tools = Path(selected)

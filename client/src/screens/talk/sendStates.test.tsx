@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { AppProvider, useHost, type App } from "../../app/context";
+import { AppProvider, useHost, useUi, type App } from "../../app/context";
 import { UiStore, type Route } from "../../app/ui";
+import { Toasts } from "../../design/Toast";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
-import { HostSession } from "../../host/session";
+import { CommandError, HostSession } from "../../host/session";
 import { RouteProvider } from "../../shell/Screen";
 import { annotationStore, type SourceDraft } from "../../state/annotations";
 import Annotate from "../annotate/Annotate";
@@ -20,6 +21,7 @@ import { Transcript } from "./Transcript";
 let app: App;
 beforeEach(async () => {
   localStorage.clear(); vi.useFakeTimers();
+  window.history.replaceState(null, "", "/?cards=1");
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   HTMLDialogElement.prototype.close = function () { this.open = false; };
@@ -29,7 +31,7 @@ beforeEach(async () => {
   app = { platform, profile, session, profiles: [profile], ui: new UiStore(profile.profileId), switchTo() {}, pairAnother() {}, async rename() {}, async forget() {} };
   session.start(); await vi.advanceTimersByTimeAsync(900);
 });
-afterEach(() => { cleanup(); app.session.stop(); window.__sim?.host.dispose(); vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); });
+afterEach(() => { cleanup(); app.ui.retire(); app.session.stop(); window.__sim?.host.dispose(); window.history.replaceState(null, "", "/"); vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 const tick = async (ms = 180) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
 vi.mock("../control/useMedia", () => ({ useMedia: (target: { geometry: { revision: number } }) => {
   const picture = { at: Date.now(), revision: target?.geometry.revision, connected: true, error: null };
@@ -220,42 +222,179 @@ it("a withdrawn message put back in the composer says so until the draft changes
   expect(screen.getByRole("button", { name: "Put back in composer" })).toBeTruthy();
 });
 
-const shot: SourceDraft = { key: "S1", blobKey: "image", artifactId: "artifact", sha256: "abc", mediaType: "image/png", width: 640, height: 360,
+const shot: SourceDraft = { key: "S1", blobKey: null, artifactId: "artifact", sha256: "abc", mediaType: "image/png", width: 640, height: 360,
   durationMs: null, origin: { kind: "phone_import", original_name: null }, capturedAt: 123, derivedFrom: null, derivation: null };
-/** Marks up a screenshot from Talk's composer, then returns how the markup's Review says it will be sent. */
-async function markUpFromTalk(taskId: string, chip: string) {
+/** Keeps the composer mounted under Annotate, as the phone shell does. */
+function PictureRoutes() {
+  const route = useUi((s) => s.stacks[s.tab].at(-1)!);
+  return <>
+    <div hidden={route.screen !== "talk"}>
+      <RouteProvider value={{ tab: "talk", depth: 0, active: route.screen === "talk", route: { screen: "talk" } }}>
+        <Talk route={{ screen: "talk" }} />
+      </RouteProvider>
+    </div>
+    {route.screen === "annotate" && <RouteProvider value={{ tab: "talk", depth: 1, active: true, route }}>
+      <Annotate route={route} />
+    </RouteProvider>}
+    {route.screen === "review" && <RouteProvider value={{ tab: "talk", depth: 1, active: true, route }}>
+      <Review route={route} />
+    </RouteProvider>}
+    <Toasts />
+  </>;
+}
+async function openPicture(taskId: string, chip?: string, words = "") {
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   app.ui.selectTask(ids.pTide, taskId);
-  const talk = render(<AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: 0, active: true, route: { screen: "talk" } }}><Talk route={{ screen: "talk" }} /></RouteProvider></AppProvider>);
+  if (words) app.ui.saveDraft(ids.pTide, taskId, { text: words });
+  render(<AppProvider app={app}><PictureRoutes /></AppProvider>);
   await tick(900);
-  const how = document.querySelector(".composer__chip");
-  if (!(how instanceof HTMLElement)) throw new Error("The composer has no send chip");
-  const says = () => how.textContent?.replace(/^How to send: /, "");
-  if (says() !== chip) {
-    fireEvent.click(how);
-    fireEvent.click(within(screen.getByRole("dialog", { name: "How to send" })).getByText(chip));
+  // With text already written, the Attach action is in Message tools.
+  if (words) {
+    fireEvent.click(screen.getByRole("button", { name: "Message tools" }));
+    fireEvent.click(within(screen.getByRole("dialog", { name: "Message tools" })).getByRole("button", { name: /^Attach/ }));
   }
-  expect(says()).toBe(chip);
-  fireEvent.click(screen.getByRole("button", { name: "Attach" }));
+  const how = document.querySelector(".composer__chip");
+  if (chip) {
+    if (!(how instanceof HTMLElement)) throw new Error("The composer has no send chip");
+    const says = () => how.textContent?.replace(/^How to send: /, "");
+    if (says() !== chip) {
+      fireEvent.click(how);
+      fireEvent.click(within(screen.getByRole("dialog", { name: "How to send" })).getByText(chip));
+    }
+    expect(says()).toBe(chip);
+  }
+  if (!words) fireEvent.click(screen.getByRole("button", { name: "Attach" }));
   fireEvent.click(within(screen.getByRole("dialog", { name: "Attach" })).getByRole("button", { name: /^Mark up/ }));
-  talk.unmount();
   const markup = app.ui.route();
-  if (markup.screen !== "annotate") throw new Error(`Expected the markup, not ${markup.screen}`);
-  annotationStore(app.profile.profileId).record(markup.annotationId, v => ({ ...v, sources: [shot], selectedSource: shot.key }));
-  const annotate = render(<AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: 1, active: true, route: markup }}><Annotate route={markup} /></RouteProvider></AppProvider>);
-  fireEvent.click(screen.getByRole("button", { name: "Review and send" }));
-  annotate.unmount();
-  const review = app.ui.route();
-  if (review.screen !== "review") throw new Error(`Expected the Review, not ${review.screen}`);
-  render(<AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: 2, active: true, route: review }}><Review route={review} /></RouteProvider></AppProvider>);
-  await tick(600);
-  return review.intent;
+  if (markup.screen !== "annotate") throw new Error(`Expected Annotate, not ${markup.screen}`);
+  const store = annotationStore(app.profile.profileId);
+  act(() => store.record(markup.annotationId, v => ({ ...v, sources: [shot], selectedSource: shot.key })));
+  return { id: markup.annotationId, store };
 }
 
-it("a markup's Review sends it the way the composer's chip said, Steer now on a working task", async () => {
-  expect(await markUpFromTalk(ids.tDash, "Steer now")).toBe("steer");
-  expect(screen.getByText("Steer now.")).toBeTruthy();
-  expect(screen.queryByText("After this turn.")).toBeNull();
+it("sends a picture-only message once, using the working chat’s selected delivery without Review", async () => {
+  // Use the working simulator turn as a Chat so its selected steer path can run.
+  const host = window.__sim!.host;
+  const task = { ...host.tasks.find((t) => t.task_id === ids.tDash)!, conversation: true };
+  host.tasks = host.tasks.map((t) => t.task_id === task.task_id ? task : t);
+  host.emit({ type: "task_upserted", task });
+  const { id, store } = await openPicture(ids.tDash);
+  const command = vi.spyOn(app.session, "command");
+  const button = screen.getByRole("button", { name: "Send" });
+  expect(button.getAttribute("aria-disabled")).toBeNull();
+  act(() => { fireEvent.click(button); fireEvent.click(button); });
+  expect(app.ui.route()).toEqual({ screen: "talk" });
+  await tick(1500);
+  const outgoing = command.mock.calls.map(([body]) => body).filter((body) => body.command === "send_message");
+  expect(outgoing).toHaveLength(1);
+  expect(outgoing[0]).toMatchObject({ task_id: ids.tDash, delivery: "steer", text: "", bundle: { sources: [{ key: "S1" }], comments: [], marks: [] } });
+  expect(store.get()[id]?.sentRevision).toBe(1);
+  expect(app.ui.draft(ids.pTide, ids.tDash)?.annotationId ?? null).toBeNull();
+});
+
+const outgoingPictures = (calls: [Parameters<HostSession["command"]>[0], ...unknown[]][]) =>
+  calls.map(([body]) => body).filter(body =>
+    (body.command === "send_message" || body.command === "resume_task") && body.bundle);
+const pictureNotice = () => within(screen.getByRole("region", { name: "Notifications" }));
+
+it("returns to Chat with the picture and words when disconnected, without sending on reconnect", async () => {
+  const { id, store } = await openPicture(ids.tOneCard, undefined, "Here is what I saw");
+  fireEvent.change(screen.getByLabelText("What should change?"), { target: { value: "It stays blank" } });
+  const online = app.session.link.get();
+  act(() => app.session.link.set({ state: "idle" }));
+  const command = vi.spyOn(app.session, "command");
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  expect(app.ui.route()).toEqual({ screen: "talk" });
+  expect(app.ui.draft(ids.pTide, ids.tOneCard)).toMatchObject({ annotationId: id, text: "Here is what I saw" });
+  expect(store.get()[id]?.comments.map(c => c.text)).toEqual(["It stays blank"]);
+  const notice = screen.queryByRole("region", { name: "Notifications" })?.textContent ?? "";
+  act(() => app.session.link.set(online));
+  await tick(1500);
+  expect(outgoingPictures(command.mock.calls)).toHaveLength(0);
+  expect(notice).toContain("Picture not sent. Reconnect to studio, then send the picture from here. Your draft is kept.");
+});
+
+it.each([
+  ["sending", "Wait for your last message to finish"],
+  ["unknown", "Check whether studio received your last message first"],
+] as const)("keeps the picture when a previous send is %s, without sending once it settles", async (phase, reason) => {
+  const { id } = await openPicture(ids.tOneCard);
+  act(() => app.ui.saveDraft(ids.pTide, ids.tOneCard, {
+    attempt: { phase, at: Date.now(), commandId: null, detail: "Waiting for the previous message", text: "Earlier message" },
+  }));
+  const command = vi.spyOn(app.session, "command");
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  expect(app.ui.route()).toEqual({ screen: "talk" });
+  expect(app.ui.draft(ids.pTide, ids.tOneCard)).toMatchObject({ annotationId: id, attempt: { phase } });
+  const notice = screen.queryByRole("region", { name: "Notifications" })?.textContent ?? "";
+  act(() => app.ui.saveDraft(ids.pTide, ids.tOneCard, { attempt: null }));
+  await tick(1500);
+  expect(outgoingPictures(command.mock.calls)).toHaveLength(0);
+  expect(notice).toContain("Picture not sent.");
+  expect(notice).toContain(reason);
+  expect(notice).toContain("Your draft is kept.");
+});
+
+it("does not change 'Steer now' to 'After this turn' when the agent starts waiting", async () => {
+  const { id } = await openPicture(ids.tDash, "Steer now");
+  const run = app.session.state.get().runs[ids.rDash]!;
+  act(() => app.session.state.set(s => ({ ...s, runs: { ...s.runs, [run.run_id]: { ...run, state: "awaiting_input" } } })));
+  const command = vi.spyOn(app.session, "command");
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  expect(app.ui.route()).toEqual({ screen: "talk" });
+  await tick(1500);
+  expect(outgoingPictures(command.mock.calls)).toHaveLength(0);
+  expect(app.ui.draft(ids.pTide, ids.tDash)?.annotationId).toBe(id);
+  expect(pictureNotice().getByText("Picture not sent. The way this message would be sent has changed. Choose how to send it before trying again. Your draft is kept.")).toBeTruthy();
+});
+
+it("expires the picture send if Chat has no composer, even when it comes back immediately", async () => {
+  const { id } = await openPicture(ids.tOneCard);
+  const task = app.session.state.get().tasks[ids.tOneCard]!;
+  const displayTask = (state: typeof task.state) => app.session.state.set(s => ({ ...s, tasks: { ...s.tasks, [task.task_id]: { ...task, state } } }));
+  act(() => displayTask("archived"));
+  const command = vi.spyOn(app.session, "command");
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  expect(app.ui.route()).toEqual({ screen: "talk" });
+  expect(screen.queryByRole("textbox")).toBeNull();
+  const notice = screen.queryByRole("region", { name: "Notifications" })?.textContent ?? "";
+  act(() => displayTask(task.state));
+  expect(screen.getByRole("textbox")).toBeTruthy();
+  await tick(1500);
+  expect(outgoingPictures(command.mock.calls)).toHaveLength(0);
+  expect(app.ui.draft(ids.pTide, ids.tOneCard)?.annotationId).toBe(id);
+  expect(notice).toContain("Picture not sent. The screen you returned to can’t send this picture right now. Your draft is kept.");
+});
+
+it("continues a finished chat with the picture, its pending comment, and the words from Chat", async () => {
+  const { id, store } = await openPicture(ids.tOneCard, undefined, "Here is what I saw");
+  act(() => store.record(id, (d) => ({ ...d, comments: [{ comment_id: "speech", text: "I mean it never loads", mark_ids: [], link_origins: [], origin: { kind: "spoken", segment_ids: ["s1"], edited: false } }], commentState: { speech: "suggested" } })));
+  fireEvent.change(screen.getByLabelText("What should change?"), { target: { value: "It stays blank" } });
+  const command = vi.spyOn(app.session, "command");
+  const button = screen.getByRole("button", { name: "Send" });
+  expect(button.getAttribute("aria-disabled")).toBeNull();
+  fireEvent.click(button);
+  expect(app.ui.route()).toEqual({ screen: "talk" });
+  await tick(1500);
+  const resumed = command.mock.calls.map(([body]) => body).filter((body) => body.command === "resume_task");
+  expect(resumed).toEqual([expect.objectContaining({ task_id: ids.tOneCard, text: "Here is what I saw", bundle: expect.objectContaining({
+    sources: [expect.objectContaining({ key: "S1" })],
+    comments: [expect.objectContaining({ text: "I mean it never loads", mark_ids: [] }), expect.objectContaining({ text: "It stays blank", mark_ids: [] })],
+  }) })]);
+  expect(store.get()[id]?.composer?.text).toBe("");
+  expect(store.get()[id]?.sentRevision).toBe(1);
+});
+
+it("keeps the picture and its new typed comment in Chat when the send is refused", async () => {
+  const { id, store } = await openPicture(ids.tOneCard);
+  fireEvent.change(screen.getByLabelText("What should change?"), { target: { value: "Keep my wording" } });
+  vi.spyOn(app.session, "command").mockRejectedValueOnce(new CommandError({ code: "permission_denied", message: "Try again later" }, null));
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await tick(1500);
+  expect(app.ui.route()).toEqual({ screen: "talk" });
+  expect(app.ui.draft(ids.pTide, ids.tOneCard)).toMatchObject({ annotationId: id, attempt: { phase: "rejected" } });
+  expect(store.get()[id]?.comments[0]?.text).toBe("Keep my wording");
+  expect(store.get()[id]?.sentRevision).toBe(0);
 });
 
 it("a chip changed before marking up carries through to the Review", async () => {
@@ -264,7 +403,10 @@ it("a chip changed before marking up carries through to the Review", async () =>
   const project = { ...host.projects.find(p => p.project_id === ids.pTide)!, active_writer: null };
   host.projects = host.projects.map(p => p.project_id === project.project_id ? project : p);
   host.emit({ type: "project_upserted", project });
-  expect(await markUpFromTalk(ids.tHeaders, "Start a new task")).toBe("new_task");
+  await openPicture(ids.tHeaders, "Start a new task");
+  fireEvent.click(screen.getByRole("button", { name: "Review and send" }));
+  await tick(600);
+  expect(app.ui.route()).toMatchObject({ screen: "review", intent: "new_task" });
   expect(screen.queryByText("Continue.")).toBeNull();
   expect(screen.getByText("This becomes a separate task. “Add rate-limit headers to /v1/orders” isn’t changed.")).toBeTruthy();
 });

@@ -7,6 +7,7 @@
 
 import { useEffect, useState } from "react";
 import { useHost, useLink } from "../../app/context";
+import { PRODUCT_NAME } from "../../brand";
 import { readOnlyLink, useGithubProject } from "../../app/github";
 import { Segmented } from "../../design/Chip";
 import type { GithubProjectView, GithubSettings, Task, WhenGreen } from "../../protocol/types";
@@ -14,7 +15,7 @@ import { useMay } from "../../shell/NotAllowed";
 import { useGithubRun } from "./common";
 
 export const WHEN_GREEN_FEATURE = "github_when_green_v1";
-export const WHEN_GREEN_UPDATE = "Update Øphio on this computer to start a task with its own choice about merging.";
+export const WHEN_GREEN_UPDATE = `Update ${PRODUCT_NAME} on this computer to start a task with its own choice about merging.`;
 export const useWhenGreenSupported = () => useHost((s) => !!s.capabilities?.features.includes(WHEN_GREEN_FEATURE));
 
 /** What the project does by itself: Through merge merges once its warning is answered. */

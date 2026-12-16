@@ -5,7 +5,7 @@ import type { Command, CommandResult, CommandStage, InterventionReceipt, Protoco
 import { Store } from "../../state/store";
 
 type StopCommand = Extract<Command, { command: "stop_child" | "stop_observed_session" }>;
-export interface AgentStopIntent {
+interface AgentStopIntent {
   id: string;
   phase: "sending" | "accepted" | "unknown" | "refused" | "settled";
   detail: string;

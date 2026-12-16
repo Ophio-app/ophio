@@ -7,17 +7,21 @@
 // change shows on the tap and takes effect at once.
 
 import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useScheduleDigestSupported } from "../../app/scheduleDigest";
 import { useCommandControl } from "../../app/commandControl";
 import { describeError, useApp, useHost, useLink } from "../../app/context";
 import { useComputerEntries, type ComputerEntry } from "../../app/fleet";
+import { useOpenExternalLink } from "../../app/Markdown";
 import { OnComputer } from "../../app/onComputer";
+import { OPEN_UPDATES, updateRoute } from "../../app/updates";
 import { Button } from "../../design/Button";
 import { Segmented, type SegmentOption } from "../../design/Chip";
 import { onIPhone } from "../../design/formFactor";
 import { ListRow, Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
 import { shallowEqual, useStore } from "../../state/store";
-import type { AlertStatus } from "../../host/link";
+import { LocalNetworkRecovery } from "../../platform/LocalNetworkAccess";
+import type { AlertStatus, AlertsState, HostProfile, PushStatus } from "../../host/link";
 import type { AlertTopic, AlertType, ProjectNotifications, Tier } from "../../protocol/types";
 import { Screen } from "../../shell/Screen";
 import {
@@ -48,14 +52,14 @@ import {
   setNotificationDetail,
   type NotificationDetail,
 } from "../../platform/notifications";
-import { backgroundAlerts, type Alerts } from "../../platform/alerts";
+import { ALERTS_WHEN_AWAY_SECTION, backgroundAlerts, type Alerts, type AlertsView } from "../../platform/alerts";
 import { RELEASE_CHECK_FEATURE } from "./useReleaseCheck";
 import { AlertPermissionAction, useNotificationAccess } from "../../shell/AlertsOffer";
 import "./notifications.css";
 
 const TIERS: readonly Tier[] = ["alert", "silent", "off"];
 
-export function Notifications() {
+export function Notifications({ openAway = false }: { openAway?: boolean } = {}) {
   const delivery = useRef<HTMLDetailsElement>(null);
   const deliveryId = useId();
   const openDelivery = () => {
@@ -68,7 +72,7 @@ export function Notifications() {
   return (<>
     <DeliveryWarning open={openDelivery} detailsId={deliveryId} />
     <WhatNotifies />
-    <PhoneStatus deliveryRef={delivery} detailsId={deliveryId} />
+    <PhoneStatus deliveryRef={delivery} detailsId={deliveryId} openAway={openAway} />
     <Projects />
     <HowTheyLook />
     <Elsewhere />
@@ -107,13 +111,13 @@ function DeliveryLimit({ limit, open, detailsId }: DeliveryLink & { limit: strin
 
 /** Whether this phone may show notifications, whether they keep coming once
  * Øphio is closed, and how the watcher's connection to each computer is. */
-function PhoneStatus({ deliveryRef, detailsId }: { deliveryRef: RefObject<HTMLDetailsElement | null>; detailsId: string }) {
+function PhoneStatus({ deliveryRef, detailsId, openAway }: { deliveryRef: RefObject<HTMLDetailsElement | null>; detailsId: string; openAway: boolean }) {
   const { platform } = useApp();
   const { access, permission, error: permissionError } = useNotificationAccess();
   const watcher = backgroundAlerts(platform);
   const permissionTitle = permission === "granted" ? "Alerts are on" : permission === "promptable" ? "Alerts are off" : permission === "blocked" ? "Alerts are blocked in the phone’s settings" : permissionError ? "Task alert permission is unknown" : "Checking task alerts…";
   return <Section title="This phone" id="settings-notifications">
-    <details className="settings-card notif-delivery" ref={deliveryRef} id={detailsId}>
+    <details className="settings-card notif-delivery" ref={deliveryRef} id={detailsId} open={openAway || undefined}>
       <summary>
         <span className="notif-delivery__title">Background delivery and phone settings</span>
         <span className="notif-delivery__status">
@@ -135,7 +139,7 @@ function PhoneStatus({ deliveryRef, detailsId }: { deliveryRef: RefObject<HTMLDe
           System notifications aren’t available in this build. Needs you stays
           available inside the app.
         </Notice>
-      ) : watcher ? <ClosedAlerts watcher={watcher} /> : (
+      ) : watcher ? <ClosedAlerts watcher={watcher} openAway={openAway} /> : (
         <p className="settings-meta">
           {onIPhone()
             ? "On iPhone, Øphio can notify you only while it’s open. Your choices above apply then."
@@ -170,6 +174,7 @@ function statusLine(status: AlertStatus | undefined): { text: string; tone: "ok"
   switch (status) {
     case "watching": return { text: "Connected", tone: "ok" };
     case "update_needed": return { text: "Needs an Øphio update to notify you", tone: "warn" };
+    case "local_network_permission": return { text: "Local network access is off", tone: "warn" };
     case "unreachable": return { text: "Out of reach, trying again", tone: "wait" };
     case "not_allowed": return { text: "No longer accepts this phone. Pair it again.", tone: "warn" };
     default: return { text: "Connecting…", tone: "wait" };
@@ -177,10 +182,10 @@ function statusLine(status: AlertStatus | undefined): { text: string; tone: "ok"
 }
 
 /** "Notify me when Øphio is closed", the battery step, and each computer. */
-function ClosedAlerts({ watcher }: { watcher: Alerts }) {
-  const { profiles, profile } = useApp();
+function ClosedAlerts({ watcher, openAway }: { watcher: Alerts; openAway: boolean }) {
+  const { profiles, profile, platform } = useApp();
   const detail = useStore(notificationDetail, (s) => s);
-  const { state, pending, error } = useStore(watcher, (s) => s, shallowEqual);
+  const { state, pending, pushPending, error } = useStore(watcher, (s) => s, shallowEqual);
   useEffect(() => watcher.follow(), [watcher]);
   // The switch shows the choice on the tap; Android's answer follows.
   const [asked, setAsked] = useState<boolean | null>(null);
@@ -193,7 +198,7 @@ function ClosedAlerts({ watcher }: { watcher: Alerts }) {
   const computers = profiles.some((p) => p.profileId === profile.profileId) ? profiles : [profile, ...profiles];
   return <>
     <label className="settings-check">
-      <input type="checkbox" checked={on} disabled={!state}
+      <input type="checkbox" checked={on} disabled={!state || !!pushPending}
         onChange={(e) => turn(e.target.checked)} />
       Notify me when Øphio is closed
     </label>
@@ -202,8 +207,11 @@ function ClosedAlerts({ watcher }: { watcher: Alerts }) {
         ? "Off: notifications come only while Øphio is open or in the background."
         : android && !android.unrestricted
           ? "Keeps a light connection to each paired computer while Øphio runs. It receives notifications and the questions agents ask you, never other task text or the screen."
-          : "Keeps a light connection to each paired computer, so notifications still come after you swipe Øphio away or restart the phone, with nothing kept in the status bar. It receives notifications and the questions agents ask you, never other task text or the screen."}
+          : "Keeps a light connection to each paired computer, so notifications still come after you swipe Øphio away or restart the phone. Nothing stays in the status bar unless a computer is out of reach. It receives notifications and the questions agents ask you, never other task text or the screen."}
     </p>
+    {on && state?.pausedNotice !== undefined && <PausedNotice watcher={watcher} on={state.pausedNotice} />}
+    {state?.push?.available && <AwayAlerts watcher={watcher} push={state.push} pushPending={pushPending}
+      backgroundOn={on} backgroundPending={pending} computers={computers} openAway={openAway} />}
     {on && android && !android.running && (
       <Notice tone="warn" title="Android stopped notifications"
         action={<Button size="sm" disabled={pending} onClick={() => void watcher.configure({ enabled: true, detail })}>Start again</Button>}>
@@ -228,7 +236,116 @@ function ClosedAlerts({ watcher }: { watcher: Alerts }) {
         })}
       </ul>
     )}
+    {on && android?.running && computers.some(p => state?.statuses[p.profileId] === "local_network_permission") &&
+      <LocalNetworkRecovery platform={platform} />}
     {error && <p className="error-text" role="status">{error}</p>}
+  </>;
+}
+
+const AWAY_GUIDE = "https://github.com/ophio-app/ophio/blob/main/docs/alerts-when-away.md";
+const GET_NTFY = "https://ntfy.sh/";
+
+function AwayAlerts({ watcher, push, pushPending, backgroundOn, backgroundPending, computers, openAway }: {
+  watcher: Alerts;
+  push: NonNullable<AlertsState["push"]>;
+  pushPending: AlertsView["pushPending"];
+  backgroundOn: boolean;
+  backgroundPending: boolean;
+  computers: HostProfile[];
+  openAway: boolean;
+}) {
+  const { profile, ui, switchTo } = useApp();
+  const openExternal = useOpenExternalLink();
+  const section = useRef<HTMLElement>(null);
+  const id = useId();
+  useEffect(() => {
+    if (openAway) section.current?.scrollIntoView?.({ block: "start" });
+  }, [openAway]);
+  const on = pushPending && "on" in pushPending ? pushPending.on : push.on;
+  const selected = pushPending && "distributor" in pushPending ? pushPending.distributor : push.distributor;
+  const hasApps = push.distributors.length > 0;
+  const busy = backgroundPending || !!pushPending;
+  const reported = computers.filter((p) => Object.hasOwn(push.computers, p.profileId));
+  return <section className="settings-stack" id={ALERTS_WHEN_AWAY_SECTION} ref={section} aria-label="Away alert settings">
+    <label className="settings-check notif-away-toggle">
+      <input type="checkbox" checked={on} disabled={!backgroundOn || busy}
+        aria-describedby={!backgroundOn ? `${id}-disabled` : undefined}
+        onChange={(e) => void watcher.push(e.target.checked)} />
+      Alerts when away
+    </label>
+    {!backgroundOn && <p className="settings-meta" id={`${id}-disabled`}>Turn on “Notify me when Øphio is closed” first.</p>}
+    <p className="settings-meta">When your phone can’t reach your computer, alerts can come through a free push app such as ntfy.</p>
+    <p className="settings-meta">To set it up, install ntfy, then turn this on. ntfy uses its free public server, ntfy.sh, unless you set your own server as the default server in ntfy’s settings. Your own server needs an HTTPS address your computer and phone can both reach. Each computer starts sending alerts this way the next time your phone connects to it.</p>
+    <p className="settings-meta">The push server can’t read your alerts. It can see when each locked message arrives and its size, which is always the same; the internet address it came from; whether it’s a new alert or clears one; how long it may wait to deliver it; a key that is the same for every message from the same computer; and that Øphio sent it.</p>
+    <p className="settings-meta"><a href={AWAY_GUIDE} onClick={(e) => { e.preventDefault(); void openExternal(AWAY_GUIDE); }}>Read the setup guide</a></p>
+    {!hasApps && <>
+      <p className="settings-meta">No push app is installed. Away alerts won’t work until you install one.</p>
+      <p className="settings-meta"><a href={GET_NTFY} onClick={(e) => { e.preventDefault(); void openExternal(GET_NTFY); }}>Get ntfy</a></p>
+    </>}
+    {backgroundOn && hasApps && <>
+      {push.distributors.length === 1 && selected === push.distributors[0]?.id
+        ? <p className="settings-meta">Push app: {push.distributors[0].name}</p>
+        : <fieldset className="settings-stack notif-away-apps" disabled={busy}>
+          <legend>Push app</legend>
+          {!selected && <p className="settings-meta">Choose which push app should deliver alerts.</p>}
+          {push.distributors.map(({ id: appId, name }) => <label className="settings-check" key={appId}>
+            <input type="radio" name={`${id}-push-app`} checked={appId === selected}
+              onChange={() => void watcher.pushDistributor(appId)} />
+            {name}
+          </label>)}
+        </fieldset>}
+    </>}
+    {backgroundOn && on && hasApps && reported.length > 0 && <ul className="notif-computers" aria-label="Away alerts by computer">
+      {reported.map(({ profileId, name }) => {
+        const status = push.computers[profileId];
+        const mayRetry = status === "refused" || status === "unreachable" || status === "failed";
+        const retrying = pushPending && "retry" in pushPending && pushPending.retry === profileId;
+        const openUpdates = () => {
+          const route = updateRoute({ of: "computer" });
+          if (!route) return;
+          if (profileId === profile.profileId) ui.push(route);
+          else switchTo(profileId, route);
+        };
+        return <li key={profileId} className="notif-away-computer">
+          <p className="settings-meta">{awayStatusLine(status, name)}</p>
+          {status === "too_old" && <Button size="sm" variant="quiet" onClick={openUpdates}>{OPEN_UPDATES}</Button>}
+          {mayRetry && <Button size="sm" variant="quiet" disabled={busy} pending={retrying}
+            onClick={() => void watcher.pushRetry(profileId)}>Try again</Button>}
+        </li>;
+      })}
+    </ul>}
+  </section>;
+}
+
+function awayStatusLine(status: PushStatus | undefined, name: string): ReactNode {
+  const computer = <bdi>{name}</bdi>;
+  switch (status) {
+    case "working": return <><strong>{computer}</strong>: Sends alerts when away</>;
+    case "waiting": return <><strong>{computer}</strong>: Setting up…</>;
+    case "too_old": return <>{computer} needs an update before it can send alerts this way.</>;
+    case "off": return <>Alerts when away are turned off on {computer}.</>;
+    case "not_allowed": return <>{computer} won’t send to your push server. It sends only to public https servers, and its owner may have limited which ones.</>;
+    case "refused": return <>Your push server refused {computer}’s alerts.</>;
+    case "unreachable": return <>{computer} couldn’t reach your push server.</>;
+    case "failed": return <>Your push app couldn’t set up alerts for {computer}.</>;
+    default: return <>{computer} can’t send alerts this way right now.</>;
+  }
+}
+
+
+/** The quiet note that alerts are paused, on unless turned off here or in
+ * Android's own category for it. */
+function PausedNotice({ watcher, on }: { watcher: Alerts; on: boolean }) {
+  return <>
+    <label className="settings-check">
+      <input type="checkbox" checked={on} onChange={(e) => void watcher.pausedNotice(e.target.checked)} />
+      Say when alerts are paused
+    </label>
+    <p className="settings-meta">
+      {on
+        ? "If Øphio can’t reach a computer for about a minute, a quiet notification says so, and suggests Tailscale when that’s how Øphio reaches it. It goes once the computer is back."
+        : "Off: nothing says when a computer is out of reach and its notifications wait."}
+    </p>
   </>;
 }
 
@@ -236,6 +353,7 @@ function ClosedAlerts({ watcher }: { watcher: Alerts }) {
  * Alert, Silent or Off; the recommended one is marked. */
 function WhatNotifies() {
   const { platform } = useApp();
+  const scheduleDigest = useScheduleDigestSupported();
   const releaseCheck = useHost((s) => s.capabilities?.features.includes(RELEASE_CHECK_FEATURE) ?? false);
   const agentUpdates = useHost((s) => s.capabilities?.features.includes("agent_update_policy_v1") ?? false);
   const store = deviceTiers(platform);
@@ -253,7 +371,8 @@ function WhatNotifies() {
   });
   const tiers = control.value;
   const recommended = recommendedTiers();
-  const shownTypes = ALERT_TYPES.filter((t) => (t.type !== "new_version" || releaseCheck) && (t.type !== "agent_update" || agentUpdates));
+  const shownTypes = ALERT_TYPES.filter((t) => (t.type !== "new_version" || releaseCheck) && (t.type !== "agent_update" || agentUpdates)
+    && (t.type !== "schedule_digest" || scheduleDigest));
   const changed = shownTypes.filter((t) => tiers[t.type] !== t.tier).length;
   const set = (t: AlertTypeInfo, tier: Tier) => void control.set({ ...tiers, [t.type]: tier }, {
     label: `${t.name}: ${TIER_LABELS[tier]}`, what: `how ${t.name.toLowerCase()} notify you`, said: `${t.name}: ${TIER_LABELS[tier]}.`,

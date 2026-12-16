@@ -128,3 +128,37 @@ export function reconnected(session: HostSession, ms = 15_000): Promise<boolean>
     });
   });
 }
+
+/** How long a send waits for the computer's record of it before letting go. */
+export const JOURNAL_WAIT_MS = 3_000;
+
+/**
+ * Resolves once this phone has applied the journal up to `seq`: everything
+ * the computer recorded with a command, such as the message it was sent, is
+ * then on screen. The computer answers a command before its events reach the
+ * phone, so a draft cleared at the answer would leave the message nowhere for
+ * a moment. Never waits on a dropped link, and never longer than `waitMs`.
+ */
+export function journalReached(
+  session: HostSession,
+  seq: number | null | undefined,
+  waitMs = JOURNAL_WAIT_MS,
+): Promise<void> {
+  const reached = () =>
+    seq == null || !session.online || session.state.get().journalHead >= seq;
+  if (reached()) return Promise.resolve();
+  return new Promise((resolve) => {
+    const done = () => {
+      clearTimeout(timer);
+      offState();
+      offLink();
+      resolve();
+    };
+    const check = () => {
+      if (reached()) done();
+    };
+    const offState = session.state.subscribe(check);
+    const offLink = session.link.subscribe(check);
+    const timer = setTimeout(done, waitMs);
+  });
+}

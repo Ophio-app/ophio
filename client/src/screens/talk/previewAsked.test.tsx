@@ -110,6 +110,41 @@ it("leaves finished answers in Needs you, then puts them in Next up for a task t
   expect(unsentAnswers(ids.tDash)).toBe(false);
 });
 
+it("answers a forwarded preview in the task that asked, with the same answers in Tasks and Chat", async () => {
+  setState("working");
+  const task = app.session.state.get().tasks[ids.tDash]!;
+  app.session.state.set(s => ({ ...s, tasks: { ...s.tasks, chat: { ...task, task_id: "chat", conversation: true } } }));
+  show(<ShownCard shown={SHOWN} taskId="chat" fromTask={task.task_id} at={AT} />);
+  fireEvent.click(screen.getByRole("button", { name: "Answer here" }));
+  const sheet = answer();
+  expect(sheet.textContent).toContain(`Answers go to “${task.title}” in Tasks`);
+  const command = accepted();
+  await act(async () => fireEvent.click(within(sheet).getByRole("button", { name: "Send after this turn" })));
+  await tick();
+  expect(command.mock.calls[0]![0]).toMatchObject({ command: "send_message", task_id: task.task_id, delivery: "next_turn" });
+  cleanup();
+  show(<ShownCard shown={SHOWN} taskId={task.task_id} at={AT} />);
+  expect(screen.getByText(/You sent your answers/)).toBeTruthy();
+});
+
+it("loads the task on demand when answering a preview from older Chat history", async () => {
+  const source = { ...app.session.state.get().tasks[ids.tDash]!, task_id: "older", state: "completed" as const };
+  vi.spyOn(app.session, "readsHistory", "get").mockReturnValue(true);
+  const load = vi.spyOn(app.session, "loadTask").mockImplementation(async () => {
+    app.session.state.set(s => ({ ...s, tasks: { ...s.tasks, older: source } }));
+  });
+  show(<ShownCard shown={SHOWN} taskId={ids.tDash} fromTask={source.task_id} at={AT} />);
+  expect(load).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Answer here" }));
+  await tick();
+  expect(load).toHaveBeenCalledWith(source.task_id);
+  const sheet = answer();
+  const command = accepted();
+  await act(async () => fireEvent.click(within(sheet).getByRole("button", { name: "Put in Next up" })));
+  await tick();
+  expect(command.mock.calls[0]![0]).toMatchObject({ command: "queue_continuation", task_id: source.task_id });
+});
+
 it("sends answers to a working task for after its turn", async () => {
   setState("working");
   show(<ShownCard shown={SHOWN} taskId={ids.tDash} at={AT} />);

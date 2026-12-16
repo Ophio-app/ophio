@@ -66,8 +66,27 @@ impl Process {
 // Anonymous Windows pipes are synchronous. Dedicated OS threads keep blocked pipe
 // reads out of Tokio's blocking pool, so leaving the browser open cannot hold up
 // runtime shutdown. Queues are bounded and acknowledgements still come from CDP.
-#[derive(Debug)]
-pub struct PipeInput(tokio::sync::mpsc::Sender<Vec<u8>>);
+type Reservation = std::pin::Pin<
+    Box<
+        dyn std::future::Future<
+                Output = Result<
+                    tokio::sync::mpsc::OwnedPermit<Vec<u8>>,
+                    tokio::sync::mpsc::error::SendError<()>,
+                >,
+            > + Send,
+    >,
+>;
+/// Writes wait for room in the writer thread's queue. A full queue only means
+/// the browser is reading slowly; failing the write would close its pipe.
+pub struct PipeInput {
+    sender: tokio::sync::mpsc::Sender<Vec<u8>>,
+    reserving: Option<Reservation>,
+}
+impl std::fmt::Debug for PipeInput {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("BrowserPipeInput")
+    }
+}
 pub struct PipeOutput {
     receiver: tokio::sync::mpsc::Receiver<Vec<u8>>,
     buffered: std::io::Cursor<Vec<u8>>,
@@ -77,23 +96,36 @@ impl std::fmt::Debug for PipeOutput {
         f.write_str("BrowserPipeOutput")
     }
 }
+impl PipeInput {
+    fn new(sender: tokio::sync::mpsc::Sender<Vec<u8>>) -> Self {
+        Self {
+            sender,
+            reserving: None,
+        }
+    }
+}
 impl tokio::io::AsyncWrite for PipeInput {
     fn poll_write(
-        self: std::pin::Pin<&mut Self>,
-        _: &mut std::task::Context<'_>,
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
         bytes: &[u8],
     ) -> std::task::Poll<std::io::Result<usize>> {
-        std::task::Poll::Ready(
-            self.0
-                .try_send(bytes.to_vec())
-                .map(|()| bytes.len())
-                .map_err(|_| {
-                    std::io::Error::new(
-                        std::io::ErrorKind::BrokenPipe,
-                        "Browser pipe queue unavailable",
-                    )
-                }),
-        )
+        let this = &mut *self;
+        let reserving = this
+            .reserving
+            .get_or_insert_with(|| Box::pin(this.sender.clone().reserve_owned()));
+        let permit = std::task::ready!(std::future::Future::poll(reserving.as_mut(), cx));
+        this.reserving = None;
+        match permit {
+            Ok(permit) => {
+                permit.send(bytes.to_vec());
+                std::task::Poll::Ready(Ok(bytes.len()))
+            }
+            Err(_) => std::task::Poll::Ready(Err(std::io::Error::new(
+                std::io::ErrorKind::BrokenPipe,
+                "Browser pipe queue unavailable",
+            ))),
+        }
     }
     fn poll_flush(
         self: std::pin::Pin<&mut Self>,
@@ -165,7 +197,7 @@ fn threads(input: std::fs::File, output: std::fs::File) -> Result<(PipeInput, Pi
         })
         .map_err(|_| failure())?;
     Ok((
-        PipeInput(tx),
+        PipeInput::new(tx),
         PipeOutput {
             receiver,
             buffered: std::io::Cursor::new(Vec::new()),
@@ -298,5 +330,29 @@ mod tests {
             String::from_utf16(&quote(OsStr::new("x\"y"))).unwrap(),
             "\"x\\\"y\""
         );
+    }
+    // A slow browser fills the writer queue. The next write must wait for
+    // room, not fail: a failed write ends the forwarder and closes the pipe.
+    #[tokio::test]
+    async fn full_queue_waits_instead_of_failing() {
+        use tokio::io::AsyncWriteExt;
+        let (tx, mut rx) = tokio::sync::mpsc::channel::<Vec<u8>>(2);
+        let mut input = PipeInput::new(tx);
+        input.write_all(b"one").await.unwrap();
+        input.write_all(b"two").await.unwrap();
+        let mut third = Box::pin(input.write_all(b"three"));
+        assert!(
+            tokio::time::timeout(std::time::Duration::from_millis(50), third.as_mut())
+                .await
+                .is_err(),
+            "a full queue must make the write wait"
+        );
+        assert_eq!(rx.recv().await.unwrap(), b"one");
+        third.await.unwrap();
+        assert_eq!(rx.recv().await.unwrap(), b"two");
+        assert_eq!(rx.recv().await.unwrap(), b"three");
+        drop(rx);
+        let error = input.write_all(b"four").await.unwrap_err();
+        assert_eq!(error.kind(), std::io::ErrorKind::BrokenPipe);
     }
 }

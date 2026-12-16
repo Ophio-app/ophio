@@ -48,7 +48,8 @@ export type LinkFailure =
   | "incompatible_version"
   | "unauthenticated"
   | "not_paired"
-  | "unreachable";
+  | "unreachable"
+  | "local_network_permission";
 
 export type LinkEvent =
   | { type: "state"; state: LinkState }
@@ -102,6 +103,8 @@ export type SpeechEvent =
   | { type: "level"; rms: number }
   /** The phone's microphone started: transcript times count from here. */
   | { type: "capturing" };
+
+export type AppPresence = "foreground" | "covered" | "background";
 
 export interface SpeechLink {
   /** Starts microphone capture on the phone and streams it to the host. */
@@ -186,7 +189,9 @@ export interface LocalNotification {
 }
 
 /** How the background watcher's connection to one computer is doing. */
-export type AlertStatus = "connecting" | "watching" | "update_needed" | "unreachable" | "not_allowed";
+export type AlertStatus = "connecting" | "watching" | "update_needed" | "unreachable" | "not_allowed" | "local_network_permission";
+/** Whether one computer can send alerts while the phone can't reach it. */
+export type PushStatus = "working" | "waiting" | "too_old" | "off" | "not_allowed" | "refused" | "unreachable" | "failed" | "other";
 export interface AlertSettings {
   enabled: boolean;
   detail: "minimal" | "task_title";
@@ -203,6 +208,21 @@ export interface AlertsState {
   /** This phone's choice for each type, as Android's categories say: its
    * own settings can change them too. Absent from an app that predates it. */
   tiers?: Partial<Record<AlertType, Tier>>;
+  /** Whether Android's shade says, quietly, when alerts are paused because
+   * a computer can't be reached. On unless turned off. Absent from an app
+   * that predates it. */
+  pausedNotice?: boolean;
+  /** Alerts through a push app while the phone can't reach a computer. */
+  push?: {
+    /** The person turned it on. Off by default. */
+    on: boolean;
+    /** This copy of the app can use a push app (Android only). */
+    available: boolean;
+    distributors: { id: string; name: string }[];
+    distributor: string | null;
+    /** By profile id, for paired computers seen since the app started. */
+    computers: Record<string, PushStatus>;
+  };
   android: {
     running: boolean;
     /** Android lets the watcher run without battery limits, which it needs
@@ -213,9 +233,10 @@ export interface AlertsState {
     finished?: boolean;
   };
 }
-/** A type's Android category, or "follow": the one for a type a project or
- * a task's bell raises above this phone's choice. */
-export type AlertChannel = AlertType | "follow";
+/** A type's Android category, "follow": the one for a type a project or
+ * a task's bell raises above this phone's choice, or "paused": the note that
+ * alerts are paused. */
+export type AlertChannel = AlertType | "follow" | "paused";
 /** Alerts while the app is closed, from a watcher that runs without the screen. */
 export interface BackgroundAlerts {
   state(): Promise<AlertsState>;
@@ -228,6 +249,15 @@ export interface BackgroundAlerts {
   /** Sets how one type shows on this phone, at once. Off also clears its
    * notifications showing. Absent from an app that predates it. */
   setTier?(alertType: AlertType, tier: Tier): Promise<AlertsState>;
+  /** Turns the note that alerts are paused on or off. Off also clears it
+   * from the shade. Absent from an app that predates it. */
+  pausedNotice?(on: boolean): Promise<AlertsState>;
+  /** Changes whether away alerts are on. Absent from an app that predates it. */
+  push?(on: boolean): Promise<AlertsState>;
+  /** Selects an installed push app to deliver away alerts. */
+  pushDistributor?(id: string): Promise<AlertsState>;
+  /** Asks the push app to set up away alerts again for one computer. */
+  pushRetry?(profileId: string): Promise<AlertsState>;
   /** The person saw these items on screen: their notifications go, from
    * this phone and from the person's other devices. At most 200 a call. */
   handled?(profileId: string, attentionIds: string[]): Promise<void>;
@@ -246,6 +276,9 @@ export interface SendOutbox {
   remove(profileId: string, commandId: string): Promise<void>;
 }
 
+export type LocalNetworkPromptState = "granted" | "promptable" | "blocked";
+export type LocalNetworkPromptResult = "granted" | "denied" | "not_shown";
+
 /** Everything the interface needs from the platform. */
 export interface Platform {
   readonly kind: "native" | "simulated";
@@ -253,6 +286,11 @@ export interface Platform {
   windowLayout?(): Promise<import("../platform/windowLayout").WindowLayout>;
   onWindowLayout?(listener: (layout: import("../platform/windowLayout").WindowLayout) => void): () => void;
   profiles(): Promise<HostProfile[]>;
+  /** Android requires this permission for addresses on the local network. */
+  localNetworkNeeded?(addresses: string[]): Promise<boolean>;
+  localNetworkPromptState?(): Promise<LocalNetworkPromptState>;
+  requestLocalNetwork?(): Promise<LocalNetworkPromptResult>;
+  openLocalNetworkSettings?(): Promise<void>;
   parsePairingLink(link: string): ParsedPairingLink;
   /**
    * The computer holds the request until its owner confirms it there.
@@ -273,13 +311,15 @@ export interface Platform {
   media(profileId: string): MediaLink;
   terminal(profileId: string): TerminalLink;
   speech(profileId: string): SpeechLink;
+  /** Request the phone’s permission without opening a recording. */
+  requestSpeechMicrophone?(): Promise<boolean>;
   transfer(profileId: string): TransferLink;
   /** Scan a pairing QR code with the camera, if the platform can. */
   scanPairingCode?(): Promise<string | null>;
   openExternal(url: string): Promise<void>;
   /** Plain-text system sharing, or clipboard on platforms without a share sheet. */
   shareText?(text: string): Promise<"shared" | "copied">;
-  preview?(profileId: string, previewId: string, path: string, changed: (state: import("./preview").PreviewState) => void, taskId?: string | null, ask?: import("./preview").PreviewAsk): Promise<import("./preview").PreviewHandle>;
+  preview?(profileId: string, previewId: string, sourceUrl: string, changed: (state: import("./preview").PreviewState) => void, taskId?: string | null, ask?: import("./preview").PreviewAsk): Promise<import("./preview").PreviewHandle>;
   pendingPreviews?(profileId: string, previewId: string): Promise<import("./preview").PreviewPicture[]>;
   haptic?(kind: "tap" | "confirm"): void;
   saveToPhone?(blob: Blob, name: string): Promise<{ savedAs: string }>;
@@ -307,8 +347,10 @@ export interface Platform {
     deviceName?: string;
     protocol?: ProtocolVersion;
   }>;
-  /** Updates this app to one a paired computer offers. Android only. */
+  /** Updates this app to one a paired computer offers. Sideloaded Android builds only. */
   appUpdate?: AppUpdater;
+  /** The store that manages updates for this build, regardless of installer metadata. */
+  readonly appUpdateSource?: "google-play";
   keepAwake?(on: boolean): void;
   /** Hide the system bars while a display is shown full screen. */
   immersive?(on: boolean): void;
@@ -323,6 +365,8 @@ export interface Platform {
   openNotificationSettings?(): Promise<void>;
   /** Native activity resumed, including a return from Android settings. */
   onForeground?(listener: () => void): () => void;
+  /** Native activity presence. Android can pause even for a dialog over the app. */
+  onAppPresence?(listener: (presence: AppPresence) => void): () => void;
 }
 
 /** What Android made of an update the app handed it. */

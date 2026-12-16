@@ -461,7 +461,9 @@ impl CompanionHub {
     ///
     /// Every copy made is remembered, even when another fails, so sending
     /// again reuses it. One of `files` that can't be placed refuses the
-    /// message, saying why; an earlier one only goes unread.
+    /// message, saying why; an earlier one only goes unread. A message with
+    /// no files puts nothing back: earlier copies are restored with the next
+    /// message that has files.
     pub(crate) async fn place_attached(
         &self,
         task_id: TaskId,

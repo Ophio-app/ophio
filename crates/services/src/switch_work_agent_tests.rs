@@ -34,6 +34,8 @@ fn run(task_id: TaskId, harness: HarnessKind) -> Run {
         mode: None,
         revisions: None,
         follow_up: None,
+        reported: Vec::new(),
+        chat_report: false,
     }
 }
 
@@ -47,6 +49,7 @@ fn approval(run: &Run) -> Approval {
         kind: ApprovalKind::Command,
         title: "run this command".into(),
         headline: None,
+        why_asked: None,
         facts: Vec::new(),
         detail: None,
         detail_lines: Vec::new(),

@@ -11,6 +11,7 @@ import type { Store } from "../state/store";
 
 const FOCUSED: ReadonlySet<Route["screen"]> = new Set<Route["screen"]>([
   "receipt",
+  "schedule_digest",
   "review",
   "annotate",
   "attention",

@@ -5,8 +5,8 @@ import { encodePng } from "./sources";
 import { webm, type VideoPacket } from "./webm";
 import type { ClipRange } from "./trim";
 
-export const MAX_CLIP_BYTES = 128 * 1024 * 1024;
-export const MAX_CLIP_SECONDS = 60;
+const MAX_CLIP_BYTES = 128 * 1024 * 1024;
+const MAX_CLIP_SECONDS = 60;
 export interface ClipOutput {
   blob: Blob;
   range: ClipRange;
@@ -35,7 +35,7 @@ export function validateClipRange(blob: Blob, range: ClipRange): void {
     );
 }
 
-export async function openVideo(
+async function openVideo(
   blob: Blob,
   signal: AbortSignal,
 ): Promise<{ video: HTMLVideoElement; close(): void }> {
@@ -103,7 +103,7 @@ function event(
     if (signal.aborted) aborted();
   });
 }
-export async function seekVideo(
+async function seekVideo(
   video: HTMLVideoElement,
   time: number,
   signal: AbortSignal,
@@ -120,7 +120,7 @@ export async function seekVideo(
   await ready;
   if (video.readyState < 2) await event(video, "loadeddata", signal);
 }
-export async function clipFrames(
+async function clipFrames(
   blob: Blob,
   range: ClipRange,
   signal: AbortSignal,

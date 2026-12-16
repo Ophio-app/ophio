@@ -481,6 +481,8 @@ async fn a_page_an_agent_showed_goes_a_week_after_it_was_last_opened() {
     let command = CommandEnvelope::new(Command::CheckPreview {
         preview_id: shown.preview_id,
         start: false,
+        shown: None,
+        warned: None,
     });
     let id = command.command_id;
     f.hub.submit(&Caller::local_owner(), command).await;

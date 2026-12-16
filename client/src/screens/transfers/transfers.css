@@ -46,19 +46,6 @@
   min-height: var(--target);
   padding-block: var(--s2);
 }
-.transfer-label {
-  display: grid;
-  gap: var(--s2);
-  font-size: var(--text-sm);
-}
-.transfer-label select {
-  min-height: var(--target);
-  width: 100%;
-  border: 1px solid var(--line-strong);
-  border-radius: var(--r-sm);
-  background: var(--surface-raised);
-  padding: var(--s2);
-}
 .transfer-pick {
   position: relative;
   display: flex;

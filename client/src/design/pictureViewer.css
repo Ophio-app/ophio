@@ -1,0 +1,78 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+
+.picture-preview {
+  display: block;
+  max-inline-size: 100%;
+  padding: 0;
+  border: 0;
+  background: none;
+  color: inherit;
+  cursor: zoom-in;
+}
+
+/* Keep the full-height zoom surface when the sheet switches to its
+   short-screen layout. It still yields to the header, footer and Stop. */
+.sheet.sheet--full.picture-viewer-sheet > .sheet__panel > .sheet__main > .sheet__body {
+  flex: 1 1 0;
+  min-block-size: 0;
+  overflow: auto;
+}
+
+.picture-viewer {
+  position: relative;
+  block-size: 100%;
+  min-block-size: min(10rem, 35dvh);
+  background: var(--bg);
+  border-radius: var(--r-sm);
+}
+
+.picture-viewer__surface {
+  position: absolute;
+  inset: 0;
+  display: grid;
+  place-items: center;
+  overflow: hidden;
+  border-radius: inherit;
+  touch-action: none;
+  user-select: none;
+  -webkit-user-select: none;
+  cursor: zoom-in;
+}
+
+.picture-viewer__surface[data-zoomed="true"] { cursor: grab; }
+.picture-viewer__surface[data-zoomed="true"]:active { cursor: grabbing; }
+
+.picture-viewer__image {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  max-inline-size: none;
+  max-block-size: none;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+  visibility: hidden;
+}
+
+.picture-viewer__image[data-ready="true"] { visibility: visible; }
+
+.picture-ring {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  inline-size: 1.65rem;
+  block-size: 1.65rem;
+  border: 3px solid #ffe251;
+  border-radius: 50%;
+  box-shadow: 0 0 0 1.5px #19170d, inset 0 0 0 1.5px #19170d;
+  transform: translate(-50%, -50%);
+  pointer-events: none;
+}
+
+.picture-viewer__surface .picture-ring { visibility: hidden; }
+
+.picture-viewer__control {
+  position: absolute;
+  inset-block-end: var(--s2);
+  inset-inline-end: var(--s2);
+  box-shadow: var(--shadow-sheet);
+}

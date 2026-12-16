@@ -79,7 +79,7 @@ export function toNormalized(p: Point, t: Transform, dpr = 1): Point {
 export function toViewport(p: Point, t: Transform): Point {
   return { x: t.x + p.x * t.width, y: t.y + p.y * t.height };
 }
-export function rectBetween(a: Point, b: Point): NormRect {
+function rectBetween(a: Point, b: Point): NormRect {
   return {
     x: Math.min(a.x, b.x),
     y: Math.min(a.y, b.y),

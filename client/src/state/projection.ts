@@ -129,6 +129,8 @@ export interface HostState {
   accountsRevision: number;
   /** Counts the computer's word that a project's checklist changed; what shows one asks again. */
   checklistsRevision: number;
+  /** Schedule queries are read again after changes or a journal resync. */
+  schedulesRevision: number;
   /** Full-list readers invalidate just the changed project, or all on resync. */
   checklistProjects: Record<string, number>;
   checklistEpoch: number;
@@ -187,6 +189,7 @@ export const emptyHostState: HostState = {
   readiness: null,
   accountsRevision: 0,
   checklistsRevision: 0,
+  schedulesRevision: 0,
   checklistProjects: {},
   checklistEpoch: 0,
   agentLoginsRevision: 0,
@@ -203,6 +206,9 @@ export const emptyHostState: HostState = {
 const MAX_INTERVENTIONS = 50;
 const MAX_GAPS = 20;
 const MAX_RESOLVED_ATTENTION = 200;
+/** How many stages of commands this phone did not send in this session it
+ * keeps; a phone with Manage access hears of every command. */
+export const MAX_OTHER_COMMAND_STAGES = 200;
 export const INACTIVE_TIMELINE_ITEMS = 80;
 export const INACTIVE_TIMELINES = 8;
 
@@ -274,6 +280,7 @@ export function applySnapshot(state: HostState, snap: Snapshot, now: number): Ho
     ...state,
     journalHead: snap.journal_head,
     checklistsRevision: state.checklistsRevision + 1,
+    schedulesRevision: state.schedulesRevision + 1,
     checklistEpoch: state.checklistEpoch + 1,
     lastHeardAt: now,
     host: snap.host,
@@ -304,6 +311,7 @@ export function refreshFromSnapshot(state: HostState, snap: Snapshot, now: numbe
     journalHead: state.journalHead,
     // A screen refresh does not replace the subscription or miss its events.
     checklistsRevision: state.checklistsRevision,
+    schedulesRevision: state.schedulesRevision,
     checklistEpoch: state.checklistEpoch,
     olderTasks: state.olderTasks,
     tasks: { ...state.tasks, ...next.tasks },
@@ -472,11 +480,14 @@ function reduceEvent(state: HostState, env: EventEnvelope, now: number,
       if (body.kind === "run_ended") next = endLiveForRun(next, body.run_id, body.state);
       return next;
     }
-    case "command_progress":
+    case "command_progress": {
+      // Newest last, so a bound on old stages drops the least recent.
+      const { [e.command_id]: _earlier, ...others } = s.commandStages;
       return {
         ...s,
-        commandStages: { ...s.commandStages, [e.command_id]: { stage: e.stage, detail: e.detail, at: env.at, result: e.result, error: e.error } },
+        commandStages: { ...others, [e.command_id]: { stage: e.stage, detail: e.detail, at: env.at, result: e.result, error: e.error } },
       };
+    }
     case "approval_upserted":
       return { ...s, approvals: { ...s.approvals, [e.approval.approval_id]: e.approval } };
     case "attention_upserted":
@@ -530,6 +541,8 @@ function reduceEvent(state: HostState, env: EventEnvelope, now: number,
       return { ...s, accountsRevision: s.accountsRevision + 1 };
     case "checklist_changed":
       return { ...s, checklistsRevision: s.checklistsRevision + 1, checklistProjects: { ...s.checklistProjects, [e.project_id]: (s.checklistProjects[e.project_id] ?? 0) + 1 } };
+    case "schedule_changed":
+      return { ...s, schedulesRevision: s.schedulesRevision + 1 };
     case "agent_logins_changed":
       return { ...s, agentLoginsRevision: s.agentLoginsRevision + 1 };
     case "notification_settings_changed":
@@ -645,6 +658,22 @@ export function applyGap(state: HostState, requestedFrom: number, oldestRetained
  * than left to outrank the one the computer now reports. Resolutions it
  * remembered for notices it did not hold may never have happened in the
  * restored records, and are forgotten. */
+/** Keeps the stage of every command in `own`, the commands this phone's
+ * screens list, and only the newest others. Without a bound, a phone that
+ * hears of every command holds each one's stage for as long as it runs. */
+export function boundCommandStages(state: HostState, own: Readonly<Record<string, unknown>>): HostState {
+  const ids = Object.keys(state.commandStages);
+  if (ids.length <= MAX_OTHER_COMMAND_STAGES) return state;
+  let others = ids.filter((id) => !Object.hasOwn(own, id)).length;
+  if (others <= MAX_OTHER_COMMAND_STAGES) return state;
+  const commandStages: HostState["commandStages"] = {};
+  for (const id of ids) {
+    if (!Object.hasOwn(own, id) && others > MAX_OTHER_COMMAND_STAGES) { others--; continue; }
+    commandStages[id] = state.commandStages[id]!;
+  }
+  return { ...state, commandStages };
+}
+
 export function applyJournalReset(state: HostState, hostHead: number, now: number): HostState {
   const timelines: Record<string, TimelineState> = {};
   for (const k of Object.keys(state.timelines)) timelines[k] = { items: [], hasMore: true, loaded: false };

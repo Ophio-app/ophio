@@ -96,7 +96,7 @@ it("groups one kind by where it applies and opens each file", async () => {
   render(<AgentFiles route={{ screen: "agent_files", group: "instructions" }} />, { wrapper });
   await advance(1000);
   expect(rows(section("Claude Code"))).toEqual(["CLAUDE.md"]);
-  expect(rows(section("tidewater-api"))).toEqual(["AGENTS.md", "CLAUDE.md"]);
+  expect(rows(section("tidewater-api"))).toEqual(["GEMINI.md", "AGENTS.md", "CLAUDE.md"]);
   fireEvent.click(screen.getAllByRole("button", { name: /CLAUDE\.md/ })[0]!);
   expect(app.ui.route()).toEqual({
     screen: "file",
@@ -118,11 +118,11 @@ it("narrows Library's files to the chosen project's, and Home has them all", asy
   fireEvent.click(screen.getByRole("radio", { name: "Files" }));
   await advance(1000);
   expect(rows(section("Folders on the computer"))).toEqual(["tidewater-api"]);
-  expect(rows(section("Agent files"))).not.toContain("Skills");
+  expect(rows(section("Agent files"))).toContain("Skills");
   unmount();
   render(<AgentFiles route={{ screen: "agent_files", group: "instructions" }} />, { wrapper });
   await advance(1000);
-  expect(rows(section("tidewater-api"))).toEqual(["AGENTS.md", "CLAUDE.md"]);
+  expect(rows(section("tidewater-api"))).toEqual(["GEMINI.md", "AGENTS.md", "CLAUDE.md"]);
   expect(screen.queryByRole("heading", { level: 2, name: "Claude Code" })).toBeNull();
   cleanup();
 

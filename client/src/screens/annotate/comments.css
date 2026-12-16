@@ -1,0 +1,23 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.an-comment__content {
+  display: grid;
+  gap: var(--s2);
+  min-width: 0;
+}
+.an-comment__text {
+  margin: 0;
+  overflow-wrap: anywhere;
+  white-space: pre-wrap;
+}
+.an-comment__content > .fine {
+  margin: 0;
+}
+.an-comment__actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1);
+}
+.an-comment__actions .an-comment__delete {
+  color: var(--stop-text);
+}

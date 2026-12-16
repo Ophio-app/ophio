@@ -11,16 +11,17 @@ use protocol::capability::HarnessInfo;
 fn asks(f: &Fixture) {
     f.hub
         .write(|tx| {
-            let mut infos: Vec<HarnessInfo> = tx.read().require("meta", "harnesses")?;
+            let mut infos: Vec<HarnessInfo> = tx.read().require("meta", crate::CATALOG)?;
             infos[0].modes = [TaskMode::Ask, TaskMode::Plan, TaskMode::Work]
                 .into_iter()
                 .map(|mode| protocol::capability::ModeSupport {
                     mode,
                     availability: protocol::capability::Availability::Available,
                     enforcement: "Synthetic fixture restriction".into(),
+                    update: None,
                 })
                 .collect();
-            tx.put("meta", "harnesses", &infos)
+            tx.put("meta", crate::CATALOG, &infos)
         })
         .unwrap();
 }
@@ -85,6 +86,80 @@ async fn asked(f: &Fixture, caller: TaskId, run_id: RunId, title: &str) -> (Task
     (helper.task_id, helper_run)
 }
 
+fn run_env(f: &Fixture, run_id: RunId) -> ports::harness::RunEnv {
+    f.harness
+        .specs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|spec| spec.run_id == run_id)
+        .expect("a dispatched helper")
+        .env
+        .clone()
+}
+
+fn env_value<'a>(env: &'a ports::harness::RunEnv, name: &str) -> Option<&'a str> {
+    env.0
+        .iter()
+        .find(|(n, _)| n == name)
+        .map(|(_, v)| v.as_str())
+}
+
+#[tokio::test]
+async fn scheduled_ask_helpers_inherit_the_github_hold_through_nested_asks() {
+    use super::schedules_tests::{draft, run_now, save};
+    let f = Fixture::with(|b| b.accounts(Arc::new(super::accounts_tests::FakeAccounts::default())))
+        .await;
+    asks(&f);
+    let project = running_project(&f).await;
+    let schedule = save(&f, &Caller::local_owner(), draft(project, "0 6 * * 1"))
+        .await
+        .unwrap();
+    let (caller, run_id) = run_now(&f, schedule).await;
+    working(&f, run_id).await;
+    let (helper, helper_run) = asked(&f, caller, run_id, "Review my change").await;
+    let (nested, nested_run) = asked(&f, helper, helper_run, "Take another look").await;
+
+    let scheduled_env = run_env(&f, run_id);
+    let withheld = env_value(&scheduled_env, "GH_CONFIG_DIR").expect("the withheld folder");
+    assert!(std::fs::read_dir(withheld).unwrap().next().is_none());
+    for (task_id, run_id) in [(helper, helper_run), (nested, nested_run)] {
+        f.hub
+            .read(|r| {
+                assert!(crate::schedules::started_by(r, task_id)?.is_none());
+                assert!(crate::asking::held_as_scheduled(r, task_id)?);
+                Ok(())
+            })
+            .unwrap();
+        let env = run_env(&f, run_id);
+        assert_eq!(env_value(&env, "GH_CONFIG_DIR"), Some(withheld));
+        assert_eq!(env_value(&env, "GH_TOKEN"), Some(""));
+        let renew = env_value(&env, ports::accounts::RENEW_ENV).unwrap();
+        let refused = f.hub.renew_for_run(renew, "github").await.unwrap_err();
+        assert_eq!(refused.code, ErrorCode::NotFound);
+    }
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_person_started_tasks_ask_helper_keeps_normal_github_access() {
+    let f = Fixture::with(|b| b.accounts(Arc::new(super::accounts_tests::FakeAccounts::default())))
+        .await;
+    let (_, caller, run_id) = asking(&f).await;
+    let (helper, helper_run) = asked(&f, caller, run_id, "Review my change").await;
+    assert!(
+        !f.hub
+            .read(|r| crate::asking::held_as_scheduled(r, helper))
+            .unwrap()
+    );
+    let env = run_env(&f, helper_run);
+    assert_eq!(env_value(&env, "GH_CONFIG_DIR"), None);
+    assert!(env_value(&env, "GH_TOKEN").is_some_and(|token| !token.is_empty()));
+    let renew = env_value(&env, ports::accounts::RENEW_ENV).unwrap();
+    assert!(f.hub.renew_for_run(renew, "github").await.is_ok());
+    f.close().await;
+}
+
 /// The agent asked says `answer` and ends its turn.
 async fn answers(f: &Fixture, run_id: RunId, answer: &str) {
     f.harness
@@ -121,6 +196,7 @@ async fn an_agent_asks_another_and_the_answer_starts_its_next_turn() {
     // The agent asked works read-only beside the one holding the project,
     // told who asks and that its last message is the answer.
     let spec = f.harness.specs.lock().unwrap().last().cloned().unwrap();
+    assert_eq!(spec.started_by, ports::RunStarter::Agent);
     assert_eq!(spec.mode, TaskMode::Ask);
     assert_eq!(spec.launch_policy, None);
     assert!(
@@ -542,9 +618,9 @@ async fn an_agent_asks_only_agents_that_are_here_and_ten_at_most_in_a_run() {
     // question doesn't count.
     f.hub
         .write(|tx| {
-            let mut infos: Vec<HarnessInfo> = tx.read().require("meta", "harnesses")?;
+            let mut infos: Vec<HarnessInfo> = tx.read().require("meta", crate::CATALOG)?;
             infos[0].modes.retain(|m| m.mode != TaskMode::Ask);
-            tx.put("meta", "harnesses", &infos)
+            tx.put("meta", crate::CATALOG, &infos)
         })
         .unwrap();
     let refused = f
@@ -569,5 +645,138 @@ async fn an_agent_asks_only_agents_that_are_here_and_ten_at_most_in_a_run() {
     let asked = helpers(&f, caller);
     assert_eq!(asked.len(), 10);
     assert!(asked.iter().all(|t| t.title == "Question from “Test task”"));
+    f.close().await;
+}
+
+/// The link to the asking agent is saved with the helper. When it can't be
+/// saved, the helper isn't admitted either, so none runs with nobody
+/// waiting for its answer.
+#[tokio::test]
+async fn a_helper_whose_link_to_the_asker_cannot_be_saved_is_not_started() {
+    let f = Fixture::new().await;
+    let (project, caller, run_id) = asking(&f).await;
+    let starts = f.harness.starts.load(Ordering::SeqCst);
+    let envelope = CommandEnvelope::new(Command::CreateTask {
+        goal: false,
+        origin: None,
+        from_chat: None,
+        github: None,
+        agent_chosen: None,
+        mode: Some(TaskMode::Ask),
+        project_id: project,
+        kind: TaskKind::Coding,
+        title: Some("Unlinked".into()),
+        prompt: "Review the change on this branch.".into(),
+        bundle: None,
+        harness: HarnessKind::ClaudeCode,
+        model: None,
+        effort: None,
+        launch_policy: None,
+        branch: None,
+        mission: None,
+        target_id: None,
+        placement: TaskPlacement::StartNow,
+        start: None,
+        place: None,
+        browser: Some(false),
+        conversation: None,
+        continue_outside: None,
+        access: None,
+        review: None,
+    });
+    let receipt = f
+        .hub
+        .admit_with_context(
+            &Caller::local_owner(),
+            envelope,
+            f.hub.inner.clock.now(),
+            None,
+            crate::commands::AdmissionContext {
+                started_by: ports::RunStarter::Agent,
+                ask_helper_for: Some(crate::asking::AskLink::stale(caller, run_id)),
+                ..Default::default()
+            },
+        )
+        .await;
+    assert_eq!(receipt.status, ReceiptStatus::Rejected, "{receipt:?}");
+    assert_eq!(receipt.error.unwrap().code, ErrorCode::Expired);
+    let tasks = f.hub.read(|r| r.list::<Task>("task")).unwrap();
+    assert!(tasks.iter().all(|t| t.title != "Unlinked"));
+    assert!(helpers(&f, caller).is_empty());
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert_eq!(f.harness.starts.load(Ordering::SeqCst), starts);
+    assert!(task(&f, caller).wake.is_none());
+    f.close().await;
+}
+
+/// An answer sent into a running turn is not sent again when Ophio stopped
+/// before it could forget it.
+#[tokio::test]
+async fn an_answer_sent_into_a_running_turn_is_not_sent_again_after_a_restart() {
+    let f = Fixture::new().await;
+    let guard = f.hub.inner.guarding.lock().await;
+    let (_, caller, _) = asking(&f).await;
+    let answer = Followup::answer(
+        caller,
+        ApprovalId::new(),
+        "Use the second schema.".into(),
+        f.hub.inner.clock.now(),
+    );
+    f.hub.write(|tx| answer.put(tx)).unwrap();
+    let sent = |f: &Fixture| {
+        (texts(f).iter())
+            .filter(|t| t.contains("Use the second schema."))
+            .count()
+    };
+    assert_eq!(f.hub.pass_on_followups().await.unwrap(), 1);
+    assert_eq!(sent(&f), 1, "{:?}", texts(&f));
+    // Ophio stopped after the answer went and before it was forgotten.
+    f.hub.write(|tx| answer.put(tx)).unwrap();
+    assert_eq!(f.hub.pass_on_followups().await.unwrap(), 1);
+    assert_eq!(sent(&f), 1, "{:?}", texts(&f));
+    assert!(
+        f.hub
+            .read(|r| r.entries::<Followup>(FOLLOWUP))
+            .unwrap()
+            .is_empty()
+    );
+    drop(guard);
+    f.close().await;
+}
+
+/// An answer the running agent refused is sent again, even when Ophio
+/// stopped before giving it a new id.
+#[tokio::test]
+async fn an_answer_the_running_agent_refused_is_sent_again() {
+    let f = Fixture::new().await;
+    let guard = f.hub.inner.guarding.lock().await;
+    let (_, caller, _) = asking(&f).await;
+    let answer = Followup::answer(
+        caller,
+        ApprovalId::new(),
+        "Use the second schema.".into(),
+        f.hub.inner.clock.now(),
+    );
+    f.hub.write(|tx| answer.put(tx)).unwrap();
+    f.harness
+        .controls
+        .refuse_message
+        .store(true, Ordering::SeqCst);
+    assert_eq!(f.hub.pass_on_followups().await.unwrap(), 0);
+    let kept = f.hub.read(|r| r.entries::<Followup>(FOLLOWUP)).unwrap();
+    assert_eq!(kept.len(), 1);
+    assert_ne!(kept[0].1.command_id, answer.command_id);
+    // Ophio stopped before the new id was saved.
+    f.hub.write(|tx| answer.put(tx)).unwrap();
+    f.harness
+        .controls
+        .refuse_message
+        .store(false, Ordering::SeqCst);
+    assert_eq!(f.hub.pass_on_followups().await.unwrap(), 1);
+    let sent = (texts(&f).iter())
+        .filter(|t| t.contains("Use the second schema."))
+        .count();
+    assert_eq!(sent, 2, "{:?}", texts(&f));
+    drop(guard);
     f.close().await;
 }

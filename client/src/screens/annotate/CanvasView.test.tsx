@@ -68,3 +68,24 @@ it("selects a mark at the image's edge only from a touch near it", () => {
   fireEvent.pointerUp(canvas, { pointerId: 2, isPrimary: true, clientX: 160, clientY: 45 });
   expect(onSelect).toHaveBeenLastCalledWith("top");
 });
+it("keeps a quick stroke whose lift arrives before the screen redraws", () => {
+  const onAdd = vi.fn(), onMove = vi.fn();
+  const pin = { mark_id: "p", label: "A", color: 0, source_key: "S1", created_at: 0, deleted: false,
+    shape: { kind: "pin" as const, at: { x: 0.5, y: 0.5, t: null } } };
+  render(<Canvas source={source} marks={[pin]} tool="rect" selected={["p"]} viewport={FIT} clock={0}
+    onAdd={onAdd} onMove={onMove} onSelect={() => {}} onViewport={() => {}} />);
+  const canvas = screen.getByRole("img");
+  // A slow phone may deliver the lift before React redraws after the last
+  // move. Dispatched outside act, the move's redraw is still pending here.
+  const raw = (type: string, x: number, y: number) =>
+    canvas.dispatchEvent(new PointerEvent(type, { bubbles: true, pointerId: 1, isPrimary: true, clientX: x, clientY: y }));
+  fireEvent.pointerDown(canvas, { pointerId: 1, isPrimary: true, clientX: 60, clientY: 60 });
+  raw("pointermove", 120, 100);
+  raw("pointerup", 120, 100);
+  expect(onAdd).toHaveBeenCalledExactlyOnceWith({ kind: "rect", rect: { x: 60 / 320, y: 60 / 220, w: 60 / 320, h: 40 / 220 } });
+  // Dragging a mark by its letter the same way moves it.
+  fireEvent.pointerDown(canvas, { pointerId: 2, isPrimary: true, clientX: 160, clientY: 110 });
+  canvas.dispatchEvent(new PointerEvent("pointermove", { bubbles: true, pointerId: 2, isPrimary: true, clientX: 192, clientY: 132 }));
+  canvas.dispatchEvent(new PointerEvent("pointerup", { bubbles: true, pointerId: 2, isPrimary: true, clientX: 192, clientY: 132 }));
+  expect(onMove).toHaveBeenCalledExactlyOnceWith("p", { kind: "pin", at: { x: 0.6, y: 0.6, t: null } });
+});

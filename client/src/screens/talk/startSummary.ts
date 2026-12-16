@@ -9,7 +9,7 @@ import { launchChoices, launchRisk } from "../../app/launchPolicy";
 import type { HarnessKind, LaunchPolicy, QueueAuthorization, TaskMode } from "../../protocol/types";
 import { modeLabel } from "./ModePicker";
 
-export interface StartSummary {
+interface StartSummary {
   text: string;
   /** Said when the agent will act without asking, as everywhere else. */
   risk: string | null;

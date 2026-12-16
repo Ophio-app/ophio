@@ -17,7 +17,7 @@ import type { AgentChoice } from "../../app/ui";
 import type {
   Command, ConversationAccess, GithubLink, GithubProjectView, HarnessInfo, LaunchChoice, LaunchPolicy, NewWork, Project, TaskMode, WorkNeeds,
 } from "../../protocol/types";
-import { defaultLaunchPolicy, launchChoices } from "../../app/launchPolicy";
+import { defaultLaunchPolicy } from "../../app/launchPolicy";
 import { agentChoiceBlocker, agentLabel, createTaskCommand, modeSupport } from "./intent";
 import type { WorkKind } from "../../app/launchMemory";
 
@@ -30,6 +30,9 @@ export const HEARS_BACK_FEATURE = "chat_hears_back_v1";
 export const SETS_FEATURE = "chat_work_sets_v1";
 /** A card opened in Review and started there stays that card's task. */
 export const REVIEWED_FEATURE = "chat_work_reviewed_v1";
+/** The computer checks targets and read access by path as well as by name,
+ * and can keep dependencies between different projects' Next up lists. */
+export const CROSS_PROJECT_FEATURE = "cross_project_work_cards_v1";
 
 /** What a suggestion is, from the work itself. */
 export type CardKind = WorkKind;
@@ -53,10 +56,27 @@ export function kindMode(k: CardKind, w: Pick<Suggestion, "mode">): TaskMode {
 // Turkish still finds "INDEX" by "index".
 const lower = (s: string) => s.trim().toLowerCase();
 
-/** The one project named `name`, if exactly one is. */
-function byName(name: string, projects: Project[]): Project | null {
-  const found = projects.filter((p) => !p.one_off && lower(p.name) === lower(name));
-  return found.length === 1 ? found[0]! : null;
+/** Compare absolute paths as text, without resolving filesystem aliases. */
+function pathKey(path: string): string | null {
+  const windows = path.replace(/\\/g, "/");
+  // A drive needs a slash, and a UNC path needs both a server and a share.
+  if (/^[A-Za-z]:\//.test(windows) || /^\/\/[^/]+\/[^/]+/.test(windows)) {
+    return windows.replace(/\/+$/, "").replace(/[A-Z]/g, (c) => c.toLowerCase());
+  }
+  return path.startsWith("/") ? path.replace(/\/+$/, "") || "/" : null;
+}
+
+/** A name and an absolute path are aliases, but neither wins over the other. */
+function byReference(reference: string, projects: Project[]): Project | null {
+  const name = lower(reference);
+  const path = pathKey(reference);
+  let found: Project | null = null;
+  for (const p of projects) {
+    if (p.one_off || (lower(p.name) !== name && (path === null || pathKey(p.host_path) !== path))) continue;
+    if (found && found.project_id !== p.project_id) return null;
+    found ??= p;
+  }
+  return found;
 }
 
 export interface Places {
@@ -64,20 +84,20 @@ export interface Places {
   target: Project | null;
   /** Other projects it reads. */
   read: Project[];
-  /** Names no single project on this computer has. */
+  /** References with no unique matching project on this computer. */
   unknown: string[];
 }
 
 export function places(w: Suggestion, chat: Project, all: Record<string, Project | undefined>): Places {
   const list = Object.values(all).filter((p): p is Project => !!p);
   const unknown: string[] = [];
-  const changes = w.needs?.changes?.trim();
-  const target = changes ? byName(changes, list) : chat;
-  if (changes && !target) unknown.push(changes);
+  const changes = w.needs?.changes;
+  const target = changes?.trim() ? byReference(changes, list) : chat;
+  if (changes && !target) unknown.push(changes.trim());
   const read: Project[] = [];
-  for (const name of w.needs?.read ?? []) {
-    const p = byName(name, list);
-    if (!p) unknown.push(name);
+  for (const reference of w.needs?.read ?? []) {
+    const p = byReference(reference, list);
+    if (!p) unknown.push(reference);
     else if (p.project_id !== target?.project_id && !read.some((r) => r.project_id === p.project_id)) read.push(p);
   }
   return { target, read, unknown };
@@ -111,7 +131,7 @@ const POLICY_WORDS: Record<LaunchPolicy, string> = {
   bypass_permissions: "no permission prompts",
 };
 
-export interface Habits {
+interface Habits {
   agent: AgentChoice;
   /** Whether Work gets its own branch and pull request where GitHub is on. */
   pr: boolean;
@@ -128,12 +148,14 @@ export interface CardInput {
   harnesses: HarnessInfo[];
   /** The target project's GitHub view: undefined while it is read, null where GitHub isn't set up. */
   github: GithubProjectView | null | undefined;
+  /** A read failed; don't guess a task should skip GitHub. */
+  githubError?: boolean;
   /** The project's reviewer for issue fixes, if it has one. */
   reviewer: LaunchChoice | null;
   /** Whether Work in the target project would wait for another task: its title. */
   writer: { title: string | null } | null;
-  /** Whether the person paused the target project's Next up. A card never resumes it. */
-  paused: boolean;
+  /** Whether Next up is paused, or undefined if the phone has not read this queue. */
+  paused: boolean | undefined;
   features: readonly string[];
   /** Whether this phone may start tasks and is connected. */
   canStart: boolean;
@@ -142,11 +164,15 @@ export interface CardInput {
   inSet?: boolean;
   /** The title of the task before it in its set. */
   follows?: string | null;
+  /** An earlier step is in a different project from this one. */
+  followsInOtherProject?: boolean;
 }
 
 interface Shown {
   kind: CardKind;
-  /** The kind of task, its route, what it may reach and when it starts. */
+  /** Where it runs, said first, when that isn't the chat's project: "In clankerhub". */
+  place: string | null;
+  /** Where it runs if not the chat's project, the kind of task, its route, what it may reach and when it starts. */
   line: string;
   /** The line without when it starts: what an ordered set says once when its tasks share it. */
   what: string;
@@ -179,10 +205,11 @@ export function planCard(i: CardInput): CardPlan {
   const githubOn = !!i.github && i.github.settings.mode !== "off";
   const pr = (kind === "fix" && mode === "work") || (kind === "change" && githubOn && !!i.habits?.pr);
 
+  // Another project's work says so first, before anything else on its line.
+  const place = p.target && p.target.project_id !== i.chat.project_id ? `In ${p.target.name}` : null;
   // What it may reach, said in full on the card: anything past its own
   // project is never behind an opener.
   const beyond: string[] = [];
-  if (p.target && p.target.project_id !== i.chat.project_id) beyond.push(`works in ${p.target.name}`);
   if (p.read.length) beyond.push(`reads ${list(p.read.map((r) => r.name))}`);
   if (n.whole_computer) beyond.push("reads the whole computer");
   if (n.local_network) beyond.push("reaches your own network");
@@ -199,29 +226,37 @@ export function planCard(i: CardInput): CardPlan {
   const reach = kind === "find"
     // Your own network comes with the internet (leastAccess grants both), so
     // the card says the internet whenever either is asked for.
-    ? (p.read.length || n.whole_computer ? null : n.internet || n.local_network ? "this project only, uses the internet" : "this project only, no internet")
+    ? (p.read.length || n.whole_computer ? n.internet || n.local_network ? "uses the internet" : null
+      : n.internet || n.local_network ? "this project only, uses the internet" : "this project and the AI service only")
     : kind === "desktop" ? null
     : mode === "plan" ? (p.target && p.target.project_id !== i.chat.project_id ? null : "this project")
     : policy ? POLICY_WORDS[policy] : "the agent’s own permission settings";
   const queued = kind !== "desktop" && (!!i.inSet || (mode === "work" && i.writer !== null));
   // Starting by itself from Next up would resume all of it, so while the
   // person has it paused the task waits there for their own Start.
-  const held = queued && !!i.paused;
-  const when = kind === "desktop" ? null
+  const held = queued && i.paused === true;
+  const queueUnknown = queued && i.paused === undefined;
+  const when = kind === "desktop" || queueUnknown ? null
     : held ? "waits in Next up, which is paused, until you start it"
     : i.follows ? `starts after “${i.follows}”`
     : queued ? (i.writer?.title ? `starts after “${i.writer.title}”` : "waits in Next up, starts by itself") : "starts now";
-  const what = [kindWords, route, reach].filter(Boolean).join(" · ");
+  const what = [place, kindWords, route, reach].filter(Boolean).join(" · ");
   const line = [what, when].filter(Boolean).join(" · ");
   const chip = i.habits ? agentLabel(i.harnesses, i.habits.agent) : "Choose an agent";
 
   const refused = w.refused ?? (p.unknown.length ? `It names ${p.unknown.length === 1 ? "a project" : "projects"} this computer doesn’t have: ${list(p.unknown)}.` : null);
-  if (refused) return { kind, start: null, line: kindWords, what: kindWords, beyond, chip, queued: false, review: null, refused };
+  const named = [place, kindWords].filter(Boolean).join(" · ");
+  if (refused) return { kind, place, start: null, line: named, what: named, beyond, chip, queued: false, review: null, refused };
 
-  const review = (why: string): CardPlan => ({ kind, start: null, line, what, beyond, chip, queued, review: why, refused: null });
+  const review = (why: string): CardPlan => ({ kind, place, start: null, line, what, beyond, chip, queued, review: why, refused: null });
   if (kind === "desktop") return review("Work on the desktop starts once you choose the screen.");
-  if (p.target!.project_id !== i.chat.project_id) return review(`It works in ${p.target!.name}, so it starts from Review.`);
   if (!i.features.includes(WORK_CARDS_FEATURE)) return review("This computer’s Øphio is older, so Start opens Review.");
+  // An older computer checks names only and can't bind a one-tap start to a
+  // different project. Review still lets the person confirm the actual task.
+  if (!i.features.includes(CROSS_PROJECT_FEATURE) && (p.target!.project_id !== i.chat.project_id
+    || i.followsInOtherProject || pathKey(n.changes ?? "") !== null || n.read?.some((ref) => pathKey(ref) !== null))) {
+    return review("Update Øphio on this computer to start from the card, or open Review.");
+  }
   if (!i.canStart) return review("Start opens Review while this phone can’t start tasks.");
   const h = i.habits;
   if (!h) return review("Choose an agent first.");
@@ -231,11 +266,13 @@ export function planCard(i: CardInput): CardPlan {
   if (modeSupport(harness, mode).availability.state !== "available") return review(`${harness?.display_name ?? "This agent"} can’t do this kind of task.`);
   if (h.agent.launchPolicy != null && !i.features.includes("launch_policy_v1")) return review("This computer can’t take the permission setting.");
   if (kind === "fix" || (kind === "change" && h.pr)) {
+    if (i.githubError) return review("Couldn’t check the project’s GitHub setting. Open Review to check it again.");
     if (i.github === undefined) return review("Checking the project’s GitHub setting…");
     if (kind === "fix" && !githubOn) return review("Turn on GitHub for this project to fix the issue there.");
     // The through-merge warning is a confirmation of its own: answered in Review.
     if (githubOn && i.github!.settings.mode === "through_merge" && !i.github!.settings.warning_answered) return review("This project merges by itself. Confirm that in Review first.");
   }
+  if (queueUnknown) return review("Next up’s state isn’t known. Open Review to choose how to add this task.");
   const github: GithubLink | null = kind === "fix" ? { type: "issue", number: w.issue!, ...(i.reviewer ? { review_with: i.reviewer } : {}) }
     : pr ? { type: "new_pr" } : null;
   const access = leastAccess(w, p);
@@ -257,19 +294,21 @@ export function planCard(i: CardInput): CardPlan {
   });
   // The computer compares exactly these words with the suggestion it keeps.
   const start = { ...base, prompt: w.brief, title: w.title, origin: { chat: i.chatId, run: i.runId, index: i.index } } as Command;
-  return { kind, start, line, what, beyond, chip, queued, review: null, refused: null };
+  return { kind, place, start, line, what, beyond, chip, queued, review: null, refused: null };
 }
 
 /** A turn's suggestions as cards: those that stand alone, each ordered set
  * (by position, first to last), and each proposal to fix every issue. A
  * suggestion whose `after` isn't the last of a set stands alone; the
- * computer still starts it only after the one it names. */
-export interface Groups { loose: number[]; sets: number[][]; allIssues: number[] }
+ * computer still starts it only after the one it names. A schedule, or a
+ * change to one, is a card of its own and never a task. */
+interface Groups { loose: number[]; sets: number[][]; allIssues: number[]; schedules: number[] }
 
 export function groups(work: Suggestion[]): Groups {
-  const out: Groups = { loose: [], sets: [], allIssues: [] };
+  const out: Groups = { loose: [], sets: [], allIssues: [], schedules: [] };
   const chains: number[][] = [];
   work.forEach((w, i) => {
+    if (w.schedule) { out.schedules.push(i); return; }
     if (w.all_issues) { out.allIssues.push(i); return; }
     const chain = w.after != null ? chains.find((c) => c.at(-1) === w.after) : undefined;
     if (chain) chain.push(i); else chains.push([i]);
@@ -281,14 +320,11 @@ export function groups(work: Suggestion[]): Groups {
   return out;
 }
 
-/** Whether a card's suggestions ask for more than usual: never started without the person. */
-export const asksMore = (c: Pick<CardPlan, "beyond">): boolean => c.beyond.length > 0;
+/** Whether a card's suggestions ask for more than usual, another project
+ * included: never started without the person. */
+export const asksMore = (c: Pick<CardPlan, "beyond" | "place">): boolean => c.beyond.length > 0 || c.place !== null;
 
-/** The words for a permission setting, for tests and the summary line. */
-export const policyWords = (harness: AgentChoice["harness"], policy: LaunchPolicy | null | undefined): string =>
-  policy ? (launchChoices(harness).some((c) => c.value === policy) ? POLICY_WORDS[policy] : "an unknown permission setting") : "the agent’s own permission settings";
-
-export interface TypedInput {
+interface TypedInput {
   /** What the person typed. */
   text: string;
   project: Project;

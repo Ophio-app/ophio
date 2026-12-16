@@ -39,14 +39,20 @@ pub fn command(g: &Grants, c: &Command) -> bool {
         // Whether the computer asks GitHub each day is the owner's choice.
         | SetReleaseCheck { .. }
         | SetAgentPreferences { .. }
+        | SetModelToolRule { .. }
         | SetLaunchDefaults { .. }
+        | SetRepeatOffers { .. }
+        | SetChatReports { .. }
         | SetFileDelivery { .. } => g.admin,
         // Which alerts reach a phone is the person's to choose wherever they
         // run tasks, not only on a phone that manages the computer.
-        SetNotificationSettings { .. } => g.tasks || g.admin,
+        SetNotificationSettings { .. } | SetScheduleDigestSettings { .. } => g.tasks || g.admin,
+        AnswerStarPrompt { .. } => g.tasks,
         // Any paired phone can report a problem it met and follow it up: the
-        // bundle holds nothing the phone couldn't already read. Whether the
-        // computer sends reports at all is the owner's choice.
+        // bundle holds nothing the phone couldn't already read. Only the
+        // device that sent a report, or one with Manage, answers for it or
+        // withdraws it (checked against the report). Whether the computer
+        // sends reports at all is the owner's choice.
         SubmitReport { .. } | AnswerReportQuestion { .. } | WithdrawReport { .. } => g.view,
         // Where reports go, and what their reporters hear, are the owner's.
         SetReportSettings { .. } | SetReportVerdict { .. } | LookIntoReport { .. } => g.admin,
@@ -61,12 +67,14 @@ pub fn command(g: &Grants, c: &Command) -> bool {
                 && (!merges_by_itself(github.as_deref()) || g.approvals)
         }
         SendMessage { .. }
+        | ReplyToScheduledRun { .. }
         | StopTask { .. }
         | ResumeTask { .. }
         | RenameTask { .. }
         | ArchiveTask { .. }
         | UnarchiveTask { .. }
         | SetTaskNotify { .. }
+        | MarkScheduleRunOpened { .. }
         // Tasks already run with the whole computer; a conversation is held to less.
         | SetConversationAccess { .. }
         | SetChatAccessDefault { .. }
@@ -88,9 +96,26 @@ pub fn command(g: &Grants, c: &Command) -> bool {
         // Starting the server runs its command on the computer, as a terminal does.
         CheckPreview { start: true, .. } => g.tasks && g.terminal,
         ResolveApproval { .. } => g.approvals,
+        // Cleaning up the computer needs both management and approval authority.
+        ApproveCleanup { .. } => g.admin && g.approvals,
         // Standing permission to start work without asking, so only a phone
         // that may both start tasks and answer approvals can give it.
         SetAutoStart { .. } => g.tasks && g.approvals,
+        // A schedule starts work without asking, again and again, so it
+        // needs what that standing permission does; so does each change.
+        Schedule { .. } => g.tasks && g.approvals,
+        // A template is a file of the person's; one made from a task reads
+        // what that task was asked.
+        ScheduleTemplate { action } => {
+            g.library_write
+                && match action {
+                    protocol::schedule_templates::TemplateAction::Create {
+                        from_task: Some(_),
+                        ..
+                    } => g.tasks,
+                    _ => true,
+                }
+        }
         // Taking a request along allows it, as Allow does.
         SwitchToWork { approval_id, .. } => g.tasks && (approval_id.is_none() || g.approvals),
         RequestHumanLease { .. }
@@ -172,14 +197,24 @@ pub fn command(g: &Grants, c: &Command) -> bool {
         StopObservedSession { .. } => g.tasks && g.terminal,
         LibraryRecoveryDiscard { .. } => g.library_read && g.library_write,
         SetProjectStage { .. } => g.admin,
-        // A command the owner describes starts a program, as a terminal can.
-        Account { action } => g.accounts && (!action.runs_commands() || g.terminal),
+        // A service the owner describes either starts a program, as a
+        // terminal can, or puts a value in every task's environment, which
+        // can change what tasks run. Keys for services already there are
+        // Accounts alone.
+        Account { action } => {
+            g.accounts
+                && (!matches!(action, protocol::accounts::AccountAction::AddService { .. })
+                    || g.terminal)
+        }
         // A code a site sent the owner answers a task's request, as an
         // approval does; the rest manages the logins.
         AgentLogin {
             action: protocol::agent_logins::AgentLoginAction::AnswerCode { .. },
         } => g.approvals,
         AgentLogin { .. } => g.accounts,
+        Github {
+            action: protocol::github::GithubAction::StarOphio,
+        } => g.accounts,
         // Merging is the person's sign-off, as an approval is; the rest
         // changes how the project's agents work with GitHub. Run all and
         // sorting by hand start and order tasks, as Next up does. Stopping
@@ -241,24 +276,41 @@ pub fn query(g: &Grants, q: &Query) -> bool {
         | Query::ContributionOperation { .. }
         | Query::ContributionPolicy { .. } => g.admin,
         Query::Snapshot { .. } | Query::CommandStatus { .. } => true,
+        Query::Harnesses => g.tasks || g.admin,
         Query::TaskTimeline { .. }
-        | Query::Harnesses
         | Query::Previews { .. }
         | Query::ProjectBranches { .. }
         | Query::Findings { .. }
         | Query::Catalog { .. }
         | Query::Queue { .. }
         | Query::Checklists
-        | Query::Checklist { .. } => g.tasks,
+        | Query::Checklist { .. }
+        | Query::Schedules
+        | Query::ScheduleDigest { .. }
+        | Query::Schedule { .. }
+        | Query::SchedulePreview { .. }
+        // The person's own templates are left out for a phone that may not
+        // read Library.
+        | Query::ScheduleTemplates => g.tasks,
         // Where files go is the owner's to set, and theirs to use.
         Query::FileDelivery => g.tasks || g.admin,
+        Query::StarPrompt => g.tasks,
         Query::AgentUpdates
         | Query::AgentPreferences
         | Query::NotificationSettings
+        | Query::ScheduleDigestSettings
         | Query::ReleaseCheck => g.view,
-        Query::Reports | Query::Report { .. } | Query::ReportPreview { .. } => g.view,
+        // A report's conversation and names come back to a device that
+        // sent them or may read tasks; the report itself strips them for
+        // anyone else.
+        Query::Reports | Query::Report { .. } => g.view,
+        // Adding a task's conversation or the real names to a report reads
+        // them, which needs Tasks.
+        Query::ReportPreview { extras, .. } => g.view && (extras.is_empty() || g.tasks),
         Query::InboxReportCode { .. } | Query::ReportTaskProject => g.admin,
-        Query::ObservedSessions => g.tasks,
+        Query::ObservedSessions
+        | Query::OutsideConversations { .. }
+        | Query::OutsideConversation { .. } => g.tasks,
         Query::ProjectStages { .. } => g.tasks || g.admin,
         Query::TaskHistory { .. } | Query::Task { .. } | Query::Run { .. } => g.tasks,
         Query::Approval { .. } => g.approvals,
@@ -272,6 +324,8 @@ pub fn query(g: &Grants, q: &Query) -> bool {
         | Query::Instructions { .. } => g.library_read,
         Query::Terminals => g.terminal,
         Query::Readiness
+        | Query::HealthFacts
+        | Query::ModelToolRules
         | Query::Devices
         | Query::ChannelLink { .. }
         | Query::ProjectFolders { .. } => g.admin,
@@ -327,7 +381,8 @@ pub fn event(g: &Grants, e: &Event) -> bool {
         | AttentionResolved { .. }
         | QueueChanged { .. }
         | PreviewsChanged { .. }
-        | ChecklistChanged { .. } => g.tasks,
+        | ChecklistChanged { .. }
+        | ScheduleChanged { .. } => g.tasks,
         CommandProgress { .. } => true, // Caller identity is checked against the command table as well.
         ApprovalUpserted { .. } => g.approvals,
         TargetsChanged { .. } | ControlChanged { .. } => g.view,
@@ -414,14 +469,33 @@ mod tests {
                 },
             },
         };
-        assert!(!command(&accounts, &cli));
-        assert!(command(
-            &Grants {
-                terminal: true,
-                ..accounts.clone()
+        let key = Command::Account {
+            action: AccountAction::AddService {
+                service: ServiceProfile {
+                    name: "Groq".into(),
+                    service: ServiceKind::ApiKey {
+                        variable: "GROQ_API_KEY".into(),
+                        check_url: None,
+                        manage_url: None,
+                    },
+                },
             },
-            &cli
-        ));
+        };
+        let set_key = Command::Account {
+            action: AccountAction::SetKey {
+                account_id: "groq".into(),
+                key: protocol::accounts::Secret::new("gsk_0123456789"),
+            },
+        };
+        assert!(command(&accounts, &set_key));
+        let terminal = Grants {
+            terminal: true,
+            ..accounts.clone()
+        };
+        for add in [&cli, &key] {
+            assert!(!command(&accounts, add));
+            assert!(command(&terminal, add));
+        }
         let chat = effective(
             Grants::owner(),
             Principal::Channel {
@@ -493,6 +567,26 @@ mod tests {
         assert!(!event(&approver, &Event::AgentLoginsChanged {}));
     }
     #[test]
+    fn starring_ophio_takes_accounts_and_cannot_come_from_a_channel() {
+        let star = Command::Github {
+            action: protocol::github::GithubAction::StarOphio,
+        };
+        let accounts = Grants {
+            accounts: true,
+            ..Grants::default()
+        };
+        assert!(!command(&Grants::default(), &star));
+        assert!(command(&accounts, &star));
+        let channel = effective(
+            Grants::owner(),
+            Principal::Channel {
+                identity_id: protocol::ChannelIdentityId::new(),
+            },
+        );
+        assert!(!command(&channel, &star));
+    }
+
+    #[test]
     fn merging_is_a_sign_off_and_settings_are_the_owners() {
         use protocol::github::{GithubAction, GithubSettings, MergeMethod};
         let p = ProjectId::new();
@@ -562,6 +656,7 @@ mod tests {
     fn starting_a_task_that_merges_by_itself_is_a_sign_off() {
         use protocol::github::{GithubLink, WhenGreen};
         let start = |when_green| Command::CreateTask {
+            goal: false,
             origin: None,
             from_chat: None,
             github: Some(Box::new(GithubLink::Issue {
@@ -588,6 +683,7 @@ mod tests {
             place: None,
             browser: None,
             conversation: None,
+            continue_outside: None,
             access: None,
             review: None,
         };
@@ -635,6 +731,8 @@ mod tests {
         let check = |start| Command::CheckPreview {
             preview_id: PreviewId::new(),
             start,
+            shown: None,
+            warned: None,
         };
         let tasks = Grants {
             tasks: true,
@@ -652,6 +750,108 @@ mod tests {
                 ..terminal
             },
             &check(true)
+        ));
+    }
+    #[test]
+    fn templates_are_library_files_and_one_from_a_task_reads_the_task() {
+        use protocol::schedule_templates::TemplateAction;
+        let template = |action| Command::ScheduleTemplate { action };
+        let customize = template(TemplateAction::Customize {
+            template_id: "health-check".into(),
+        });
+        let choose = template(TemplateAction::ChooseVersion {
+            template_id: "health-check".into(),
+            keep_mine: false,
+        });
+        let blank = template(TemplateAction::Create {
+            name: "Mine".into(),
+            from_task: None,
+        });
+        let from_task = template(TemplateAction::Create {
+            name: "Mine".into(),
+            from_task: Some(TaskId::new()),
+        });
+        let write = Grants {
+            library_write: true,
+            ..Grants::default()
+        };
+        for c in [&customize, &choose, &blank] {
+            assert!(command(&write, c), "{c:?}");
+            assert!(
+                !command(
+                    &Grants {
+                        tasks: true,
+                        ..Grants::default()
+                    },
+                    c
+                ),
+                "{c:?}"
+            );
+        }
+        assert!(!command(&write, &from_task));
+        assert!(command(
+            &Grants {
+                tasks: true,
+                ..write
+            },
+            &from_task
+        ));
+        // The gallery is for whoever may set a schedule up.
+        assert!(query(
+            &Grants {
+                tasks: true,
+                ..Grants::default()
+            },
+            &Query::ScheduleTemplates
+        ));
+        assert!(!query(&write, &Query::ScheduleTemplates));
+    }
+    #[test]
+    fn a_schedule_that_opens_pull_requests_takes_what_any_schedule_does() {
+        use protocol::schedules::{ScheduleAction, ScheduleDraft, ScheduleTarget, ScheduledWork};
+        // Its runs open pull requests that wait for the person, which a
+        // phone that may start tasks can ask for itself; the schedule
+        // starts them unattended, which is approving them ahead.
+        let save = Command::Schedule {
+            action: ScheduleAction::Save {
+                schedule: Box::new(ScheduleDraft {
+                    schedule_id: None,
+                    name: "Dependency updates".into(),
+                    target: ScheduleTarget::Project {
+                        project_id: ProjectId::new(),
+                    },
+                    work: ScheduledWork {
+                        title: String::new(),
+                        prompt: "Update the dependencies.".into(),
+                        harness: protocol::capability::HarnessKind::ClaudeCode,
+                        model: None,
+                        effort: None,
+                        mode: protocol::model::TaskMode::Work,
+                        launch_policy: None,
+                        access: None,
+                        browser: None,
+                        facts: None,
+                        pull_request: true,
+                    },
+                    cron: "0 6 * * 1".into(),
+                    template: None,
+                    from_task: None,
+                    suggested: None,
+                }),
+            },
+        };
+        let tasks_only = Grants {
+            view: true,
+            tasks: true,
+            ..Grants::default()
+        };
+        assert!(!command(&tasks_only, &save));
+        assert!(command(
+            &Grants {
+                approvals: true,
+                ..tasks_only
+            },
+            &save
         ));
     }
     #[test]
@@ -736,6 +936,7 @@ mod tests {
             Command::DeleteOneOff { project_id: p },
             Command::PromoteOneOff { project_id: p },
             Command::CreateTask {
+                goal: false,
                 origin: None,
                 from_chat: None,
                 github: None,
@@ -758,6 +959,7 @@ mod tests {
                 place: None,
                 browser: None,
                 conversation: None,
+                continue_outside: None,
                 access: None,
                 review: None,
             },
@@ -813,6 +1015,25 @@ mod tests {
             Command::SetAutoStart {
                 project_id: p,
                 auto_start: None,
+            },
+            Command::Schedule {
+                action: protocol::schedules::ScheduleAction::RunNow {
+                    schedule_id: protocol::ScheduleId::new(),
+                },
+            },
+            Command::ReplyToScheduledRun {
+                task_id: t,
+                run_id: run,
+                text: "What changed?".into(),
+            },
+            Command::ScheduleTemplate {
+                action: protocol::schedule_templates::TemplateAction::Customize {
+                    template_id: "health-check".into(),
+                },
+            },
+            Command::ApproveCleanup {
+                run_id: run,
+                candidate_ids: vec!["cleanup-build".into()],
             },
             Command::CheckHelpers { run_id: run },
             Command::ReconcileTask {
@@ -954,6 +1175,8 @@ mod tests {
             Command::CheckPreview {
                 preview_id: PreviewId::new(),
                 start: false,
+                shown: None,
+                warned: None,
             },
             Command::RenameDevice {
                 device_id: device,
@@ -1043,8 +1266,28 @@ mod tests {
             },
             Command::SetReleaseCheck { enabled: false },
             Command::SetAgentPreferences { questions: false },
+            Command::AnswerStarPrompt {
+                answer: protocol::star_prompt::StarPromptAnswer::Decline,
+            },
+            Command::SetModelToolRule {
+                rule: protocol::model_tools::ModelToolRule {
+                    harness: protocol::capability::HarnessKind::ClaudeCode,
+                    model: "sonnet".into(),
+                    show_route: None,
+                    helpers: Some(vec![]),
+                },
+            },
             Command::SetLaunchDefaults {
                 defaults: Vec::new(),
+            },
+            Command::SetRepeatOffers { on: false },
+            Command::SetChatReports { on: false },
+            Command::SetScheduleDigestSettings {
+                settings: Default::default(),
+            },
+            Command::MarkScheduleRunOpened {
+                task_id: t,
+                run_id: protocol::RunId::new(),
             },
             Command::SetNotificationSettings {
                 off: Vec::new(),
@@ -1198,6 +1441,36 @@ mod tests {
         for c in commands {
             assert!(!command(&Grants::default(), &c), "{c:?}");
             assert!(command(&Grants::owner(), &c), "{c:?}");
+            if matches!(c, Command::ReplyToScheduledRun { .. }) {
+                assert!(command(&tasks_only, &c));
+                assert!(!command(
+                    &Grants {
+                        tasks: false,
+                        ..Grants::owner()
+                    },
+                    &c,
+                ));
+            }
+            if matches!(c, Command::ApproveCleanup { .. }) {
+                for (admin, approvals, allowed) in [
+                    (false, false, false),
+                    (true, false, false),
+                    (false, true, false),
+                    (true, true, true),
+                ] {
+                    assert_eq!(
+                        command(
+                            &Grants {
+                                admin,
+                                approvals,
+                                ..Grants::default()
+                            },
+                            &c,
+                        ),
+                        allowed,
+                    );
+                }
+            }
             // Checks are the person's Library: every effectful checks
             // request needs the Library-write grant, whatever else is granted.
             if matches!(
@@ -1246,9 +1519,16 @@ mod tests {
             },
             Query::Voice { session_id: None },
             Query::ObservedSessions,
+            Query::OutsideConversations { project_id: None },
+            Query::OutsideConversation {
+                harness: protocol::capability::HarnessKind::ClaudeCode,
+                native_session: "session".into(),
+                before: None,
+            },
             Query::Snapshot {
                 reads_withheld: None,
                 account_items: false,
+                schedule_digest: false,
             },
             Query::CommandStatus {
                 command_id: CommandId::new(),
@@ -1262,12 +1542,15 @@ mod tests {
             Query::AgentUpdates,
             Query::ReleaseCheck,
             Query::AgentPreferences,
+            Query::StarPrompt,
+            Query::ModelToolRules,
             Query::NotificationSettings,
             Query::Checklists,
             Query::Checklist { project_id: p },
             Query::FileDelivery,
             Query::ControlTargets,
             Query::SystemStats,
+            Query::HealthFacts,
             Query::LibraryList {
                 root_id: root,
                 dir: "".into(),
@@ -1344,6 +1627,19 @@ mod tests {
             },
             Query::Accounts { on_phone: false },
             Query::AgentLogins,
+            Query::Schedules,
+            Query::ScheduleDigestSettings,
+            Query::ScheduleDigest {
+                attention_id: protocol::AttentionId::new(),
+                offset: None,
+            },
+            Query::Schedule {
+                schedule_id: protocol::ScheduleId::new(),
+            },
+            Query::SchedulePreview {
+                cron: "0 8 * * *".into(),
+            },
+            Query::ScheduleTemplates,
             Query::AgentLoginPassword {
                 login_id: "l1".into(),
             },
@@ -1393,5 +1689,35 @@ mod tests {
                 assert!(!query(&Grants::default(), &q), "{q:?}");
             }
         }
+    }
+
+    #[test]
+    fn a_report_preview_reads_a_tasks_conversation_or_names_only_with_tasks() {
+        let view = Grants {
+            view: true,
+            ..Grants::default()
+        };
+        let tasks = Grants {
+            tasks: true,
+            ..view
+        };
+        let preview = |extras| Query::ReportPreview {
+            salt: "00".into(),
+            extras,
+        };
+        let transcript = protocol::reports::ReportExtra::TaskTranscript {
+            task_id: TaskId::new(),
+        };
+        let names = protocol::reports::ReportExtra::Names;
+        assert!(query(&view, &preview(vec![])));
+        assert!(!query(&view, &preview(vec![transcript.clone()])));
+        assert!(!query(&view, &preview(vec![names.clone()])));
+        assert!(query(&tasks, &preview(vec![transcript, names])));
+        assert!(query(
+            &view,
+            &Query::Report {
+                report_id: protocol::ReportId::new()
+            }
+        ));
     }
 }

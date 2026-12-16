@@ -96,7 +96,8 @@ class Layout(unittest.TestCase):
         # Build output, as a build script's generated code would sit there.
         self.generated = self.target / "generated"
         make_tree(self.generated)
-        variables = {"CARGO_TARGET_DIR": str(self.target), "OPHIO_PUBLIC_RELEASE": "0"}
+        # This synthetic checkout has no companion or private signing settings.
+        variables = {"CARGO_TARGET_DIR": str(self.target), "OPHIO_PUBLIC_RELEASE": "0", "OPHIO_PERSONAL_SIGNING": "0"}
         patch = mock.patch.dict(os.environ, variables)
         patch.start()
         self.addCleanup(patch.stop)

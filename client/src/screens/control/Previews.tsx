@@ -11,7 +11,7 @@ import {
   useUi,
 } from "../../app/context";
 import { useStore } from "../../state/store";
-import { PREVIEW_FOCUS_FRESH_MS, previewDeliveries, previewDeliveryFocus, previewDeliveryText, resolvePreviewDelivery, watchPreviewDeliveries } from "./previewDelivery";
+import { PREVIEW_FOCUS_FRESH_MS, forgetPreviewDelivery, previewDeliveries, previewDeliveryFocus, previewDeliveryText, resolvePreviewDelivery, watchPreviewDeliveries } from "./previewDelivery";
 import { useRoute } from "../../shell/Screen";
 import { OtherProject, OtherProjects, useByProject, useProjectScope } from "./projectScope";
 import { clockTime } from "../../design/time";
@@ -20,8 +20,9 @@ import { latestRun } from "../work/logic";
 import { readLocal, writeLocal } from "../work/local";
 import { Age } from "../../design/Age";
 import { Button, IconButton } from "../../design/Button";
-import { Empty, ListRow, Section } from "../../design/ListRow";
+import { ListRow, Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
+import { PicturePreview } from "../../design/PictureViewer";
 import { Sheet } from "../../design/Sheet";
 import { StateLine } from "../../design/StateLine";
 import { announce } from "../../design/Announcer";
@@ -43,6 +44,7 @@ import {
 import { PendingMessageError, previewAnnotation } from "./previewAnnotation";
 import "./previews.css";
 import { AddPreviewSheet, useRemovePreview } from "./AddPreview";
+import { controlPart } from "./parts";
 import { useWarning } from "../../app/warnings";
 
 const runningPictureTask = (task: Task) => ["dispatching", "working", "awaiting_decision"].includes(task.state);
@@ -52,8 +54,9 @@ export function pictureTasks(tasks: Task[]): Task[] {
 export function pictureTaskLabel(task: Task, runs: Record<string, Run> = {}, queues: Record<string, QueueView> = {}): string {
   return `${task.title} · ${taskBadge(task, latestRun(task, runs), queues[task.project_id]).label} · ${clockTime(task.updated_at)}`;
 }
-export function pictureTarget(tasks: Task[], bound: string | null, runs: Record<string, Run> = {}): { taskId: string | null; notice: string | null } {
+export function pictureTarget(tasks: Task[], bound: string | null, runs: Record<string, Run> = {}, feedbackChat = false): { taskId: string | null; notice: string | null } {
   const previous = tasks.find(t => t.task_id === bound);
+  if (feedbackChat) return { taskId: previous?.task_id ?? null, notice: null };
   const running = pictureTasks(tasks).find(runningPictureTask);
   if (previous && ["interrupted", "completed", "failed", "archived"].includes(previous.state) && running) {
     return { taskId: running.task_id, notice: `Selected “${pictureTaskLabel(running, runs)}” because “${pictureTaskLabel(previous, runs)}” has ended.` };
@@ -62,7 +65,7 @@ export function pictureTarget(tasks: Task[], bound: string | null, runs: Record<
 }
 
 /** The run in `tasks` that most recently ended having changed files. */
-export function latestFileChange(tasks: Task[], runs: Record<string, Run>): { task: Task; run: Run } | null {
+function latestFileChange(tasks: Task[], runs: Record<string, Run>): { task: Task; run: Run } | null {
   let found: { task: Task; run: Run } | null = null;
   for (const run of Object.values(runs)) {
     const task = tasks.find((t) => t.task_id === run.task_id);
@@ -166,10 +169,12 @@ export interface PreviewQuestions {
 }
 
 /** `remove`, where previews are managed, offers taking it off the list. */
-export function PreviewCard({ preview: p, compact = false, ask, remove }: { preview: PreviewEndpoint; compact?: boolean; ask?: PreviewQuestions; remove?: () => void }) {
+export function PreviewCard({ preview: p, compact = false, ask, remove, feedbackChatId }: {
+  preview: PreviewEndpoint; compact?: boolean; ask?: PreviewQuestions; remove?: () => void; feedbackChatId?: string;
+}) {
   const { platform, profile, session, ui } = useApp();
   const link = useLink();
-  const taskId = useUi((s) => s.taskByProject[p.project_id] ?? null);
+  const taskId = useUi((s) => feedbackChatId ?? s.taskByProject[p.project_id] ?? null);
   const grants = useHost((s) => s.grants);
   const tasks = useHost(
     (s) => Object.values(s.tasks).filter((t) => t.project_id === p.project_id),
@@ -242,6 +247,7 @@ export function PreviewCard({ preview: p, compact = false, ask, remove }: { prev
               computerName: profile.name,
               projectId: p.project_id,
               taskId: picture.taskId ?? null,
+              ...(feedbackChatId && picture.taskId === feedbackChatId && { feedbackChat: true }),
               blob: picture.blob,
               at: picture.capturedAt ?? Date.now(),
               captureTimeKnown: picture.capturedAt !== undefined,
@@ -265,6 +271,7 @@ export function PreviewCard({ preview: p, compact = false, ask, remove }: { prev
     if (!online) void activeHandle.current?.close();
   }, [online]);
   const save = async (picture: PreviewPicture) => {
+    const target = picture.taskId === undefined ? binding.current : picture.taskId;
     const draft: PreviewDraft = {
       id: picture.id ?? previewDrafts.id(),
       profileId: profile.profileId,
@@ -273,7 +280,8 @@ export function PreviewCard({ preview: p, compact = false, ask, remove }: { prev
       computerId: profile.hostId,
       computerName: profile.name,
       projectId: p.project_id,
-      taskId: picture.taskId === undefined ? binding.current : picture.taskId,
+      taskId: target,
+      ...(feedbackChatId && target === feedbackChatId && { feedbackChat: true }),
       blob: picture.blob,
       at: picture.capturedAt ?? Date.now(),
     };
@@ -295,7 +303,7 @@ export function PreviewCard({ preview: p, compact = false, ask, remove }: { prev
     // task ends and another starts.
     const now = session.state.get();
     const current = Object.values(now.tasks).filter((t) => t.project_id === p.project_id);
-    const chosen = { ...draft, taskId: pictureTarget(current, draft.taskId, now.runs).taskId };
+    const chosen = { ...draft, taskId: pictureTarget(current, draft.taskId, now.runs, draft.feedbackChat).taskId };
     await previewDrafts.put(chosen);
     setDrafts(all => all.map(d => d.id === chosen.id ? chosen : d));
     const id = await previewAnnotation(chosen, ui);
@@ -325,19 +333,25 @@ export function PreviewCard({ preview: p, compact = false, ask, remove }: { prev
         session,
         await session.command(
           start
-            ? { command: "check_preview", preview_id: p.preview_id, start: true }
+            ? {
+              command: "check_preview",
+              preview_id: p.preview_id,
+              start: true,
+              shown: p.start,
+              // Whether the notice below warned about a limited chat.
+              warned: p.start_sandboxed !== false,
+            }
             : { command: "check_preview", preview_id: p.preview_id },
           { label: start ? `Start the server for ${p.label}` : "Check preview before opening" },
         ),
         start ? { waitMs: STARTING_WAIT_MS } : undefined,
       );
-      const url = new URL(parsed.url);
       let finished: Picked[] | null = null;
       const questions = asking.current;
       const current = await platform.preview(
         profile.profileId,
         p.preview_id,
-        url.pathname + url.search,
+        parsed.url,
         (next) => {
           if (!alive.current) return;
           setState(next);
@@ -404,7 +418,7 @@ export function PreviewCard({ preview: p, compact = false, ask, remove }: { prev
         <>
           Open{" "}
           <span className="visually-hidden">{p.label}</span>
-          {state?.state === "closed" && " again"}
+          {address?.loopback === false ? " in browser" : state?.state === "closed" && " again"}
         </>
       )}
     </Button>
@@ -466,6 +480,20 @@ export function PreviewCard({ preview: p, compact = false, ask, remove }: { prev
             one with <span className="mono">{p.start}</span> in the project’s
             folder? It runs in a terminal you can close in Control, and the
             preview opens once it answers.
+            {p.start_sandboxed === true ? (
+              <>
+                {" "}An agent in a limited chat gave this command or showed
+                this page, so the command and the project files it runs may be
+                that agent’s work. Here it runs with your full access, outside
+                that chat’s limits.
+              </>
+            ) : p.start_sandboxed !== false && (
+              <>
+                {" "}{profile.name} didn’t record whether an agent in a limited
+                chat gave this command. Here it runs with your full access,
+                outside any chat’s limits.
+              </>
+            )}
           </Notice>
         ) : (
           <Notice
@@ -534,7 +562,7 @@ export function PreviewCard({ preview: p, compact = false, ask, remove }: { prev
           <div className="preview-capture-actions">
             {captured && <p className="fine" role="status">{pictureCount === 1 ? "Picture saved." : `${pictureCount} pictures saved.`} Take another or close the preview.</p>}
             {error && <Notice tone="warn">{error}</Notice>}
-            {captured && pictureTarget(tasks, captured.taskId, runs).notice && <p role="status" className="fine">{pictureTarget(tasks, captured.taskId, runs).notice} Any earlier markup is kept with its original task.</p>}
+            {captured && pictureTarget(tasks, captured.taskId, runs, captured.feedbackChat).notice && <p role="status" className="fine">{pictureTarget(tasks, captured.taskId, runs, captured.feedbackChat).notice} Any earlier markup is kept with its original task.</p>}
             {ask && ask.questions.length > 0 && (folded ? (
               <QuestionsBubble ref={unfold} questions={ask.questions} picked={ask.picked} onClick={() => foldTo(false)} />
             ) : (
@@ -632,12 +660,12 @@ function PictureDraft({
   const [error, setError] = useCardError();
   const [discard, setDiscard] = useState(false);
   const warn = useWarning("picture.remove");
-  const remove = () => void previewDrafts.remove(draft.id).then(onRemove).catch(setError);
+  const remove = () => void previewDrafts.remove(draft.id).then(() => forgetPreviewDelivery(profile.profileId, draft.id)).then(onRemove).catch(setError);
   const [targetNotice, setTargetNotice] = useState<string | null>(null);
   const checkedTarget = useRef(false);
   useEffect(() => {
     if (checkedTarget.current || !tasks.length || delivery) return;
-    const chosen = pictureTarget(tasks, draft.taskId, host.runs);
+    const chosen = pictureTarget(tasks, draft.taskId, host.runs, draft.feedbackChat);
     if (chosen.notice) {
       checkedTarget.current = true;
       setTargetNotice(`${chosen.notice} Any earlier markup is kept with its original task.`);
@@ -700,7 +728,12 @@ function PictureDraft({
   };
   return (
     <div className="preview-draft">
-      <img src={url || undefined} alt="Picture taken in this preview" />
+      {url && <PicturePreview
+        src={url}
+        alt="Picture taken in this preview"
+        buttonClassName="preview-draft__preview"
+        imageClassName="preview-draft__image"
+      />}
       {delivery ? <p ref={status} tabIndex={-1} role="status" className="fine">{previewDeliveryText(delivery, host)}</p> : <StateLine
         phase={
           draft.artifactId
@@ -726,7 +759,7 @@ function PictureDraft({
           checkedTarget.current = true;
           const previous = tasks.find(t => t.task_id === draft.taskId);
           setTargetNotice(previous ? `Any earlier markup is kept with “${pictureTaskLabel(previous, host.runs, host.queues)}”. This task gets its own draft.` : null);
-          void change({ ...draft, taskId: e.target.value || null, transferId: undefined, artifactId: undefined }).catch(setError);
+          void change({ ...draft, taskId: e.target.value || null, feedbackChat: undefined, transferId: undefined, artifactId: undefined }).catch(setError);
         }}
       >
         <option value="">Choose a task</option>
@@ -819,7 +852,7 @@ function FileChangeNote({ projectId, named }: { projectId: string; named: boolea
       title={<>“{change.task.title}” changed files{named && project ? ` in ${project}` : ""} <Age at={change.run.ended_at!} suffix=" ago" /></>}
       action={
         <>
-          <Button size="sm" variant="secondary" onClick={() => document.getElementById("control-terminals")?.scrollIntoView?.({ block: "start" })}>
+          <Button size="sm" variant="secondary" onClick={() => controlPart.set("terminals")}>
             Go to Terminals
           </Button>
           <Button size="sm" variant="quiet" onClick={() => {
@@ -836,16 +869,7 @@ function FileChangeNote({ projectId, named }: { projectId: string; named: boolea
     </Notice>
   );
 }
-export default function Previews({
-  previews: all,
-  compact = false,
-  title = "Previews",
-}: {
-  previews: PreviewEndpoint[];
-  compact?: boolean;
-  title?: string | null;
-}) {
-  const { profile } = useApp();
+export default function Previews({ previews: all }: { previews: PreviewEndpoint[] }) {
   const finds = useHost((s) => !!s.capabilities?.features.includes("found_previews_v1"));
   const [adding, setAdding] = useState(false);
   const removing = useRemovePreview();
@@ -858,35 +882,21 @@ export default function Previews({
   const elsewhere = useByProject(reachable.filter((p) => !scope.here(p.project_id)), (p) => p.project_id);
   const [others, setOthers] = useState(false);
   const projects = [...new Set(previews.map((p) => p.project_id))];
-  const cards = (list: PreviewEndpoint[]) => compact ? (
+  const cards = (list: PreviewEndpoint[]) => (
     <div className="group">
       {list.map((p) => <PreviewCard key={p.preview_id} preview={p} compact remove={removing.allowed ? () => removing.ask(p) : undefined} />)}
     </div>
-  ) : list.map((p) => <PreviewCard key={p.preview_id} preview={p} remove={removing.allowed ? () => removing.ask(p) : undefined} />);
+  );
   return (
-    <Section title={title ?? undefined} id={title ? "control-previews" : undefined} className={compact ? "control-part" : undefined}
-      action={compact && previews.length > 0 && <Button size="sm" icon={Plus} onClick={add}>Add</Button>}>
+    <Section className="control-part" action={previews.length > 0 && <Button size="sm" icon={Plus} onClick={add}>Add</Button>}>
       {projects.map((id) => <FileChangeNote key={id} projectId={id} named={projects.length > 1} />)}
-      {previews.length ? cards(previews) : compact ? (
+      {previews.length ? cards(previews) : (
         <p className="fine control-none">
           {finds
             ? scope.name ? `No sites running in ${scope.name}. A dev server started in its folder appears here by itself. ` : "No sites running. A dev server started in a project folder appears here by itself. "
             : scope.name ? `No previews in ${scope.name}. ` : "No previews added. "}
           <button type="button" className="linklike" onClick={add}>Add a preview</button>
         </p>
-      ) : (
-        <Empty
-          title={finds ? "No sites running" : "No previews added"}
-          action={
-            <Button onClick={add}>
-              Add a preview
-            </Button>
-          }
-        >
-          {finds
-            ? `A site started in one of your projects’ folders, such as a dev server, appears here by itself. Add one running elsewhere on ${profile.name} to open it on this device.`
-            : "Add a web app that’s running on the computer, such as a dev server, to open it on this device."}
-        </Empty>
       )}
       <OtherProjects count={elsewhere.reduce((n, g) => n + g.items.length, 0)} open={others} onToggle={() => setOthers((o) => !o)}>
         {elsewhere.map((g) => (

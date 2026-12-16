@@ -16,6 +16,7 @@ import type { HostProfile, Platform } from "../host/link";
 import { HostSession } from "../host/session";
 import { cachedState, cacheObservations } from "../platform/offline";
 import { watchAttention, type Viewed } from "../platform/notifications";
+import { localNetworkBlocked, localNetworkChoice, localNetworkNeeded } from "../platform/localNetwork";
 import { Store } from "../state/store";
 import { takenName } from "./computerName";
 
@@ -35,6 +36,7 @@ interface Kept {
   session: HostSession;
   profile: HostProfile;
   stop: () => void;
+  stopStart?: () => void;
 }
 
 export class Computers extends Store<ReadonlyMap<string, HostSession>> {
@@ -190,7 +192,25 @@ export class Computers extends Store<ReadonlyMap<string, HostSession>> {
     const kept: Kept = { session, profile, stop: () => {} };
     this.#kept.set(profile.profileId, kept);
     this.#wire(kept);
-    session.start();
+    if (!this.platform.localNetworkNeeded) session.start();
+    else {
+      session.start(false);
+      void localNetworkNeeded(this.platform, profile.addresses).then(needed => {
+        const active = () => this.#kept.get(profile.profileId) === kept;
+        if (!active()) return;
+        if (!needed) { session.allowConnection(); return; }
+        const choice = localNetworkChoice(this.platform);
+        choice.offer();
+        const connect = () => {
+          if (choice.get() === "offer" || choice.get() === "requesting") return;
+          kept.stopStart?.();
+          kept.stopStart = undefined;
+          if (active()) session.allowConnection();
+        };
+        kept.stopStart = choice.subscribe(connect);
+        connect();
+      });
+    }
     return session;
   }
 
@@ -204,8 +224,18 @@ export class Computers extends Store<ReadonlyMap<string, HostSession>> {
     };
     // Returning to the app is when a person looks: try now, not after the wait
     // between attempts, and show what changed meanwhile in one step.
+    let checkingAccess = false;
+    let wired = true;
     const offForeground = this.platform.onForeground?.(() => {
-      if (session.link.get().state === "offline") session.reconnect(); else session.foreground();
+      const link = session.link.get();
+      if (localNetworkBlocked(link) && !checkingAccess) {
+        checkingAccess = true;
+        void localNetworkNeeded(this.platform, profile.addresses).then(needed => {
+          checkingAccess = false;
+          if (needed === false && wired && localNetworkBlocked(session.link.get())) session.reconnect();
+        });
+      } else if (link.state === "offline") session.reconnect();
+      else session.foreground();
     });
     const offCache = cacheObservations(profile, session);
     const offAlerts = watchAttention(this.platform, session, profile.name, viewed);
@@ -227,7 +257,7 @@ export class Computers extends Store<ReadonlyMap<string, HostSession>> {
     };
     const offNamed = session.state.subscribe(named);
     named();
-    kept.stop = () => { offForeground?.(); offCache(); offAlerts(); offNamed(); };
+    kept.stop = () => { wired = false; offForeground?.(); offCache(); offAlerts(); offNamed(); };
   }
 
   /** The same session under a profile renamed on this device. */
@@ -243,6 +273,7 @@ export class Computers extends Store<ReadonlyMap<string, HostSession>> {
     const kept = this.#kept.get(id);
     if (!kept) return;
     this.#kept.delete(id);
+    kept.stopStart?.();
     kept.stop();
     kept.session.stop();
   }

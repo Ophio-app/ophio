@@ -32,6 +32,7 @@ struct IntakeState {
     status_ids: Vec<Vec<ReportId>>,
     paused: bool,
     fail: bool,
+    before_receipt: Option<Box<dyn FnOnce() + Send>>,
     feed: Option<ReleaseFeed>,
 }
 struct Intake {
@@ -124,6 +125,13 @@ async fn handle(
                     questions: vec![],
                 });
             }
+            if let Some(callback) = state.before_receipt.take() {
+                // Withdraw before the reply arrives, then simulate an intake
+                // that no longer knows this report on the next request.
+                callback();
+                state.bundles.clear();
+                state.updates.clear();
+            }
             axum::Json(IntakeReceipt {
                 report_id: id,
                 reference: report_reference(&id),
@@ -164,6 +172,13 @@ async fn handle(
         }
         PATH_WITHDRAW => {
             let request: WithdrawRequest = serde_json::from_slice(&body).unwrap();
+            let id = request.report_id;
+            // As the real intake does, for a report it doesn't have.
+            if !state.bundles.iter().any(|b| b.report_id == id)
+                && !state.updates.iter().any(|u| u.report_id == id)
+            {
+                return StatusCode::NOT_FOUND.into_response();
+            }
             state.withdrawals.push(request.report_id);
             state.bundles.retain(|b| b.report_id != request.report_id);
             axum::Json(response(vec![], state.paused)).into_response()
@@ -512,7 +527,7 @@ fn crash() -> CrashRecord {
 async fn crash_records_are_in_views_until_a_submitted_report_carries_them() {
     let f = Fixture::new(None).await;
     let crash = crash();
-    append_crash(f.dir.path(), &crash).unwrap();
+    write_crash(f.dir.path(), &crash).unwrap();
     assert_eq!(f.hub.reports_view().unwrap().crashes, vec![crash.clone()]);
     let part = f
         .hub
@@ -710,6 +725,171 @@ async fn withdrawal_drops_bundle_and_queues_while_unreachable() {
             .unwrap()
             .withdrawals
             .contains(&b.report_id)
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn withdrawing_a_report_that_never_left_is_not_retried_forever() {
+    let intake = Intake::new().await;
+    intake.state.lock().unwrap().fail = true;
+    let f = Fixture::new(Some(intake.url.clone())).await;
+    let b = bundle();
+    f.submit(&b).await;
+    until(|| {
+        matches!(
+            f.hub.reports_view().unwrap().intake,
+            IntakeLink::Unreachable { .. }
+        )
+    })
+    .await;
+    assert_eq!(status(&f, b.report_id), ReportProgress::Queued);
+    f.command(Command::WithdrawReport {
+        report_id: b.report_id,
+    })
+    .await;
+    intake.state.lock().unwrap().fail = false;
+    let lock = f.hub.inner.reports.sending.lock().await;
+    f.hub
+        .write(|tx| {
+            for mut row in tx.read().list::<ReportDelivery>(QUEUE)? {
+                row.after = Timestamp(0);
+                tx.put(QUEUE, row.delivery.key(), &row)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    drop(lock);
+    f.hub.reports_once().await.unwrap();
+    // The intake never had it, so there is nothing left to send.
+    assert!(
+        f.hub
+            .read(|r| r.list::<ReportDelivery>(QUEUE))
+            .unwrap()
+            .is_empty()
+    );
+    assert!(intake.state.lock().unwrap().bundles.is_empty());
+    assert!(!matches!(
+        f.hub.reports_view().unwrap().intake,
+        IntakeLink::Unreachable { .. }
+    ));
+    assert_eq!(status(&f, b.report_id), ReportProgress::Withdrawn);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn withdrawing_a_queued_report_with_a_release_feed_fix_stops_on_not_found() {
+    let intake = Intake::new().await;
+    let f = Fixture::new(Some(intake.url.clone())).await;
+    let locked = f.hub.inner.reports.sending.lock().await;
+    let b = bundle();
+    f.submit(&b).await;
+    let now = Timestamp::now();
+    f.hub
+        .apply_release_feed(ReleaseFeed {
+            now,
+            releases: vec![ReleaseEntry {
+                build: "new-build".into(),
+                published_at: now,
+                ring: ReleaseRing::Everyone,
+                state: ReleaseState::Rolling,
+                fixes: vec![b.signature.key()],
+            }],
+        })
+        .unwrap();
+    assert!(matches!(
+        status(&f, b.report_id),
+        ReportProgress::Fixed { .. }
+    ));
+    f.command(Command::WithdrawReport {
+        report_id: b.report_id,
+    })
+    .await;
+    drop(locked);
+    f.hub.reports_once().await.unwrap();
+    assert!(intake.state.lock().unwrap().bundles.is_empty());
+    assert!(
+        intake
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|p| p == PATH_WITHDRAW)
+    );
+    assert!(
+        f.hub
+            .read(|r| r.list::<ReportDelivery>(QUEUE))
+            .unwrap()
+            .is_empty()
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn withdrawing_during_submission_preserves_the_late_receipt() {
+    let intake = Intake::new().await;
+    let f = Fixture::new(Some(intake.url.clone())).await;
+    let b = bundle();
+    let id = b.report_id;
+    let hub = f.hub.clone();
+    intake.state.lock().unwrap().before_receipt = Some(Box::new(move || {
+        hub.write(|tx| tx.withdraw_report(id, Timestamp::now()))
+            .unwrap();
+    }));
+    f.submit(&b).await;
+    until(|| status(&f, id) == ReportProgress::Withdrawn).await;
+    let lock = f.hub.inner.reports.sending.lock().await;
+    let summary: ReportSummary = f.hub.read(|r| r.require(SUMMARY, id)).unwrap();
+    assert_eq!(summary.status(), ReportProgress::Withdrawn);
+    drop(lock);
+    f.hub.reports_once().await.unwrap();
+    assert!(
+        intake
+            .state
+            .lock()
+            .unwrap()
+            .requests
+            .iter()
+            .any(|p| p == PATH_WITHDRAW)
+    );
+    assert_eq!(
+        f.hub
+            .read(|r| r.list::<ReportDelivery>(QUEUE))
+            .unwrap()
+            .len(),
+        1
+    );
+    assert!(summary.checked_at.is_some());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn withdrawing_a_received_report_the_intake_has_lost_keeps_trying() {
+    let intake = Intake::new().await;
+    let f = Fixture::new(Some(intake.url.clone())).await;
+    let b = bundle();
+    f.submit(&b).await;
+    until(|| status(&f, b.report_id) == ReportProgress::Received).await;
+    {
+        // The intake answers "not found", as a fault in front of it might.
+        let mut state = intake.state.lock().unwrap();
+        state.bundles.clear();
+        state.updates.clear();
+    }
+    let lock = f.hub.inner.reports.sending.lock().await;
+    f.hub
+        .write(|tx| tx.withdraw_report(b.report_id, Timestamp::now()))
+        .unwrap();
+    drop(lock);
+    f.hub.reports_once().await.unwrap();
+    // It said it had the report once, so the withdrawal is kept.
+    assert_eq!(
+        f.hub
+            .read(|r| r.list::<ReportDelivery>(QUEUE))
+            .unwrap()
+            .len(),
+        1
     );
     f.close().await;
 }
@@ -961,6 +1141,8 @@ async fn the_subscription_records_state_blocks_and_quiet_alerts_without_content(
         account_id: None,
         alert: None,
         alert_handled_at: None,
+        schedule_digest: false,
+        schedule_digest_deferred: false,
         agent_update: None,
         new_version: None,
     };
@@ -1189,4 +1371,186 @@ async fn a_status_pause_survives_the_release_fetch_and_withdrawals_still_send() 
     .await;
     assert_eq!(f.hub.reports_view().unwrap().intake, IntakeLink::Paused);
     f.close().await;
+}
+
+async fn device(f: &Fixture, key: u8, grants: protocol::auth::Grants) -> Caller {
+    let ticket = f.hub.open_pairing(&Caller::local_owner()).await.unwrap();
+    let response = crate::testing::pair_confirmed(
+        &f.hub,
+        protocol::auth::PairRequest {
+            pairing_secret: ticket.secret,
+            device_public_key: URL_SAFE_NO_PAD.encode([key; 32]),
+            device_name: "Phone".into(),
+            device_platform: "android".into(),
+            client_version: "test".into(),
+            protocol: ProtocolVersion::CURRENT,
+            shows_code: true,
+            replaces: None,
+        },
+    )
+    .await
+    .unwrap();
+    Caller {
+        principal: protocol::auth::Principal::Device {
+            device_id: response.device_id,
+        },
+        grants,
+    }
+}
+
+#[tokio::test]
+async fn only_the_sender_or_a_manager_changes_a_report_and_others_see_no_conversation_or_names() {
+    let f = Fixture::new(None).await;
+    let view = protocol::auth::Grants {
+        view: true,
+        ..Default::default()
+    };
+    // Only the first device paired may manage the computer.
+    let manager = device(
+        &f,
+        4,
+        protocol::auth::Grants {
+            admin: true,
+            ..view.clone()
+        },
+    )
+    .await;
+    let sender = device(&f, 1, view.clone()).await;
+    let other = device(&f, 2, view.clone()).await;
+    let reader = device(
+        &f,
+        3,
+        protocol::auth::Grants {
+            tasks: true,
+            ..view.clone()
+        },
+    )
+    .await;
+    let submit = |b: &ReportBundle| {
+        CommandEnvelope::new(Command::SubmitReport {
+            bundle: Box::new(b.clone()),
+        })
+    };
+    let mut b = bundle();
+    b.extras = vec![ReportExtraPart::Names {
+        names: vec![NamedPseudonym {
+            pseudonym: "project-1".into(),
+            name: "Secret project".into(),
+        }],
+    }];
+    b.screenshot = Some(ReportScreenshot {
+        media_type: "image/png".into(),
+        data: STANDARD.encode(b"\x89PNG\r\n\x1a\nfixture"),
+        width: 1,
+        height: 1,
+        marked: false,
+    });
+    assert_eq!(f.hub.submit(&sender, submit(&b)).await.error, None);
+
+    // The conversation and names, the picture of the screen and the
+    // sender's words go back only to the sender or a device that may read
+    // tasks.
+    assert_eq!(extras_of(&f, &sender, b.report_id).await, Some(1));
+    assert_eq!(extras_of(&f, &reader, b.report_id).await, Some(1));
+    assert_eq!(extras_of(&f, &other, b.report_id).await, Some(0));
+    for (caller, whole) in [(&sender, true), (&reader, true), (&other, false)] {
+        let QueryData::Report {
+            detail: Some(detail),
+        } = f
+            .hub
+            .query(
+                caller,
+                Query::Report {
+                    report_id: b.report_id,
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("the report is found");
+        };
+        assert_eq!(detail.bundle.screenshot.is_some(), whole);
+        assert_eq!(detail.bundle.words.is_some(), whole);
+        assert_eq!(detail.summary.words.is_some(), whole);
+        // What says what went wrong is there for every device.
+        assert_eq!(detail.bundle.signature, b.signature);
+        let QueryData::Reports { view } = f.hub.query(caller, Query::Reports).await.unwrap() else {
+            panic!("reports are listed");
+        };
+        let listed = view
+            .reports
+            .iter()
+            .find(|r| r.report_id == b.report_id)
+            .unwrap();
+        assert_eq!(listed.words.is_some(), whole);
+    }
+
+    // Another device can neither answer for it nor withdraw it.
+    let question = ReportQuestion {
+        question_id: ReportQuestionId::new(),
+        template: QuestionTemplate::HappenedAgain,
+        asked_at: Timestamp(12),
+        answer: None,
+    };
+    f.hub
+        .write(|tx| {
+            let mut s: ReportSummary = tx.read().require(SUMMARY, b.report_id)?;
+            s.questions.push(question.clone());
+            tx.put(SUMMARY, b.report_id, &s)
+        })
+        .unwrap();
+    let answer = || {
+        CommandEnvelope::new(Command::AnswerReportQuestion {
+            report_id: b.report_id,
+            question_id: question.question_id,
+            answer: ReportAnswer {
+                choice: QuestionChoice::Yes,
+                words: None,
+                at: Timestamp::now(),
+            },
+        })
+    };
+    let withdraw = |id| CommandEnvelope::new(Command::WithdrawReport { report_id: id });
+    for refused in [
+        f.hub.submit(&other, answer()).await,
+        f.hub.submit(&reader, withdraw(b.report_id)).await,
+    ] {
+        let e = refused.error.unwrap();
+        assert_eq!(e.code, ErrorCode::PermissionDenied);
+        assert!(e.message.contains("Manage access"), "{e:?}");
+    }
+    assert_eq!(status(&f, b.report_id), ReportProgress::Queued);
+    assert_eq!(f.hub.submit(&sender, answer()).await.error, None);
+    assert_eq!(
+        f.hub.submit(&sender, withdraw(b.report_id)).await.error,
+        None
+    );
+    assert_eq!(status(&f, b.report_id), ReportProgress::Withdrawn);
+
+    // A report kept before senders were recorded needs Manage.
+    let old = bundle();
+    assert_eq!(f.hub.submit(&sender, submit(&old)).await.error, None);
+    f.hub
+        .write(|tx| tx.delete(store::reports::FILER, old.report_id))
+        .unwrap();
+    assert_eq!(extras_of(&f, &sender, old.report_id).await, Some(0));
+    let refused = f.hub.submit(&sender, withdraw(old.report_id)).await;
+    assert_eq!(refused.error.unwrap().code, ErrorCode::PermissionDenied);
+    assert_eq!(
+        f.hub.submit(&manager, withdraw(old.report_id)).await.error,
+        None
+    );
+    assert_eq!(status(&f, old.report_id), ReportProgress::Withdrawn);
+    f.close().await;
+}
+async fn extras_of(f: &Fixture, caller: &Caller, id: ReportId) -> Option<usize> {
+    match f
+        .hub
+        .query(caller, Query::Report { report_id: id })
+        .await
+        .unwrap()
+    {
+        QueryData::Report { detail } => detail.map(|d| d.bundle.extras.len()),
+        other => panic!("{other:?}"),
+    }
 }

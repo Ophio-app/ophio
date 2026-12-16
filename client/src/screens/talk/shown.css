@@ -16,6 +16,14 @@
   border: 1px solid var(--line);
   border-radius: var(--r-lg);
 }
+.talk-shown__picture {
+  display: block;
+  width: 100%;
+  min-width: 0;
+  padding: 0;
+  border-radius: var(--r-lg);
+  cursor: zoom-in;
+}
 .talk-shown__poster {
   display: grid;
   place-items: center;
@@ -61,6 +69,68 @@
   border-radius: var(--r-lg);
 }
 
+/* A delivery in Chat fits a picture, a play button and the page together.
+ * Only the selected card of each kind mounts, even with a long filmstrip. */
+.chat-results,
+.chat-results__kind {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  min-width: 0;
+  gap: var(--s2);
+  overflow-wrap: anywhere;
+}
+.chat-results__heading {
+  font-size: var(--text-sm);
+  color: var(--ink-2);
+  font-weight: 650;
+}
+.chat-results__kind + .chat-results__kind {
+  padding-top: var(--s2);
+  border-top: 1px solid var(--line);
+}
+.chat-results__picker {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr) auto;
+  align-items: center;
+  gap: var(--s1);
+}
+.chat-results__picker select {
+  min-width: 0;
+  font-size: var(--text-sm);
+  text-overflow: ellipsis;
+}
+.chat-results__kind { container-type: inline-size; }
+.chat-results .talk-shown {
+  grid-template-columns: minmax(0, 1fr);
+}
+.chat-results .talk-shown__picture img,
+.chat-results .talk-shown__poster[role="status"] {
+  max-height: 10rem;
+}
+@container (min-width: 17rem) {
+  .chat-results figure.talk-shown {
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+  }
+  .chat-results figure.talk-shown > :not(.talk-shown__caption, .talk-shown__actions),
+  .chat-results .talk-shown--play > .talk-shown__caption { grid-column: 1 / -1; }
+  .chat-results .talk-shown--play > button.talk-shown__poster { grid-column: 1; }
+  .chat-results .talk-shown--play > .talk-shown__actions { grid-area: 1 / 2; }
+}
+.chat-results button.talk-shown__poster {
+  display: flex;
+  justify-content: center;
+  align-items: center;
+  gap: var(--s2);
+  min-height: 3rem;
+  aspect-ratio: auto;
+  font-weight: 600;
+  font-size: var(--text-sm);
+}
+.chat-results .talk-shown__text {
+  font-size: var(--text-sm);
+}
+
 /* The task's pictures and videos. */
 .talk-media {
   display: grid;
@@ -85,6 +155,9 @@
   border: 1px solid var(--line);
   border-radius: var(--r-md);
   overflow: hidden;
+}
+.talk-media__tile[aria-haspopup="dialog"] {
+  cursor: zoom-in;
 }
 .talk-media__thumb {
   display: grid;

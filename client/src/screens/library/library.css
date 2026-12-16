@@ -3,6 +3,11 @@
 .library-sheet {
   overflow-wrap: anywhere;
 }
+/* The parts row keeps its words whole: an option that can't fit moves to a
+ * second row rather than breaking "Templates" in two. */
+.library-screen .agents-parts {
+  overflow-wrap: normal;
+}
 .lib-stack {
   display: grid;
   gap: var(--s4);
@@ -429,4 +434,53 @@
 :root[data-reduce-motion="true"] .lib-checking__spinner {
   animation: none;
   border-right-color: color-mix(in srgb, var(--bloom) 35%, transparent);
+}
+
+.model-tools__helpers,
+.model-tools__draft {
+  min-width: 0;
+  display: grid;
+  gap: var(--s3);
+}
+.model-tools__helpers .section__head {
+  margin-block-end: 0;
+}
+.model-tools__toggle,
+.model-tools__option {
+  padding: var(--s1) var(--s4) var(--s3);
+}
+.model-tools__toggle {
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-raised);
+}
+.model-tools__check {
+  min-height: var(--target);
+  display: flex;
+  align-items: center;
+  gap: var(--s3);
+  font-weight: 600;
+}
+.model-tools__option .field {
+  margin-block-end: var(--s2);
+}
+.model-tools__draft {
+  border: 0;
+  margin: 0;
+  padding: 0;
+}
+.model-tools__draft > legend {
+  margin-block-end: var(--s2);
+  padding: 0;
+}
+.model-tools__choices {
+  justify-items: start;
+}
+.model-tools__choices > div {
+  width: 100%;
+}
+.model-tools__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
 }

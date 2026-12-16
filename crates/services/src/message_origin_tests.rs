@@ -271,7 +271,17 @@ async fn a_person_starting_next_up_after_restart_does_not_change_the_queued_mess
     start.expected_revision = Some(queue_revision);
     let receipt = f.hub.submit(&Caller::local_owner(), start).await;
     assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
-    acknowledge(&f, task).await;
+    let run = acknowledge(&f, task).await;
+    let started_by = f
+        .harness
+        .specs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|spec| spec.run_id == run)
+        .unwrap()
+        .started_by;
+    assert_eq!(started_by, ports::RunStarter::Person);
     assert_delivered_but_not_handed_over(&f, task, "internal queued note");
     assert!(handover(&f, task).contains("The person: test"));
     f.close().await;

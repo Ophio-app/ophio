@@ -10,7 +10,8 @@ pub mod session;
 pub mod thresholds;
 use async_trait::async_trait;
 pub use interpreter::Interpreter;
-use protocol::{capability::Availability, voice::*};
+use jev::questions::{MAX_OPEN_WINDOWS, MAX_WINDOW_APP, MAX_WINDOW_TITLE, WindowLabel};
+use protocol::{capability::Availability, voice::*, windows::WindowInfo};
 
 #[derive(Debug, thiserror::Error)]
 pub enum Error {
@@ -26,6 +27,9 @@ pub enum Error {
     Unavailable(String),
     #[error("The computer has not confirmed whether the action happened")]
     OutcomeUnknown,
+    /// The launcher or window adapter refused without leaving input in flight.
+    #[error("{0}")]
+    OpenRefused(String),
     #[error("The control session has ended")]
     Stopped,
     #[error("TypeSafe refused the Jev key. Link Jev again on the computer: ophio jev connect")]
@@ -35,7 +39,16 @@ pub enum Error {
     )]
     LaunchUnstopped,
 }
-#[derive(Debug, Clone, PartialEq)]
+impl Error {
+    /// Native error categories help the logs, not the person reading a receipt.
+    pub fn user_message(&self) -> String {
+        match self {
+            Self::Unavailable(detail) => detail.trim_start_matches("native failure: ").to_owned(),
+            other => other.to_string(),
+        }
+    }
+}
+#[derive(Clone, PartialEq)]
 pub struct Snapshot {
     pub elements: Vec<VoiceElement>,
     /// Which window or page the elements belong to. An action decided for
@@ -49,9 +62,22 @@ pub struct Snapshot {
     pub window: Option<VoiceBounds>,
     /// The apps a command may open, or why none can be.
     pub apps: Result<Vec<apps::LaunchApp>, String>,
+    /// Bounded desktop window metadata, including the focused window when known.
+    windows: Vec<WindowInfo>,
+    /// The compositor may know the focused app even without a window catalog.
+    focused_app: Option<String>,
     /// A desktop: keys and text with no control go to the focused window.
     /// A browser page has no such window, so they are refused there.
     pub desktop: bool,
+}
+impl std::fmt::Debug for Snapshot {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Snapshot")
+            .field("controls", &self.elements.len())
+            .field("windows", &self.windows.len())
+            .field("desktop", &self.desktop)
+            .finish_non_exhaustive()
+    }
 }
 impl Snapshot {
     pub fn new(mut elements: Vec<VoiceElement>, context: String) -> Self {
@@ -79,6 +105,8 @@ impl Snapshot {
             unreadable: None,
             window: None,
             apps: Err(NO_APPS.into()),
+            windows: Vec::new(),
+            focused_app: None,
             desktop: false,
         }
     }
@@ -89,9 +117,77 @@ impl Snapshot {
         snapshot.desktop = true;
         snapshot
     }
+    pub fn set_windows(&mut self, mut windows: Vec<WindowInfo>, focused_app: Option<&str>) {
+        windows.retain(|w| !w.window_id.is_empty() && w.window_id.len() <= 128);
+        windows.sort_by_key(|w| !w.focused);
+
+        for w in &mut windows {
+            w.app = window_text(&w.app, MAX_WINDOW_APP);
+            w.title = window_text(&w.title, MAX_WINDOW_TITLE);
+            w.monitor = None;
+            w.workspace = None;
+        }
+        self.windows = windows;
+        self.focused_app = focused_app.map(|app| window_text(app, MAX_WINDOW_APP));
+    }
+    pub fn windows(&self) -> &[WindowInfo] {
+        &self.windows
+    }
+    pub fn window_by_id(&self, id: &str) -> Option<&WindowInfo> {
+        self.windows.iter().find(|w| w.window_id == id)
+    }
+    pub fn focused_window(&self) -> Option<&WindowInfo> {
+        self.windows.iter().find(|w| w.focused)
+    }
+    pub fn app_name(&self, app: &str) -> Option<String> {
+        if app.trim().is_empty() {
+            return None;
+        }
+        Some(
+            self.apps
+                .as_ref()
+                .ok()
+                .and_then(|apps| apps.iter().find(|a| apps::matches_window(a, app)))
+                .map(|a| window_text(&a.name, MAX_WINDOW_APP))
+                .filter(|name| !name.is_empty())
+                .or_else(|| apps::browser_name(app).map(str::to_owned))
+                .unwrap_or_else(|| app.to_owned()),
+        )
+    }
+    pub fn focused_app_name(&self) -> Option<String> {
+        self.focused_app
+            .as_deref()
+            .or_else(|| self.focused_window().map(|w| w.app.as_str()))
+            .and_then(|app| self.app_name(app))
+    }
+    pub fn browser_window(&self) -> Option<&WindowInfo> {
+        self.windows.iter().find(|w| {
+            apps::browser_name(&w.app).is_some()
+                || self.apps.as_ref().ok().is_some_and(|apps| {
+                    apps.iter().any(|a| {
+                        a.roles.contains(&apps::AppRole::Browser) && apps::matches_window(a, &w.app)
+                    })
+                })
+        })
+    }
     pub fn request(&self, transcript: String) -> jev::questions::VoiceRequest {
         jev::questions::VoiceRequest {
             transcript,
+            focused_window: self.focused_window().map(window_label).or_else(|| {
+                self.focused_app
+                    .as_ref()
+                    .filter(|app| !app.is_empty())
+                    .map(|app| WindowLabel {
+                        app: app.clone(),
+                        title: String::new(),
+                    })
+            }),
+            open_windows: self
+                .windows
+                .iter()
+                .take(MAX_OPEN_WINDOWS)
+                .map(window_label)
+                .collect(),
             controls: self
                 .elements
                 .iter()
@@ -104,7 +200,23 @@ impl Snapshot {
         }
     }
     pub fn still_matches(&self, old: &Self, action: &VoiceAction) -> bool {
-        // Opening an app or an address doesn't depend on what has focus.
+        if let Some(id) = &action.window_id {
+            return old
+                .window_by_id(id)
+                .zip(self.window_by_id(id))
+                .is_some_and(|(old, now)| {
+                    old.app == now.app
+                        && (action.kind != VoiceActionKind::Navigate || !old.focused || now.focused)
+                });
+        }
+        if self.desktop
+            && action.kind == VoiceActionKind::Navigate
+            && self.browser_window().is_some()
+        {
+            // An open browser appeared after we selected the default opener.
+            return false;
+        }
+        // Opening a new app or using the default browser doesn't depend on focus.
         let focus_free = matches!(
             action.kind,
             VoiceActionKind::Launch | VoiceActionKind::Navigate
@@ -115,6 +227,18 @@ impl Snapshot {
                 .as_ref()
                 .is_none_or(|expected| self.elements.iter().any(|current| current == expected))
     }
+}
+fn window_label(w: &WindowInfo) -> WindowLabel {
+    WindowLabel {
+        app: w.app.clone(),
+        title: w.title.clone(),
+    }
+}
+fn window_text(s: &str, max: usize) -> String {
+    bounded(s, max)
+        .chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 /// Why a browser session can't open apps.
 pub const NO_APPS: &str = "Opening apps works in desktop voice control";
@@ -152,6 +276,12 @@ pub trait Authority: Send + Sync {
     /// launcher answers [`Error::LaunchUnstopped`], with how it can be
     /// checked again. A launcher that can't check again tells nothing.
     fn unstopped(&self, _launch: std::sync::Arc<dyn ports::LaunchCheck>) {}
+    /// Whether the launch is an agent's rather than the person's: what it
+    /// opens is then marked as the agent's, where the platform can, so it
+    /// never counts as the person at this computer.
+    fn for_agent(&self) -> bool {
+        false
+    }
 }
 #[async_trait]
 pub trait DriverFactory: Send + Sync + std::fmt::Debug {

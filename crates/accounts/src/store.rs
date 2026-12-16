@@ -41,6 +41,12 @@ pub struct Kept {
     /// Signed in, but short of something Ophio asks for.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub note: Option<String>,
+    /// Remains selected when the key is removed, so signing out cannot
+    /// silently switch a run to the user's personal Google login.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub antigravity_key: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub antigravity_plan: Option<(Option<String>, Option<String>)>,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

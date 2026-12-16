@@ -145,7 +145,7 @@ class AlertStarter : BroadcastReceiver() {
                 intent.action != Intent.ACTION_MY_PACKAGE_REPLACED
         )
             return
-        if (intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) AppUpdate.replaced(context)
+        if (!BuildConfig.PLAY_CHANNEL && intent.action == Intent.ACTION_MY_PACKAGE_REPLACED) AppUpdate.replaced(context)
         if (AlertService.wanted(context)) AlertService.start(context)
         AlertCheck.schedule(context)
     }

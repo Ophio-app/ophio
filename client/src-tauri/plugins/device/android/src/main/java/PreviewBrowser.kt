@@ -2,7 +2,15 @@
 package app.ophio.device
 
 import android.app.Activity
+import android.app.AlertDialog
 import android.app.Dialog
+import android.content.ActivityNotFoundException
+import android.content.ClipData
+import android.content.ClipDescription
+import android.content.ClipboardManager
+import android.content.ComponentName
+import android.content.Intent
+import android.content.pm.PackageManager
 import android.content.res.ColorStateList
 import android.content.res.Configuration
 import android.graphics.Bitmap
@@ -13,6 +21,7 @@ import android.graphics.drawable.ColorDrawable
 import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.net.Uri
+import android.os.PersistableBundle
 import android.text.Editable
 import android.text.InputType
 import android.text.SpannableStringBuilder
@@ -53,12 +62,16 @@ import androidx.core.view.WindowInsetsCompat
 import app.tauri.plugin.Invoke
 import java.io.ByteArrayInputStream
 import java.io.File
+import java.net.InetAddress
+import java.net.URI
 import java.util.UUID
 import org.json.JSONArray
 import org.json.JSONObject
 
-/** This WebView never receives Tauri scripts, JavaScript interfaces or device credentials. */
+/** This WebView never receives the Tauri bridge or device credentials. */
 internal class PreviewBrowser(private val screen: () -> Activity) {
+    private val previewHost = Regex("preview-[0-9a-f]{48}\\.localhost")
+
     /** One question's answer in progress: chosen labels, then the person's own words. */
     private class Answer(val labels: MutableList<String>, var own: String)
 
@@ -73,16 +86,23 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                 invoke.reject("A preview is already open.")
                 return@runOnUiThread
             }
+            var failedPage: WebView? = null
+            var failedDialog: Dialog? = null
+            var failedOrientation: PreviewOrientation? = null
             try {
                 val args = invoke.getArgs()
                 val url = Uri.parse(args.getString("url"))
+                val host = requireNotNull(url.host)
+                val authority = "$host:${url.port}"
                 require(
                     url.scheme == "http" &&
-                        url.host == "127.0.0.1" &&
-                        url.port > 0 &&
-                        url.userInfo == null
+                        previewHost.matches(host) &&
+                        url.port in 1..65535 &&
+                        url.encodedAuthority == authority
                 )
-                val origin = "http://127.0.0.1:${url.port}"
+                val origin = "http://$authority"
+                // This is for the clipboard only. Never put the phone's relay URL there.
+                val sourceUrl = args.optString("sourceUrl").takeIf { webAddress(it) != null }
                 active = args.getString("id")
                 val pictures = mutableListOf<Map<String, Any>>()
                 // The picture the person chose to annotate; the app opens it on close.
@@ -103,7 +123,13 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                         1 -> "Picture saved"
                         else -> "${pictures.size} pictures saved"
                     }
-                val view = WebView(activity)
+                val view = WebView(activity).also { failedPage = it }
+                // The page, with the minimized questions' bubble over its lower corner.
+                val stage = FrameLayout(activity).apply { clipChildren = false }
+                val rotation = PreviewOrientation(activity, view, stage, origin).also { failedOrientation = it }
+                view.webChromeClient = rotation
+                // Hosted pages must not receive credentials from Android Autofill.
+                view.importantForAutofill = View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS
                 view.settings.javaScriptEnabled = true
                 view.settings.domStorageEnabled = true
                 view.settings.allowFileAccess = false
@@ -143,12 +169,67 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                     notice.text = message
                     notice.visibility = if (message == null) View.GONE else View.VISIBLE
                 }
-                val leaves = "This link leaves the private preview."
+                fun briefly(message: String) {
+                    say(message)
+                    notice.postDelayed({ if (notice.text == message) say(null) }, 4_000)
+                }
+                var externalDialog: AlertDialog? = null
+                fun offerBrowser(link: String) {
+                    if (externalDialog?.isShowing == true) return
+                    val address = Uri.parse(link).normalizeScheme()
+                    val web = Intent(Intent.ACTION_VIEW, address).addCategory(Intent.CATEGORY_BROWSABLE)
+                    // With no host, matching app links cannot compete with browsers.
+                    val generic = Intent(Intent.ACTION_VIEW, Uri.parse("${address.scheme}:"))
+                        .addCategory(Intent.CATEGORY_BROWSABLE)
+                    val manager = activity.packageManager
+                    val flags = PackageManager.MATCH_DEFAULT_ONLY or PackageManager.GET_RESOLVED_FILTER
+                    val browsers = manager.queryIntentActivities(generic, flags)
+                        .filter { it.filter?.countDataAuthorities() == 0 }
+                        .distinctBy { it.activityInfo.packageName }
+                        .sortedBy { it.loadLabel(manager).toString() }
+                    if (browsers.isEmpty()) {
+                        briefly("No browser is available to open this link.")
+                        return
+                    }
+                    val resolved = manager.resolveActivity(generic, flags)?.activityInfo
+                    val selected = browsers.firstOrNull { it.activityInfo.packageName == resolved?.packageName }
+                        ?: browsers.singleOrNull()
+                    val action = selected?.loadLabel(manager)?.takeIf { it.isNotBlank() }
+                        ?.let { "Open in $it" } ?: "Open in browser"
+                    fun launch(component: ComponentName) {
+                        try {
+                            activity.startActivity(web.setComponent(component))
+                        } catch (_: ActivityNotFoundException) {
+                            briefly("No browser is available to open this link.")
+                        } catch (_: SecurityException) {
+                            briefly("The phone could not open this link in a browser.")
+                        }
+                    }
+                    // WebView may attach a tap to a scripted navigation. Let the person see
+                    // the destination and choose to leave before any outside app starts.
+                    externalDialog = AlertDialog.Builder(activity)
+                        .setTitle("Open outside Ophio?")
+                        .setMessage(link)
+                        .setNegativeButton("Cancel", null)
+                        .setPositiveButton(action) { _, _ ->
+                            if (selected != null) {
+                                val info = selected.activityInfo
+                                launch(ComponentName(info.packageName, info.name))
+                            } else {
+                                externalDialog = AlertDialog.Builder(activity)
+                                    .setTitle("Choose a browser")
+                                    .setItems(browsers.map { it.loadLabel(manager) }.toTypedArray()) { _, index ->
+                                        val info = browsers[index].activityInfo
+                                        launch(ComponentName(info.packageName, info.name))
+                                    }
+                                    .setNegativeButton("Cancel", null)
+                                    .show()
+                            }
+                        }
+                        .show()
+                }
                 fun allowed(uri: Uri): Boolean =
-                    uri.scheme == "http" &&
-                        uri.host == "127.0.0.1" &&
-                        uri.port == url.port &&
-                        uri.userInfo == null
+                    uri.scheme == "http" && uri.encodedAuthority == authority
                 view.webViewClient =
                     object : WebViewClient() {
                         override fun shouldOverrideUrlLoading(
@@ -156,8 +237,16 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                             request: WebResourceRequest,
                         ): Boolean {
                             if (allowed(request.url)) return false
-                            say(leaves)
-                            notice.postDelayed({ if (notice.text == leaves) say(null) }, 4_000)
+                            // A redirect or embedded frame should not even offer to open a browser.
+                            val link = outsidePreviewLink(
+                                request.url.toString(), request.isForMainFrame, request.hasGesture(),
+                                request.isRedirect, request.method,
+                            )
+                            if (link != null) {
+                                offerBrowser(link)
+                            } else if (request.isForMainFrame) {
+                                briefly("This link can’t open from the private preview.")
+                            }
                             return true
                         }
 
@@ -177,6 +266,7 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                         }
 
                         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
+                            rotation.onHideCustomView()
                             title.text = "Opening preview…"
                             say(null)
                         }
@@ -191,8 +281,10 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                             request: WebResourceRequest,
                             error: android.webkit.WebResourceError,
                         ) {
-                            if (request.isForMainFrame)
+                            if (request.isForMainFrame) {
+                                rotation.onHideCustomView()
                                 say("The preview connection was lost. Close and open it again.")
+                            }
                         }
 
                         override fun onReceivedHttpError(
@@ -200,8 +292,10 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                             request: WebResourceRequest,
                             response: WebResourceResponse,
                         ) {
-                            if (request.isForMainFrame && response.statusCode >= 400)
+                            if (request.isForMainFrame && response.statusCode >= 400) {
+                                rotation.onHideCustomView()
                                 say("The computer could not open this preview.")
+                            }
                         }
                     }
                 fun icon(drawable: Int, label: String) =
@@ -218,6 +312,27 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                         )
                         setBackgroundResource(ripple.resourceId)
                     }
+                var optionsDialog: AlertDialog? = null
+                val more = icon(R.drawable.preview_more, "More preview options").apply {
+                    setOnClickListener {
+                        optionsDialog = AlertDialog.Builder(activity)
+                            .setTitle("Private preview")
+                            .setMessage("This page runs on your computer. Only Ophio can open it on this phone.")
+                            .setNegativeButton("Done", null)
+                            .apply {
+                                if (sourceUrl != null) setPositiveButton("Copy link") { _, _ ->
+                                    val clip = ClipData.newPlainText("Computer preview link", sourceUrl)
+                                    // A preview's original query string may still contain private data.
+                                    clip.description.extras = PersistableBundle().apply {
+                                        putBoolean(ClipDescription.EXTRA_IS_SENSITIVE, true)
+                                    }
+                                    activity.getSystemService(ClipboardManager::class.java).setPrimaryClip(clip)
+                                    briefly("Computer link copied.")
+                                }
+                            }
+                            .show()
+                    }
+                }
                 val close = icon(R.drawable.preview_close, "Close preview")
                 close.setOnClickListener { dialog?.dismiss() }
                 val annotation =
@@ -237,10 +352,11 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                     icon(R.drawable.preview_camera, "Take picture").apply {
                         setOnClickListener {
                             try {
+                                val visiblePage = rotation.captureView()
                                 require(
-                                    view.width > 0 &&
-                                        view.height > 0 &&
-                                        view.width.toLong() * view.height <= 16L * 1024 * 1024
+                                    visiblePage.width > 0 &&
+                                        visiblePage.height > 0 &&
+                                        visiblePage.width.toLong() * visiblePage.height <= 16L * 1024 * 1024
                                 )
                                 require(
                                     root.listFiles().orEmpty().sumOf { it.length() } <
@@ -248,8 +364,8 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                                 )
                                 val bitmap =
                                     Bitmap.createBitmap(
-                                        view.width,
-                                        view.height,
+                                        visiblePage.width,
+                                        visiblePage.height,
                                         Bitmap.Config.ARGB_8888,
                                     )
                                 val id = UUID.randomUUID().toString()
@@ -270,7 +386,7 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                                         it.write(metadata.toString().toByteArray())
                                         it.fd.sync()
                                     }
-                                    view.draw(Canvas(bitmap))
+                                    visiblePage.draw(Canvas(bitmap))
                                     val temporary = File(root, "$id.part")
                                     temporary.outputStream().use { output ->
                                         check(
@@ -283,8 +399,8 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                                         mapOf(
                                             "id" to id,
                                             "size" to file.length(),
-                                            "width" to view.width,
-                                            "height" to view.height,
+                                            "width" to visiblePage.width,
+                                            "height" to visiblePage.height,
                                             "capturedAt" to capturedAt,
                                         ),
                                     )
@@ -683,6 +799,7 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                 )
                 bar.addView(annotation)
                 bar.addView(picture, LinearLayout.LayoutParams(px(48), px(48)))
+                bar.addView(more, LinearLayout.LayoutParams(px(48), px(48)))
                 val content =
                     LinearLayout(activity).apply {
                         orientation = LinearLayout.VERTICAL
@@ -694,8 +811,6 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1),
                 )
                 content.addView(notice)
-                // The page, with the minimized questions' bubble over its lower corner.
-                val stage = FrameLayout(activity).apply { clipChildren = false }
                 stage.addView(view)
                 stage.addView(
                     bubble,
@@ -723,14 +838,22 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                     WindowInsetsCompat.CONSUMED
                 }
                 val opened =
-                    Dialog(
+                    object : Dialog(
                         activity,
                         if (dark) android.R.style.Theme_DeviceDefault_NoActionBar
                         else android.R.style.Theme_DeviceDefault_Light_NoActionBar,
-                    ).apply {
+                    ) {
+                        @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
+                        override fun onBackPressed() {
+                            if (!rotation.exitFullscreen()) super.onBackPressed()
+                        }
+                    }.apply {
                         setContentView(content)
                         window?.let { frame(it, content, dark, surface) }
                         setOnDismissListener {
+                            optionsDialog?.dismiss()
+                            externalDialog?.dismiss()
+                            rotation.dispose()
                             view.stopLoading()
                             view.loadUrl("about:blank")
                             view.clearHistory()
@@ -744,7 +867,7 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                                     CookieManager.getInstance()
                                         .setCookie(
                                             origin,
-                                            "$name=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict",
+                                            "$name=; Max-Age=0; Path=/; HttpOnly; SameSite=Strict; Secure",
                                             null,
                                         )
                             }
@@ -764,14 +887,23 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                             )
                         }
                     }
+                failedDialog = opened
                 dialog = opened
                 opened.show()
                 opened.window?.setLayout(
                     ViewGroup.LayoutParams.MATCH_PARENT,
                     ViewGroup.LayoutParams.MATCH_PARENT,
                 )
+                // A freshly opened dialog otherwise leaves focus on its native chrome.
+                // Chromium suspends Generic Sensor readings in an unfocused document.
+                view.requestFocus()
                 view.loadUrl(url.toString())
             } catch (_: Exception) {
+                failedDialog?.setOnDismissListener(null)
+                failedOrientation?.dispose()
+                failedDialog?.dismiss()
+                failedPage?.destroy()
+                dialog = null
                 active = null
                 invoke.reject("The private preview could not open.")
             }
@@ -856,4 +988,29 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
         File(root, "$id.json").delete()
         File(root, "$id.part").delete()
     }
+}
+
+/** The preview may hand off ordinary web links, never credentials or its local relay. */
+private fun webAddress(raw: String): URI? = runCatching { URI(raw) }.getOrNull()?.takeIf {
+    (it.scheme.equals("http", true) || it.scheme.equals("https", true)) &&
+        it.rawUserInfo == null && !it.host.isNullOrEmpty()
+}
+
+internal fun outsidePreviewLink(
+    url: String,
+    mainFrame: Boolean,
+    hasGesture: Boolean,
+    redirect: Boolean,
+    method: String,
+): String? {
+    if (!mainFrame || !hasGesture || redirect || method != "GET") return null
+    val address = webAddress(url) ?: return null
+    val host = address.host.lowercase().trimEnd('.').removeSurrounding("[", "]")
+    // A bracketed address has already been parsed as an IPv6 literal by URI.
+    val loopbackV6 = ':' in host &&
+        runCatching { InetAddress.getByName(host).isLoopbackAddress }.getOrDefault(true)
+    if (host == "localhost" || host.endsWith(".localhost") ||
+        host.matches(Regex("127(?:\\.[0-9]{1,3}){3}")) || loopbackV6
+    ) return null
+    return url
 }

@@ -14,7 +14,11 @@ import { fileKey, LibraryStore, libraryStore } from "./drafts";
 import File from "./File";
 import { useFolder } from "./shared";
 import { checkSave, compareWithComputer, saveDraft } from "./save";
-vi.mock("./Editor", () => ({ default: ({ initialText, onChange }: { initialText: string; onChange: (text: string) => void }) => <textarea aria-label="Markdown source" defaultValue={initialText} onChange={event => onChange(event.target.value)} /> }));
+vi.mock("./Editor", () => ({
+  default: ({ initialText, onChange }: { initialText: string; onChange(text: string, previous: string): void }) => (
+    <textarea aria-label="Markdown source" value={initialText} onChange={event => onChange(event.target.value, initialText)} />
+  ),
+}));
 let app: App,
   serial = 0;
 const advance = async (ms = 500) =>
@@ -542,4 +546,32 @@ it("blocks saving a merged draft until the merge's markers are gone, then saves 
   expect(store.draft(route.rootId, route.path)?.mergeMarkers).toBe(false);
   type("Title\n=======\nB\n\nLicense\n=======\nApache-2.0\n");
   expect(review()).toHaveProperty("disabled", false);
+});
+
+it("doesn't call a file changed when it was edited while the computer wasn't watching", async () => {
+  // Announced while the computer's app was running...
+  await act(async () => {
+    await host().library.editOnComputer(route.rootId, route.path, theirs);
+  });
+  await advance();
+  // ...then edited again with nothing announced, as when the app was closed.
+  host().files[route.rootId]![route.path] = "# Windows notes (unannounced)\r\n";
+  render(<File route={route} />, { wrapper });
+  await advance(1000);
+  expect(document.querySelector(".lib-document")!.textContent).toContain("Windows notes (unannounced)");
+  expect(screen.queryByText("Changed on the computer since you opened it")).toBeNull();
+  // A later announcement still shows.
+  await act(async () => {
+    await host().library.editOnComputer(route.rootId, route.path, "# Windows notes (newest)\r\n");
+  });
+  await advance();
+  expect(screen.getByText("Changed on the computer since you opened it")).toBeTruthy();
+});
+
+it("stops showing a folder as loading when the phone goes offline mid-read", async () => {
+  const { result } = renderHook(() => useFolder(route.rootId, "docs"), { wrapper });
+  expect(result.current.loading).toBe(true);
+  act(() => app.session.link.set({ state: "idle" }));
+  await advance(1000);
+  expect(result.current.loading).toBe(false);
 });

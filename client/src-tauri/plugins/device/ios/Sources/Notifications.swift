@@ -107,7 +107,10 @@ final class Notifications: NSObject, UNUserNotificationCenterDelegate {
     _ center: UNUserNotificationCenter, willPresent notification: UNNotification,
     withCompletionHandler completionHandler: @escaping (UNNotificationPresentationOptions) -> Void
   ) {
-    completionHandler([.banner, .list, .sound])
+    // A silent alert, or one app lock just hid the words of, goes only to the
+    // list, as it would with the app closed.
+    let passive = notification.request.content.interruptionLevel == .passive
+    completionHandler(passive ? [.list] : [.banner, .list, .sound])
   }
 
   func userNotificationCenter(

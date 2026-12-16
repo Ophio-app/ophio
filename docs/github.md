@@ -42,10 +42,15 @@ project. Only **Allow** starts that turn with the task's ordinary computer
 and internet access; rejecting, stopping or leaving it unanswered starts
 no agent. Later turns ask again. GitHub tools remain off.
 
-With a sandbox, widen access through the task's existing access bar, just as
-for a conversation: choose the folders and network access it needs. Only a
-person can change that access; GitHub text and agent tool calls cannot.
-Turns that have read only trusted content keep their usual behavior.
+A failed check can bring in a name or link from another app. That can
+limit a follow-up even if the task originally had full access. It doesn't
+mean you turned off the internet, and changing the chat's settings won't
+lift the restriction. If a local check needs more access, review the task
+and use its **Read and Change** controls to choose the folders and network
+access it needs, or run the check separately. Only a person can change that
+access. Enabling internet does not restore the withheld GitHub tools or
+account. Review and publish any local changes separately through a trusted
+session. Turns that have read only trusted content keep their usual behavior.
 
 ## Where it lives
 
@@ -411,10 +416,12 @@ click, step or confirmation.
   it. Stop while it waits ends the review.
 - The reviewer brings the app up itself when Øphio didn't, or when the app
   stops answering. It opens the app when the task says how, finds it on the
-  screen, in the app menu or the browser, or starts it in a terminal on the
-  screen from the project's folder. It may build it or install what it needs
-  there, but changes none of its files. It asks you only for what only you
-  can give, like a sign-in or a device.
+  screen, in the app menu or the browser, or starts it in a terminal already
+  on the screen from the project's folder. It may build it or install what it
+  needs there, but changes none of its files. Agents never open a terminal
+  themselves, since what is typed there runs as you: with none on the screen,
+  it asks you to start the app, with the command it worked out. Otherwise it
+  asks you only for what only you can give, like a sign-in or a device.
 - **Screen it uses** picks the display or window to control, as computer use
   does; one that's held or can't take input says why and can't be chosen, and
   the only usable one is chosen for you.
@@ -569,9 +576,35 @@ on the computer, its pushes go through a check that refuses force pushes,
 deletions, tags, any repository but the task's, and the default branch, as it
 was when the run began and as GitHub says it is at the push. Older Git doesn't
 run the check, so there the default branch's own protection on GitHub is all
-that holds. The run is told the project's rules alongside its task. A run that can't push to a
-pull request's branch continues in a new pull request and says so on the old
-one, which stays open for you to close.
+that holds. The run is told the project's rules alongside its task. A run
+that can't push to a pull request's branch continues in a new pull request
+and says so on the old one, which stays open for you to close.
+
+A run started by a [schedule](scheduled-tasks.md) is different: it posts
+nothing on GitHub and pushes nothing. Øphio gives it no GitHub sign-in, its
+own pushes are refused, and every `github_*` call it makes is refused too,
+as are filing an issue, starting one or starting a review with the Work
+tools. Whatever a turn of a scheduled task asks of GitHub, and whatever Øphio
+does on GitHub as such a turn ends, the account signed in under Accounts
+only reads: anything that would post, push or change something there is
+refused before it leaves the computer. The same holds for the helper tasks
+a scheduled run asks to look something up. It only commits on the branch
+Øphio names, and its commits stay on the computer. Its summary then says
+how many commits that run saved on which branch and that Øphio uploaded
+nothing for this run. The run is told to suggest **Open a draft pull
+request** as an ordinary follow-up, with a short brief naming the exact
+commits by full hash; Øphio doesn't write that card itself, so read the
+brief before you tap Start. Starting it opens a new Chat of yours in the
+project; that Chat is not the scheduled task, so it follows the project's
+usual rules here and asks for the usual approvals. The scheduled tasks
+page says more.
+Withholding the sign-in keeps Øphio's own GitHub access out of the run, but
+it isn't a wall: a run with full access to the computer can still reach
+anything your account on it can, including sign-ins saved on disk. A GitHub
+website login you separately allowed for the project's agent browser in
+[Agent logins](agent-logins.md) isn't covered either, so a scheduled run with
+the browser could sign in to github.com with it. Limited access keeps an
+unattended run inside the sandbox.
 
 ## Duplicates
 

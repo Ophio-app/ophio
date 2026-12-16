@@ -1,6 +1,6 @@
 [
  {
-  "name": "U42-5-receipt-360-200",
+  "name": "receipt-360-200",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -21,7 +21,7 @@
   ]
  },
  {
-  "name": "U42-5-receipt-360-200-dark",
+  "name": "receipt-360-200-dark",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -43,7 +43,7 @@
   ]
  },
  {
-  "name": "U42-5-receipt-390",
+  "name": "receipt-390",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -63,7 +63,7 @@
   ]
  },
  {
-  "name": "U42-5-receipt-390-dark",
+  "name": "receipt-390-dark",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -84,7 +84,7 @@
   ]
  },
  {
-  "name": "U42-5-receipt-tablet",
+  "name": "receipt-tablet",
   "settle": 900,
   "width": 1280,
   "height": 800,
@@ -105,7 +105,7 @@
   ]
  },
  {
-  "name": "U42-5-receipt-landscape",
+  "name": "receipt-landscape",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -125,7 +125,7 @@
   ]
  },
  {
-  "name": "U42-5-reconcile-360-200",
+  "name": "reconcile-360-200",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -166,7 +166,7 @@
   ]
  },
  {
-  "name": "U42-5-reconcile-360-200-dark",
+  "name": "reconcile-360-200-dark",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -208,7 +208,7 @@
   ]
  },
  {
-  "name": "U42-6-stop-360-200",
+  "name": "stop-360-200",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -249,7 +249,7 @@
   ]
  },
  {
-  "name": "U42-6-stop-360-200-dark",
+  "name": "stop-360-200-dark",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -291,7 +291,7 @@
   ]
  },
  {
-  "name": "U42-6-stop-390",
+  "name": "stop-390",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -331,7 +331,7 @@
   ]
  },
  {
-  "name": "U42-6-stop-390-dark",
+  "name": "stop-390-dark",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -372,7 +372,7 @@
   ]
  },
  {
-  "name": "U42-6-stop-tablet",
+  "name": "stop-tablet",
   "settle": 900,
   "width": 1280,
   "height": 800,
@@ -413,7 +413,7 @@
   ]
  },
  {
-  "name": "U42-6-stop-landscape",
+  "name": "stop-landscape",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -453,7 +453,7 @@
   ]
  },
  {
-  "name": "U42-7-terminal-360-200",
+  "name": "terminal-360-200",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -498,7 +498,7 @@
   ]
  },
  {
-  "name": "U42-7-terminal-360-200-dark",
+  "name": "terminal-360-200-dark",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -544,7 +544,7 @@
   ]
  },
  {
-  "name": "U42-7-terminal-390",
+  "name": "terminal-390",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -588,7 +588,7 @@
   ]
  },
  {
-  "name": "U42-7-terminal-390-dark",
+  "name": "terminal-390-dark",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -633,7 +633,7 @@
   ]
  },
  {
-  "name": "U42-7-terminal-tablet",
+  "name": "terminal-tablet",
   "settle": 900,
   "width": 1280,
   "height": 800,
@@ -678,7 +678,7 @@
   ]
  },
  {
-  "name": "U42-7-terminal-landscape",
+  "name": "terminal-landscape",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -722,7 +722,7 @@
   ]
  },
  {
-  "name": "U42-7-terminal-landscape-200",
+  "name": "terminal-landscape-200",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -767,7 +767,7 @@
   ]
  },
  {
-  "name": "U42-7-terminal-360-200-typing",
+  "name": "terminal-360-200-typing",
   "settle": 900,
   "width": 360,
   "height": 780,

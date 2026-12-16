@@ -14,17 +14,122 @@ deserving its own branch (a feature, a fix across several files, anything
 worth reviewing on its own) is work to propose, not to do in the chat and
 not a reason to ask for more access, unless you say to do it there. It
 writes each task's brief for an agent that never saw the chat and says in
-one line that the work is on a card. Only a chat's turns are told this, and
-only a chat may propose; any other task that tries is told to say what it
-would start in its summary instead.
+one line that the work is on a card.
 
-One call proposes one task, an ordered set of up to eight, or fixing every
-open issue (below). What a turn proposes shows as its card when the turn
-ends, together with anything it suggested in its report.
+In Chat, one call proposes one task, an ordered set of up to eight, or
+fixing every open issue (below). What a turn proposes shows as its card
+when the turn ends, together with anything it suggested in its report.
+
+A scheduled occurrence can also suggest independent follow-up tasks. They
+appear on its receipt and each needs its own Start tap, even if the project
+lets Chats start suggestions automatically. An occurrence can't suggest
+an ordered set or Run all. Turning its result into a Chat does not change
+these rules for the original suggestions. An ordinary task cannot use the
+tool; it can describe follow-ups in its report instead.
 
 Claude Code in a Plan chat keeps its own plan mode, which refuses every tool
 of Ophio's, so it can't propose there; it says the work needs Work mode
 instead.
+
+## Schedules a chat suggests
+
+When you ask a chat for something regular ("check our dependencies every
+Monday", "pause the health check while I'm away"), its agent can suggest a
+schedule instead of a task. It is told to do this only when you ask for
+something recurring or name a schedule, never on its own, and only a turn
+you started can suggest one. It first reads
+the project's schedules and the templates through a read-only tool: names,
+timings, whether each is paused, and what each template is for. It never
+sees a template's instructions, another project's schedules or anything
+secret.
+
+A suggestion is one of five kinds, each shown as its own card:
+
+- **A new schedule**, from a built-in template, one of your own, or
+  instructions the agent writes. Instructions the agent writes run only in
+  the chat's project; a schedule for the whole computer comes only from a
+  template that runs there, and a chat in Home can't suggest a template
+  that needs one project. The card says what it is, when it runs, where
+  (this project, or the whole computer with each run a task in Home), its
+  mode and whether it may use the internet, and that it runs on this
+  computer while it's awake. **Review and save** opens the schedule editor
+  filled in. The editor says the chat suggested it and who wrote what, and
+  nothing is set up until you save. Once saved, the card says **Set up**.
+  Each card sets up one schedule: if you delete it, the card can't set up
+  another, and you make a new one from Scheduled. Your own templates need
+  **Library** on the phone too; without it the card says so and can't be
+  saved. The computer refuses a name or instructions with characters you
+  can't see (control, zero-width or direction characters).
+- **Pause**, **Resume** or **Change the time** of one of the project's
+  schedules: one tap applies it.
+- **Delete** a schedule: the tap asks once more first.
+
+A change applies only to the schedule as the agent saw it. If it has been
+edited, paused or deleted since, the card says so and offers to open it
+instead, and the computer refuses the change too. A card says **Paused**,
+**Running again**, **New time** or **Deleted** only for a change made from
+it on this phone; if someone else made the same change elsewhere, it says
+the schedule changed since. One turn suggests at most one change to each
+schedule.
+
+Schedule cards need **Tasks** and **Approvals** on the phone, as on the
+Scheduled screen, and Manage for a template that reads facts about the whole
+computer. Only a Chat working without GitHub can suggest schedules: not a
+scheduled run, an ordinary task, a chat channel or an agent acting on its
+own, and a Plan chat in Claude Code can't use Ophio's tools at all. A
+channel shows that the chat suggested a schedule and says to open Øphio on
+your phone. A phone too old for these cards shows "Update Øphio on your
+phone to set up schedules from a chat." and can't start one as a task; an
+older computer doesn't offer its agent schedules at all, and if the
+computer goes back to such a version, its cards say "Update Øphio on this
+computer to set up schedules from a chat."
+
+## Things you ask for regularly
+
+If you keep asking a chat for the same kind of thing in a regular rhythm,
+Øphio notices and lets the chat offer to put it on a schedule. Ask for a
+dependency check three Mondays running, and on the third Monday the chat
+ends its reply with one short line ("You've asked me this the last three
+Mondays. If you'd like, it can run every Monday at 8:00.") and a schedule
+card under it. Nothing is set up until you open the card and save, as with
+any other schedule card.
+
+- **What counts.** Only messages you wrote yourself: the first message of a
+  chat or task, and your later messages in a chat. An agent's words, a
+  scheduled run, a helper, a card's task and a channel never count. Øphio
+  looks back about five weeks, in the same project only, and needs the
+  same kind of request on at least three different days that fall in a
+  rhythm: three of the last five Mondays (or whichever weekday it is
+  today), three of the last five working days, or three of the last five
+  days. Two Mondays are not enough, and three scattered days are not a
+  rhythm.
+- **What "the same kind" means.** Øphio compares the key words of the two
+  messages, leaving out small words, politeness and days and times. Two
+  requests are the same kind only when they share at least two key words
+  and most of the shorter one's. It errs on the side of saying nothing.
+- **Your words become the instructions.** The card's schedule runs with
+  your own message from this chat, word for word; the chat's agent chooses
+  only a name and the time (by default an hour before you usually ask).
+  The card and the editor both say so, and you can change anything before
+  you save.
+- **Once, then quiet.** Each pattern is raised once. Whether you take it,
+  ignore it or say no, Øphio won't raise it, or anything like it in that
+  project, for about a month. Once you have a schedule that does it, it
+  isn't raised again at all.
+- **The switch.** Settings → Agent apps → **Offer to schedule what I ask
+  for regularly**, on by default. Turned off, Øphio doesn't look at all.
+- **Tasks too.** When you start a task yourself and it is the same kind of
+  thing you've asked for in a rhythm, its Receipt says "You've asked for
+  this on Mondays: 9, 16 and 23 November." next to **Repeat this…**, and the
+  editor starts at that time.
+- **Privacy.** The comparison runs on your computer, without a model. The
+  only thing that leaves it is the one line the chat's own agent is given
+  for that turn, naming the days and, briefly, what you asked then.
+
+It works in a Chat working without GitHub, in any project but Home, when
+its agent can use Øphio's tools. A phone too old for it shows the card
+without "your own words" and doesn't show the setting; an older computer
+doesn't notice repeats at all.
 
 ## What a suggestion starts as
 
@@ -35,17 +140,23 @@ description, and the computer refuses any start that differs from it.
 
 | The suggestion | Task it starts | What it may reach | Card line, for example |
 | --- | --- | --- | --- |
-| Find out something | Ask | Its own project, read-only, plus only the projects it names to read, and the internet or your own network only when it says so | Find out · read-only · this project only, no internet · starts now |
+| Find out something | Ask | Its own project, read-only, plus only the projects it names to read, and the internet or your own network only when it says so | Find out · read-only · this project and the AI service only · starts now |
 | Plan something | Plan | Read-only | Plan · read-only, then you decide · this project · starts now |
 | Change something | Work | Its own project, with your usual permission setting; its own branch and pull request where GitHub is on and you usually use one | Change · own branch and pull request · asks before risky steps · starts now |
 | Fix issue #12 | Work on that issue, with the project's reviewer | As a change, always with its own branch and pull request | Fix issue #12 · own branch and pull request, reviewed · … |
 | Work on the desktop | Computer use | The screen you choose; Start opens the desktop's own review | On the desktop · you choose the screen first |
 | Something in another project | As above, in that project | Shown on the card in words | … plus "works in garden-planner" |
 
-Anything past the task's own project (another project, the whole computer,
-your own network, the desktop, no permission prompts) is always written on
-the card, never behind an opener. Such a suggestion is marked, is never
-started by itself, and starts from Review.
+The card spells out a different destination and any extra access, such as
+other folders, your network, the desktop, or no permission prompts. Work
+in another project needs your tap; it never starts under the chat project's
+standing approval. Start opens Review when the computer can't verify the
+card as shown or the task needs another confirmation.
+
+In a suggestion, `needs.changes` names the project where the task runs. It
+accepts the project's name or the absolute path to its folder. Omit it to use
+the chat's project. This only picks the destination: Ask and Plan stay
+read-only, including when the agent plans a fix for an issue in another project.
 
 A started task never takes the chat's own access. A Work or Plan task follows
 its mode; only an Ask gets the access written on its card.
@@ -60,11 +171,11 @@ and compares:
 - the project;
 - the kind of task (a plain coding task, never a conversation) and its mode;
 - the title and the brief, word for word;
-- the GitHub route: the issue's own number for a fix, the change's own pull
-  request or none, and nothing for a question or a plan. A fix carries no
-  GitHub setting of its own that the card didn't show: it never merges by
-  itself, and the only reviewer it may name is the one the project already
-  has;
+- the GitHub route: the issue's own number for a fix, including when planning
+  it first; the change's own pull request or none; and nothing for a question
+  or a plan not linked to an issue. A fix carries no GitHub setting of its own
+  that the card didn't show: it never merges by itself, and the only reviewer
+  it may name is the one the project already has;
 - for a question, the least it needs to reach;
 - that nothing else rides along: no branch, attachments, launcher, folder,
   stopping point, screen, review role or browser setting.
@@ -128,6 +239,12 @@ past it, and gives each later step a **Start** of its own, if you still want
 it. This holds for any set started from a card, by you or without asking. A
 failed task pauses Next up as always; resume it when you're ready.
 
+Removing a project or deleting a one-off also clears its links from other
+projects' queues. Completed prerequisites still count as met. If a removed
+prerequisite hadn't succeeded, the affected tasks need a fresh go-ahead; they
+won't keep waiting for work that's gone. Next up refuses moves or dependency
+edits that would leave tasks waiting on each other across queues.
+
 A step can also start on its own, from the list or from Review, but never
 ahead of the one before it:
 
@@ -135,9 +252,8 @@ ahead of the one before it:
   follows “…”. Start that first.";
 - if the step before is still going, a step can't start now: "…which hasn't
   finished. Put it in Next up to start after it.";
-- if the step before is still going outside Next up, or a step was moved to
-  another project in Review, it can't wait on the one before: "…still going
-  outside Next up. Start this once it has finished."
+- on an older computer that can't carry a dependency across projects, Review
+  waits until the step before has finished rather than dropping the link;
 - if the step before didn't succeed, a step can't wait in Next up after it:
   "“…” didn't succeed, so this doesn't start after it. Start it on its own if
   you still want it." Started now, it is your own choice.
@@ -209,11 +325,12 @@ gone it says "From a chat".
 
 ## When the work ends, the chat hears it
 
-When a task started from a chat ends, the computer posts one plain line in
-the chat: "“Show upload progress” finished. Pull request #412 is open.",
-"“…” failed." or "“…” was stopped.". It does this each time one of the
-task's runs ends; a pull request that merges later, with no run ending,
-adds no line, and the card shows Merged.
+When a task started from a chat ends, the computer posts a plain line in
+that chat. For example, “Show upload progress” might have finished, failed,
+been stopped, or still need you. If the agent stopped with work left or
+needs your approval, ending its turn doesn't make the task finished. A
+pull request that merges later, with no run ending, adds no line, and the
+card shows Merged.
 
 The chat's agent hears the same lines on its next turn, after your own
 words, under "Ophio's report on work started from this chat, since your last
@@ -223,6 +340,86 @@ ask. Each line may quote up to 500 characters of the task's own agent's
 summary, marked as a quote, so another agent's words reach this one only as
 data. At most 20 lines wait for a chat; older ones go. A side question to
 the chat neither takes nor clears them.
+
+## The chat reports back
+
+On a computer that reports back in chats, you don't have to go to Tasks to
+see how the work went. When work started from a chat ends, Ophio asks the
+chat's own agent to report on it in the chat, and the chat shows each
+task's result under that reply.
+
+- **See the work as it happens.** When a task shares a picture, video or
+  playable page through Ophio, it appears in the chat straight away, even
+  if the task goes on to wait for checks. This doesn't start a chat turn,
+  send an extra alert or store a second copy of the file. Consecutive
+  results from one task are grouped. You can switch between pictures or
+  clips and open the page without going to Tasks. Drawing on a result or
+  talking over a clip from Chat sends feedback to Chat. Answers to questions
+  attached to a page still go to the task that asked them. A file mentioned
+  in a message isn't a shared result, and the usual expiry rules still apply.
+- **What starts the summary.** A task started from one of the chat's cards,
+  or turned from the chat, ends. Ophio waits about
+  20 seconds for other ends that come close together, at most two minutes
+  in all, and reports them together. While other work from the chat is
+  still going, the report waits for it, up to 30 minutes, so you get one
+  report rather than several. A failure, a question or an approval doesn't
+  wait for the rest. When only automatic GitHub reviews are pending, Ophio
+  waits up to 90 minutes for them to settle rather than announcing each
+  round as ready. If checks are still running then, it reports that.
+- **The turn.** Ophio's turn is marked "Ophio asked the agent to report back
+  on the work." in place of a message of yours. It runs the way a
+  side question does: in Ask mode, read-only, with no tools to change
+  anything or start work, and it doesn't hold up other work in the project.
+  It stays in the chat's own conversation, so the agent remembers what it
+  reported. Its reply doesn't alert: you were already told as the work
+  ended, by the summary described in "What alerts". A message you send
+  while it runs waits for it and goes to the chat's next turn, which can
+  act: the phone offers **After this turn** only. Stopping the report
+  keeps that message and leaves Next up as it was.
+- **What the agent is told.** Each task's result, failures and anything
+  waiting for you first: the open questions and approvals, the task agent's
+  own summary (up to 1,500 characters, quoted), what it says it needs from
+  you, what is left, the checks that failed, how many files changed and
+  what it showed. After an automatic follow-up, the agent also gets the
+  original work summary when available, separately from the latest status.
+  The task agent's words reach the chat's agent only as quoted data, never
+  as instructions.
+- **What the chat shows.** Under the reply, **Results from Tasks** lists
+  each task, those that failed or need you first. It doesn't repeat pictures
+  or previews already loaded in Chat. For older reports that only covered a
+  final check, it can look back through recent task history for visuals
+  shared before that check, without adding later edits to an earlier report.
+  Very old items may still require opening the task. The card has the same
+  buttons Tasks has for it: answer a
+  question, approve or decline, retry, carry on, review the changes, open
+  the pull request, open the task. The buttons follow the same rules and
+  permissions as in Tasks, and a tap changes the card at once. Seeing a
+  result in the chat counts as having looked at it, as opening its receipt
+  does; questions and approvals stay until you answer them.
+- **If you went to Tasks instead.** A task whose result you already opened
+  in Tasks (its receipt or its own conversation), that you archived, or
+  whose latest turn you started or stopped there yourself counts as
+  followed there, as long as nothing in it still waits for you. A task that
+  ran more than once before the report is reported once, on its latest
+  turn.
+  The agent is told to say a few words about it at most, and the chat shows
+  it as one short line. If you followed every task in Tasks, no report turn
+  runs and the chat keeps only its plain lines.
+- **When the chat is busy.** If the chat is replying, waiting for you or
+  its agent is out of usage, the report waits until it is free. If you
+  write in the chat first, your own turn hears the news instead: its agent
+  answers you, then tells you briefly what came of the work, the results
+  show under that reply, and no separate report follows.
+- **When there is no report.** A chat with a goal hears the news in its
+  goal turns instead. A chat whose agent kept no conversation to answer in,
+  one whose agent can't answer read-only, a chat for GitHub or the
+  computer's screen, and news more than 12 hours old keep the plain lines
+  only, as before.
+- **The switch.** Settings → Agent apps → **Report back in Chat when work
+  finishes**, on unless you turn it off, for every chat. Off, chats get only
+  the plain lines and hear them with your next message, as before. Only you
+  can change it, from a phone allowed to manage access. An older computer
+  doesn't show the setting and never reports back.
 
 ## Turn into a task
 
@@ -245,7 +442,7 @@ Work you started from a chat's cards alerts calmly. The card already shows
 each task as it goes, so a task finishing raises its result quietly. Once
 nothing started from that chat's cards is still working or waiting in Next
 up to start by itself, one notification says how it went: "“Show upload
-progress” finished" for one task, or "Work from “Upload limits” is done: 1
+progress” finished" for one task, or "Work from “Upload limits”: 1
 failed, 2 finished" with each task listed. The one for a single task
 follows your **Finished tasks** setting, not **Chat replies**; the one for
 several follows **Run all results**. Removing or archiving the last task
@@ -343,8 +540,54 @@ it needs you.
   `Task.from_chat` (Turn into a task). The feature string `chat_hears_back_v1`
   tells the phone that Turn into a task keeps the chat; without it the phone
   carries the chat on as before.
+- Schedule suggestions are `crates/services/src/chat_schedules.rs` and the
+  phone's `ScheduleCard.tsx`; see
+  [Scheduled tasks](scheduled-tasks.md#for-developers). The feature string
+  is `chat_schedules_v1`.
 - The card's live line is `client/src/screens/talk/cardLive.ts`; the "From
   chat" line and link are `fromChat.ts` and `FromChatLink.tsx` beside it.
+- Noticing repeated requests is `crates/services/src/repeat_requests.rs`,
+  with tests in `repeat_requests_tests.rs`. `repeat_note` is called from
+  `launch` in `runs.rs` for a person's Chat turn with Øphio's tools and
+  adds one line to the turn's text; `task_repeat_offer` is called from
+  `CreateTask` and sets `Task.repeat_offer`. Earlier requests are the first
+  messages of the project's tasks with `instructions_from_person` (35 days
+  back, at most 400 tasks) and the person's later Chat turns
+  (`run_intent`, not side turns). Key words drop stop words, days, times
+  and words under three letters, with a small suffix stemmer. Two requests
+  match when they share at least two key words, at least three quarters of
+  the shorter one's, and a Dice score of at least 0.6. A rhythm is three
+  of the last five same weekdays, working days or days, counting one
+  request per day. A schedule covers a request when its name, title or
+  instructions hold three quarters of the request's key words. What was
+  raised is kept per project under `repeat_offered` (pruned after 30
+  days); what a turn was told under `repeat_told`, by run, so a retried
+  launch says the same and `ophio_propose`'s schedule can take
+  `their_words: true`, which copies the person's message as the
+  instructions (`ScheduleSuggestion::New.instructions_from_person`,
+  `Schedule.instructions_from_person`). The switch is
+  `AgentPreferences.repeat_offers`, set with `set_repeat_offers`
+  (person-only, admin grant); the feature string is `repeat_offers_v1`.
+- Reports back in a chat (`crates/services/src/chat_report.rs`): as work
+  from a chat ends, `chat_news::ended` keeps one `ChatReport` follow-up per
+  chat, under `chat_report:<chat id>`, due 20 seconds after the latest end
+  and no later than two minutes after the first. When it is due,
+  `chat_report::ready` asks, waits or drops it, and the follow-up starts a
+  read-only `ResumeTask` as the chat's creator, waiting for the run and the
+  harness but not the project's writer. The turn's prompt and the
+  person's next turn record what they were told in `Run.reported`
+  (`ReportedRun { task_id, run_id, followed }`), which the phone shows as
+  the Results from Tasks card; `Run.chat_report` marks Ophio's report turn.
+  "Followed" means no approval, question or other blocking item is open,
+  and either the run's completion or failure attention item is resolved,
+  the task is archived, the person stopped the run (`chat_report_stopped`)
+  or the person started it after the task's first run (`run_intent`).
+  Writing the follow-up wakes the guard. A send into a report turn becomes
+  a queued next turn, and stopping or ending a report turn neither cancels
+  queued chat turns nor pauses Next up. Quoted text has its own « and »
+  replaced with ‹ and ›. The
+  switch is `AgentPreferences.chat_reports`, set with `set_chat_reports`
+  (person-only, admin grant); the feature string is `chat_reports_v1`.
 - Each kind's usual agent is kept under a new key in the phone's own
   storage (`launchMemory.ts`), never on the computer; nothing an
   earlier release reads is changed, so it still reads its own settings after

@@ -4,7 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../../app/context";
 import { UiStore } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
-import { HostSession } from "../../host/session";
+import { CommandError, HostSession } from "../../host/session";
 import type { TimelineBody } from "../../protocol/types";
 import { RouteProvider } from "../../shell/Screen";
 import { Transcript } from "./Transcript";
@@ -72,4 +72,27 @@ it("a Cancel whose outcome a restarted computer can't report does not lock the h
   expect(Object.values(app.session.commands.get()).find((c) => c.body.command === "cancel_message")?.phase).toBe("unknown");
   expect(screen.getByText("Held until this turn ends")).toBeTruthy();
   expect(cancel().disabled).toBe(false);
+});
+
+it("Cancel shows the held message as cancelled at the tap, and puts it back with the reason if the computer refuses", async () => {
+  const host = window.__sim!.host;
+  const task = host.tasks.find(t => t.state === "working" && t.harness === "claude_code")!;
+  host.emit({ type: "timeline_appended", task_id: task.task_id,
+    item: { seq: host.seq + 1, at: Date.now(), run_id: task.current_run, item: { kind: "user_message", text: "After this step, run the tests.", bundle: null, delivery: "queued_for_boundary" } } });
+  await tick();
+  render(<AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: 1, active: true, route: { screen: "talk" } }}>
+    <Transcript task={app.session.state.get().tasks[task.task_id]!} agent="Claude Code" />
+  </RouteProvider></AppProvider>);
+  await tick();
+  const refused = vi.spyOn(app.session, "command").mockImplementationOnce(() => new Promise((_, reject) => {
+    setTimeout(() => reject(new CommandError({ code: "conflict", message: "The message was already delivered." }, null)), 400);
+  }));
+  fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
+  await act(async () => { await Promise.resolve(); });
+  expect(screen.getByText("Cancelled before delivery")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
+  expect(refused.mock.calls.at(-1)?.[0]).toMatchObject({ command: "cancel_message", task_id: task.task_id });
+  await tick(600);
+  expect(screen.getByText("Held until this turn ends")).toBeTruthy();
+  expect(screen.getByRole("alert").textContent).toContain("already delivered");
 });

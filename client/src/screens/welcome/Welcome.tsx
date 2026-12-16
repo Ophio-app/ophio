@@ -16,7 +16,7 @@ import {
   Network,
   ShieldCheck,
 } from "lucide-react";
-import { useEffect, useRef, useState, type RefObject } from "react";
+import { useEffect, useEffectEvent, useId, useRef, useState, type RefObject } from "react";
 import { PROGRAM_NAME, PAIRING_SCHEME, PRODUCT_NAME } from "../../brand";
 import { announce } from "../../design/Announcer";
 import { useBackLayer } from "../../design/back";
@@ -30,6 +30,7 @@ import type { HostProfile, PairingResult, Platform } from "../../host/link";
 import { fingerprintWords, type PairingLinkProblem } from "../../protocol/pairing";
 import type { Grants, PairingOffer } from "../../protocol/types";
 
+import { localNetworkAlternateError, localNetworkChoice, localNetworkNeeded, localNetworkPairError, localNetworkPromptState } from "../../platform/localNetwork";
 import { alertsPreset } from "../../platform/alerts";
 import { CompanionDownload } from "./CompanionDownloadScreen";
 import { oneLineInstall } from "./companionDownload";
@@ -43,12 +44,13 @@ type Step =
   | { step: "intro" }
   | { step: "connect"; paste: boolean; link?: OpenedLink }
   | { step: "confirm"; offer: PairingOffer; alerts?: boolean; linked?: boolean }
-  | { step: "done"; result: PairingResult };
+  | { step: "done"; result: PairingResult; preparing: boolean };
 
 const RESUME_KEY = "welcome.step";
 
-export function Welcome({ platform, link, onPaired, onCancel }: {
-  platform: Platform; link?: OpenedLink | null; onPaired: (p: HostProfile) => void; onCancel?: () => void;
+export function Welcome({ platform, link, onPaired, onContinue, onCancel }: {
+  platform: Platform; link?: OpenedLink | null; onPaired: (p: HostProfile) => Promise<void>;
+  onContinue: (p: HostProfile) => void; onCancel?: () => void;
 }) {
   const [s, setS] = useState<Step>(() =>
     onCancel || localStorage.getItem(RESUME_KEY) === "connect" ? { step: "connect", paste: false } : { step: "intro" },
@@ -57,7 +59,14 @@ export function Welcome({ platform, link, onPaired, onCancel }: {
   const root = useRef<HTMLDivElement>(null);
   const keyboard = useKeyboardOpen();
   const cramped = useCrampedLayout();
-  useEffect(() => { if (link) setS({ step: "connect", paste: false, link }); }, [link]);
+  const opened = useRef<OpenedLink | null>(null);
+  const preparing = s.step === "done" && s.preparing;
+  useEffect(() => {
+    // Let a pairing finish moving its local work before another can replace it.
+    if (!link || opened.current === link || preparing) return;
+    opened.current = link;
+    setS({ step: "connect", paste: false, link });
+  }, [link, preparing]);
 
   useEffect(() => {
     if (s.step === "connect") localStorage.setItem(RESUME_KEY, "connect");
@@ -110,11 +119,16 @@ export function Welcome({ platform, link, onPaired, onCancel }: {
               if (s.alerts !== undefined) alertsPreset.set(s.alerts);
               platform.haptic?.("confirm");
               announce(`Paired with ${result.profile.name}`);
-              setS({ step: "done", result });
+              const done = { step: "done", result, preparing: true } as const;
+              setS(current => current === s ? done : current);
+              // The permissions screen is a receipt, not the commit point.
+              void onPaired(result.profile).then(() => {
+                setS(current => current === done ? { ...done, preparing: false } : current);
+              });
             }}
           />
         )}
-        {s.step === "done" && <Done headingRef={headingRef} result={s.result} onContinue={() => onPaired(s.result.profile)} />}
+        {s.step === "done" && <Done headingRef={headingRef} result={s.result} preparing={s.preparing} onContinue={() => onContinue(s.result.profile)} />}
       </div>
     </div>
   );
@@ -398,6 +412,22 @@ function useDeviceName(platform: Platform): string {
 /** How an attempt ended without pairing, when that has a screen of its own. */
 type Ended = "refused" | "expired";
 
+type NetworkStep = "explain" | "blocked" | "not_shown";
+const NETWORK_COPY: Record<NetworkStep, { title: string; body: string }> = {
+  explain: {
+    title: "Connect over your local network?",
+    body: "Android asks for local network access to reach your computer over Wi-Fi. You can continue without access if your computer uses Tailscale.",
+  },
+  blocked: {
+    title: "Local network access is off",
+    body: "In Android Settings, open Permissions and allow Local network or Nearby devices. Then return here to pair. You can also use a new code set up for Tailscale.",
+  },
+  not_shown: {
+    title: "Android didn’t show a permission prompt",
+    body: "Retry pairing to check whether Android is ready to ask for local network access.",
+  },
+};
+
 /** Most computers this device remembers; the native store holds the same limit. */
 const MAX_COMPUTERS = 32;
 
@@ -425,6 +455,10 @@ function Confirm({
   const [code, setCode] = useState<string | null>(null);
   const [ended, setEnded] = useState<Ended | null>(null);
   const [error, setError] = useState<string | null>(null);
+  const [network, setNetwork] = useState<{ step: NetworkStep } | null>(null);
+  const [settingsError, setSettingsError] = useState(false);
+  const networkId = useId();
+  const returningFromSettings = useRef(false);
   const expired = left <= 0;
   const [paired, setPaired] = useState<HostProfile[] | null>(null);
   useEffect(() => {
@@ -445,42 +479,121 @@ function Confirm({
   // screen while the computer waits for its owner withdraws the request.
   const attempt = useRef(0);
   const waiting = useRef(false);
+  const working = useRef(false);
   useEffect(() => () => {
+    attempt.current++;
     if (waiting.current) void platform.cancelPairing();
   }, [platform]);
-  const view = ended ?? (code ? "waiting" : "form");
+  const view = ended ?? (code ? "waiting" : network ? "network" : "form");
   useEffect(() => {
-    if (view !== "form") headingRef.current?.focus();
-  }, [view, headingRef]);
+    if (view === "form" && !network) return;
+    const heading = headingRef.current;
+    heading?.focus({ preventScroll: true });
+    heading?.closest(".welcome")?.scrollTo?.({ top: 0 });
+    if (view === "network" && network) announce(NETWORK_COPY[network.step].body);
+  }, [view, network, headingRef]);
 
-  const pair = async () => {
+  const canPair = !expired && !full && paired !== null && (!existing || replace);
+  const permissionStep = (step: NetworkStep) => setNetwork({ step });
+  const pair = async (access?: "allow" | "skip" | "retry" | "settings") => {
+    if (working.current || ended) return;
+    if (expired || offer.expires_at <= Date.now()) {
+      setEnded("expired");
+      return;
+    }
+    if (!canPair) return;
     const id = ++attempt.current;
-    waiting.current = true;
+    const stillCurrent = () => {
+      if (attempt.current !== id) return false;
+      if (offer.expires_at > Date.now()) return true;
+      setEnded("expired");
+      return false;
+    };
+    working.current = true;
     setPending(true);
     setError(null);
+    setSettingsError(false);
     try {
+      if (platform.localNetworkNeeded) {
+        const choice = localNetworkChoice(platform);
+        if (access === "allow") {
+          const result = await choice.request();
+          if (!stillCurrent()) return;
+          if (result === "not_shown") {
+            permissionStep("not_shown");
+            return;
+          }
+          // If Android denied access, native pairing can still try an
+          // eligible Tailscale or mobile-data address.
+        } else if (access === "skip") {
+          choice.skip();
+        } else if (access || choice.get() !== "skipped") {
+          const needed = await localNetworkNeeded(platform, offer.addresses);
+          if (!stillCurrent()) return;
+          // A Settings visit resumes only once access was granted. Staying
+          // blocked is handled by the explicit Retry action instead.
+          if (access === "settings") {
+            if (needed !== false) return;
+          } else if (needed || (access === "retry" && needed === undefined)) {
+            const state = await localNetworkPromptState(platform);
+            if (!stillCurrent()) return;
+            if (state === "blocked") {
+              // Try any alternate route on the first attempt, not on Retry
+              // after native pairing already reported a LAN-only block.
+              if (access === "retry") { permissionStep("blocked"); return; }
+            } else if (state !== "granted") {
+              permissionStep(state === undefined && network?.step === "blocked" ? "blocked" : "explain");
+              return;
+            }
+          }
+        }
+      }
+      if (!stillCurrent()) return;
+      setNetwork(null);
+      waiting.current = true;
       const result = await platform.pair(offer, name.trim() || suggested, Boolean(existing) && replace, (shown) => {
         if (attempt.current === id) setCode(shown);
       });
-      if (attempt.current !== id) return;
-      waiting.current = false;
-      onDone(result);
+      if (attempt.current === id) onDone(result);
     } catch (e) {
       if (attempt.current !== id) return;
-      waiting.current = false;
-      setPending(false);
       setCode(null);
       const outcome = endedBy(e);
-      if (outcome) setEnded(outcome);
+      if (localNetworkPairError(e)) permissionStep("blocked");
+      else if (outcome) setEnded(outcome);
       else setError(pairError(e, offer));
+    } finally {
+      if (attempt.current === id) {
+        waiting.current = false;
+        working.current = false;
+        setPending(false);
+      }
     }
   };
+  const checkExpiry = useEffectEvent(() => {
+    // The monotonic countdown can pause during sleep; the code's wall-clock
+    // deadline still applies. Do not interrupt a request already at the host.
+    if (ended || waiting.current || (!expired && offer.expires_at > Date.now())) return false;
+    attempt.current++;
+    working.current = false;
+    setPending(false);
+    setEnded("expired");
+    return true;
+  });
+  useEffect(() => { checkExpiry(); }, [left]);
+  const onForeground = useEffectEvent(() => {
+    if (checkExpiry() || !returningFromSettings.current) return;
+    returningFromSettings.current = false;
+    if (network?.step === "blocked") void pair("settings");
+  });
+  useEffect(() => platform.onForeground?.(onForeground), [platform]);
   const cancel = () => {
     attempt.current++;
+    working.current = false;
+    if (waiting.current) void platform.cancelPairing();
     waiting.current = false;
     setPending(false);
     setCode(null);
-    void platform.cancelPairing();
   };
 
   const command = <InlineCode className="cmd cmd--inline">{PROGRAM_NAME} pair</InlineCode>;
@@ -535,6 +648,37 @@ function Confirm({
           </Button>
         </div>
       </>
+    );
+  }
+
+  if (network) {
+    const { title, body } = NETWORK_COPY[network.step];
+    const explain = network.step === "explain";
+    const openSettings = platform.openLocalNetworkSettings;
+    return (
+      <section className="welcome__network" aria-labelledby={networkId}>
+        <h1 id={networkId} ref={headingRef} tabIndex={-1} className="welcome__title">{title}</h1>
+        <p className="welcome__network-copy">{body}</p>
+        {settingsError && <p role="alert">Couldn’t open Settings. Open Android Settings yourself and find {PRODUCT_NAME} in Apps.</p>}
+        <div className="welcome__network-actions">
+          {explain ? <>
+            <Button variant="primary" block pending={pending} onClick={() => void pair("allow")}>Allow local network access</Button>
+            <Button variant="secondary" block disabled={pending} onClick={() => void pair("skip")}>Continue without access</Button>
+          </> : <>
+            {network.step === "blocked" && openSettings && <Button variant="primary" block disabled={pending} onClick={() => {
+              setSettingsError(false);
+              returningFromSettings.current = true;
+              void openSettings().catch(() => {
+                returningFromSettings.current = false;
+                setSettingsError(true);
+              });
+            }}>Open Android Settings</Button>}
+            <Button variant={network.step === "blocked" && openSettings ? "secondary" : "primary"} block pending={pending} onClick={() => void pair("retry")}>Retry pairing</Button>
+          </>}
+          {pending ? <Button variant="quiet" block onClick={cancel}>Cancel</Button> :
+            <Button variant="quiet" block icon={Camera} onClick={onRescan}>Use a new code</Button>}
+        </div>
+      </section>
     );
   }
 
@@ -611,7 +755,7 @@ function Confirm({
 
       <div className="welcome__actions">
         {!expired && !full && (
-          <Button variant="primary" size="lg" block pending={pending} disabled={paired === null || (Boolean(existing) && !replace)} onClick={() => void pair()}>
+          <Button variant="primary" size="lg" block pending={pending} disabled={!canPair} onClick={() => void pair()}>
             {pending ? `Pairing with ${offer.host_name}` : existing ? "Pair again" : "Pair"}
           </Button>
         )}
@@ -670,6 +814,7 @@ function pairError(e: unknown, offer: PairingOffer): string {
   if (t.includes("expired") || t.includes("unauthenticated") || t.includes("already")) return `The code expired or was already used. ${again}`;
   if (t.includes("certificate") || t.includes("fingerprint"))
     return `The computer that answered isn’t the one in the code. Make sure you scanned your own computer’s code, then try again.`;
+  if (localNetworkAlternateError(e)) return raw;
   if (t.includes("tailscale")) return `This ${deviceKind()} isn’t connected to Tailscale. Turn Tailscale on, then try again.`;
   if (t.includes("timed out") || t.includes("unreachable") || t.includes("connect") || t.includes("network"))
     return `Couldn’t reach ${offer.host_name}. Check that both devices are on your private network and that ${PRODUCT_NAME} is running on the computer.`;
@@ -678,7 +823,7 @@ function pairError(e: unknown, offer: PairingOffer): string {
 }
 
 const GRANTS: { key: keyof Grants; label: string }[] = [
-  { key: "tasks", label: "Start and steer agent tasks" },
+  { key: "tasks", label: "Run tasks that can give agents full access to this computer" },
   { key: "approvals", label: "Answer agent requests" },
   { key: "view", label: "Watch the desktop" },
   { key: "control_input", label: "Use the mouse and keyboard when you take control" },
@@ -690,7 +835,7 @@ const GRANTS: { key: keyof Grants; label: string }[] = [
   { key: "admin", label: "Manage paired devices and settings" },
 ];
 
-function Done({ headingRef, result, onContinue }: { headingRef: HeadingRef; result: PairingResult; onContinue: () => void }) {
+function Done({ headingRef, result, preparing, onContinue }: { headingRef: HeadingRef; result: PairingResult; preparing: boolean; onContinue: () => void }) {
   const g = result.response.grants;
   const allowed = GRANTS.filter((x) => g[x.key]);
   const denied = GRANTS.filter((x) => !g[x.key]);
@@ -731,7 +876,7 @@ function Done({ headingRef, result, onContinue }: { headingRef: HeadingRef; resu
         )}
       </p>
       <div className="welcome__actions">
-        <Button variant="primary" size="lg" block onClick={onContinue}>
+        <Button variant="primary" size="lg" block pending={preparing} onClick={onContinue}>
           Continue
         </Button>
       </div>

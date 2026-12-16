@@ -23,8 +23,8 @@ it("says what the fixer found, in its own words, and that closing the issue is w
   expect(fixed).toMatchObject({ kind: "fixed", pill: "Close it?", headline: "The agent found this already fixed", said: "Fixed by PR #48." });
   expect(fixed?.ask).toMatch(/close the issue/);
   // A task from before the finding was saved says what its alert said.
-  expect(needOf(item({ status: "waiting_for_you" }), task({}, { stage: "not_reproduced" }), alert("Present in 8262de20.")))
-    .toMatchObject({ kind: "not_reproduced", said: "Present in 8262de20." });
+  expect(needOf(item({ status: "waiting_for_you" }), task({}, { stage: "not_reproduced" }), alert("Present in abcd1234.")))
+    .toMatchObject({ kind: "not_reproduced", said: "Present in abcd1234." });
 });
 
 it("sends a stuck pull request, a question or a failure to the agent's task", () => {

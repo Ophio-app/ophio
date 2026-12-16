@@ -11,3 +11,7 @@ export const PROGRAM_NAME = "ophio";
 
 /** URL scheme of pairing links; must match crates/companion PAIR_SCHEME. */
 export const PAIRING_SCHEME = "ophio";
+
+/** Public source repository, not a build or development repository. */
+export const PUBLIC_REPOSITORY = "ophio-app/ophio";
+export const PUBLIC_REPOSITORY_URL = `https://github.com/${PUBLIC_REPOSITORY}`;

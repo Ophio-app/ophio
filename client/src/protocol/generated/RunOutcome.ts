@@ -18,4 +18,8 @@ report?: RunReport,
  * Whether its work was checked after its last change. Absent on runs
  * recorded before this was kept.
  */
-verification?: RunVerification, };
+verification?: RunVerification, 
+/**
+ * Notable failed tool calls, not a judgment about the run's result.
+ */
+struggle?: { failed_calls: number, failures: Array<{ label: string, count: number, excerpt?: string, }>, }, };

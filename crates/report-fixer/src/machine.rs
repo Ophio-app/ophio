@@ -282,9 +282,6 @@ impl Orchestrator {
             (u64::from(recovery.retry_max_seconds) * 1000 + 120_000).clamp(120_000, 3_600_000);
         self.recovery = recovery;
     }
-    pub fn set_build(&mut self, build: RunningBuild) {
-        self.build = Some(build);
-    }
     pub fn state(&self, report: ReportId) -> Result<Option<State>> {
         self.db
             .query_row(

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::{
     ChannelConfig, Error, Exposure, Result,
+    context_links::{ITEM_LINK_LABEL, OBJECT_LINK_PREFIX},
     recovery::{Failure, Scope, Status, skip_refused},
     state::Store,
 };
@@ -31,6 +32,10 @@ use tokio_util::sync::CancellationToken;
 
 const APP: &str = "Connections › Chat";
 const UNKNOWN: &str = "Outcome unknown — check the app";
+/// What a channel says of a schedule a chat suggested: it is set up on a
+/// phone, with a tap and a save there, never from a channel.
+pub(crate) const SCHEDULE_ON_PHONE: &str =
+    "This chat suggested a schedule. Open Øphio on your phone to set this up.";
 const MAX_INPUT: usize = 16_384;
 /// Longest sender name kept for the app's list of linked chats.
 const MAX_NAME: usize = 64;
@@ -52,18 +57,58 @@ pub fn command_id(kind: ChannelKind, bot: &str, event: &str) -> CommandId {
 }
 /// Split on Unicode scalar boundaries using UTF-16 units (conservative for both APIs).
 pub fn split_message(text: &str, limit: usize) -> Vec<String> {
-    let limit = limit.max(2);
+    split_message_with(text, limit.max(2), char::len_utf16)
+}
+
+/// `units` counts a character as the platform measures it, including any
+/// escaping that counts toward the limit (Discord, but not Telegram HTML).
+pub(crate) fn split_message_with(
+    text: &str,
+    limit: usize,
+    units: impl Fn(char) -> usize,
+) -> Vec<String> {
     let mut result = Vec::new();
     let mut chunk = String::new();
-    let mut units = 0;
-    for c in text.chars() {
-        if units + c.len_utf16() > limit {
+    let mut used = 0;
+    let mut append = |piece: &str, length: usize| {
+        if length > limit - used {
             result.push(std::mem::take(&mut chunk));
-            units = 0;
+            used = 0;
         }
-        chunk.push(c);
-        units += c.len_utf16();
+        chunk.push_str(piece);
+        used += length;
+    };
+    let mut push = |piece: &str, together: bool| {
+        if together {
+            let length = piece.chars().map(&units).sum();
+            if length <= limit {
+                append(piece, length);
+                return;
+            }
+        }
+        for (i, c) in piece.char_indices() {
+            append(&piece[i..i + c.len_utf8()], units(c));
+        }
+    };
+    let mut start = 0;
+    for (label, _) in text.match_indices(ITEM_LINK_LABEL) {
+        let link_start = label + ITEM_LINK_LABEL.len();
+        let rest = &text[link_start..];
+        let link = rest.split_once('\n').map_or(rest, |(line, _)| line);
+        if !link.starts_with(OBJECT_LINK_PREFIX) || link.contains(char::is_whitespace) {
+            continue;
+        }
+        push(&text[start..label], false);
+        start = link_start + link.len();
+        let item = &text[label..start];
+        if item.chars().map(&units).sum::<usize>() <= limit {
+            push(item, true);
+        } else {
+            push(ITEM_LINK_LABEL, false);
+            push(link, true);
+        }
     }
+    push(&text[start..], false);
     if !chunk.is_empty() {
         result.push(chunk);
     }
@@ -187,6 +232,30 @@ pub(crate) trait ChatIo: Send + Sync {
     async fn send(&self, chat: &str, message: Message) -> Result<String>;
     async fn edit(&self, chat: &str, id: &str, message: Message) -> Result<()>;
 }
+
+/// An inbound reply edits its acknowledgement. Any continuation is a new
+/// message and must name the same topic as that acknowledgement explicitly.
+struct Reply<'a> {
+    io: &'a dyn ChatIo,
+    chat: &'a str,
+    ack: &'a str,
+    thread: Option<&'a str>,
+}
+impl<'a> Reply<'a> {
+    fn new(io: &'a dyn ChatIo, input: &'a Incoming, ack: &'a str) -> Self {
+        Self {
+            io,
+            chat: &input.route.chat,
+            ack,
+            thread: input.thread.as_deref(),
+        }
+    }
+
+    async fn edit(&self, mut message: Message) -> Result<()> {
+        message.thread = self.thread.map(str::to_owned);
+        self.io.edit(self.chat, self.ack, message).await
+    }
+}
 #[derive(Clone, Serialize, Deserialize)]
 struct Intent {
     identity: ChannelIdentityId,
@@ -210,6 +279,10 @@ struct Reference {
     boot: BootEpoch,
     purpose: Purpose,
     used: Option<CommandId>,
+    /// The connector whose button this is. Records from before this field
+    /// was kept have none and count as every connector's.
+    #[serde(default)]
+    kind: Option<ChannelKind>,
 }
 #[derive(Clone, Serialize, Deserialize)]
 enum Purpose {
@@ -292,6 +365,7 @@ impl Core {
                 Query::Snapshot {
                     reads_withheld: None,
                     account_items: false,
+                    schedule_digest: false,
                 },
             )
             .await
@@ -317,12 +391,11 @@ impl Core {
         let route = &input.route;
         if !input.rate_checked && !self.rate_allowed(&route.key(self.kind)).await {
             if let Some(ack) = &input.acknowledgement {
-                io.edit(
-                    &route.chat,
-                    ack,
-                    Message::text("Request refused (LimitExceeded). Try again in a minute."),
-                )
-                .await?;
+                Reply::new(io, input, ack)
+                    .edit(Message::text(
+                        "Request refused (LimitExceeded). Try again in a minute.",
+                    ))
+                    .await?;
             }
             return Ok(());
         }
@@ -341,7 +414,8 @@ impl Core {
             }
         };
         input.acknowledgement = Some(ack.clone());
-        let result = self.process(io, input, &ack).await;
+        let reply = Reply::new(io, input, &ack);
+        let result = self.process(input, &reply).await;
         if result.is_ok()
             && let Some(thread) = &input.thread
             && let Some(identity) = self.identity(route).await
@@ -364,11 +438,11 @@ impl Core {
                 Error::Hub(code) => format!("Request refused ({code:?}). Check the app."),
                 _ => return Err(error),
             };
-            io.edit(&route.chat, &ack, Message::text(text)).await?;
+            reply.edit(Message::text(text)).await?;
         }
         Ok(())
     }
-    async fn process(&self, io: &dyn ChatIo, input: &Incoming, ack: &str) -> Result<()> {
+    async fn process(&self, input: &Incoming, reply: &Reply<'_>) -> Result<()> {
         let route = &input.route;
         let route_key = route.key(self.kind);
         if input.text.len() > MAX_INPUT {
@@ -394,14 +468,10 @@ impl Core {
                 Ok(code) => code,
                 // The code message promises a new code for the next message.
                 Err(e) if e.code == ErrorCode::LimitExceeded => {
-                    return io
-                        .edit(
-                            &route.chat,
-                            ack,
-                            Message::text(
-                                "Wait a minute, then send any message here again for a new code.",
-                            ),
-                        )
+                    return reply
+                        .edit(Message::text(
+                            "Wait a minute, then send any message here again for a new code.",
+                        ))
                         .await;
                 }
                 Err(e) => return Err(Error::Hub(e.code)),
@@ -420,24 +490,18 @@ impl Core {
                     },
                 )
                 .await?;
-            return io
-                .edit(
-                    &route.chat,
-                    ack,
-                    Message::text(format!(
-                        "Code: {code}\nApprove this code in the app: {APP}\nIt expires in {LINK_CODE_MINUTES} minutes. For a new code, send any message here again."
-                    )),
-                )
+            return reply
+                .edit(Message::text(format!(
+                    "Code: {code}\nApprove this code in the app: {APP}\nIt expires in {LINK_CODE_MINUTES} minutes. For a new code, send any message here again."
+                )))
                 .await;
         };
         self.remember(route, true).await?;
         let Some(&project) = self.cfg.projects.get(&route.chat) else {
-            return io
-                .edit(
-                    &route.chat,
-                    ack,
-                    Message::text(format!("Choose a project for this chat in the app: {APP}")),
-                )
+            return reply
+                .edit(Message::text(format!(
+                    "Choose a project for this chat in the app: {APP}"
+                )))
                 .await;
         };
         let caller = Self::caller(&identity);
@@ -451,7 +515,7 @@ impl Core {
             if intent.identity != identity.id || intent.project != project {
                 return Err(Error::Hub(ErrorCode::PermissionDenied));
             }
-            return self.submit(io, route, ack, &caller, intent.envelope).await;
+            return self.submit(reply, route, &caller, intent.envelope).await;
         }
         // The host journal remains the authority if connector state was restored
         // from an older backup. Never rebuild an already admitted command.
@@ -468,9 +532,8 @@ impl Core {
             let result = result.map(|r| *r).or(receipt.result.clone());
             return self
                 .finish(
-                    io,
+                    reply,
                     route,
-                    ack,
                     &identity,
                     receipt,
                     stage,
@@ -549,17 +612,14 @@ impl Core {
                         .find(|p| p.project_id == project)
                         .ok_or(Error::Hub(ErrorCode::NotFound))?;
                     let Some(harness) = p.default_harness else {
-                        return io
-                            .edit(
-                                &route.chat,
-                                ack,
-                                Message::text(
-                                    "Choose a default harness for this project in the app first.",
-                                ),
-                            )
+                        return reply
+                            .edit(Message::text(
+                                "Choose a default harness for this project in the app first.",
+                            ))
                             .await;
                     };
                     Command::CreateTask {
+                        goal: false,
                         origin: None,
                         from_chat: None,
                         agent_chosen: None,
@@ -582,6 +642,7 @@ impl Core {
                         browser: None,
                         github: None,
                         conversation: None,
+                        continue_outside: None,
                         access: None,
                         review: None,
                     }
@@ -608,16 +669,12 @@ impl Core {
                             text
                         })
                         .collect();
-                    return io
-                        .edit(
-                            &route.chat,
-                            ack,
-                            Message::text(if lines.is_empty() {
-                                "No matching tasks.".into()
-                            } else {
-                                lines.join("\n")
-                            }),
-                        )
+                    return reply
+                        .edit(Message::text(if lines.is_empty() {
+                            "No matching tasks.".into()
+                        } else {
+                            lines.join("\n")
+                        }))
                         .await;
                 }
                 "/stop" if caller.grants.tasks => {
@@ -635,21 +692,18 @@ impl Core {
                         boot: self.hub.boot_epoch(),
                         purpose: Purpose::Stop,
                         used: None,
+                        kind: Some(self.kind),
                     };
                     self.store.put("references", &key, &r).await?;
-                    return io
-                        .edit(
-                            &route.chat,
-                            ack,
-                            Message {
-                                text: format!("Stop task {}?", task.task_id),
-                                thread: input.thread.clone(),
-                                buttons: vec![Button {
-                                    label: "Confirm stop",
-                                    data: format!("{key}:stop"),
-                                }],
-                            },
-                        )
+                    return reply
+                        .edit(Message {
+                            text: format!("Stop task {}?", task.task_id),
+                            buttons: vec![Button {
+                                label: "Confirm stop",
+                                data: format!("{key}:stop"),
+                            }],
+                            ..Message::default()
+                        })
                         .await;
                 }
                 _ => {
@@ -696,7 +750,7 @@ impl Core {
                                 && verb != "/steer"
                                 && verb != "/reply")
                         {
-                            return io.edit(&route.chat,ack,Message::text("Use /new, /tasks, /status, /stop or /steer. Reply to a task message to continue it.")).await;
+                            return reply.edit(Message::text("Use /new, /tasks, /status, /stop or /steer. Reply to a task message to continue it.")).await;
                         }
                         // Discord slash commands provide an explicit UUID as their task option.
                         let (explicit, prompt) = if matches!(verb, "/steer" | "/reply") {
@@ -756,7 +810,7 @@ impl Core {
             ));
         }
         self.store.put_batch(writes).await?;
-        self.submit(io, route, ack, &caller, envelope).await
+        self.submit(reply, route, &caller, envelope).await
     }
     fn routes_bucket(&self) -> &'static str {
         match self.kind {
@@ -828,12 +882,19 @@ impl Core {
     /// Approval controls are offered only while titles are shown. A connector
     /// that starts with minimal exposure withdraws those already in chats, so
     /// switching back to titles later doesn't bring them back either.
+    /// Runs as a connector starts. Forgets buttons that can no longer be
+    /// used (expired, or made before the computer last started) and, with
+    /// minimal exposure, this connector's own approval buttons. Another
+    /// connector's live buttons follow that connector's exposure, not this one's.
     pub async fn withdraw_approval_controls(&self) -> Result<()> {
-        if self.cfg.exposure != Exposure::Minimal {
-            return Ok(());
-        }
-        for (key, reference) in self.store.entries::<Reference>("references").await? {
-            if matches!(reference.purpose, Purpose::Approval { .. }) {
+        let (now, boot) = (self.clock.now(), self.hub.boot_epoch());
+        let minimal = self.cfg.exposure == Exposure::Minimal;
+        for (key, r) in self.store.entries::<Reference>("references").await? {
+            let dead = r.expires <= now || r.boot != boot;
+            let withdrawn = minimal
+                && matches!(r.purpose, Purpose::Approval { .. })
+                && r.kind.is_none_or(|kind| kind == self.kind);
+            if dead || withdrawn {
                 self.store.delete("references", &key).await?;
             }
         }
@@ -901,9 +962,8 @@ impl Core {
     }
     async fn submit(
         &self,
-        io: &dyn ChatIo,
+        reply: &Reply<'_>,
         route: &Route,
-        ack: &str,
         caller: &Caller,
         envelope: CommandEnvelope,
     ) -> Result<()> {
@@ -964,23 +1024,22 @@ impl Core {
                 self.store
                     .put(
                         "bindings",
-                        &self.binding_key(route, identity.id, ack),
+                        &self.binding_key(route, identity.id, reply.ack),
                         &Binding::Task(task),
                     )
                     .await?;
             }
-            self.finish(io, route, ack, &identity, receipt, stage, result, error)
+            self.finish(reply, route, &identity, receipt, stage, result, error)
                 .await
         } else {
-            io.edit(&route.chat, ack, Message::text(UNKNOWN)).await
+            reply.edit(Message::text(UNKNOWN)).await
         }
     }
     #[allow(clippy::too_many_arguments)]
     async fn finish(
         &self,
-        io: &dyn ChatIo,
+        reply: &Reply<'_>,
         route: &Route,
-        ack: &str,
         identity: &ChannelIdentity,
         receipt: CommandReceipt,
         stage: Option<CommandStage>,
@@ -1005,7 +1064,7 @@ impl Core {
             self.store
                 .put(
                     "bindings",
-                    &self.binding_key(route, identity.id, ack),
+                    &self.binding_key(route, identity.id, reply.ack),
                     &Binding::Task(task_id),
                 )
                 .await?;
@@ -1019,7 +1078,7 @@ impl Core {
                 &crate::context_links::task(self.hub.host_id(), task_id),
             );
         }
-        io.edit(&route.chat, ack, Message::text(text)).await
+        reply.edit(Message::text(text)).await
     }
 
     /// Owns one grant-filtered subscription per known linked identity. Live text
@@ -1305,6 +1364,17 @@ impl Core {
                         text.push('\n');
                         text.extend(summary.chars().take(500));
                     }
+                    // A schedule is set up on a phone, never from a channel.
+                    if task.state == TaskState::Completed
+                        && (snapshot.runs.iter())
+                            .find(|r| Some(r.run_id) == task.current_run)
+                            .and_then(|r| r.outcome.as_ref())
+                            .and_then(|o| o.report.as_ref())
+                            .is_some_and(|r| r.new_work.iter().any(|w| w.schedule.is_some()))
+                    {
+                        text.push('\n');
+                        text.push_str(SCHEDULE_ON_PHONE);
+                    }
                     crate::context_links::append(
                         &mut text,
                         &crate::context_links::task(self.hub.host_id(), task.task_id),
@@ -1472,6 +1542,7 @@ impl Core {
                         kind: a.kind,
                     },
                     used: None,
+                    kind: Some(self.kind),
                 };
                 self.store.put("references", &reference, &r).await?;
                 if a.kind == ApprovalKind::Question {

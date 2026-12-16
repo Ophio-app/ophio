@@ -95,17 +95,19 @@ impl OwnSettings {
 /// one: the sign-in, renewed in a run, and the conversation's transcript,
 /// which [`crate::history::History::finished`] copies there.
 fn carried(harness: HarnessKind, relative: &Path) -> bool {
-    if relative == Path::new(crate::history::credential(harness)) {
+    if crate::history::credential(harness).is_some_and(|name| relative == Path::new(name)) {
         return true;
     }
     let names: Vec<_> = relative.components().collect();
     match harness {
         HarnessKind::Codex => names.first() == Some(&Component::Normal("sessions".as_ref())),
-        _ => {
+        HarnessKind::ClaudeCode => {
             names.len() == 3
                 && names[0] == Component::Normal("projects".as_ref())
                 && relative.extension().is_some_and(|e| e == "jsonl")
         }
+        // Antigravity's conversations never leave the sandbox's private home.
+        _ => false,
     }
 }
 
@@ -223,6 +225,38 @@ mod tests {
             !f.settings
                 .holds(&f.root.join("home/.claude/projects/../plain"))
         );
+    }
+
+    #[test]
+    fn antigravity_settings_and_history_are_private_but_shared_instructions_are_not() {
+        let f = fixture(HarnessKind::Antigravity);
+        let folder = f.root.join("home/.gemini");
+        let native = f.root.join("state/native");
+        let instructions = Path::new("config/GEMINI.md");
+        let host_instructions = folder.join(instructions);
+        std::fs::create_dir_all(host_instructions.parent().unwrap()).unwrap();
+        std::fs::write(&host_instructions, "the person's instructions").unwrap();
+        let settings = OwnSettings {
+            harness: HarnessKind::Antigravity,
+            folder: folder.clone(),
+            files: vec![],
+            places: vec![
+                (folder.clone(), native.clone()),
+                (host_instructions.clone(), host_instructions.clone()),
+            ],
+            own: real([native.clone()]),
+            cwd: f.root.join("project"),
+        };
+        for name in [
+            "antigravity-cli/settings.json",
+            "antigravity-cli/conversations/one",
+        ] {
+            let real = native.join(name);
+            std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+            std::fs::write(&real, "private").unwrap();
+            assert!(settings.holds(&folder.join(name)), "{name}");
+        }
+        assert!(!settings.holds(&host_instructions));
     }
 
     #[test]

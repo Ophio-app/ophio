@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
   ArrowUpRight,
@@ -19,6 +19,7 @@ import { Age } from "../../design/Age";
 import { Button } from "../../design/Button";
 import { Segmented } from "../../design/Chip";
 import { TextArea, TextField } from "../../design/Field";
+import { Fold } from "../../design/Fold";
 import { Empty, Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
@@ -27,11 +28,13 @@ import { uuidv7 } from "../../protocol/ids";
 import type { Mark, MarkShape } from "../../protocol/types";
 import {
   annotationStore,
+  commentLinks,
   describe,
   editedSinceSent,
   heldLabels,
   markLabel,
   nextMarkIndex,
+  outgoingSources,
   summarize,
   useAnnotation,
   type SourceDraft,
@@ -53,6 +56,7 @@ import { useMoments, Watch } from "./WatchView";
 import { unplacedMoments } from "./watch";
 import { reproductionProblem } from "./trim";
 import { annotationReviewIntent } from "../talk/Review";
+import { sendMarkupOnReturn } from "../talk/sendOnOpen";
 import { useWarning } from "../../app/warnings";
 import "./annotate.css";
 const TOOLS = [
@@ -90,6 +94,12 @@ export default function Annotate({ route }: RouteProps<"annotate">) {
       null,
     ),
     [recording, setRecording] = useState(false);
+  const finishRecording = useRef<(() => Promise<boolean>) | undefined>(undefined);
+  const [finishingSend, setFinishingSend] = useState(false);
+  const onRecording = useCallback((on: boolean, finish?: () => Promise<boolean>) => {
+    finishRecording.current = on ? finish : undefined;
+    setRecording(on);
+  }, []);
   const [composing, setComposing] = useState(false),
     input = useRef<HTMLTextAreaElement>(null);
   const [details, setDetails] = useState(false),
@@ -139,8 +149,33 @@ export default function Annotate({ route }: RouteProps<"annotate">) {
   const marks = d.marks.filter(
     (m) => !m.deleted && m.source_key === source?.key,
   );
-  const review = () => {
+  const included = new Set(outgoingSources(d).map((s) => s.key));
+  const liveMarks = d.marks.filter((m) => !m.deleted && included.has(m.source_key));
+  const composerTargets = liveMarks.filter((m) => composer.targets.includes(m.mark_id));
+  const { tab, stacks } = ui.get();
+  const parent = stacks[tab].at(-2);
+  // A draft left open in Chat by an earlier build can still be sent from
+  // the composer that opened it. Other entry points keep their review.
+  const sendFromComposer = route.sendFromComposer ?? (
+    parent?.screen === "talk" && !route.handBack && !!d.taskId &&
+    (route.intent === "continue" || route.intent === "steer" || route.intent === "next_turn" || route.intent === "interrupt_and_send") &&
+    ui.draft(d.projectId, d.taskId)?.annotationId === d.id
+  );
+  const sendLabel = sendFromComposer ? (route.intent === "interrupt_and_send" ? "Stop and send" : "Send") : "Review and send";
+  const sendDraft = () => {
+    // A second tap must not back out of the chat or the Review just opened.
+    const current = ui.route();
+    if (current.screen !== "annotate" || current.annotationId !== d.id) return;
+    store.savePendingComment(d.id);
     ui.saveDraft(d.projectId, d.taskId, { annotationId: d.id });
+    if (sendFromComposer) {
+      sendMarkupOnReturn(ui, { projectId: d.projectId, taskId: d.taskId, annotationId: d.id, intent: route.intent });
+      return;
+    }
+    if (parent?.screen === "review" && parent.projectId === d.projectId && parent.taskId === d.taskId) {
+      ui.back();
+      return;
+    }
     ui.push({ screen: "review", projectId: d.projectId, taskId: d.taskId,
       intent: route.intent ?? (d.taskId ? annotationReviewIntent(session.state.get().tasks[d.taskId]) : "new_task"),
       ...(route.handBack ? { handBack: route.handBack } : {}) });
@@ -190,30 +225,8 @@ export default function Annotate({ route }: RouteProps<"annotate">) {
     }));
   };
   const addComment = () => {
-    if (
-      !composer.text.trim() ||
-      (!composer.general && !composer.targets.length)
-    )
-      return;
-    const id = uuidv7(Date.now());
-    store.update(d.id, (v) => ({
-      ...v,
-      comments: [
-        ...v.comments,
-        {
-          comment_id: id,
-          text: composer.text.trim(),
-          mark_ids: composer.targets,
-          origin: { kind: "typed" },
-          link_origins: composer.targets.map(() => "manual"),
-        },
-      ],
-      commentState: {
-        ...v.commentState,
-        [id]: composer.general ? "general" : "manual",
-      },
-      composer: { ...composer, text: "" },
-    }));
+    if (!composer.text.trim()) return;
+    store.savePendingComment(d.id);
     input.current?.focus({ preventScroll: true });
     announce("Comment added");
   };
@@ -253,19 +266,14 @@ export default function Annotate({ route }: RouteProps<"annotate">) {
     setDeleting(null);
     setSelected((ids) => ids.filter((id) => id !== mark.mark_id));
     announce(
-      "Mark deleted. Linked comments are unresolved. Undo restores the mark and its links.",
+      "Mark deleted. Undo restores the mark and its links.",
     );
   };
   const askDelete = (mark: Mark) =>
     warn.ask(() => setDeleting(mark), () => deleteMark(mark));
   const affected = deleting
-    ? d.comments.filter((c) => c.mark_ids.includes(deleting.mark_id))
+    ? d.comments.filter((c) => commentLinks(d, c).mark_ids.includes(deleting.mark_id))
     : [];
-  const commentReason = !composer.text.trim()
-    ? "Write a comment first."
-    : !composer.general && !composer.targets.length
-      ? "Choose a mark or General comment."
-      : null;
   const hasVideo = d.sources.some((s) => s.mediaType.startsWith("video/"));
   const trimProblem = reproductionProblem(d);
   const invalidSteps = d.steps.some(
@@ -279,16 +287,11 @@ export default function Annotate({ route }: RouteProps<"annotate">) {
       ),
   );
   const stepsReason = "Give every step an included image and a description.";
-  // Why Review can't open yet, in the order the person can fix it.
-  const reviewReason = !summary.sources
-    ? "Add an image to review."
-    : composer.text.trim()
-      ? "Add your typed comment before review."
-      : summary.unresolved > 0
-        ? `Give ${summary.unresolved === 1 ? "the unresolved comment" : `the ${summary.unresolved} unresolved comments`} a mark or make ${summary.unresolved === 1 ? "it" : "them"} general.`
-        : invalidSteps
-          ? stepsReason
-          : trimProblem;
+  const sendReason = !summary.sources
+    ? "Include an image to send."
+    : invalidSteps
+      ? stepsReason
+      : trimProblem;
   const disconnected = link.state !== "online" && (
     <Notice
       tone="unknown"
@@ -360,7 +363,7 @@ export default function Annotate({ route }: RouteProps<"annotate">) {
       >
         <p>
           {affected.length
-            ? "These comments stay in the draft as unresolved:"
+            ? "These comments will go as general comments:"
             : "This mark has no linked comments."}
         </p>
         <ul className="an-links">
@@ -396,7 +399,7 @@ export default function Annotate({ route }: RouteProps<"annotate">) {
             ? "Only the selected box appears in the new image."
             : "Selected boxes are painted solid into the saved image."}{" "}
           The original is excluded from the next send; its marks stay attached
-          to it. Re-mark the new image and review any unresolved comments.
+          to it. Comments linked to the original go as general comments.
         </p>
         <p className="an-paragraph">
           Redaction cannot remove anything already captured on the computer or
@@ -415,19 +418,14 @@ export default function Annotate({ route }: RouteProps<"annotate">) {
         backLabel="Back and keep draft"
         footer={
           <div className="an-review">
-            <p>
-              {describe(summary)}
-              {summary.unresolved > 0
-                ? ` · ${summary.unresolved} unresolved`
-                : ""}
-            </p>
+            <p>{describe(summary)}</p>
             <Button
               block
               variant="primary"
-              disabled={!!reviewReason}
-              onClick={review}
+              disabled={!!sendReason}
+              onClick={sendDraft}
             >
-              Review and send
+              {sendLabel}
             </Button>
           </div>
         }
@@ -464,26 +462,32 @@ export default function Annotate({ route }: RouteProps<"annotate">) {
     video = shownVideo(source) ? source : undefined;
   const targetWords = composer.general
     ? "Describe the change overall…"
-    : composer.targets.length
-      ? `What should change about ${d.marks
-          .filter((m) => composer.targets.includes(m.mark_id))
-          .map((m) => m.label)
-          .join(", ")}?`
-      : image && marks.length
-        ? "Tap a mark to describe it…"
-        : "Describe the change…";
+    : composerTargets.length
+      ? `What should change about ${composerTargets.map((m) => m.label).join(", ")}?`
+      : "Describe the change…";
   const endTyping = () => {
     setComposing(false);
     input.current?.blur();
   };
-  const tryReview = () => {
-    if (!reviewReason) return review();
-    setBlocked(reviewReason);
-    announce(reviewReason);
-    // Take the person to what is in the way.
-    if (!summary.sources) setAdding(true);
-    else if (composer.text.trim()) input.current?.focus();
-    else setDetails(true);
+  const trySend = async () => {
+    if (finishingSend) return;
+    if (sendReason) {
+      setBlocked(sendReason);
+      announce(sendReason);
+      if (!summary.sources && !source) setAdding(true);
+      else setDetails(true);
+      return;
+    }
+    const finish = finishRecording.current;
+    if (!finish) return sendDraft();
+    // Finish the microphone before leaving. A timeout keeps the text that
+    // arrived so the person can review it or explicitly send it as it is.
+    setFinishingSend(true);
+    try {
+      if (await finish()) sendDraft();
+    } finally {
+      setFinishingSend(false);
+    }
   };
   const others = d.sources.length;
   return (
@@ -551,14 +555,7 @@ export default function Annotate({ route }: RouteProps<"annotate">) {
                   ? `${source.key}${others > 1 ? ` of ${others}` : ""} · ${originWords(source)}`
                   : "No image yet"}
               </strong>
-              <span>
-                {describe(summary)}
-                {summary.unresolved > 0 && (
-                  <span className="an-draft__warn">
-                    {" "}· {summary.unresolved} unresolved
-                  </span>
-                )}
-              </span>
+              <span>{describe(summary)}</span>
             </span>
             <ChevronDown aria-hidden />
           </button>
@@ -566,16 +563,17 @@ export default function Annotate({ route }: RouteProps<"annotate">) {
           <button
             type="button"
             className="an-send"
-            aria-label="Review and send"
-            aria-disabled={reviewReason ? true : undefined}
-            aria-describedby={reviewReason ? "an-review-reason" : undefined}
-            onClick={tryReview}
+            aria-label={finishingSend ? "Finishing recording" : sendLabel}
+            aria-busy={finishingSend || undefined}
+            aria-disabled={finishingSend || !!sendReason || undefined}
+            aria-describedby={sendReason ? "an-send-reason" : undefined}
+            onClick={() => void trySend()}
           >
-            Review
+            {finishingSend ? "Finishing…" : sendLabel === "Review and send" ? "Review" : sendLabel}
           </button>
-          {reviewReason && (
-            <span id="an-review-reason" className="visually-hidden">
-              {reviewReason}
+          {sendReason && (
+            <span id="an-send-reason" className="visually-hidden">
+              {sendReason}
             </span>
           )}
         </div>
@@ -626,8 +624,7 @@ export default function Annotate({ route }: RouteProps<"annotate">) {
           <div className="an-glass an-start">
             <h2>Start with an image</h2>
             <p>
-              Capture the computer or add an image from this device. Then mark
-              what should change.
+              Capture the computer or add an image from this device. Mark it only if you want to.
             </p>
             <Button variant="primary" icon={ImagePlus} onClick={() => setAdding(true)}>
               Add source
@@ -678,11 +675,11 @@ export default function Annotate({ route }: RouteProps<"annotate">) {
         )}
         <div className="an-bar">
           <div ref={setRecordingTarget} className="an-bar__recording" />
-          {composing && (
+          {composing && liveMarks.length > 0 && (
             <TargetChips
               row
-              marks={d.marks}
-              targets={composer.targets}
+              marks={liveMarks}
+              targets={composerTargets.map((m) => m.mark_id)}
               general={composer.general}
               onChange={(targets, general) => {
                 store.record(d.id, (v) => ({
@@ -700,7 +697,7 @@ export default function Annotate({ route }: RouteProps<"annotate">) {
               store={store}
               recordingTarget={recordingTarget}
               notesTarget={spoken}
-              onRecording={setRecording}
+              onRecording={onRecording}
             />
             <TextArea
               ref={input}
@@ -717,20 +714,12 @@ export default function Annotate({ route }: RouteProps<"annotate">) {
                 }))
               }
               placeholder={targetWords}
-              aria-describedby={
-                composing && commentReason ? "an-comment-reason" : undefined
-              }
             />
           </div>
           {/* Below the field, not beside it, so the field keeps the width a
               sentence needs at any text size. */}
           {(composing || !!composer.text.trim()) && (
             <div className="an-bar__foot">
-              {composing && commentReason && (
-                <p id="an-comment-reason" className="fine">
-                  {commentReason}
-                </p>
-              )}
               {composing && (
                 <Button variant="secondary" size="sm" onClick={endTyping}>
                   Done typing
@@ -740,7 +729,6 @@ export default function Annotate({ route }: RouteProps<"annotate">) {
                 <Button
                   variant="primary"
                   size="sm"
-                  disabled={!!commentReason}
                   onClick={addComment}
                 >
                   Add comment
@@ -760,205 +748,210 @@ export default function Annotate({ route }: RouteProps<"annotate">) {
         <div className="an-stack">
           {status}
           {disconnected}
-          <SourceStrip
-            draft={d}
-            store={store}
-            onPick={() => setDetails(false)}
-            onAdd={() => {
-              setDetails(false);
-              setAdding(true);
-            }}
-          />
-          <Button
-            variant="secondary"
-            icon={ListOrdered}
-            onClick={() => {
-              setDetails(false);
-              store.record(d.id, (v) => ({ ...v, mode: "steps" }));
-            }}
-          >
-            Steps to reproduce
-          </Button>
-          {image && (
-            <Section title={`${image.key} · ${originWords(image)}`}>
-              <div className="an-stack">
-                {image.origin.kind !== "preview_capture" && (
-                  <p className="fine">
-                    <Age at={image.capturedAt} suffix=" ago" /> ·{" "}
-                    {new Date(image.capturedAt).toLocaleTimeString()}
-                  </p>
-                )}
-                {image.geometryChanged && (
-                  <Notice tone="warn" title="Layout changed during capture">
-                    This image uses the computer’s captured layout (revision{" "}
-                    {image.captureGeometry?.geometry.revision}). Marks
-                    describe this image only; capture again before comparing
-                    with the live desktop.
-                  </Notice>
-                )}
-                {image.origin.kind === "phone_import" && (
-                  <p className="fine">
-                    Imported on this device. The original capture time and
-                    computer are unknown.
-                  </p>
-                )}
-                {image.watchedAt && image.capturedAt > image.watchedAt && (
-                  <Notice>
-                    This capture is newer than the frame you were watching.
-                  </Notice>
-                )}
-                <label className="an-check">
-                  <input
-                    type="checkbox"
-                    checked={image.included !== false}
-                    onChange={(e) =>
-                      store.update(d.id, (v) => ({
-                        ...v,
-                        sources: v.sources.map((s) =>
-                          s.key === image.key
-                            ? { ...s, included: e.target.checked }
-                            : s,
-                        ),
-                      }))
-                    }
-                  />
-                  Include {image.key} in review
-                </label>
-                <p className="fine">
-                  A mark doesn’t hide the rest of the image. Select a box
-                  to crop or redact it. Existing marks stay on this
-                  original.
-                </p>
-                <div className="an-wrap">
-                  <Button
-                    disabled={boxes.length !== 1}
-                    onClick={() => {
-                      setDetails(false);
-                      setDerive("crop");
-                    }}
-                  >
-                    Crop selected box
-                  </Button>
-                  <Button
-                    disabled={!boxes.length}
-                    onClick={() => {
-                      setDetails(false);
-                      setDerive("redact");
-                    }}
-                  >
-                    Redact selected boxes
-                  </Button>
-                </div>
-                {image.derivation && (
-                  <p className="fine">
-                    Derived from {image.derivedFrom}. Re-mark this image
-                    to attach comments to its new pixels.
-                  </p>
-                )}
-                {image.included === false && (
-                  <Notice tone="warn">
-                    Excluded from the next send. Comments linked here need
-                    new targets or must be made general.
-                  </Notice>
-                )}
-              </div>
+          <Comments draft={d} store={store} onHighlight={select} />
+          {d.marks.some((m) => !m.deleted) && (
+            <Section
+              title={`Marks · ${d.marks.filter((m) => !m.deleted).length}`}
+            >
+              <ul className="an-marks">
+                {d.marks
+                  .filter((m) => !m.deleted)
+                  .map((m) => (
+                    <li
+                      className={`an-card${selected.includes(m.mark_id) ? " is-selected" : ""}`}
+                      key={m.mark_id}
+                    >
+                      <Button
+                        variant="quiet"
+                        aria-pressed={selected.includes(m.mark_id)}
+                        onClick={() =>
+                          select(
+                            selected.includes(m.mark_id)
+                              ? selected.filter((id) => id !== m.mark_id)
+                              : [...selected, m.mark_id],
+                          )
+                        }
+                      >
+                        {m.label} · {SHAPE_WORD[m.shape.kind]} ·{" "}
+                        {m.source_key}
+                      </Button>
+                      <TextField
+                        label={`Describe mark ${m.label}`}
+                        value={d.descriptions?.[m.mark_id] ?? ""}
+                        onChange={(text) =>
+                          store.update(d.id, (v) => ({
+                            ...v,
+                            descriptions: {
+                              ...v.descriptions,
+                              [m.mark_id]: text,
+                            },
+                          }))
+                        }
+                      />
+                      <p className="fine">
+                        {linkedComments(
+                          d.comments.filter((c) =>
+                            commentLinks(d, c).mark_ids.includes(m.mark_id),
+                          ).length,
+                        )}
+                      </p>
+                      {selected.includes(m.mark_id) && (
+                        <>
+                          <ul className="an-links">
+                            {d.comments
+                              .filter((c) => commentLinks(d, c).mark_ids.includes(m.mark_id))
+                              .map((c) => (
+                                <li key={c.comment_id}>{c.text}</li>
+                              ))}
+                          </ul>
+                          <div className="an-wrap">
+                            {[
+                              { label: "left", x: -0.02, y: 0 },
+                              { label: "right", x: 0.02, y: 0 },
+                              { label: "up", x: 0, y: -0.02 },
+                              { label: "down", x: 0, y: 0.02 },
+                            ].map((p) => (
+                              <Button
+                                key={p.label}
+                                variant="quiet"
+                                onClick={() =>
+                                  editShape(m.mark_id, moveShape(m.shape, p))
+                                }
+                              >
+                                Move {m.label} {p.label}
+                              </Button>
+                            ))}
+                          </div>
+                        </>
+                      )}
+                      <Button
+                        variant="quiet"
+                        onClick={() => {
+                          setDetails(false);
+                          askDelete(m);
+                        }}
+                      >
+                        Delete {m.label}
+                      </Button>
+                    </li>
+                  ))}
+              </ul>
             </Section>
           )}
-          <Comments draft={d} store={store} onHighlight={select} />
-          <Section
-            title={`Marks · ${d.marks.filter((m) => !m.deleted).length}`}
-          >
-            <ul className="an-marks">
-              {d.marks
-                .filter((m) => !m.deleted)
-                .map((m) => (
-                  <li
-                    className={`an-card${selected.includes(m.mark_id) ? " is-selected" : ""}`}
-                    key={m.mark_id}
-                  >
-                    <Button
-                      variant="quiet"
-                      aria-pressed={selected.includes(m.mark_id)}
-                      onClick={() =>
-                        select(
-                          selected.includes(m.mark_id)
-                            ? selected.filter((id) => id !== m.mark_id)
-                            : [...selected, m.mark_id],
-                        )
-                      }
-                    >
-                      {m.label} · {SHAPE_WORD[m.shape.kind]} ·{" "}
-                      {m.source_key}
-                    </Button>
-                    <TextField
-                      label={`Describe mark ${m.label}`}
-                      value={d.descriptions?.[m.mark_id] ?? ""}
-                      onChange={(text) =>
-                        store.update(d.id, (v) => ({
-                          ...v,
-                          descriptions: {
-                            ...v.descriptions,
-                            [m.mark_id]: text,
-                          },
-                        }))
-                      }
-                    />
-                    <p className="fine">
-                      {linkedComments(
-                        d.comments.filter((c) =>
-                          c.mark_ids.includes(m.mark_id),
-                        ).length,
-                      )}
-                    </p>
-                    {selected.includes(m.mark_id) && (
-                      <>
-                        <ul className="an-links">
-                          {d.comments
-                            .filter((c) => c.mark_ids.includes(m.mark_id))
-                            .map((c) => (
-                              <li key={c.comment_id}>{c.text}</li>
-                            ))}
-                        </ul>
-                        <div className="an-wrap">
-                          {[
-                            { label: "left", x: -0.02, y: 0 },
-                            { label: "right", x: 0.02, y: 0 },
-                            { label: "up", x: 0, y: -0.02 },
-                            { label: "down", x: 0, y: 0.02 },
-                          ].map((p) => (
-                            <Button
-                              key={p.label}
-                              variant="quiet"
-                              onClick={() =>
-                                editShape(m.mark_id, moveShape(m.shape, p))
-                              }
-                            >
-                              Move {m.label} {p.label}
-                            </Button>
-                          ))}
-                        </div>
-                      </>
+          <Fold title="Image and steps" value="Included images, reproduction steps, and notes" openWhen={!!blocked}>
+            <div className="an-stack">
+              <SourceStrip
+                draft={d}
+                store={store}
+                onPick={() => setDetails(false)}
+                onAdd={() => {
+                  setDetails(false);
+                  setAdding(true);
+                }}
+              />
+              <Button
+                variant="secondary"
+                icon={ListOrdered}
+                onClick={() => {
+                  setDetails(false);
+                  store.record(d.id, (v) => ({ ...v, mode: "steps" }));
+                }}
+              >
+                Steps to reproduce
+              </Button>
+              {image && (
+                <Section title={`${image.key} · ${originWords(image)}`}>
+                  <div className="an-stack">
+                    {image.origin.kind !== "preview_capture" && (
+                      <p className="fine">
+                        <Age at={image.capturedAt} suffix=" ago" /> ·{" "}
+                        {new Date(image.capturedAt).toLocaleTimeString()}
+                      </p>
                     )}
-                    <Button
-                      variant="quiet"
-                      onClick={() => {
-                        setDetails(false);
-                        askDelete(m);
-                      }}
-                    >
-                      Delete {m.label}
-                    </Button>
-                  </li>
-                ))}
-            </ul>
-          </Section>
-          <TextArea
-            label="General note"
-            value={d.generalNote ?? ""}
-            onChange={(generalNote) =>
-              store.update(d.id, (v) => ({ ...v, generalNote }))
-            }
-          />
+                    {image.geometryChanged && (
+                      <Notice tone="warn" title="Layout changed during capture">
+                        This image uses the computer’s captured layout (revision{" "}
+                        {image.captureGeometry?.geometry.revision}). Marks
+                        describe this image only; capture again before comparing
+                        with the live desktop.
+                      </Notice>
+                    )}
+                    {image.origin.kind === "phone_import" && (
+                      <p className="fine">
+                        Imported on this device. The original capture time and
+                        computer are unknown.
+                      </p>
+                    )}
+                    {image.watchedAt && image.capturedAt > image.watchedAt && (
+                      <Notice>
+                        This capture is newer than the frame you were watching.
+                      </Notice>
+                    )}
+                    <label className="an-check">
+                      <input
+                        type="checkbox"
+                        checked={image.included !== false}
+                        onChange={(e) =>
+                          store.update(d.id, (v) => ({
+                            ...v,
+                            sources: v.sources.map((s) =>
+                              s.key === image.key
+                                ? { ...s, included: e.target.checked }
+                                : s,
+                            ),
+                          }))
+                        }
+                      />
+                      Include {image.key} in the send
+                    </label>
+                    <p className="fine">
+                      A mark doesn’t hide the rest of the image. Select a box
+                      to crop or redact it. Existing marks stay on this
+                      original.
+                    </p>
+                    <div className="an-wrap">
+                      <Button
+                        disabled={boxes.length !== 1}
+                        onClick={() => {
+                          setDetails(false);
+                          setDerive("crop");
+                        }}
+                      >
+                        Crop selected box
+                      </Button>
+                      <Button
+                        disabled={!boxes.length}
+                        onClick={() => {
+                          setDetails(false);
+                          setDerive("redact");
+                        }}
+                      >
+                        Redact selected boxes
+                      </Button>
+                    </div>
+                    {image.derivation && (
+                      <p className="fine">
+                        Derived from {image.derivedFrom}. Re-mark this image
+                        to attach comments to its new pixels.
+                      </p>
+                    )}
+                    {image.included === false && (
+                      <Notice tone="warn">
+                        Excluded from the next send. Its comments go as general comments.
+                      </Notice>
+                    )}
+                  </div>
+                </Section>
+              )}
+              <TextArea
+                label="General note"
+                value={d.generalNote ?? ""}
+                onChange={(generalNote) =>
+                  store.update(d.id, (v) => ({ ...v, generalNote }))
+                }
+              />
+            </div>
+          </Fold>
         </div>
       </Sheet>
       {sheets}

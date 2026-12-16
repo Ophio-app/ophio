@@ -7,6 +7,7 @@ use protocol::{capability::*, library::*};
 // an unfamiliar version continues to support the generic task draft.
 const CLAUDE_VERSION: &str = "2.1.280";
 const CODEX_VERSION: &str = "0.153.2";
+const ANTIGRAVITY_VERSION: &str = "1.5.13";
 
 pub(super) fn templates(info: Option<&HarnessInfo>, body: &str) -> Vec<ReusableFormat> {
     let version = info
@@ -20,6 +21,7 @@ pub(super) fn templates(info: Option<&HarnessInfo>, body: &str) -> Vec<ReusableF
             && match i.kind {
                 HarnessKind::ClaudeCode => version == Some(CLAUDE_VERSION),
                 HarnessKind::Codex => version == Some(CODEX_VERSION),
+                HarnessKind::Antigravity => version == Some(ANTIGRAVITY_VERSION),
                 _ => false,
             }
     });
@@ -61,6 +63,15 @@ pub(super) fn templates(info: Option<&HarnessInfo>, body: &str) -> Vec<ReusableF
                     f.suggested_name = "subagent-draft.md".into();
                     f.instructions = "Review instructions and tools before moving this Markdown file into a native agents folder. The template allows only reading tools.".into();
                     f.documentation = Some("https://code.claude.com/docs/en/sub-agents".into());
+                }
+                (Some(HarnessKind::Antigravity), ReusableFormatKind::Skill) => {
+                    // The bundled CLI skill uses this same frontmatter key.
+                    f.text = Some(format!(
+                        "---\nname: reviewed-task\ndescription: Describe when this skill should be used.\ndisable-model-invocation: true\n---\n\n{body}"
+                    ));
+                    f.suggested_name = "skill-draft.md".into();
+                    f.instructions = "After review, move the draft to .agents/skills/reviewed-task/SKILL.md in the project to make it discoverable. This draft is marked for manual invocation.".into();
+                    f.documentation = Some("https://antigravity.google/docs/skills".into());
                 }
                 (Some(HarnessKind::Codex), ReusableFormatKind::Prompt) => {
                     f.text = Some(format!(
@@ -120,6 +131,25 @@ mod tests {
         i.native_version = version.map(str::to_owned);
         i
     }
+    #[tokio::test]
+    async fn antigravity_has_an_inert_manual_skill_draft_for_the_verified_version() {
+        for (version, available) in [("agy 1.5.13", true), ("agy 1.5.14", false)] {
+            let formats = templates(
+                Some(&info(HarnessKind::Antigravity, Some(version)).await),
+                "# A task",
+            );
+            let draft = &formats[1];
+            assert_eq!(draft.availability.is_available(), available);
+            if available {
+                let text = draft.text.as_deref().unwrap();
+                assert!(text.contains("disable-model-invocation: true"));
+                assert!(text.ends_with("# A task"));
+                assert_ne!(draft.suggested_name, "SKILL.md");
+            }
+            assert!(formats[2..].iter().all(|f| f.text.is_none()));
+        }
+    }
+
     #[tokio::test]
     async fn native_formats_are_version_bound_and_inert_drafts() {
         for (kind, version) in [

@@ -39,8 +39,9 @@ and the app leaves it out. Info.ios.plist holds the permission wording, the
 merges it into the generated Xcode project.
 
 It needs a Mac with Xcode. A signed phone build also needs an Apple developer
-team; the simulator doesn't. The Xcode project in gen/apple/ is generated, not
-committed:
+team; the simulator doesn't. With Xcode 27, install Rust's LLVM tools first
+(`rustup component add llvm-tools`) so the Swift plugins link on both targets.
+The Xcode project in gen/apple/ is generated, not committed:
 
 ```sh
 npm ci --no-audit --no-fund
@@ -48,6 +49,11 @@ npm run tauri ios init
 npm run tauri ios build -- --debug --target aarch64-sim   # simulator
 npm run tauri ios build -- --export-method debugging      # a signed phone build
 ```
+
+An App Store Connect/TestFlight build has additional metadata and signing
+checks. See [Preparing the iPhone app for TestFlight](../../docs/ios-testflight.md)
+for build numbering, privacy, export compliance, and the optional release helper.
+These are not requirements for simulator or ordinary personal builds.
 
 On iOS the app's files are named `Ophio` (`tauri.ios.conf.json`), because Apple's
 bundle lookup crashes the app as it starts when its file name holds a Ø. The home

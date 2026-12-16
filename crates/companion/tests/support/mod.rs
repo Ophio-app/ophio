@@ -119,6 +119,8 @@ pub struct FakeHub {
     pub credentials: Mutex<HashMap<DeviceId, DeviceCredential>>,
     pub ticket: Mutex<Option<(String, Timestamp)>>,
     pub waiting: Mutex<Option<WaitingPairing>>,
+    /// An agent holds a display's input.
+    pub agent_driving: AtomicBool,
     pub head: AtomicU64,
     pub history: Mutex<Vec<Arc<EventEnvelope>>>,
     pub live: broadcast::Sender<Outbound>,
@@ -193,6 +195,7 @@ impl FakeHub {
             credentials: Mutex::new(credentials),
             ticket: Mutex::new(None),
             waiting: Mutex::new(None),
+            agent_driving: AtomicBool::new(false),
             head: AtomicU64::new(0),
             history: Mutex::new(vec![]),
             live: broadcast::channel(16).0,
@@ -254,6 +257,11 @@ impl Hub for FakeHub {
     async fn capabilities(&self) -> HostCapabilities {
         capabilities()
     }
+    /// As the companion's own hub does for the person's templates folder.
+    async fn person_only_place(&self, command: &protocol::Command) -> Option<&'static str> {
+        matches!(command, protocol::Command::LibraryCreate { path, .. } if path.starts_with("Templates/"))
+            .then_some("make or change a scheduled-task template")
+    }
     async fn open_pairing(&self, caller: &Caller) -> Result<PairingTicket, ProtocolError> {
         assert_eq!(caller.principal, Principal::LocalOwner);
         let secret = URL_SAFE_NO_PAD.encode([9u8; 32]);
@@ -313,6 +321,22 @@ impl Hub for FakeHub {
             expires_at: *expires,
             answer: receiver,
         })
+    }
+    async fn pairing_window(
+        &self,
+        caller: &Caller,
+    ) -> Result<Option<(Timestamp, bool)>, ProtocolError> {
+        assert_eq!(caller.principal, Principal::LocalOwner);
+        let now = self.clock.now();
+        let ticket = self.ticket.lock().unwrap().clone();
+        let waiting =
+            (self.waiting.lock().unwrap().as_ref()).is_some_and(|w| !w.answer.is_closed());
+        Ok(ticket
+            .filter(|(_, expires)| *expires > now)
+            .map(|(_, expires)| (expires, waiting)))
+    }
+    async fn agent_drives_screen(&self) -> bool {
+        self.agent_driving.load(Ordering::SeqCst)
     }
     async fn waiting_pairing(
         &self,
@@ -523,6 +547,8 @@ impl Hub for FakeHub {
                     alert_handled_at: Some(self.clock.now()),
                     new_version: None,
                     agent_update: None,
+                    schedule_digest: alert.schedule_digest.is_some(),
+                    schedule_digest_deferred: false,
                 },
             });
         }
@@ -680,18 +706,29 @@ impl Fixture {
         Self::with_limits(Limits::default()).await
     }
     pub async fn with_limits(limits: Limits) -> Self {
+        Self::build(limits, None).await
+    }
+    /// One that pushes alerts with `push`.
+    pub async fn with_push(push: Arc<companion::push::Pusher>) -> Self {
+        Self::build(Limits::default(), Some(push)).await
+    }
+    async fn build(limits: Limits, push: Option<Arc<companion::push::Pusher>>) -> Self {
         let clock = Arc::new(FakeClock::default());
         let hub = Arc::new(FakeHub::new(clock.clone()));
         let identity = Arc::new(Identity::generate(hub.host, vec!["test-host".into()]).unwrap());
         let mut deps = ServerDeps::new(hub.clone(), identity).unwrap();
         deps.clock = clock.clone();
         deps.limits = limits;
+        deps.push = push;
         let mut server = Server::bind(deps.clone(), &["127.0.0.1:0".parse().unwrap()])
             .await
             .unwrap();
         let address = server.local_addresses().unwrap()[0];
         let later = server.later();
         let shutdown = tokio_util::sync::CancellationToken::new();
+        if let Some(push) = &deps.push {
+            push.start(deps.clone(), shutdown.clone());
+        }
         let stop = shutdown.clone();
         let task = tokio::spawn(server.run(stop));
         Self {

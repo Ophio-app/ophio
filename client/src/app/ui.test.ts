@@ -240,6 +240,17 @@ it("a saved screen this version doesn't have is dropped on restart", () => {
   ui.retire();
 });
 
+it("a saved Agent files screen for a kind of file this version doesn't have is dropped on restart", () => {
+  // Opening it would find no such group and crash the screen.
+  localStorage.setItem("ui.unknown-group", JSON.stringify({ version: 2, state: {
+    tab: "library", stacks: { library: [{ screen: "library" }, { screen: "agent_files", group: "skills" }, { screen: "agent_files", group: "plugins" }] },
+  } }));
+  const ui = new UiStore("unknown-group");
+  expect(ui.get().stacks.library).toEqual([{ screen: "library" }, { screen: "agent_files", group: "skills" }]);
+  expect(ui.route()).toEqual({ screen: "agent_files", group: "skills" });
+  ui.retire();
+});
+
 it("a deep stack preserves the return to the tab that opened it", () => {
   const ui = new UiStore("deep-return");
   ui.push({ screen: "settings" }, "library");
@@ -451,4 +462,21 @@ it("following work in another project retains All, but choosing its project expl
   ui.selectProject("q");
   expect(ui.get().todoAll).toBe(false);
   ui.retire();
+});
+
+it("saves a draft at once when the app goes to the background, not only after the usual pause", () => {
+  vi.useFakeTimers();
+  try {
+    const ui = new UiStore("background");
+    ui.saveDraft("p", null, { text: "half a thought" });
+    expect(new UiStore("background").draft("p", null)).toBeNull();
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    document.dispatchEvent(new Event("visibilitychange"));
+    visibility.mockRestore();
+    // Android may end the app now, before the pause is over.
+    expect(new UiStore("background").draft("p", null)?.text).toBe("half a thought");
+    ui.retire();
+  } finally {
+    vi.useRealTimers();
+  }
 });

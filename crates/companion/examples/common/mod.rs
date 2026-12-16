@@ -121,6 +121,7 @@ pub async fn hub_with_run(path: &Path, harness: &Arc<FakeHarness>) -> (Companion
         .submit(
             &owner,
             CommandEnvelope::new(Command::CreateTask {
+                goal: false,
                 origin: None,
                 from_chat: None,
                 github: None,
@@ -143,6 +144,7 @@ pub async fn hub_with_run(path: &Path, harness: &Arc<FakeHarness>) -> (Companion
                 place: None,
                 browser: None,
                 conversation: None,
+                continue_outside: None,
                 access: None,
                 review: None,
             }),
@@ -160,6 +162,7 @@ pub async fn hub_with_run(path: &Path, harness: &Arc<FakeHarness>) -> (Companion
 pub fn activity(i: u64) -> ports::HarnessEvent {
     ports::HarnessEvent::Activity {
         key: format!("tool-{i}"),
+        evidence: None,
         tool: "Bash".into(),
         summary: format!("Ran step {i} of the build"),
         status: ActivityStatus::Succeeded,

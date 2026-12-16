@@ -231,6 +231,22 @@ pub trait LaunchCheck: Send + Sync + std::fmt::Debug {
 }
 
 impl PlatformError {
+    /// These errors from an input sink mean it did not deliver the action.
+    /// A sink that may have partially injected it must return OutcomeUnknown.
+    pub fn is_input_refusal(&self) -> bool {
+        matches!(
+            self,
+            Self::Unsupported(_)
+                | Self::PermissionMissing(_)
+                | Self::TemporarilyUnavailable(_)
+                | Self::TargetNotFound
+                | Self::GeometryChanged
+                | Self::Locked
+                | Self::ScreenAsleep(_)
+                | Self::TextUnavailable { .. }
+        )
+    }
+
     pub fn code(&self) -> protocol::ErrorCode {
         use protocol::ErrorCode;
         match self {

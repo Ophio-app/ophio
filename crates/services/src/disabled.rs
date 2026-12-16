@@ -42,20 +42,37 @@ pub(crate) const MEMORY_TOPIC: &str = "Claude Code finds this through the MEMORY
 #[serde(tag = "by", rename_all = "snake_case")]
 pub(crate) enum Block {
     /// A Claude Code skill or command, by the name Claude Code lists it as.
-    ClaudeSkill { name: String },
+    ClaudeSkill {
+        name: String,
+    },
     /// A Claude Code subagent, by its name.
-    ClaudeAgent { name: String },
+    ClaudeAgent {
+        name: String,
+    },
     /// A Claude Code instruction or rule file.
     ClaudeFile,
     /// Claude Code's memory of one folder, by the name Claude Code keeps it
     /// under.
-    ClaudeMemory { slug: String },
+    ClaudeMemory {
+        slug: String,
+    },
     /// A Claude Code output style, by its name.
-    ClaudeOutputStyle { name: String },
+    ClaudeOutputStyle {
+        name: String,
+    },
     /// A Codex skill, by its `SKILL.md`.
-    CodexSkill { name: String },
+    CodexSkill {
+        name: String,
+    },
     /// One of a project's AGENTS.md files.
     CodexDoc,
+    AntigravitySkill {
+        name: String,
+    },
+    AntigravityAgent {
+        name: String,
+    },
+    AntigravityFile,
     /// One of Ophio's own agents, which no agent lists itself: Ophio never
     /// starts from it.
     Ophio,
@@ -64,12 +81,17 @@ pub(crate) enum Block {
 impl Block {
     fn kind(&self) -> DisabledKind {
         match self {
-            Block::ClaudeSkill { .. } | Block::CodexSkill { .. } => DisabledKind::Skill,
-            Block::ClaudeAgent { .. } | Block::Ophio => DisabledKind::Agent,
+            Block::ClaudeSkill { .. }
+            | Block::CodexSkill { .. }
+            | Block::AntigravitySkill { .. } => DisabledKind::Skill,
+            Block::ClaudeAgent { .. } | Block::AntigravityAgent { .. } | Block::Ophio => {
+                DisabledKind::Agent
+            }
             Block::ClaudeFile
             | Block::ClaudeMemory { .. }
             | Block::ClaudeOutputStyle { .. }
-            | Block::CodexDoc => DisabledKind::File,
+            | Block::CodexDoc
+            | Block::AntigravityFile => DisabledKind::File,
         }
     }
 }
@@ -150,6 +172,9 @@ pub(crate) fn file_block(
             match harness {
                 HarnessKind::ClaudeCode if plugin => Err(PLUGIN),
                 HarnessKind::ClaudeCode => Ok(Block::ClaudeSkill { name: folder }),
+                HarnessKind::Antigravity => Ok(Block::AntigravitySkill {
+                    name: file.title.clone().unwrap_or(folder),
+                }),
                 HarnessKind::Codex => Ok(Block::CodexSkill {
                     name: file.title.clone().unwrap_or(folder),
                 }),
@@ -163,6 +188,10 @@ pub(crate) fn file_block(
                 Ok(Block::Ophio)
             }
         }
+        (Agents, Some(HarnessKind::Antigravity)) => Ok(Block::AntigravityAgent {
+            name: file.title.clone().unwrap_or_else(|| stem.to_owned()),
+        }),
+        (Instructions | Rules, Some(HarnessKind::Antigravity)) => Ok(Block::AntigravityFile),
         (Agents, Some(HarnessKind::ClaudeCode)) => {
             let own = file.title.clone().unwrap_or_else(|| stem.to_owned());
             Ok(Block::ClaudeAgent {
@@ -344,14 +373,20 @@ pub(crate) fn for_run(
     stored: &[Stored],
     at: &RunPlace<'_>,
     dirs: &LauncherDirs,
+    antigravity_home: Option<&Path>,
 ) -> ports::Disabled {
     let mut out = ports::Disabled::default();
     let cwd = at.cwd;
-    let set: Vec<PathBuf> = [&dirs.claude_home, &dirs.codex_home, &dirs.agents_home]
-        .into_iter()
-        .flatten()
-        .cloned()
-        .collect();
+    let set: Vec<PathBuf> = [
+        dirs.claude_home.as_deref(),
+        dirs.codex_home.as_deref(),
+        dirs.agents_home.as_deref(),
+        antigravity_home,
+    ]
+    .into_iter()
+    .flatten()
+    .map(Path::to_path_buf)
+    .collect();
     let bases: Vec<(PathBuf, PathBuf)> = set
         .iter()
         .chain(std::iter::once(&cwd.to_path_buf()))
@@ -365,12 +400,14 @@ pub(crate) fn for_run(
         .filter_map(|p| p.to_str().map(slug))
         .collect();
     let mut style = None;
-    let folders = SkillFolders::of(cwd, dirs);
+    let folders = SkillFolders::of(cwd, dirs, antigravity_home);
     for s in stored {
         // Every other name and path a skill or command is reachable by
         // from this run, whichever was listed when it was disabled.
         match &s.block {
-            Block::ClaudeSkill { .. } | Block::CodexSkill { .. } => {
+            Block::ClaudeSkill { .. }
+            | Block::CodexSkill { .. }
+            | Block::AntigravitySkill { .. } => {
                 folders.aliases(Path::new(&s.item.host_path), &mut out);
             }
             _ => {}
@@ -404,7 +441,13 @@ pub(crate) fn for_run(
             Block::ClaudeAgent { name } => {
                 out.agents.extend(entries(name, HarnessKind::ClaudeCode))
             }
-            Block::ClaudeFile | Block::CodexDoc => {
+            Block::AntigravitySkill { name } => {
+                out.skills.extend(entries(name, HarnessKind::Antigravity))
+            }
+            Block::AntigravityAgent { name } => {
+                out.agents.extend(entries(name, HarnessKind::Antigravity))
+            }
+            Block::ClaudeFile | Block::CodexDoc | Block::AntigravityFile => {
                 if reaches(&paths, cwd, &homes) {
                     out.files.extend(paths.iter().cloned());
                 }
@@ -442,10 +485,11 @@ struct SkillFolders {
     claude_skills: Vec<PathBuf>,
     claude_commands: Vec<PathBuf>,
     codex_skills: Vec<PathBuf>,
+    antigravity_skills: Vec<PathBuf>,
 }
 
 impl SkillFolders {
-    fn of(cwd: &Path, dirs: &LauncherDirs) -> Self {
+    fn of(cwd: &Path, dirs: &LauncherDirs, antigravity_home: Option<&Path>) -> Self {
         let both = |p: PathBuf| {
             let resolved = real(&p);
             if resolved == p {
@@ -472,6 +516,24 @@ impl SkillFolders {
             codex_skills.extend(both(dir.join(".agents/skills")));
             codex_skills.extend(both(dir.join(".codex/skills")));
         }
+        let mut antigravity_skills = antigravity_home
+            .into_iter()
+            .flat_map(|path| {
+                ["config/skills", crate::agent_files::AGY_BUILTIN_SKILLS]
+                    .into_iter()
+                    .flat_map(|rest| both(path.join(rest)))
+            })
+            .collect::<Vec<_>>();
+        // Unlike Claude Code's worktree memory, this starts from the actual checkout.
+        let repo = cwd
+            .ancestors()
+            .find(|dir| dir.join(".git").exists())
+            .unwrap_or(cwd);
+        for dir in cwd.ancestors().take_while(|dir| dir.starts_with(repo)) {
+            for custom in crate::agent_files::AGY_DIRS {
+                antigravity_skills.extend(both(dir.join(custom).join("skills")));
+            }
+        }
         let mut claude_skills = home(&dirs.claude_home, "skills");
         claude_skills.extend(both(cwd.join(".claude/skills")));
         let mut claude_commands = home(&dirs.claude_home, "commands");
@@ -480,6 +542,7 @@ impl SkillFolders {
             claude_skills,
             claude_commands,
             codex_skills,
+            antigravity_skills,
         }
     }
 
@@ -505,6 +568,14 @@ impl SkillFolders {
                 harness: Some(harness),
             });
         };
+        for dir in &self.antigravity_skills {
+            for (name, path) in entries(dir) {
+                let path = path.join("SKILL.md");
+                if real(&path) == target {
+                    push(&mut out.skills, name, path, HarnessKind::Antigravity);
+                }
+            }
+        }
         if skill {
             let Some(folder) = target.parent() else {
                 return;
@@ -575,8 +646,8 @@ impl CompanionHub {
         if stored.is_empty() {
             return Ok(ports::Disabled::default());
         }
-        let dirs = self.inner.launchers.clone();
-        Ok(for_run(&stored, at, &dirs))
+        let agy = crate::launchers::antigravity_home(self.inner.home.as_deref());
+        Ok(for_run(&stored, at, &self.inner.launchers, agy.as_deref()))
     }
 
     /// Every project whose folder holds `cwd`, where the paths lead.
@@ -878,7 +949,7 @@ impl CompanionHub {
             ));
         }
         if matches!(query, Query::Snapshot { .. }) {
-            let mut data = self.query_impl(caller, query).await?;
+            let mut data = self.query_with_origin(caller, query, true).await?;
             if let QueryData::Snapshot(snapshot) = &mut data {
                 snapshot
                     .attention
@@ -888,7 +959,7 @@ impl CompanionHub {
         }
         let disabled = self.disabled_paths()?;
         if disabled.is_empty() {
-            return self.query_impl(caller, query).await;
+            return self.query_with_origin(caller, query, true).await;
         }
         let refused = match &query {
             Query::LibraryRead { root_id, path } => {
@@ -905,7 +976,7 @@ impl CompanionHub {
             return Err(kept());
         }
         let off = |d: &Option<Disable>| matches!(d, Some(Disable::Can { disabled: true, .. }));
-        Ok(match self.query_impl(caller, query).await? {
+        Ok(match self.query_with_origin(caller, query, true).await? {
             QueryData::Catalog { mut catalog } => {
                 catalog.entries.retain(|e| !off(&e.disable));
                 QueryData::Catalog { catalog }
@@ -984,7 +1055,10 @@ impl CompanionHub {
     }
 
     /// Where the deleted copy `trash_id` was, in Library.
-    async fn trashed(&self, trash_id: &str) -> Option<(protocol::LibraryRootId, String)> {
+    pub(crate) async fn trashed(
+        &self,
+        trash_id: &str,
+    ) -> Option<(protocol::LibraryRootId, String)> {
         let items = self.inner.library.as_ref()?.recoverable().await.ok()?;
         let item = items.into_iter().find(|i| i.trash_id == trash_id)?;
         Some((item.root_id, item.path))
@@ -996,10 +1070,22 @@ impl CompanionHub {
     ) -> Option<ProtocolError> {
         use protocol::Command::*;
         use protocol::command::DownloadSource;
-        let disabled = self.disabled_paths().ok()?;
-        if disabled.is_empty() {
+        // The list is needed only for the commands below, which refuse when
+        // it can't be read: a damaged list must not let a disabled file
+        // through.
+        let disabled = self.disabled_paths();
+        if disabled.as_ref().is_ok_and(Vec::is_empty) {
             return None;
         }
+        // A missing entry isn't permission: for instance, a confirmed save's
+        // recovery copy can still be discarded by id during its grace period.
+        let unverified = || match &disabled {
+            Err(e) => unreadable(e),
+            Ok(_) => error(
+                ErrorCode::PermissionDenied,
+                "Øphio couldn’t check whether this Library file is disabled.",
+            ),
+        };
         let touched: Vec<(protocol::LibraryRootId, String)> = match command {
             LibrarySave { root_id, path, .. }
             | LibraryDelete { root_id, path, .. }
@@ -1015,16 +1101,23 @@ impl CompanionHub {
                     all.extend(copy_path.iter().map(|copy| (root_id, copy.clone())));
                     all
                 }
-                None => return None,
+                None => return Some(unverified()),
             },
             CreateDownload {
                 source: DownloadSource::ProjectFile { project_id, path },
                 ..
             } => {
+                let disabled = match &disabled {
+                    Ok(disabled) => disabled,
+                    Err(e) => return Some(unreadable(e)),
+                };
                 let project: protocol::model::Project =
-                    self.read(|r| r.get("project", *project_id)).ok()??;
+                    match self.read(|r| r.require("project", *project_id)) {
+                        Ok(project) => project,
+                        Err(e) => return Some(e),
+                    };
                 let host = real(&Path::new(&project.host_path).join(path));
-                return held(&disabled, &host).then(kept);
+                return held(disabled, &host).then(kept);
             }
             LibraryRename {
                 root_id, from, to, ..
@@ -1040,10 +1133,24 @@ impl CompanionHub {
                 root_id,
                 recovery_id,
             } => {
-                let items = self.inner.library.as_ref()?.list_recovery().await.ok()?;
-                vec![recovered(items, *root_id, recovery_id)?]
+                let Some(library) = self.inner.library.as_ref() else {
+                    return Some(unverified());
+                };
+                let Some(file) = library
+                    .list_recovery()
+                    .await
+                    .ok()
+                    .and_then(|items| recovered(items, *root_id, recovery_id))
+                else {
+                    return Some(unverified());
+                };
+                vec![file]
             }
             _ => return None,
+        };
+        let disabled = match disabled {
+            Ok(disabled) => disabled,
+            Err(e) => return Some(unreadable(&e)),
         };
         for (root_id, path) in touched {
             if self.library_disabled(&disabled, root_id, &path).await {
@@ -1081,6 +1188,15 @@ fn kept() -> ProtocolError {
     error(
         ErrorCode::PermissionDenied,
         "The person disabled this in Øphio, so agents can’t use it through Øphio.",
+    )
+}
+
+/// What an agent is told when the list of what is disabled can't be read.
+fn unreadable(e: &ProtocolError) -> ProtocolError {
+    tracing::warn!(error = %e.message, "couldn't read what is disabled in Øphio");
+    error(
+        ErrorCode::Internal,
+        "Øphio couldn’t read its list of what is disabled, so agents can’t reach Library files through Øphio until it can.",
     )
 }
 

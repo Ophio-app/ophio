@@ -12,7 +12,7 @@ pub(crate) mod servers;
 pub(crate) mod started;
 pub(crate) mod startup;
 pub(crate) mod system;
-use crate::security::{ObjectKind, UserSid};
+use crate::security::UserSid;
 use std::{io, os::windows::ffi::OsStrExt, path::Path};
 use windows::{
     Win32::{
@@ -126,10 +126,8 @@ pub(crate) struct Descriptor {
     memory: Local,
 }
 impl Descriptor {
-    pub(crate) fn new(owner: &UserSid, kind: ObjectKind) -> io::Result<Self> {
-        let sddl = wide(std::ffi::OsStr::new(&crate::security::owner_sddl(
-            owner, kind,
-        )))?;
+    pub(crate) fn new(owner: &UserSid) -> io::Result<Self> {
+        let sddl = wide(std::ffi::OsStr::new(&crate::security::owner_sddl(owner)))?;
         let mut sd = PSECURITY_DESCRIPTOR::default();
         // SAFETY: NUL-terminated SDDL and valid out pointer; allocation owned below.
         unsafe {

@@ -18,6 +18,8 @@ export function instructionStatus(source: InstructionSource): string {
   if (source.state === "unknown")
     return "The computer couldn’t inspect this source";
   if (source.state === "missing") return "Not found";
+  if (source.scope === "settings" && source.harness === "antigravity")
+    return "Found on the computer. Read only in Library.";
   if (source.scope === "settings")
     return source.state === "not_applied"
       ? "Work runs ignore these settings"

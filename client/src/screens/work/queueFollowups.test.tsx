@@ -1,15 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { ReactNode } from "react";
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../../app/context";
 import { UiStore } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
-import { HostSession } from "../../host/session";
+import { CommandError, HostSession } from "../../host/session";
+import { Toasts } from "../../design/Toast";
 import { RouteProvider } from "../../shell/Screen";
+import type { Query, QueueView } from "../../protocol/types";
 import { QueueReview } from "../talk/QueueReview";
 import NextUp from "./NextUp";
+import { writeLocal } from "./local";
 import { workIds } from "../../dev/sim/work";
 
 let app: App;
@@ -36,10 +39,116 @@ afterEach(() => {
 });
 
 
-function queueChange(patch: Partial<import("../../protocol/types").QueueView>) {
+function queueChange(patch: Partial<QueueView>) {
   const host = window.__sim!.host;
   act(() => { host.queue = { ...host.queue, ...patch }; host.emit({ type: "queue_changed", queue: host.queue }); });
 }
+it.each([false, true])("only removes a reported cross-project dependency when deliberately unchecked: %s", async (uncheck) => {
+  const host = window.__sim!.host;
+  const item = host.queue.items.find(i => i.item_id === workIds.qBlocked)!;
+  const foreignId = "other-project-dependency";
+  const unknownId = "unreported-dependency";
+  queueChange({ items: host.queue.items.map(i => i.item_id === item.item_id
+    ? { ...i, depends_on: [foreignId, unknownId, workIds.qReady] }
+    : i) });
+  act(() => host.emit({ type: "queue_changed", queue: {
+    project_id: ids.pNotes, revision: 1, paused: true, writer: null,
+    items: [
+      { ...item, item_id: foreignId, task_id: ids.tNotes, position: 0, depends_on: [] },
+      { ...item, item_id: "another-foreign-item", task_id: ids.tNotes, position: 1, depends_on: [] },
+    ],
+  } }));
+  const foreignTitle = "Tag last week's notes by topic (field-notes)";
+  writeLocal(`${app.profile.profileId}.dependencies.${item.item_id}.${host.queue.revision}`,
+    JSON.stringify([workIds.qReady]));
+  render(<NextUp route={{ screen: "next_up" }} />, { wrapper }); await advance();
+  const row = screen.getByRole("heading", { name: host.tasks.find(t => t.task_id === item.task_id)!.title }).closest("li")!;
+  expect(within(row).getByText(`After: ${foreignTitle}`)).toBeTruthy();
+  fireEvent.click(within(row).getByRole("button", { name: "Dependencies" }));
+  const sheet = within(screen.getByRole("dialog", { name: "Dependencies" }));
+  expect(sheet.getAllByText(foreignTitle)).toHaveLength(1);
+  const foreign = sheet.getByRole<HTMLInputElement>("checkbox", { name: foreignTitle });
+  expect(foreign.checked).toBe(true);
+  expect(foreign.disabled).toBe(true);
+  const save = sheet.getByRole<HTMLButtonElement>("button", { name: "Save dependencies" });
+  expect(save.disabled).toBe(true);
+  expect(sheet.queryByRole("button", { name: "Remove unavailable dependencies" })).toBeNull();
+  await advance();
+  fireEvent.click(save);
+  expect(sheet.getByText(/A dependency has left Next up/)).toBeTruthy();
+  fireEvent.click(sheet.getByRole("button", { name: "Remove unavailable dependencies" }));
+  expect(sheet.queryByRole("button", { name: "Remove unavailable dependencies" })).toBeNull();
+  fireEvent.click(sheet.getByRole("checkbox", { name: host.tasks.find(t => t.task_id === workIds.waiting)!.title }));
+  expect(foreign.disabled).toBe(false);
+  if (uncheck) fireEvent.click(foreign);
+  expect(foreign.checked).toBe(!uncheck);
+  fireEvent.click(save);
+  await advance();
+  expect(Object.values(app.session.commands.get()).map(c => c.body)).toContainEqual({
+    command: "queue_set_dependencies", item_id: item.item_id,
+    depends_on: uncheck ? [workIds.qWaiting] : [foreignId, workIds.qWaiting],
+  });
+});
+it.each(["loaded", "newer event", "failed"])("checks a missing project queue before allowing dependency edits: %s", async (outcome) => {
+  const host = window.__sim!.host;
+  const item = host.queue.items.find(i => i.item_id === workIds.qBlocked)!;
+  const foreignId = "unloaded-foreign-dependency";
+  queueChange({ items: host.queue.items.map(i => i.item_id === item.item_id
+    ? { ...i, depends_on: [foreignId] }
+    : i) });
+  writeLocal(`${app.profile.profileId}.dependencies.${item.item_id}.${host.queue.revision}`, "[]");
+  const otherQueue: QueueView = {
+    project_id: ids.pNotes, revision: 2, paused: true, writer: null,
+    items: [{ ...item, item_id: foreignId, task_id: ids.tNotes, position: 0, depends_on: [] }],
+  };
+  const original = host.query.bind(host);
+  const query = vi.spyOn(host, "query").mockImplementation(async q => {
+    if (q.kind !== "queue" || q.project_id !== ids.pNotes) return original(q);
+    await new Promise(resolve => setTimeout(resolve, 500));
+    if (outcome === "failed") throw { code: "internal", message: "Queue read failed" };
+    return { kind: "queue", queue: outcome === "loaded" ? otherQueue : { ...otherQueue, revision: 1, items: [] } };
+  });
+  render(<NextUp route={{ screen: "next_up" }} />, { wrapper }); await advance();
+  const row = screen.getByRole("heading", { name: host.tasks.find(t => t.task_id === item.task_id)!.title }).closest("li")!;
+  expect(within(row).getByText(/May be in a queue that hasn’t loaded/)).toBeTruthy();
+  const isNotesQuery = (q: Query) => q.kind === "queue" && q.project_id === ids.pNotes;
+  expect(query.mock.calls.filter(([q]) => isNotesQuery(q))).toHaveLength(0);
+  fireEvent.click(within(row).getByRole("button", { name: "Dependencies" }));
+  const sheet = within(screen.getByRole("dialog", { name: "Dependencies" }));
+  const save = sheet.getByRole<HTMLButtonElement>("button", { name: "Save dependencies" });
+  expect(save.disabled).toBe(true);
+  expect(sheet.getByText(/Checking other project queues/)).toBeTruthy();
+  expect(sheet.queryByRole("button", { name: "Remove unavailable dependencies" })).toBeNull();
+  await advance(250);
+  if (outcome === "newer event") act(() => host.emit({ type: "queue_changed", queue: otherQueue }));
+  await advance(900);
+  expect(query.mock.calls.filter(([q]) => isNotesQuery(q))).toHaveLength(1);
+  expect(sheet.queryByRole("button", { name: "Remove unavailable dependencies" })).toBeNull();
+  if (outcome === "failed") {
+    expect(sheet.getByText(/Couldn’t check all project queues/)).toBeTruthy();
+    expect(save.disabled).toBe(true);
+  } else {
+    expect(sheet.getByRole<HTMLInputElement>("checkbox", { name: "Tag last week's notes by topic (field-notes)" }).checked).toBe(true);
+    expect(save.disabled).toBe(false);
+    expect(app.session.state.get().queues[ids.pNotes]?.revision).toBe(2);
+  }
+});
+it("resumes from Next up's own button at the tap, and puts it back with a toast if the computer refuses", async () => {
+  queueChange({ paused: true, pause_reason: "Next up starts paused. Resume it to let tasks start." });
+  render(<><NextUp route={{ screen: "next_up" }} /><Toasts /></>, { wrapper }); await advance();
+  const refused = vi.spyOn(app.session, "command").mockImplementationOnce(() => new Promise((_, reject) => {
+    setTimeout(() => reject(new CommandError({ code: "conflict", message: "Next up changed on the computer." }, null)), 400);
+  }));
+  fireEvent.click(screen.getByRole("button", { name: "Resume queue" }));
+  await act(async () => { await Promise.resolve(); });
+  expect(screen.queryByRole("button", { name: "Resume queue" })).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Pause queue" }).disabled).toBe(false);
+  expect(refused.mock.calls.at(-1)?.[0]).toEqual({ command: "queue_resume", project_id: ids.pTide });
+  await advance(900);
+  expect(screen.getByText(/Next up changed on the computer/).closest(".toast")?.className).toContain("toast--stop");
+  expect(screen.getByRole("button", { name: "Resume queue" })).toBeTruthy();
+  expect(app.session.state.get().queues[ids.pTide]?.paused).toBe(true);
+});
 it("explains an initial pause and a Stop pause, shows only the latest queue receipt", async () => {
   queueChange({ paused: true, pause_reason: "Next up starts paused. Resume it to let tasks start." });
   render(<NextUp route={{ screen: "next_up" }} />, { wrapper }); await advance();

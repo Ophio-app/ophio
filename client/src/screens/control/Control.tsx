@@ -17,7 +17,7 @@ import {
 } from "../../app/context";
 import { Age } from "../../design/Age";
 import { Button } from "../../design/Button";
-import { Empty, ListRow, Section } from "../../design/ListRow";
+import { ListRow, Section } from "../../design/ListRow";
 import { CapabilityNote, availabilityText } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
 import { isActiveTask } from "../../state/projection";
@@ -128,13 +128,9 @@ export function useAllPreviews() {
   );
 }
 
-/** The chosen project's terminal sessions, with New, and those of other
- * projects on request. `compact` lists each as one row that opens it. */
-export function Terminals({ queries, compact = false, title = "Terminals" }: {
-  queries: ControlQueries;
-  compact?: boolean;
-  title?: string | null;
-}) {
+/** The chosen project's terminal sessions, each one row that opens it, with
+ * New, and those of other projects on request. */
+export function Terminals({ queries }: { queries: ControlQueries }) {
   const { session, ui, profile } = useApp();
   const active = useVisible();
   const online = useLink().state === "online";
@@ -158,7 +154,8 @@ export function Terminals({ queries, compact = false, title = "Terminals" }: {
   const [others, setOthers] = useState(false);
   const removeEnded = (terminalId: string) => {
     if (!reportedTerminals.some(t => t.terminal_id === terminalId && t.state.state === "exited")) return;
-    const next = [...removed.filter(id => id !== terminalId), terminalId];
+    // Only sessions the computer still lists need hiding, so the list never outgrows them.
+    const next = [...removed.filter(id => id !== terminalId && reportedTerminals.some(t => t.terminal_id === id)), terminalId];
     try {
       localStorage.setItem(removedKey, JSON.stringify(next));
       setRemoved(next);
@@ -205,7 +202,7 @@ export function Terminals({ queries, compact = false, title = "Terminals" }: {
       ? `Closed by you · ${clockTime(terminalEnds[t.terminal_id]!.closedAt!)}`
       : `Exited${t.state.code === null ? " · exit code unknown" : ` with code ${t.state.code}`} · ${terminalEnds[t.terminal_id] ? `observed ${clockTime(terminalEnds[t.terminal_id]!.observedAt)}` : "time not reported"}`
       : t.state.state;
-  const compactRow = (t: (typeof terminals)[number]) => {
+  const row = (t: (typeof terminals)[number]) => {
     const title = terminalTitle(t, reportedTerminals);
     const ended = t.state.state === "exited";
     const open = () => ui.push({ screen: "terminal", terminalId: t.terminal_id });
@@ -239,38 +236,9 @@ export function Terminals({ queries, compact = false, title = "Terminals" }: {
       />
     );
   };
-  const listRow = (t: (typeof terminals)[number]) => {
-    const title = terminalTitle(t, reportedTerminals);
-    // Each session has its own buttons, so their names say which session.
-    const which = <>{" "}<span className="visually-hidden">{title}</span></>;
-    return (
-      <ListRow
-        key={t.terminal_id}
-        icon={TerminalSquare}
-        title={title}
-        subtitle={
-          <>
-            <span className="mono">{t.cwd}</span>
-            <span className="control-subline">
-              {status(t)}
-              {t.last_output_at != null && <> · Output <Age at={t.last_output_at} suffix=" ago" /></>}
-            </span>
-          </>
-        }
-        trailing={<div className="control-keys">
-          <Button size="sm" onClick={() => ui.push({ screen: "terminal", terminalId: t.terminal_id })}>
-            {t.state.state === "exited" ? "View output" : "Attach"}{which}
-          </Button>
-          {t.state.state === "exited" && <Button size="sm" title="Remove ended session from this device’s list" onClick={() => removeEnded(t.terminal_id)}>Remove{which}</Button>}
-        </div>}
-      />
-    );
-  };
   return (
     <Section
-      title={title ?? undefined}
-      id={title ? "control-terminals" : undefined}
-      className={compact ? "control-part" : undefined}
+      className="control-part"
       action={
         <Button
           size="sm"
@@ -293,28 +261,17 @@ export function Terminals({ queries, compact = false, title = "Terminals" }: {
       {!mayTerminal ? (
         <NotAllowed what="open terminals" permission="terminal" />
       ) : shown.length === 0 ? (
-        compact ? <p className="fine control-none">{loading && online ? "Loading terminals…"
+        <p className="fine control-none">{loading && online ? "Loading terminals…"
           : scope.name ? `No terminal sessions in ${scope.name}. New terminal starts a shell in its folder.`
-          : "No terminal sessions. New terminal starts a shell on the computer."}</p> :
-        <Empty
-          icon={TerminalSquare}
-          title={
-            loading && online ? "Loading terminals…" : "No terminal sessions"
-          }
-        >
-          New terminal starts a shell on the computer. Attach opens an
-          existing session.
-        </Empty>
-      ) : compact ? (
-        <div className="group">{shown.map(compactRow)}</div>
+          : "No terminal sessions. New terminal starts a shell on the computer."}</p>
       ) : (
-        <div className="control-list">{shown.map(listRow)}</div>
+        <div className="group">{shown.map(row)}</div>
       )}
       {mayTerminal && (
         <OtherProjects count={elsewhere.reduce((n, g) => n + g.items.length, 0)} open={others} onToggle={() => setOthers((o) => !o)}>
           {elsewhere.map((g) => (
             <OtherProject key={g.id ?? ""} name={g.name}>
-              {compact ? <div className="group">{g.items.map(compactRow)}</div> : <div className="control-list">{g.items.map(listRow)}</div>}
+              <div className="group">{g.items.map(row)}</div>
             </OtherProject>
           ))}
         </OtherProjects>

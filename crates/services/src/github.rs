@@ -164,6 +164,7 @@ pub(crate) fn github_error(e: GithubError) -> ProtocolError {
     match e {
         GithubError::NotSignedIn => error(ErrorCode::AccountNotReady, e.to_string()),
         GithubError::Failed(message) => error(ErrorCode::TemporarilyUnavailable, message),
+        GithubError::Refused(message) => error(ErrorCode::PermissionDenied, message),
         GithubError::Status { code, message } => match code {
             200 => error(
                 ErrorCode::NativeFailure,
@@ -299,7 +300,7 @@ pub(crate) async fn read_repo(
     let private = repo["private"].as_bool().unwrap_or(true);
     let admin = repo["permissions"]["admin"].as_bool().unwrap_or(false);
     let branch = segment(&default_branch);
-    let rules_path = format!("{base}/rules/branches/{branch}");
+    let rules_path = format!("{base}/rules/branches/{branch}?per_page=100");
     let classic_path = if admin {
         format!("{base}/branches/{branch}/protection")
     } else {
@@ -1300,6 +1301,18 @@ impl CompanionHub {
         action: &GithubAction,
     ) -> Result<Option<CommandResult>, ProtocolError> {
         match action {
+            GithubAction::StarOphio => {
+                if !matches!(
+                    caller.principal,
+                    Principal::Device { .. } | Principal::LocalOwner
+                ) {
+                    return Err(error(
+                        ErrorCode::PermissionDenied,
+                        "Only you can star Ophio in your name on GitHub",
+                    ));
+                }
+                self.github()?.star_ophio().await.map_err(github_error)?;
+            }
             GithubAction::SetSettings {
                 project_id,
                 settings,
@@ -1609,13 +1622,24 @@ impl CompanionHub {
                     self.check_report_fix_merge(&owner, &name, *number, expected_head)
                         .await?;
                 }
-                gh.rest(
-                    Method::Put,
-                    &format!("/repos/{owner}/{name}/pulls/{number}/merge"),
-                    Some(json!({ "sha": expected_head, "merge_method": merge_method })),
-                )
-                .await
-                .map_err(github_error)?;
+                let merging = gh
+                    .rest(
+                        Method::Put,
+                        &format!("/repos/{owner}/{name}/pulls/{number}/merge"),
+                        Some(json!({ "sha": expected_head, "merge_method": merge_method })),
+                    )
+                    .await;
+                if let Err(e) = merging {
+                    // GitHub may have merged it before its answer was lost:
+                    // read it back, or the tap and the task never learn.
+                    if !crate::github_tools::uncertain(&e) {
+                        return Err(github_error(e));
+                    }
+                    let (_, now) = self.read_pr_in(&owner, &name, *number).await?;
+                    if now.summary.state != PrState::Merged || now.summary.head != *expected_head {
+                        return Err(github_error(e));
+                    }
+                }
                 if report_fix {
                     self.report_fix_tap(&repo_key(&owner, &name), *number, expected_head, caller)?;
                 }
@@ -1764,6 +1788,7 @@ impl CompanionHub {
                 approval: None,
                 review: None,
                 when_green: None,
+                scheduled: None,
             },
             title: None,
             branch: None,

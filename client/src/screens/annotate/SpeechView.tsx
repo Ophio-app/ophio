@@ -30,7 +30,7 @@ export function Speech({
   draft: AnnotationDraft;
   store: AnnotationStore;
   recordingTarget: HTMLElement | null;
-  onRecording(active: boolean): void;
+  onRecording(active: boolean, finish?: () => Promise<boolean>): void;
   /** One mic button among the picture's controls; why speaking isn't ready
    * opens on tap, and a failure is told in `notesTarget`. */
   compact?: boolean;
@@ -53,7 +53,11 @@ export function Speech({
   const warn = useWarning("voice.mark");
   const channel = useRef<SpeechLink | null>(null),
     unsubscribe = useRef<(() => void) | null>(null),
-    finishTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+    finishTimer = useRef<ReturnType<typeof setTimeout> | null>(null),
+    finishWaiters = useRef(new Set<(success: boolean) => void>()),
+    finishSent = useRef(false),
+    startedRef = useRef(false),
+    finishOutcome = useRef<boolean | null>(null);
   const speechCheck = readiness?.checks.find((c) => c.area === "speech");
   const ready =
     link.state === "online" &&
@@ -66,15 +70,31 @@ export function Speech({
     channel.current = null;
     if (finishTimer.current) clearTimeout(finishTimer.current);
   }, []);
+  const settleFinishWaiters = useCallback((success: boolean) => {
+    finishOutcome.current = success;
+    for (const resolve of finishWaiters.current) resolve(success);
+    finishWaiters.current.clear();
+  }, []);
   const stop = useCallback(() => {
+    if (finishSent.current) return;
+    finishSent.current = true;
     setRecording(false);
     setRms(0);
+    if (!startedRef.current) {
+      channel.current?.send({ type: "cancel" });
+      close();
+      setError("Recording stopped before transcription started. Your text is kept.");
+      setFinishing(false);
+      settleFinishWaiters(false);
+      return;
+    }
     if (!channel.current?.send({ type: "finish" })) {
       close();
       setError(
         "Recording stopped. The computer hasn’t confirmed the final transcript. Review the text kept here.",
       );
       setFinishing(false);
+      settleFinishWaiters(false);
       return;
     }
     setFinishing(true);
@@ -84,13 +104,26 @@ export function Speech({
       setError(
         "The final transcript hasn’t arrived. Your existing text is kept.",
       );
+      settleFinishWaiters(false);
     }, 15000);
     announce("Recording stopped");
-  }, [close]);
+  }, [close, settleFinishWaiters]);
+  const finishForSend = useCallback((): Promise<boolean> => {
+    if (!channel.current)
+      return Promise.resolve(finishOutcome.current ?? true);
+    if (finishOutcome.current !== null)
+      return Promise.resolve(finishOutcome.current);
+    const result = new Promise<boolean>((resolve) =>
+      finishWaiters.current.add(resolve),
+    );
+    if (recording && !finishSent.current) stop();
+    return result;
+  }, [recording, stop]);
+  const isRecording = recording || finishing;
   useEffect(() => {
-    onRecording(recording || finishing);
-    return () => onRecording(false);
-  }, [recording, finishing, onRecording]);
+    onRecording(isRecording, isRecording ? finishForSend : undefined);
+  }, [finishForSend, isRecording, onRecording]);
+  useEffect(() => () => onRecording(false), [onRecording]);
   useEffect(() => {
     if (!recording) return;
     // Modal editing cannot cover an active microphone stop control.
@@ -106,10 +139,12 @@ export function Speech({
   }, [recording, stop]);
   useEffect(
     () => () => {
+      const wasActive = channel.current !== null;
       channel.current?.send({ type: "cancel" });
       close();
+      if (wasActive) settleFinishWaiters(false);
     },
-    [close],
+    [close, settleFinishWaiters],
   );
   useEffect(() => {
     if ((!active || !ready) && (recording || finishing)) {
@@ -118,8 +153,9 @@ export function Speech({
       setRecording(false);
       setFinishing(false);
       setError("Recording ended. Review the text kept on this device.");
+      settleFinishWaiters(false);
     }
-  }, [active, ready, recording, finishing, close]);
+  }, [active, ready, recording, finishing, close, settleFinishWaiters]);
   useEffect(() => {
     if (!recording) return;
     const start = Date.now();
@@ -136,20 +172,44 @@ export function Speech({
       document.removeEventListener("visibilitychange", hidden);
     };
   }, [recording, stop]);
-  const start = () => {
-    if (!ready) return;
+  // The native recorder no longer prompts on start. Ask from the person's
+  // explicit Speak action, and don't open the mic if they left this screen.
+  const canRecord = useRef(false), askingForMic = useRef(false);
+  useEffect(() => {
+    canRecord.current = active && ready;
+    return () => { canRecord.current = false; };
+  }, [active, ready]);
+  const start = async () => {
+    if (!ready || askingForMic.current) return;
+    if (platform.requestSpeechMicrophone) {
+      askingForMic.current = true;
+      const granted = await platform.requestSpeechMicrophone().catch(() => false);
+      askingForMic.current = false;
+      if (!canRecord.current) return;
+      if (!granted) {
+        setExplain(false);
+        setError("Microphone access is off. Allow Microphone for Øphio in Settings, or keep typing.");
+        return;
+      }
+    }
     close();
+    finishSent.current = false;
+    startedRef.current = false;
+    finishOutcome.current = null;
     setExplain(false);
     setError(null);
     setEngine(null);
     setSeconds(0);
     const preferences = { ...voicePreferences(profile.profileId).get(), ...(keepAudio === undefined ? {} : { keepAudio }) },
       sessionId = uuidv7(Date.now()),
+      commentId = uuidv7(Date.now()),
       tapped = Date.now() - draft.createdAt;
     // Transcript times count from the first sound captured, which a
     // permission prompt or a slow link may hold for seconds after the tap.
     let captured: number | null = null;
-    store.update(draft.id, (d) => ({
+    // A recording is metadata and incoming words, not a drawing edit.
+    // Every undo and redo version must accept segments from this session.
+    store.arrive(draft.id, (d) => ({
       ...d,
       speech: {
         session_id: sessionId,
@@ -162,7 +222,9 @@ export function Speech({
     channel.current = speech;
     let started = false;
     const begin = () => {
+      if (finishSent.current) return;
       started = true;
+      startedRef.current = true;
       if (finishTimer.current) clearTimeout(finishTimer.current);
       if (
         !speech.send({
@@ -174,7 +236,9 @@ export function Speech({
       ) {
         close();
         setRecording(false);
+        setFinishing(false);
         setError("Speaking couldn’t start on the computer. Keep typing.");
+        settleFinishWaiters(false);
       }
     };
     unsubscribe.current = speech.listen((event) => {
@@ -200,6 +264,7 @@ export function Speech({
           setError(
             `${event.state.state === "offline" ? event.state.reason : event.state.detail} Your text is kept. Keep typing, or try Speak again after resolving this.`,
           );
+          settleFinishWaiters(false);
         }
         return;
       }
@@ -217,10 +282,10 @@ export function Speech({
             segment_id: `${sessionId}:${frame.segment.segment_id}`,
             start_ms: draftMs(frame.segment.start_ms + offset),
             end_ms: draftMs(frame.segment.end_ms + offset),
-          }),
+          }, commentId),
         );
       } else if (frame.type === "finished") {
-        store.record(draft.id, (d) =>
+        store.arrive(draft.id, (d) =>
           d.speech
             ? {
                 ...d,
@@ -236,6 +301,7 @@ export function Speech({
         close();
         setRecording(false);
         setFinishing(false);
+        settleFinishWaiters(true);
       } else if (frame.type === "error") {
         // The computer's words are terse engine text; say what is kept and what to do.
         const text = frame.message.trim().replace(/^./, (c) => c.toUpperCase());
@@ -245,13 +311,16 @@ export function Speech({
         close();
         setRecording(false);
         setFinishing(false);
+        settleFinishWaiters(false);
       }
     });
     finishTimer.current = setTimeout(() => {
       if (started) return;
       close();
       setRecording(false);
+      setFinishing(false);
       setError(`${profile.name} didn’t open speech. Keep typing.`);
+      settleFinishWaiters(false);
     }, 10000);
     setRecording(true);
     try {
@@ -323,15 +392,14 @@ export function Speech({
       footer={
         <>
           <Button onClick={() => setExplain(false)}>Keep typing</Button>
-          <Button variant="primary" icon={Mic} onClick={() => { warn.agreed(); start(); }}>
+          <Button variant="primary" icon={Mic} onClick={() => { warn.agreed(); void start(); }}>
             Start recording
           </Button>
         </>
       }
     >
       <p>
-        Circle one thing while explaining it, then the next. Review which
-        comment belongs to each mark.
+        Speak one complete comment for this recording. Mark what you’re describing if helpful; marks are optional. Review the transcript and any suggested links before sending.
       </p>
       <p className="an-paragraph">
         This device’s microphone streams audio to {profile.name} for
@@ -342,7 +410,7 @@ export function Speech({
         {voicePreferences(profile.profileId).get().keepAudio
           ? "Audio will be retained on the computer for correction."
           : "Keep audio is off."}{" "}
-        Nothing goes to the agent until you review and send. Text and images
+        Nothing goes to the agent until you send the reviewed comment. Text and images
         are sent without audio.
       </p>
       {warn.check}

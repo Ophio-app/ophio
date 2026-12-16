@@ -4,6 +4,7 @@ import { act, cleanup, fireEvent, render, screen, within } from "@testing-librar
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../app/context";
 import { UiStore } from "../app/ui";
+import type { AttentionItem } from "../protocol/types";
 import { createSimPlatform } from "../dev/sim/platform";
 import { ids } from "../dev/sim/scenario";
 import { Toasts } from "../design/Toast";
@@ -701,4 +702,182 @@ it("posts a new-version notice in the visible app despite the watcher, without r
   expect(window.__sim!.device.notifications.some((n) => n.id.endsWith("/release"))).toBe(true);
   expect(covered.mock.calls.flatMap(([, ids]) => ids)).not.toContain("release");
   offLock();
+});
+
+
+it("keeps deferred scheduled results out of alerts and posts the digest independently of Finished tasks", async () => {
+  const offLock = appLock(app.platform).start();
+  await advance();
+  const caps = app.session.state.get().capabilities!;
+  const watcher = backgroundAlerts(app.platform)!;
+  vi.spyOn(watcher, "covers").mockReturnValue(true);
+  const shown = vi.spyOn(app.platform.alerts!, "seen");
+  const notify = vi.spyOn(app.platform, "notify");
+  const legacyCaps = { ...caps, features: caps.features.filter(f => f !== "schedule_digest_v1") };
+  const sample = app.session.state.get().attention[ids.atReady]!;
+  const deferred: AttentionItem = { ...sample, attention_id: "overnight-result", kind: "completed", resolved_at: null,
+    quiet: false, alert_handled_at: undefined, approval_id: null, schedule_digest_deferred: true };
+  const digest: AttentionItem = { ...deferred, attention_id: "morning-digest", task_id: null, run_id: null,
+    schedule_digest: true, schedule_digest_deferred: undefined, title: "Morning schedule digest", body: "3 ran overnight, 1 needs you" };
+  const state = app.session.state.get();
+  const settings = notificationSettings(app.session).current();
+  const alert = { tier: () => "alert" as const };
+  expect(choose(deferred, state, settings, alert)).toBeNull();
+  const followed = deferred.task_id!;
+  expect(choose(deferred, { ...state, tasks: { ...state.tasks, [followed]: { ...state.tasks[followed]!, notify_done: true } } }, settings, alert)).not.toBeNull();
+  expect(choose(deferred, { ...state, capabilities: legacyCaps }, settings, alert)).not.toBeNull();
+  expect(choose({ ...deferred, kind: "question", alert: "question" }, state, settings, alert)).toEqual({ type: "question", tier: "alert" });
+  expect(choose(digest, state, settings, { tier: type => type === "schedule_digest" ? "off" : "alert" })).toBeNull();
+  expect(choose(digest, state, settings, { tier: type => type === "finished" ? "off" : "silent" })).toEqual({ type: "schedule_digest", tier: "silent" });
+  const raise = (items: AttentionItem[]) => act(() => app.session.state.set(s => ({ ...s,
+    attention: { ...s.attention, ...Object.fromEntries(items.map(item => [item.attention_id, item])) },
+  })));
+  raise([deferred, digest]);
+  await advance();
+  const notices = window.__sim!.device.notifications;
+  expect(notices.some(n => n.id.endsWith("/overnight-result"))).toBe(false);
+  const note = notices.find(n => n.id.endsWith("/morning-digest"));
+  expect(note).toMatchObject({ alertType: "schedule_digest", want: "silent", title: "Morning schedule digest",
+    route: { kind: "schedule_digest", profileId: app.profile.profileId, attentionId: "morning-digest" } });
+  expect(note?.body).toContain("3 ran overnight, 1 needs you");
+  expect(shown.mock.calls.flatMap(([, ids]) => ids)).not.toContain("overnight-result");
+  expect(shown.mock.calls.flatMap(([, ids]) => ids)).not.toContain("morning-digest");
+  raise([{ ...digest }]); await advance();
+  expect(notify.mock.calls.filter(([n]) => n.id.endsWith("/morning-digest"))).toHaveLength(1);
+  offLock();
+});
+
+it("alerts a held scheduled result once, under its own id, when grouping lets it go", async () => {
+  const offLock = appLock(app.platform).start();
+  await advance();
+  const watcher = backgroundAlerts(app.platform)!;
+  vi.spyOn(watcher, "covers").mockReturnValue(false);
+  const notify = vi.spyOn(app.platform, "notify");
+  act(() => visibility("hidden"));
+  const sample = app.session.state.get().attention[ids.atReady]!;
+  const held: AttentionItem = { ...sample, attention_id: "held-result", kind: "completed", resolved_at: null,
+    quiet: false, alert_handled_at: undefined, approval_id: null, schedule_digest_deferred: true };
+  const raise = (item: AttentionItem) => act(() => app.session.state.set(s => ({ ...s,
+    attention: { ...s.attention, [item.attention_id]: item } })));
+  raise(held); await advance();
+  const posts = () => notify.mock.calls.filter(([n]) => n.id.endsWith("/held-result"));
+  expect(posts()).toHaveLength(0);
+  raise({ ...held, schedule_digest_deferred: false }); await advance();
+  expect(posts()).toHaveLength(1);
+  raise({ ...held, schedule_digest_deferred: false, body: "Updated" }); await advance();
+  expect(posts()).toHaveLength(1);
+  offLock();
+});
+
+function digestItem(id: string, created_at: number): AttentionItem {
+  return {
+    ...app.session.state.get().attention[ids.atReady]!, attention_id: id, created_at,
+    task_id: null, run_id: null, approval_id: null, kind: "completed", resolved_at: null,
+    quiet: false, alert_handled_at: undefined, schedule_digest: true,
+    title: "Morning schedule digest", body: "3 ran overnight, 1 needs you",
+  };
+}
+
+function addDigests(...items: AttentionItem[]) {
+  act(() => app.session.state.set(s => ({ ...s,
+    attention: { ...s.attention, ...Object.fromEntries(items.map(item => [item.attention_id, item])) },
+  })));
+}
+
+it("posts only the latest missed digest on foreground-only cold start and does not replay it on reopening", async () => {
+  stop();
+  const platform = { ...app.platform, alerts: undefined, notify: vi.fn(async (_note: LocalNotification) => {}) };
+  const older = digestItem("older-digest", 1), latest = digestItem("latest-digest", 2);
+  addDigests(older, latest);
+  stop = watchAttention(platform, app.session, app.profile.name);
+  await advance();
+  expect(platform.notify.mock.calls.map(([note]) => note.route)).toEqual([
+    { kind: "schedule_digest", profileId: app.profile.profileId, attentionId: latest.attention_id },
+  ]);
+  stop();
+  stop = watchAttention(platform, app.session, app.profile.name);
+  await advance();
+  expect(platform.notify).toHaveBeenCalledTimes(1);
+});
+
+it("offers a missed digest again on the next cold start when the phone refused to post it", async () => {
+  stop();
+  const refused = vi.fn(async (_note: LocalNotification) => { throw new Error("Task alerts are off."); });
+  const platform = { ...app.platform, alerts: undefined, notify: refused };
+  const digest = digestItem("refused-digest", 3);
+  addDigests(digest);
+  stop = watchAttention(platform, app.session, app.profile.name);
+  await advance();
+  expect(refused).toHaveBeenCalledTimes(1);
+  stop();
+  // Alerts allowed again: the next start posts it, and the one after does not.
+  const posts = vi.fn(async (_note: LocalNotification) => {});
+  const allowed = { ...platform, notify: posts };
+  stop = watchAttention(allowed, app.session, app.profile.name);
+  await advance();
+  expect(posts.mock.calls.map(([note]) => note.route)).toEqual([
+    { kind: "schedule_digest", profileId: app.profile.profileId, attentionId: digest.attention_id },
+  ]);
+  stop();
+  stop = watchAttention(allowed, app.session, app.profile.name);
+  await advance();
+  expect(posts).toHaveBeenCalledTimes(1);
+});
+
+it.each([true, false])("posts the refused digest once when the app returns from Settings with permission (caught up: %s)", async caughtUp => {
+  stop();
+  const device = window.__sim!.device;
+  const platform = { ...app.platform, alerts: undefined, notify: vi.fn(app.platform.notify!) };
+  const latest = digestItem(`settings-digest-${caughtUp}`, 5);
+  addDigests(digestItem("older-settings-digest", 4), latest);
+  permission("blocked");
+  stop = watchAttention(platform, app.session, app.profile.name);
+  await advance();
+  const id = `${app.profile.profileId}/${latest.attention_id}`;
+  expect(platform.notify).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id }));
+  expect(device.notifications).toHaveLength(0);
+
+  visibility("hidden");
+  permission("granted");
+  await advance();
+  expect(platform.notify).toHaveBeenCalledTimes(1);
+  if (!caughtUp) act(() => app.session.state.set(s => ({ ...s, caughtUp: false })));
+  visibility("visible");
+  if (!caughtUp) {
+    expect(platform.notify).toHaveBeenCalledTimes(1);
+    act(() => app.session.state.set(s => ({ ...s, caughtUp: true })));
+  }
+  await advance();
+  expect(device.notifications.map(note => note.id)).toEqual([id]);
+
+  visibility("hidden");
+  visibility("visible");
+  await advance();
+  expect(platform.notify.mock.calls.map(([note]) => note.id)).toEqual([id, id]);
+  expect(device.notifications.map(note => note.id)).toEqual([id]);
+});
+
+it("posts and remembers a pending digest only once when its watcher is replaced", async () => {
+  stop();
+  let finish!: () => void;
+  const pending = new Promise<void>(resolve => { finish = resolve; });
+  const platform = { ...app.platform, alerts: undefined, notify: vi.fn((_note: LocalNotification) => pending) };
+  const digest = digestItem("pending-digest", 6);
+  const key = `shown-schedule-digests.${app.profile.profileId}`;
+  addDigests(digest);
+  stop = watchAttention(platform, app.session, app.profile.name);
+  await advance();
+  expect(platform.notify).toHaveBeenCalledTimes(1);
+  expect(localStorage.getItem(key)).toBeNull();
+
+  stop();
+  stop = watchAttention(platform, app.session, app.profile.name);
+  await advance();
+  finish();
+  await advance();
+  visibility("hidden");
+  visibility("visible");
+  await advance();
+  expect(platform.notify).toHaveBeenCalledTimes(1);
+  expect(JSON.parse(localStorage.getItem(key) ?? "[]")).toContain(digest.attention_id);
 });

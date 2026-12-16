@@ -5,7 +5,7 @@
 use crate::{CompanionHub, api::Caller, error, unsupported};
 use ports::TerminalEvent;
 use protocol::{model::*, terminal::TerminalState, *};
-use std::{path::PathBuf, time::Duration};
+use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
 use tokio::time::Instant;
 
 /// How long a started server has to answer.
@@ -35,14 +35,67 @@ impl CompanionHub {
                 "Ophio wasn't given the command that starts this preview's server",
             )
         })?;
+        // An agent still in its turn can show the page again, with another
+        // command or from a limited chat, after the person read this one.
+        // The phone warns unless the command is recorded as a full-access
+        // chat's.
+        let warns = p.start_sandboxed != Some(false);
+        match command {
+            Command::CheckPreview {
+                shown: Some(shown), ..
+            } if shown != start => {
+                return Err(error(
+                    ErrorCode::Conflict,
+                    "The command that starts this preview changed after you saw it. Look at the new one before starting it.",
+                ));
+            }
+            Command::CheckPreview {
+                shown: Some(_),
+                warned: Some(warned),
+                ..
+            } if *warned != warns => {
+                return Err(error(
+                    ErrorCode::Conflict,
+                    "Whether an agent in a limited chat gave this preview's command changed after you saw it. Look again before starting it.",
+                ));
+            }
+            // A phone from before that warning shows none, so it can't start
+            // a command a limited chat gave.
+            Command::CheckPreview { shown: None, .. } if p.start_sandboxed == Some(true) => {
+                return Err(error(
+                    ErrorCode::InvalidRequest,
+                    "An agent in a limited chat gave this preview's command, so Ophio on this phone needs updating to start it: the update shows what that command could do first.",
+                ));
+            }
+            _ => {}
+        }
         let terminal = (self.inner.terminal.as_ref()).ok_or_else(|| unsupported("Terminal"))?;
         let title = format!("Preview: {}", p.label);
-        let id = {
+        // The map's own lock is held only to find this preview's slot (and to
+        // forget slots of terminals that are gone), never while a shell opens,
+        // so one preview's start never holds up another's. The slot's lock is
+        // what makes two requests for the same preview start one shell.
+        let slot = {
             let mut servers = self.inner.preview_servers.lock().await;
-            let open = match servers.get(&p.preview_id) {
-                Some(id) => (terminal.info(*id).await)
+            let running: HashSet<TerminalId> = (terminal.list().await.into_iter())
+                .filter(|t| t.state == TerminalState::Running)
+                .map(|t| t.terminal_id)
+                .collect();
+            servers.retain(|_, slot| {
+                // One a request holds is still being started or waited on.
+                Arc::strong_count(slot) > 1
+                    || slot
+                        .try_lock()
+                        .is_ok_and(|id| id.is_some_and(|id| running.contains(&id)))
+            });
+            servers.entry(p.preview_id).or_default().clone()
+        };
+        let id = {
+            let mut recorded = slot.lock().await;
+            let open = match *recorded {
+                Some(id) => (terminal.info(id).await)
                     .is_some_and(|t| t.state == TerminalState::Running)
-                    .then_some(*id),
+                    .then_some(id),
                 None => None,
             };
             match open {
@@ -51,9 +104,9 @@ impl CompanionHub {
                     let id = self
                         .open_project_shell(caller, command, p.project_id, &title)
                         .await?;
-                    servers.insert(p.preview_id, id);
+                    *recorded = Some(id);
                     if let Err(e) = Self::type_line(terminal.as_ref(), id, start).await {
-                        servers.remove(&p.preview_id);
+                        *recorded = None;
                         let _ = terminal.close(id).await;
                         return Err(e);
                     }

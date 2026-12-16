@@ -61,10 +61,13 @@ impl Real {
     }
 
     /// Asks the running Øphio, connecting again next time if the
-    /// connection was lost.
+    /// connection was lost. Øphio ends the connection after any owner
+    /// request it turns down, such as one an agent may be typing.
     async fn owner(&mut self, request: OwnerRequest) -> Result<OwnerResponse> {
         let result = self.client().await?.request(&request).await;
-        self.forget_if_lost(&result);
+        if result.is_err() {
+            self.client = None;
+        }
         result
     }
 
@@ -520,6 +523,7 @@ impl Host for Real {
     ) -> Result<TaskId> {
         let receipt = self
             .command(Command::CreateTask {
+                goal: false,
                 origin: None,
                 from_chat: None,
                 github: None,
@@ -551,6 +555,7 @@ impl Host for Real {
                 placement: TaskPlacement::StartNow,
                 agent_chosen: None,
                 conversation: None,
+                continue_outside: None,
                 access: None,
                 review: None,
             })
@@ -640,6 +645,7 @@ impl Host for Real {
             .query(Query::Snapshot {
                 reads_withheld: Some(true),
                 account_items: false,
+                schedule_digest: false,
             })
             .await?
         else {

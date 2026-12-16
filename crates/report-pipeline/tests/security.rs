@@ -155,6 +155,38 @@ fn provenance_key_is_persistent_and_all_link_and_metadata_tampering_is_rejected(
 }
 #[test]
 #[cfg(unix)]
+fn a_key_file_a_crash_left_short_is_replaced_and_a_whole_one_never_is() {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
+    for short in [&b""[..], &[9u8; 31][..]] {
+        let d = tempfile::tempdir().unwrap();
+        let path = d.path().join("report-pipeline.ed25519");
+        // What an earlier version's first write left when it was cut short.
+        std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .mode(0o600)
+            .open(&path)
+            .unwrap();
+        std::fs::write(&path, short).unwrap();
+        let key = PipelineKey::load_or_create(d.path()).unwrap();
+        let written = std::fs::read(&path).unwrap();
+        assert_eq!(written.len(), 32);
+        let metadata = std::fs::metadata(&path).unwrap();
+        assert_eq!(metadata.permissions().mode() & 0o777, 0o600);
+        // The key that was written is the one in use, and it stays.
+        let again = PipelineKey::load_or_create(d.path()).unwrap();
+        assert_eq!(again.public_key(), key.public_key());
+        assert_eq!(std::fs::read(&path).unwrap(), written);
+        // Nothing but the key is left in the folder.
+        let names: Vec<_> = std::fs::read_dir(d.path())
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect();
+        assert_eq!(names, ["report-pipeline.ed25519"]);
+    }
+}
+#[test]
+#[cfg(unix)]
 fn provenance_refuses_insecure_key_permissions_symlinks_and_wrong_size() {
     use std::os::unix::fs::PermissionsExt;
     let d = tempfile::tempdir().unwrap();
@@ -163,8 +195,14 @@ fn provenance_refuses_insecure_key_permissions_symlinks_and_wrong_size() {
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
     assert!(PipelineKey::load_or_create(d.path()).is_err());
     std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
-    std::fs::write(&path, b"short").unwrap();
+    std::fs::write(&path, [7u8; 33]).unwrap();
     assert!(PipelineKey::load_or_create(d.path()).is_err());
+    // A short file is not a key, but only a private one is taken for a
+    // first write a crash cut short.
+    std::fs::write(&path, b"short").unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o644)).unwrap();
+    assert!(PipelineKey::load_or_create(d.path()).is_err());
+    assert_eq!(std::fs::read(&path).unwrap(), b"short");
     let d = tempfile::tempdir().unwrap();
     let outside = tempfile::NamedTempFile::new().unwrap();
     std::os::unix::fs::symlink(outside.path(), d.path().join("report-pipeline.ed25519")).unwrap();

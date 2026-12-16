@@ -10,6 +10,10 @@ describe("projectFileLink", () => {
     expect(projectFileLink("/home/sam/site/out/shot.png", root)).toBe("out/shot.png");
     expect(projectFileLink("file:///home/sam/site/README.md", root)).toBe("README.md");
   });
+  it("decodes a filename once without treating an encoded hash as a fragment", () => {
+    expect(projectFileLink("docs/Plan%20%231.md#top", root)).toBe("docs/Plan #1.md");
+    expect(projectFileLink("docs/Plan%20%25231.md?view=1#top", root)).toBe("docs/Plan %231.md");
+  });
   it("opens the file a cited line is in", () => {
     expect(projectFileLink("/home/sam/site/docs/report.md:12", root)).toBe("docs/report.md");
     expect(projectFileLink("docs/report.md:12", root)).toBe("docs/report.md");
@@ -25,6 +29,10 @@ describe("projectFileLink", () => {
     expect(projectFileLink("C:\\Users\\sam\\site\\docs\\report.md", windows)).toBe("docs/report.md");
     expect(projectFileLink("C:\\Users\\sam\\site\\docs\\report.md:12", windows)).toBe("docs/report.md");
     expect(projectFileLink("C:/Users/sam/site/docs/report.md:12:5", windows)).toBe("docs/report.md");
+    expect(projectFileLink("c:/Users/sam/site/docs/report.md", windows)).toBe("docs/report.md");
+    expect(projectFileLink("d:/Users/sam/site/docs/report.md", windows)).toBeNull();
+    expect(projectFileLink("c:/Users/sam/sitex/docs/report.md", windows)).toBeNull();
+    expect(projectFileLink("c:/Users/sam/site/%2e%2e/other/report.md", windows)).toBeNull();
     expect(projectFileLink("C:\\Users\\sam\\other\\report.md:12", windows)).toBeNull();
   });
   it("leaves web addresses, anchors and anywhere else alone", () => {
@@ -41,6 +49,9 @@ describe("projectFileLink", () => {
     expect(projectFileLink("/home/sam/site:12", root)).toBeNull();
     expect(projectFileLink("../secrets.txt", root)).toBeNull();
     expect(projectFileLink("../secrets.txt:3", root)).toBeNull();
+    expect(projectFileLink("docs/%2e%2e%5csecrets.txt", root)).toBeNull();
+    expect(projectFileLink("%2fhome/sam/site/docs/report.md", root)).toBeNull();
+    expect(projectFileLink("docs/malformed%GG.md", root)).toBeNull();
     expect(projectFileLink("docs/report.md", undefined)).toBeNull();
   });
 });

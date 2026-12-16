@@ -38,6 +38,66 @@ async fn download(f: &Fixture, caller: &Caller, artifact_id: ArtifactId) -> Comm
 }
 
 #[tokio::test]
+async fn replayed_upload_receipts_are_private_and_preserve_artifact_identity() {
+    let f = Fixture::new().await;
+    let owner = Caller::local_owner();
+    let other = device_with(
+        &f,
+        7,
+        Grants {
+            transfers: true,
+            ..Grants::default()
+        },
+    )
+    .await;
+    let bytes = b"same bytes";
+    let mut completed = Vec::new();
+    for _ in 0..2 {
+        let id = upload_record(&f, bytes, None, TransferDestination::Artifact).await;
+        let mut sink = f.hub.upload(&owner, id).await.unwrap();
+        sink.write(bytes).await.unwrap();
+        let done = sink.finish().await.unwrap();
+        assert!(done.artifact_id.is_some());
+        completed.push((id, done));
+    }
+    assert_ne!(completed[0].1.artifact_id, completed[1].1.artifact_id);
+    for (id, done) in &completed {
+        let refused = f.hub.upload(&other, *id).await.err().unwrap();
+        assert_eq!(refused.code, ErrorCode::PermissionDenied);
+        let mut sink = f.hub.upload(&owner, *id).await.unwrap();
+        assert_eq!(sink.resume_at(), bytes.len() as u64);
+        assert_eq!(
+            sink.write(b"new bytes").await.unwrap_err().code,
+            ErrorCode::Conflict
+        );
+        assert_eq!(&sink.finish().await.unwrap(), done);
+    }
+
+    // Model a completed upload from before the receipt association was stored.
+    let (id, done) = &completed[0];
+    f.hub
+        .write(|tx| {
+            tx.delete("transfer_artifact", *id)?;
+            Ok(())
+        })
+        .unwrap();
+    let sink = f.hub.upload(&owner, *id).await.unwrap();
+    assert_eq!(sink.resume_at(), bytes.len() as u64);
+    let replay = sink.finish().await.unwrap();
+    assert_eq!(replay.sha256, done.sha256);
+    assert_eq!(
+        replay.artifact_id, None,
+        "never guess an artifact by identical hash"
+    );
+    let count = f
+        .hub
+        .read(|r| Ok(r.list::<protocol::model::ArtifactMeta>("artifact")?.len()))
+        .unwrap();
+    assert_eq!(count, 2, "receipt recovery never creates an artifact");
+    f.close().await;
+}
+
+#[tokio::test]
 async fn transfers_alone_reach_only_the_callers_own_artifacts() {
     let f = Fixture::new().await;
     let transfers = Grants {

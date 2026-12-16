@@ -2,6 +2,9 @@
 import type { AgentFileGroup, NewlineStyle, RootKind } from "../../protocol/types";
 
 export const READ_LIMIT = 512 * 1024;
+/** Why a file or folder the computer marks read only can't be changed here:
+ * Antigravity's settings, and files that make Git or an agent run commands. */
+export const RUNS_COMMANDS = "Change it on the computer. Library doesn’t change settings or hooks that can make programs run commands.";
 export const basename = (path: string) => path.split("/").at(-1) || path;
 export const dirname = (path: string) =>
   path.includes("/") ? path.slice(0, path.lastIndexOf("/")) : "";

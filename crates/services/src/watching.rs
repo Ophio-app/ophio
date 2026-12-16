@@ -17,6 +17,71 @@ use protocol::{
 
 /// How the turn a wake starts opens.
 pub(crate) const WAKE: &str = "You asked Ophio to wake you:";
+const WAKE_INSTRUCTIONS: &str = "\nCheck on it now. If it still isn't ready, call wake_me again and end your turn; otherwise carry on.";
+
+/// Whether this reminder came from a goal turn. Old reminders recorded the
+/// requesting run in the matching Watching note, but not on the delivery.
+pub(crate) fn goal_wake(
+    r: &store::Read<'_>,
+    task: &Task,
+    followup: &Followup,
+) -> store::Result<bool> {
+    if followup.kind != crate::followups::FollowupKind::Wake || task.goal.is_none() {
+        return Ok(false);
+    }
+    if let Some(from_goal) = followup.wake_from_goal {
+        return Ok(from_goal);
+    }
+    let Some(reason) = followup.text.strip_prefix(WAKE).and_then(|text| {
+        text.strip_prefix(' ')
+            .and_then(|text| text.strip_suffix(WAKE_INSTRUCTIONS))
+    }) else {
+        // A helper's timeout isn't a timed reminder asked for by a goal.
+        return Ok(false);
+    };
+    let note = format!("Watching: {reason}. Ophio wakes the agent in ");
+    let mut before = None;
+    loop {
+        let (items, more) = r.timeline(task.task_id, before, 64)?;
+        for item in items.iter().rev() {
+            if item.at == followup.made_at
+                && let Some(run_id) = item.run_id
+                && matches!(&item.item, TimelineBody::Note { text, .. } if text.starts_with(&note))
+            {
+                return crate::goal::is_turn(r, run_id);
+            }
+        }
+        if !more {
+            // If the original note is gone, use the last turn only when it
+            // could have requested this wake, not a later ordinary turn.
+            return match task.current_run {
+                Some(id)
+                    if r.get::<Run>("run", id)?
+                        .is_some_and(|run| run.admitted_at <= followup.made_at) =>
+                {
+                    crate::goal::is_turn(r, id)
+                }
+                _ => Ok(false),
+            };
+        }
+        before = items.first().map(|item| item.seq);
+    }
+}
+
+/// Withdraws a goal's reminder and clears its displayed wake in the caller's
+/// task update, without touching reminders or answers from ordinary turns.
+pub(crate) fn cancel_goal_wake(tx: &mut store::Write<'_>, task: &mut Task) -> store::Result<bool> {
+    let key = wake_key(task.task_id);
+    let Some(wake) = tx.read().get::<Followup>(FOLLOWUP, &key)? else {
+        return Ok(false);
+    };
+    if !goal_wake(&tx.read(), task, &wake)? {
+        return Ok(false);
+    }
+    tx.delete(FOLLOWUP, &key)?;
+    task.wake = None;
+    Ok(true)
+}
 
 impl CompanionHub {
     /// Wakes `task`'s agent in `minutes`, for `reason`. A newer wake
@@ -29,17 +94,29 @@ impl CompanionHub {
         reason: String,
         person_reason: Option<String>,
     ) -> Result<String, ProtocolError> {
-        if self.run_stopped(run_id)? {
-            return Err(error(ErrorCode::Expired, "Run is no longer active"));
-        }
         let now = self.inner.clock.now();
         let at = Timestamp(now.0.saturating_add(i64::from(minutes) * 60_000));
         self.write(|tx| {
-            let text = format!(
-                "{WAKE} {reason}\nCheck on it now. If it still isn't ready, call wake_me again and end your turn; otherwise carry on."
-            );
-            Followup::wake(task.task_id, text, at, now).put(tx)?;
+            // Recheck under the same lock as goal settlement and Stop. A
+            // request that was in flight then cannot restore today's wake.
+            if crate::runs::stopped(&tx.read(), run_id)? {
+                return Err(error(ErrorCode::Expired, "Run is no longer active").into());
+            }
             let mut t: Task = tx.read().require("task", task.task_id)?;
+            let from_goal = crate::goal::is_turn(&tx.read(), run_id)?;
+            if from_goal && (!crate::goal::active(&t) || t.current_run != Some(run_id)) {
+                return Err(error(ErrorCode::Expired, "Goal turn is no longer active").into());
+            }
+            // A GitHub update can remove the tools between scheduling and waking.
+            let instructions = if t.github.is_some() {
+                "\nCheck on it within this turn's access. If it isn't ready, use wake_me again only if available. If access blocks you, finish what you can locally and report what remains instead of waiting."
+            } else {
+                WAKE_INSTRUCTIONS
+            };
+            let text = format!("{WAKE} {reason}{instructions}");
+            let mut wake = Followup::wake(task.task_id, text, at, now);
+            wake.wake_from_goal = Some(from_goal);
+            wake.put(tx)?;
             t.wake = Some(TaskWake {
                 at,
                 reason: reason.clone(),
@@ -56,7 +133,11 @@ impl CompanionHub {
                     at: now,
                     run_id: Some(run_id),
                     item: TimelineBody::Note {
-                        text: format!("Watching: {reason}. Ophio wakes the agent in {}.", span(minutes)),
+                        text: format!(
+                            "Watching: {reason}. Ophio wakes the agent in {}.",
+                            span(minutes)
+                        ),
+                        update: None,
                     },
                 },
             })?;

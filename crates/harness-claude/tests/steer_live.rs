@@ -36,6 +36,7 @@ fn input(text: &str) -> PromptInput {
 async fn a_real_steer_is_read_in_its_turn_and_a_held_followup_goes_at_once() {
     let model = std::env::var("OPHIO_LIVE_MODEL").unwrap_or_else(|_| "claude-haiku-4-5".into());
     let spec = RunSpec {
+        started_by: ports::RunStarter::Ophio,
         run_id: protocol::RunId::new(),
         task_id: protocol::TaskId::new(),
         mode: TaskMode::Work,
@@ -46,7 +47,9 @@ async fn a_real_steer_is_read_in_its_turn_and_a_held_followup_goes_at_once() {
         model: Some(model),
         effort: None,
         launch_policy: Some(LaunchPolicy::BypassPermissions),
+        helper_policy: None,
         resume_session: None,
+        fork_from: None,
         resume_from_mode: None,
         mission: None,
         branch: None,

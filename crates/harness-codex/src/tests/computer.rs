@@ -163,6 +163,160 @@ async fn computer_use_runs_read_only_with_the_six_tools_and_nothing_of_its_own()
 }
 
 #[tokio::test]
+async fn computer_steer_without_a_native_turn_is_never_queued_or_started() {
+    use tokio::{io::AsyncWriteExt, net::UnixListener};
+
+    // Hold the start request either before the native id arrives or after
+    // Codex answered without an active turn. Neither is a steering target.
+    for answered in [false, true] {
+        let (dir, adapter, mut spec) = computer_fixture();
+        if answered {
+            spec.prompt.text = "already-complete".into();
+        }
+        let listener = UnixListener::bind(dir.path().join("start.sock")).unwrap();
+        let mut run = adapter.start_run(spec).await.unwrap();
+        let mut gate = boundary::gate(&listener).await;
+        if answered {
+            while !matches!(
+                event(&mut run.events).await,
+                HarnessEvent::AgentTextDelta { .. }
+            ) {}
+        }
+        run.control.person_spoke();
+        let result = run
+            .control
+            .send_message(
+                MessageRef(protocol::CommandId::new()),
+                PromptInput {
+                    text: "correction".into(),
+                    images: vec![],
+                },
+                MessageDelivery::Steer,
+            )
+            .await;
+        assert!(matches!(result, Err(HarnessError::NotActive)), "{result:?}");
+        gate.write_all(b"x").await.unwrap();
+        assert_eq!(exit(&mut run, &mut vec![]).await, RunExit::Completed);
+        let raw = std::fs::read_to_string(dir.path().join("stdin.jsonl")).unwrap();
+        assert!(!raw.contains("correction"));
+        assert_eq!(raw.matches("turn/start").count(), 1);
+    }
+}
+
+#[tokio::test]
+async fn computer_steer_cannot_follow_an_explicit_message_into_a_new_native_turn() {
+    let (dir, adapter, mut spec) = computer_fixture();
+    spec.prompt.text = "await-steer".into();
+    let mut run = adapter.start_run(spec).await.unwrap();
+    while !matches!(event(&mut run.events).await, HarnessEvent::TurnStarted) {}
+    let first = run.control.computer_turn().unwrap();
+    let input = |text: &str| PromptInput {
+        text: text.into(),
+        images: vec![],
+    };
+    let id = || MessageRef(protocol::CommandId::new());
+    assert_eq!(
+        run.control
+            .send_message(id(), input("await-steer"), MessageDelivery::NextTurn)
+            .await
+            .unwrap(),
+        DeliveryState::QueuedForBoundary
+    );
+    assert_eq!(
+        run.control
+            .steer_computer(id(), input("finish first"), first)
+            .await
+            .unwrap(),
+        DeliveryState::NativeDelivered
+    );
+    while !matches!(event(&mut run.events).await, HarnessEvent::TurnStarted) {}
+    let second = run.control.computer_turn().unwrap();
+    assert_ne!(first, second);
+    assert!(matches!(
+        run.control
+            .steer_computer(id(), input("stale"), first)
+            .await,
+        Err(HarnessError::NotActive)
+    ));
+    assert_eq!(
+        run.control
+            .steer_computer(id(), input("finish second"), second)
+            .await
+            .unwrap(),
+        DeliveryState::NativeDelivered
+    );
+    assert_eq!(exit(&mut run, &mut vec![]).await, RunExit::Completed);
+    let input = frames(&dir);
+    let steered: Vec<_> = input
+        .iter()
+        .filter(|frame| frame["method"] == "turn/steer")
+        .map(|frame| &frame["params"]["input"][0]["text"])
+        .collect();
+    assert_eq!(steered, ["finish first", "finish second"]);
+}
+
+#[tokio::test]
+async fn computer_steer_targets_one_turn_and_never_retries_a_native_rejection() {
+    for text in ["correction", "too late", "refuse"] {
+        let (dir, adapter, mut spec) = computer_fixture();
+        spec.prompt.text = "await-steer".into();
+        let mut run = adapter.start_run(spec).await.unwrap();
+        while !matches!(event(&mut run.events).await, HarnessEvent::TurnStarted) {}
+        let message = MessageRef(protocol::CommandId::new());
+        let result = run
+            .control
+            .send_message(
+                message,
+                PromptInput {
+                    text: text.into(),
+                    images: vec![],
+                },
+                MessageDelivery::Steer,
+            )
+            .await;
+        let expected = match text {
+            "too late" => {
+                assert!(matches!(result, Err(HarnessError::NotActive)), "{result:?}");
+                DeliveryState::Failed
+            }
+            "refuse" => {
+                assert!(
+                    matches!(result, Err(HarnessError::Unsupported(_))),
+                    "{result:?}"
+                );
+                DeliveryState::Failed
+            }
+            _ => {
+                assert_eq!(result.unwrap(), DeliveryState::NativeDelivered);
+                DeliveryState::NativeDelivered
+            }
+        };
+        let mut deliveries = Vec::new();
+        loop {
+            match event(&mut run.events).await {
+                HarnessEvent::MessageDelivery { message_ref, state } => {
+                    deliveries.push((message_ref, state))
+                }
+                HarnessEvent::Exited { exit, .. } => {
+                    assert_eq!(exit, RunExit::Completed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert_eq!(deliveries, [(message, expected)]);
+        let input = frames(&dir);
+        let turns: Vec<_> = input
+            .iter()
+            .filter(|frame| frame["method"] == "turn/start" || frame["method"] == "turn/steer")
+            .collect();
+        assert_eq!(turns.len(), 2);
+        assert_eq!(turns[1]["method"], "turn/steer");
+        assert_eq!(turns[1]["params"]["expectedTurnId"], "turn-1");
+    }
+}
+
+#[tokio::test]
 async fn computer_use_stops_a_run_that_reaches_for_anything_else() {
     let (_dir, adapter, mut spec) = computer_fixture();
     // The fixture's usual turn runs a command and changes a file.
@@ -254,4 +408,22 @@ async fn the_run_catalog_drops_what_each_model_brings_by_itself() {
         assert_eq!(model["priority"], 1);
     }
     assert_eq!(launch.models.len(), 2);
+}
+
+#[tokio::test]
+async fn explicit_empty_also_confirms_helpers_are_off_for_computer_use() {
+    let (dir, adapter, mut spec) = computer_fixture();
+    spec.helper_policy = Some(vec![]);
+    let mut run = adapter.start_run(spec).await.unwrap();
+    assert_eq!(exit(&mut run, &mut vec![]).await, RunExit::Completed);
+    let frames = frames(&dir);
+    let find = |method| frames.iter().position(|f| f["method"] == method).unwrap();
+    let (thread, verify, turn) = (
+        find("thread/start"),
+        find("experimentalFeature/list"),
+        find("turn/start"),
+    );
+    assert!(thread < verify && verify < turn);
+    assert_eq!(frames[thread]["params"]["sandbox"], "read-only");
+    assert_eq!(frames[thread]["params"]["approvalPolicy"], "never");
 }

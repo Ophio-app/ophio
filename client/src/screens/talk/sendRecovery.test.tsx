@@ -53,9 +53,16 @@ class Link implements ControlLink {
     };
   }
   accept() {
+    const receipt = this.receipt();
     this.listener?.({
       type: "frame",
-      frame: { type: "receipt", ...this.receipt() },
+      frame: { type: "receipt", ...receipt },
+    });
+    // The computer's record of the admission follows its answer.
+    this.listener?.({
+      type: "frame",
+      frame: { type: "event", seq: 1, at: 1, source: { kind: "companion" }, provenance: "native",
+        event: { type: "command_progress", command_id: receipt.command_id, stage: "host_accepted", detail: null } },
     });
   }
   drop() {

@@ -2,7 +2,7 @@
 //
 // Phone-local annotation drafts. A draft holds source images or
 // clips, labelled marks, linked comments and reproduction steps. It stays on
-// the phone until the person sends it through review, when each
+// the phone until the person sends it, when each
 // source is uploaded as an artifact and the draft becomes an immutable
 // AnnotationBundle revision. Closing or losing the connection never sends
 // or discards it.
@@ -68,7 +68,7 @@ export interface AnnotationDraft {
   createdAt: number;
   updatedAt: number;
   sources: SourceDraft[];
-  /** Deleted marks stay (flagged) so comments that pointed at them show as unresolved. */
+  /** Deleted marks stay (flagged) so undo restores the same mark and links. */
   marks: Mark[];
   comments: Comment[];
   steps: ReproStep[];
@@ -91,6 +91,8 @@ export interface AnnotationDraft {
   held?: Record<string, number>;
   retainedBlobKeys?: string[];
   deletedSpeechSegments?: string[];
+  /** Wire UUIDs assigned once to comments saved with old local-only IDs. */
+  legacyCommentIds?: Record<string, string>;
   pauseUnconfirmed?: boolean;
   mode?: "annotate" | "steps";
   expected?: string;
@@ -132,8 +134,6 @@ export interface AnnotationSummary {
   marks: number;
   comments: number;
   steps: number;
-  /** Comments with any missing, excluded, deleted, or unconfirmed target. */
-  unresolved: number;
 }
 
 /** "A"…"Z", "AA"… */
@@ -165,7 +165,6 @@ export function summarize(d: AnnotationDraft): AnnotationSummary {
     marks: live.size,
     comments: d.comments.filter((c) => c.text.trim()).length,
     steps: d.steps.length,
-    unresolved: d.comments.filter((c) => commentUnresolved(d, c)).length,
   };
 }
 
@@ -259,16 +258,43 @@ export function outgoingSources(d: AnnotationDraft): SourceDraft[] {
   );
 }
 
-export function commentUnresolved(d: AnnotationDraft, c: Comment): boolean {
-  const state = d.commentState?.[c.comment_id];
-  if (state === "unresolved" || state === "suggested") return true;
+/** Links as the recipient will see them. A draft keeps its original links for
+ * undo, but a missing target makes the entire comment general when sent. */
+export function commentLinks(d: AnnotationDraft, c: Comment): Pick<Comment, "mark_ids" | "link_origins"> {
+  const suggested = d.commentState?.[c.comment_id] === "suggested" ? d.suggestions?.[c.comment_id] : undefined;
+  const ids = suggested ?? c.mark_ids;
   const sources = new Set(outgoingSources(d).map((s) => s.key));
-  return c.mark_ids.some(
-    (id) =>
-      !d.marks.some(
-        (m) => m.mark_id === id && !m.deleted && sources.has(m.source_key),
-      ),
-  );
+  const mark_ids = ids.every((id) => d.marks.some((m) => m.mark_id === id && !m.deleted && sources.has(m.source_key))) ? ids : [];
+  return {
+    mark_ids,
+    link_origins: mark_ids.map((_, i) => suggested ? "suggested_accepted" : (c.link_origins[i] ?? "manual")),
+  };
+}
+
+/** Preview or save pending text with the targets the person picked. */
+export function pendingTypedComment(d: AnnotationDraft, id: string): Comment | null {
+  const composer = d.composer;
+  if (!composer || !composer.text.trim()) return null;
+  const targets = composer.general ? [] : composer.targets;
+  return {
+    comment_id: id,
+    text: composer.text.trim(),
+    mark_ids: targets,
+    origin: { kind: "typed" },
+    link_origins: targets.map(() => "manual"),
+  };
+}
+
+/** Saving the comment keeps its draft links, even if one cannot be sent yet. */
+export function withTypedComment(d: AnnotationDraft, id: string): AnnotationDraft {
+  const c = pendingTypedComment(d, id);
+  if (!d.composer || !c) return d;
+  return {
+    ...d,
+    comments: [...d.comments, c],
+    commentState: { ...d.commentState, [id]: c.mark_ids.length ? "manual" : "general" },
+    composer: { ...d.composer, text: "" },
+  };
 }
 
 /** Content identity excludes upload bookkeeping and local viewing. */
@@ -348,7 +374,7 @@ function labelIndex(label: string): number {
   return [...label].reduce((n, c) => n * 26 + c.charCodeAt(0) - 64, 0) - 1;
 }
 /** The next mark's label index, after the highest label in the draft. A
- * deleted mark keeps its letter, since unresolved comments still name it; an
+ * deleted mark keeps its letter, since draft comments may still name it; an
  * unsent mark removed by undo frees its letter, so after undoing every mark
  * of a new draft the next is "A". `held` is the index after letters a send
  * whose outcome is not yet known may have given the computer (heldLabels). */
@@ -503,6 +529,13 @@ export class AnnotationStore extends Store<Drafts> {
     this.record(id, fn);
   }
 
+  /** File the pending words once, before taking a send snapshot or on Add comment. */
+  savePendingComment(id: string): void {
+    if (!this.get()[id]?.composer?.text.trim()) return;
+    const commentId = uuidv7();
+    this.update(id, (d) => withTypedComment(d, commentId));
+  }
+
   /** Metadata/view changes do not enter the edit history. */
   record(id: string, fn: (d: AnnotationDraft) => AnnotationDraft): void {
     this.set((all) => {
@@ -596,6 +629,7 @@ export class AnnotationStore extends Store<Drafts> {
       sentContent: current.sentContent,
       sentLabels: current.sentLabels,
       held: current.held,
+      legacyCommentIds: current.legacyCommentIds,
     }));
   }
 
@@ -665,17 +699,14 @@ export async function toBundle(
   onProgress?: (done: number, total: number) => void,
   taken?: AnnotationDraft,
 ): Promise<AnnotationBundle> {
+  if (!taken) store.savePendingComment(id);
   const d0 = store.get()[id];
   if (!d0) throw new Error("This annotation no longer exists on this device.");
   const snapshot = structuredClone(taken ?? d0);
   const trimProblem = reproductionProblem(snapshot);
   if (trimProblem) throw new Error(trimProblem);
-  if (snapshot.composer?.text.trim())
-    throw new Error("Add your typed comment before sending.");
   if (snapshot.steps.some((s) => !s.text.trim()))
     throw new Error("Describe every step before sending.");
-  if (summarize(snapshot).unresolved)
-    throw new Error("Resolve comment targets before sending.");
   const selected = outgoingSources(snapshot);
   if (selected.length > MAX_SOURCES)
     throw new Error(`Include at most ${MAX_SOURCES} images, then send again.`);
@@ -685,6 +716,17 @@ export async function toBundle(
   // Its letters may reach the computer from here on; the caller lets go of
   // this hold once the saved send attempt holds them, or nothing was sent.
   store.preparing.set(id, nextMarkIndex(snapshot));
+  // Earlier phone builds used local-only speech IDs the computer cannot decode.
+  // Reuse the assigned UUID even after undo, re-opening, or a new send attempt.
+  const legacyIds = { ...d0.legacyCommentIds };
+  let assignedId = false;
+  for (const { comment_id } of snapshot.comments) {
+    if (comment_id.startsWith("speech-") && !legacyIds[comment_id]) {
+      legacyIds[comment_id] = uuidv7();
+      assignedId = true;
+    }
+  }
+  if (assignedId) store.record(id, (d) => ({ ...d, legacyCommentIds: legacyIds }));
   const verified = selected.length ? await verifyOutgoing(selected) : new Map<string, Blob>();
   const total = selected.filter((s) => !s.artifactId).length;
   const sources: AnnotationSource[] = [];
@@ -746,14 +788,41 @@ export async function toBundle(
         : "",
     )
     .filter(Boolean);
+  const segmentsById = new Map(snapshot.speech?.segments.map((segment) => [segment.segment_id, segment]));
+  const segments: SpeechSegment[] = [];
+  const comments = snapshot.comments.filter((c) => c.text.trim())
+    // A moment names one of the frames sent; one left out takes the moment with it.
+    .map(({ moment, ...c }) => {
+      let origin = c.origin;
+      if (origin.kind === "spoken") {
+        const parts = origin.segment_ids.flatMap((id) => segmentsById.get(id) ?? []);
+        const first = parts[0];
+        if (first && (origin.edited || parts.length === 1)) {
+          // Don't send the recognizer's discarded words, or repeat the full
+          // edited comment in every segment of the original recording.
+          segments.push({ ...first, text: c.text,
+            start_ms: Math.min(...parts.map((s) => s.start_ms)),
+            end_ms: Math.max(...parts.map((s) => s.end_ms)),
+            revision: Math.max(...parts.map((s) => s.revision)),
+            is_final: parts.every((s) => s.is_final),
+          });
+          origin = { ...origin, segment_ids: [first.segment_id] };
+        } else segments.push(...parts);
+      }
+      return {
+        ...c,
+        comment_id: legacyIds[c.comment_id] ?? c.comment_id,
+        ...commentLinks(snapshot, c),
+        origin,
+        ...(moment && keys.has(moment.still) ? { moment } : {}),
+      };
+    });
   return {
     bundle_id: snapshot.bundleId,
     revision,
     sources,
     marks: snapshot.marks.filter((m) => keys.has(m.source_key)),
-    // A moment names one of the frames sent; one left out takes the moment with it.
-    comments: snapshot.comments.filter((c) => c.text.trim())
-      .map(({ moment, ...c }) => moment && keys.has(moment.still) ? { ...c, moment } : c),
+    comments,
     steps: snapshot.steps,
     general_note:
       [
@@ -764,20 +833,7 @@ export async function toBundle(
       ]
         .filter(Boolean)
         .join("\n") || null,
-    speech: snapshot.speech
-      ? {
-          ...snapshot.speech,
-          audio_artifact: null,
-          segments: snapshot.speech.segments.flatMap((segment) => {
-            const comment = snapshot.comments.find(
-              (c) =>
-                c.origin.kind === "spoken" &&
-                c.origin.segment_ids.includes(segment.segment_id),
-            );
-            return comment ? [{ ...segment, text: comment.text }] : [];
-          }),
-        }
-      : null,
+    speech: snapshot.speech ? { ...snapshot.speech, audio_artifact: null, segments } : null,
   };
 }
 

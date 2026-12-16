@@ -491,9 +491,10 @@ a merge or a terminal outcome, so expired leases on those fixes do not displace 
 Admission uses server-side completion and live leases, without sending local
 run history. Older maintainer clients can still supply a bounded exclusion list.
 The build id is the executable's SHA-256 prefix, as in the updater. A clean
-source build records its Git commit;
-release builders should set `OPHIO_SOURCE_COMMIT` to the full checked-out
-commit. A build without source identity publishes nothing. An ancestry check
+development build records its Git commit. For a private build without Git
+metadata, set `OPHIO_SOURCE_COMMIT` to the full checked-out commit. Public
+releases omit the source identity even when that variable is set. A build
+without source identity publishes nothing through this mechanism. An ancestry check
 precedes `Fixed { build }`, signed provenance and the Owner-ring feed entry;
 then the report becomes `Shipped { build }`. Several fixes can join the same
 Owner-ring build. No installer or application signing is invoked.

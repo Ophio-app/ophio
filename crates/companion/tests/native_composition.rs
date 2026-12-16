@@ -216,6 +216,7 @@ async fn native_runtime_saves_fake_agent_work_and_enforces_library_grants_across
                 Query::Snapshot {
                     reads_withheld: None,
                     account_items: false,
+                    schedule_digest: false,
                 },
             )
             .await
@@ -255,6 +256,7 @@ async fn native_runtime_saves_fake_agent_work_and_enforces_library_grants_across
         let Some(CommandResult::TaskCreated { task_id, .. }) = effect(
             &runtime,
             Command::CreateTask {
+                goal: false,
                 origin: None,
                 from_chat: None,
                 github: None,
@@ -277,6 +279,7 @@ async fn native_runtime_saves_fake_agent_work_and_enforces_library_grants_across
                 place: None,
                 browser: None,
                 conversation: None,
+                continue_outside: None,
                 access: None,
                 review: None,
             },
@@ -424,6 +427,7 @@ async fn native_runtime_saves_fake_agent_work_and_enforces_library_grants_across
                 Query::Snapshot {
                     reads_withheld: None,
                     account_items: false,
+                    schedule_digest: false,
                 },
             )
             .await

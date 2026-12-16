@@ -15,16 +15,24 @@ export function projectFileLink(href: string, root: Pick<LibraryRoot, "host_path
   // A line an agent cites, as in `docs/report.md:12`, `:12:5` or `:12-20`,
   // is in the file it names. A bare word before the number is a scheme or a
   // host, as in `tel:5551234` or `localhost:3000`, not a file.
+  // Strip a literal query or fragment before decoding; %23 belongs to the
+  // filename. An encoded slash isn't a path separator.
   path = path.replace(/[?#].*$/, "").replace(/^(.*[\\/.][^\\/:]*):\d+(?:[:-]\d+)?$/, "$1");
   if (/^[a-z][a-z\d+.-]*:/i.test(path) && !/^[a-z]:[\\/]/i.test(path)) return null;
-  try { path = decodeURI(path); } catch { return null; }
+  if (/%2f/i.test(path)) return null;
+  try { path = decodeURIComponent(path); } catch { return null; }
   const base = root.host_path.replace(/[\\/]+$/, "");
   if (/^(?:[\\/]|[a-z]:[\\/])/i.test(path)) {
-    const inside = path.slice(0, base.length + 1).replace(/\\/g, "/") === `${base.replace(/\\/g, "/")}/`;
+    const inside = comparablePath(path.slice(0, base.length + 1)) === `${comparablePath(base)}/`;
     if (!inside) return null;
     path = path.slice(base.length + 1);
   }
   const parts = path.split(/[\\/]+/).filter((p) => p && p !== ".");
-  if (!parts.length || parts.includes("..")) return null;
+  if (!parts.length || parts.some((p) => p === ".." || /[:\x00-\x1f\x7f]/.test(p))) return null;
   return parts.join("/");
+}
+
+/** Match drive letters without folding the rest of the path. */
+function comparablePath(path: string): string {
+  return path.replace(/\\/g, "/").replace(/^[A-Z](?=:)/, (drive) => drive.toLowerCase());
 }

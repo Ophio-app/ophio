@@ -260,7 +260,16 @@
   color: var(--glass-ink);
 }
 
-/* ---- Hidden: one handle in the corner ----------------------------------- */
+/* ---- Hidden: a restore handle and always-reachable safety controls ------ */
+
+.full-overlay--hidden .full-hidden-safety {
+  position: absolute;
+  top: max(var(--pad), var(--safe-top));
+  right: max(var(--pad), var(--safe-right));
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+}
 
 .full-overlay--hidden .full-handle {
   position: absolute;

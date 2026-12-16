@@ -15,6 +15,8 @@ export default defineConfig(({ mode }) => ({
     host: host || false,
     hmr: host ? { protocol: "ws", host, port: 5183 } : undefined,
     watch: { ignored: ["**/src-tauri/**"] },
+    // The simulator and its tests read the computer's built-in template Markdown.
+    fs: mode === "sim" || mode === "test" ? { allow: [".", "../crates/services/src/schedule_templates"] } : undefined,
   },
   envPrefix: ["VITE_", "TAURI_ENV_"],
   build: {

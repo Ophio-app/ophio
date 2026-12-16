@@ -40,6 +40,7 @@ import type {
 } from "../protocol/types";
 import { parsePairingLink } from "../protocol/pairing";
 import { ANDROID_SAVE_LIMIT } from "./transfer";
+import { isExternalUrl } from "./externalUrl";
 import { onIPhone } from "../design/formFactor";
 import type {
   AlertChannel,
@@ -50,6 +51,8 @@ import type {
   HostProfile,
   LinkEvent,
   LinkState,
+  LocalNetworkPromptResult,
+  LocalNetworkPromptState,
   LocalNotification,
   MediaEvent,
   MediaLink,
@@ -58,6 +61,7 @@ import type {
   NotificationPermission,
   SharedItem,
   SpeechEvent,
+  AppPresence,
   SpeechLink,
   TerminalEvent,
   TerminalLink,
@@ -80,7 +84,8 @@ async function invoke<T>(...args: Parameters<typeof tauriInvoke>): Promise<T> {
         ? typed.message
         : "This device could not complete this operation.";
     const code = "code" in typed && typeof typed.code === "string" ? typed.code : undefined;
-    throw Object.assign(new Error(message), code && { code });
+    const detail = "detail" in typed ? typed.detail : undefined;
+    throw Object.assign(new Error(message), code && { code }, detail !== undefined && { detail });
   }
 }
 
@@ -417,6 +422,12 @@ export function createNativePlatform(): Platform {
     preview: nativePreview,
     pendingPreviews,
     profiles: () => invoke<HostProfile[]>("profiles"),
+    ...(/Android/i.test(navigator.userAgent) ? {
+      localNetworkNeeded: (addresses: string[]) => invoke<boolean>("local_network_needed", { addresses }),
+      localNetworkPromptState: () => invoke<LocalNetworkPromptState>("local_network_prompt_state"),
+      requestLocalNetwork: () => invoke<LocalNetworkPromptResult>("request_local_network"),
+      openLocalNetworkSettings: () => invoke<void>("local_network_settings"),
+    } : {}),
     parsePairingLink,
     pair: (offer: PairingOffer, deviceName: string, replace: boolean, onCode: (code: string) => void) => {
       const waiting = new Channel<string>();
@@ -451,6 +462,9 @@ export function createNativePlatform(): Platform {
       );
       return { ...s, input: (bytes) => s.link.sendBinary(bytes) };
     },
+    async requestSpeechMicrophone() {
+      return (await invoke<{ granted: boolean }>("mic_request")).granted;
+    },
     speech(profileId): SpeechLink {
       return sideLink<SpeechEvent, SpeechClientFrame>(
         profileId,
@@ -484,14 +498,8 @@ export function createNativePlatform(): Platform {
       }
     },
     openExternal: (url: string) => {
-      const parsed = new URL(url);
-      // A web page, or an email or call a checklist step starts; the phone's
-      // own app opens it and nothing is sent until the person sends it.
-      if (
-        !["http:", "https:", "mailto:", "tel:"].includes(parsed.protocol) ||
-        parsed.username ||
-        parsed.password
-      ) {
+      // The phone's own app opens it; nothing is sent until the person sends it.
+      if (!isExternalUrl(url)) {
         return Promise.reject(
           new Error("Only web, email and phone addresses can be opened."),
         );
@@ -517,7 +525,7 @@ type DeviceEvent =
   | { type: "shared"; items: SharedDescriptor[] }
   | ({ type: "appUpdate" } & AppUpdateResult)
   | { type: "notificationOpen"; notification: NotificationOpen }
-  | { type: "background" | "foreground" }
+  | { type: "background" | "foreground" | "stopped" }
   | { type: "windowLayoutChanged"; layout: unknown }
   | LifecycleEvent;
 
@@ -534,6 +542,8 @@ function nativeIntegrations() {
   const pending: SharedDescriptor[] = [];
   const notifications: NotificationOpen[] = [];
   const foregroundListeners = new Set<() => void>();
+  const presenceListeners = new Set<(presence: AppPresence) => void>();
+  let presence: AppPresence = "foreground";
   const layoutListeners = new Set<(layout: WindowLayout) => void>();
   let latestLayout: WindowLayout | undefined;
   let layoutRevision = 0;
@@ -556,6 +566,10 @@ function nativeIntegrations() {
   const drain = async () => {
     if (draining || sharedListeners.size === 0) return;
     draining = true;
+    // An item the app could not keep (its storage failed) stays
+    // unacknowledged, so the phone still holds it, and is tried again on the
+    // next drain, after the items behind it, which it must not hold up.
+    const held: SharedDescriptor[] = [];
     try {
       while (pending.length && sharedListeners.size) {
         const descriptor = pending[0];
@@ -599,13 +613,21 @@ function nativeIntegrations() {
               : "The shared item could not be read.";
         }
         if (!sharedListeners.size) break;
-        for (const listener of sharedListeners) await listener([item]);
+        try {
+          for (const listener of sharedListeners) await listener([item]);
+        } catch (error) {
+          pending.shift();
+          held.push(descriptor);
+          report("Import shared item", error);
+          continue;
+        }
         pending.shift();
         await invoke("shared_ack", { id: descriptor.id }).catch(
           (error: unknown) => report("Import shared item", error),
         );
       }
     } finally {
+      pending.push(...held);
       draining = false;
     }
   };
@@ -617,8 +639,10 @@ function nativeIntegrations() {
       for (const listener of layoutListeners) listener(latestLayout);
       return;
     }
-    if (event.type === "foreground") {
-      for (const listener of foregroundListeners) listener();
+    if (event.type === "foreground" || event.type === "background" || event.type === "stopped") {
+      presence = event.type === "background" ? "covered" : event.type === "stopped" ? "background" : "foreground";
+      for (const listener of presenceListeners) listener(presence);
+      if (presence === "foreground") for (const listener of foregroundListeners) listener();
       return;
     }
     if (event.type === "appLink" || event.type === "lockChanged") { lifecycle.receive(event); return; }
@@ -655,31 +679,33 @@ function nativeIntegrations() {
     attributeFilter: ["data-theme"],
   });
   syncTheme();
-  // Shared files, app updates and the alert service are Android's alone: the
-  // App Store updates the iPhone app, and iOS has no service to keep alerts
+  const iphone = onIPhone();
+  // This is a property of the packaged app, not of the installer Android reports.
+  const googlePlay = import.meta.env.VITE_OPHIO_ANDROID_CHANNEL === "play";
+  const appUpdate: AppUpdater = {
+    check: (offers, options) => invoke("app_update_check", { offers, openSettings: options?.openSettings ?? false }),
+    async install(profileId: string, app: Blob, sha256: string) {
+      await invoke("app_update_begin", { profileId, size: app.size, sha256 });
+      try {
+        for (let offset = 0; offset < app.size; offset += 256 * 1024)
+          await invoke("app_update_chunk", await app.slice(offset, offset + 256 * 1024).arrayBuffer());
+        await invoke("app_update_commit");
+      } catch (error) {
+        await invoke("app_update_cancel").catch(() => undefined);
+        throw error;
+      }
+    },
+    onResult(listener: (result: AppUpdateResult) => void) {
+      updateListeners.add(listener);
+      return () => {
+        updateListeners.delete(listener);
+      };
+    },
+  };
+  // iOS doesn't receive shared files or run the service that keeps alerts
   // coming while the app is closed.
   const androidOnly = {
     nativeNotificationFolding: true,
-    appUpdate: {
-      check: (offers, options) => invoke("app_update_check", { offers, openSettings: options?.openSettings ?? false }),
-      async install(profileId: string, app: Blob, sha256: string) {
-        await invoke("app_update_begin", { profileId, size: app.size, sha256 });
-        try {
-          for (let offset = 0; offset < app.size; offset += 256 * 1024)
-            await invoke("app_update_chunk", await app.slice(offset, offset + 256 * 1024).arrayBuffer());
-          await invoke("app_update_commit");
-        } catch (error) {
-          await invoke("app_update_cancel").catch(() => undefined);
-          throw error;
-        }
-      },
-      onResult(listener: (result: AppUpdateResult) => void) {
-        updateListeners.add(listener);
-        return () => {
-          updateListeners.delete(listener);
-        };
-      },
-    } satisfies AppUpdater,
     onShared(listener: (items: SharedItem[]) => void | Promise<void>) {
       sharedListeners.add(listener);
       void drain().catch((error: unknown) =>
@@ -695,6 +721,10 @@ function nativeIntegrations() {
       battery: () => invoke<void>("alerts_battery"),
       channel: (channel: AlertChannel) => invoke<void>("alerts_channel", { channel }),
       setTier: (alertType: AlertType, tier: Tier) => invoke<AlertsState>("alerts_set_tier", { alertType, tier }),
+      pausedNotice: (on: boolean) => invoke<AlertsState>("alerts_paused_notice", { on }),
+      push: (on: boolean) => invoke<AlertsState>("alerts_push", { on }),
+      pushDistributor: (id: string) => invoke<AlertsState>("alerts_push_distributor", { id }),
+      pushRetry: (profileId: string) => invoke<AlertsState>("alerts_push_retry", { profileId }),
       handled: (profileId: string, attentionIds: string[]) => invoke<void>("alerts_handled", { profileId, attentionIds }),
       seen: (profileId: string, attentionIds: string[]) => invoke<void>("alerts_seen", { profileId, attentionIds }),
       viewing: (profileId: string, on: boolean) => invoke<void>("alerts_viewing", { profileId, on }),
@@ -702,7 +732,8 @@ function nativeIntegrations() {
   };
   return {
     ...lifecycle.capabilities,
-    ...(onIPhone() ? {} : androidOnly),
+    ...(iphone ? {} : androidOnly),
+    ...(iphone ? {} : googlePlay ? { appUpdateSource: "google-play" as const } : { appUpdate }),
     async windowLayout(): Promise<WindowLayout> {
       const expected = layoutRevision;
       const value = parseWindowLayout(await invoke<unknown>("window_layout")) ?? unavailableWindowLayout();
@@ -785,6 +816,11 @@ function nativeIntegrations() {
     },
     notificationPermission: () => invoke<NotificationPermission>("notification_permission"),
     openNotificationSettings: () => invoke<void>("request_notifications", { openSettings: true }),
+    onAppPresence(listener: (presence: AppPresence) => void) {
+      presenceListeners.add(listener);
+      listener(presence);
+      return () => { presenceListeners.delete(listener); };
+    },
     onForeground(listener: () => void) {
       foregroundListeners.add(listener);
       return () => { foregroundListeners.delete(listener); };

@@ -4,6 +4,8 @@
 // agent tools and accounts are separate facts with their own ages, so one
 // working part never vouches for another.
 
+import { localNetworkBlocked } from "../platform/localNetwork";
+import { LocalNetworkRecovery } from "../platform/LocalNetworkAccess";
 import { PRODUCT_NAME, PROGRAM_NAME } from "../brand";
 import { RefreshCw } from "lucide-react";
 import { useApp, useHost, useLink } from "../app/context";
@@ -130,7 +132,7 @@ export function StatusSheet({ open, onClose, onOpenRoute }: { open: boolean; onC
 }
 
 function ConnectionDetails({ onClose, onOpenRoute }: { onClose: () => void; onOpenRoute?: (route: Route) => void }) {
-  const { profile, session, ui, forget } = useApp();
+  const { profile, session, ui, forget, platform } = useApp();
   const go = onOpenRoute ?? ((route: Route) => { onClose(); ui.push(route); });
   const link = useLink();
   const caughtUp = useHost((s) => s.caughtUp);
@@ -143,6 +145,7 @@ function ConnectionDetails({ onClose, onOpenRoute }: { onClose: () => void; onOp
   const unanswered = useStore(session.unanswered, (s) => s);
   const f = freshness(link, caughtUp, lastHeardAt, now, profile.name, unanswered);
   const online = link.state === "online";
+  const networkBlocked = localNetworkBlocked(link);
   const mismatch = link.state === "offline" && link.mismatch === true;
 
   return (
@@ -170,7 +173,8 @@ function ConnectionDetails({ onClose, onOpenRoute }: { onClose: () => void; onOp
           />
           <EvidenceRow status="info" claim="Private address" detail={profile.addresses.join(", ")} />
         </div>
-        {link.state === "offline" && (
+        {networkBlocked && <LocalNetworkRecovery platform={platform} />}
+        {(link.state === "offline" || networkBlocked) && (
           <Button variant="secondary" block icon={RefreshCw} onClick={() => session.reconnect("person")}>
             Try again now
           </Button>
@@ -242,9 +246,9 @@ function ConnectionDetails({ onClose, onOpenRoute }: { onClose: () => void; onOp
 
       {harnesses.length > 0 && (
         <Section title="Agent tools">
-          <p className="fine">This version supports Claude Code and Codex.</p>
+          <p className="fine">These are the agent tools this computer reports.</p>
           <div className="group">
-            {harnesses.filter(h => h.kind === "claude_code" || h.kind === "codex").map((h) => {
+            {harnesses.filter(h => h.kind === "claude_code" || h.kind === "codex" || h.kind === "antigravity").map((h) => {
               // Signed out, where this phone can sign it in: the row opens that.
               const signIn = phoneSignIn && h.account.state === "signed_out" ? HARNESS_ACCOUNT[h.kind] : undefined;
               const acct = signIn ? { status: "failed" as const, text: `${signedOutLine(signIn, profile.name)}. Tap to sign in again.` } : account(h.account);

@@ -19,10 +19,10 @@ import { Empty, Section } from "../../design/ListRow";
 import { Fold } from "../../design/Fold";
 import { Notice } from "../../design/Notice";
 import { toast } from "../../design/Toast";
-import type { Command, GithubLink, HarnessInfo, MessageDelivery, QueueAuthorization, Task, TaskBranch, TaskMode, TaskPlace, TaskPlacement } from "../../protocol/types";
+import type { Command, Comment, GithubLink, HarnessInfo, MessageDelivery, QueueAuthorization, Task, TaskBranch, TaskMode, TaskPlace, TaskPlacement } from "../../protocol/types";
 import { uuidv7 } from "../../protocol/ids";
 import { LAUNCHERS_FEATURE, LAUNCHERS_UPDATE, ONE_OFF_DRAFT, ONE_OFF_PROJECT, localDate, inheritedStart, projectSource, slug, startKind, startedLabel, useCatalog, type LaunchStart } from "../../app/launchers";
-import { annotationStore, commentUnresolved, describe, summarize, useAnnotation, type AnnotationDraft } from "../../state/annotations";
+import { annotationStore, commentLinks, describe, pendingTypedComment, summarize, useAnnotation, type AnnotationDraft } from "../../state/annotations";
 import { Screen, useRoute } from "../../shell/Screen";
 import type { RouteProps } from "../types";
 import { TaskRecipient, useRetryRecipient, useTaskRecipient } from "./TaskRecipient";
@@ -44,7 +44,7 @@ import { PRODUCT_NAME } from "../../brand";
 import { ModePicker, modeLabel } from "./ModePicker";
 import { accessHeld, describeAccess, heldAccess } from "./access";
 import { AccessBar } from "./AccessBar";
-import { HEARS_BACK_FEATURE, REVIEWED_FEATURE, SETS_FEATURE } from "./workCards";
+import { CROSS_PROJECT_FEATURE, HEARS_BACK_FEATURE, REVIEWED_FEATURE, SETS_FEATURE } from "./workCards";
 import { ModeSwitch } from "./ModeSwitch";
 import { LaunchLine } from "./LaunchLine";
 import { check, repeatable, resend, send, useAutoSettle, useSendBusy, type SendRequest } from "./send";
@@ -61,7 +61,7 @@ import { handBackTarget } from "../../state/handBack";
 import { returnToAgent } from "./returnToAgent";
 import { latestRun } from "../work/logic";
 import { PathText } from "../../design/PathText";
-import { Markdown } from "../../design/Markdown";
+import { TaskMarkdown } from "./TaskMarkdown";
 import { useCarryPlan, withPlan } from "./carryPlan";
 import { choiceOf, fixChoiceOf, fixSent, lastRole, linkDetail, linkWords, planOnlyText, planOnlyWhy, readOnlyLink, reminderText, rememberRole, useGithubProject, useGithubSupported } from "../../app/github";
 import { GITHUB_UPDATE } from "../../app/githubFeature";
@@ -70,6 +70,7 @@ import { WHEN_GREEN_UPDATE, useWhenGreenSupported } from "../github/WhenGreen";
 import { ThroughMergeWarning, answerWarning, useGithubRun } from "../github/common";
 import { SignedOut } from "../settings/SignInAgain";
 import { useSignInOn } from "../settings/signIn";
+import { UpdateButton } from "../../app/UpdateButton";
 
 const TITLE: Record<ReviewIntent, string> = {
   new_task: "Review new task",
@@ -144,17 +145,14 @@ export default function Review({ route }: RouteProps<"review">) {
 
 /** What the markup's comments say and which marks each is about, as the
  * agent reads them. Only shown: the Markup row above opens the editor. */
-function MarkupComments({ annotation }: { annotation: AnnotationDraft }) {
-  const comments = annotation.comments.filter(comment => comment.text.trim());
+function MarkupComments({ annotation, comments }: { annotation: AnnotationDraft; comments: Comment[] }) {
   if (!comments.length) return null;
   const labels = (ids: string[]) => ids.map(id => annotation.marks.find(mark => mark.mark_id === id)?.label ?? "Missing mark").join(", ");
   return (
     <ul className="review__markup" aria-label="Markup comments">
       {comments.map(comment => (
         <li key={comment.comment_id}>
-          <span className="review__markup-to">{commentUnresolved(annotation, comment)
-            ? `Unresolved · ${labels(comment.mark_ids) || "no mark"}`
-            : labels(comment.mark_ids) || "General"}</span>{" "}
+          <span className="review__markup-to">{labels(commentLinks(annotation, comment).mark_ids) || "General"}</span>{" "}
           {comment.text}
         </li>
       ))}
@@ -230,22 +228,27 @@ function RequestReview({ route }: RouteProps<"review">) {
   // Use the original proposal's index, not its editable title or a guessed
   // previous step. Like admission, prefer a retried task over one put away
   // before it ran, and regard failed/interrupted archived runs as failures.
-  const predecessorFailed = useHost((s) => {
+  const predecessor = useHost((s) => {
     const after = sourceRun?.outcome?.report?.new_work[reviewOrigin?.index ?? -1]?.after;
-    if (!reviewOrigin || after == null) return false;
+    if (!reviewOrigin || after == null) return undefined;
     const candidates = Object.values(s.tasks).filter((t) => t.origin?.chat === reviewOrigin.chat
       && t.origin.run === reviewOrigin.run && t.origin.index === after);
-    const previous = candidates.find((t) => t.state !== "archived" || t.current_run) ?? candidates[0];
-    if (!previous) return false;
-    const previousRun = s.runs[previous.current_run ?? ""];
-    return previous.state === "failed" || previous.state === "interrupted"
-      || (previous.state === "archived" && (!previous.current_run || previousRun?.state === "failed" || previousRun?.state === "interrupted"));
+    return candidates.find((t) => t.state !== "archived" || t.current_run) ?? candidates[0];
   });
+  const previousRunState = useHost((s) => predecessor?.current_run ? s.runs[predecessor.current_run]?.state : undefined);
+  const predecessorFailed = predecessor?.state === "failed" || predecessor?.state === "interrupted"
+    || (predecessor?.state === "archived" && (!predecessor.current_run || previousRunState === "failed" || previousRunState === "interrupted"));
   // Keep the stored relationship until a deliberate independent-work choice.
   // In particular, an unresolved send still owns its original body and id.
   const independentChoiceNeeded = predecessorFailed && !!storedOrdered;
   const ordered = predecessorFailed ? null : storedOrdered;
   const orderedSupported = useHost((s) => !!s.capabilities?.features.includes(SETS_FEATURE) && !!s.capabilities?.features.includes(REVIEWED_FEATURE));
+  const crossProjectSupported = useHost((s) => !!s.capabilities?.features.includes(CROSS_PROJECT_FEATURE));
+  // Older computers can create the reviewed task, but cannot queue it
+  // behind an unfinished task in a different project's Next up.
+  const waitForOtherProject = !crossProjectSupported && ordered && predecessor && predecessor.project_id !== projectId
+    && ["accepted", "dispatching", "working", "awaiting_decision"].includes(predecessor.state)
+    ? `Wait for “${predecessor.title}” to finish before adding this task, or update Øphio on this computer.` : null;
   const switchAgent = useHost(s => !!s.capabilities?.features.includes(CHAT_AGENT_SWITCH_FEATURE));
   const chatChoice = task?.conversation && !carryingPlan ? nextChoice(task, draft?.agent, switchAgent) : null;
   const chatTurn = task?.conversation && !carryingPlan ? turnAgent(task, harnesses, draft?.agent, switchAgent) : {};
@@ -282,17 +285,21 @@ function RequestReview({ route }: RouteProps<"review">) {
   const retryRecipient = useRetryRecipient(projectId, taskId);
   // A message to a task needs no text of its own: the agent reads the
   // markup's comments, so they are named here rather than copied in.
-  const commented = annotation?.comments.filter(comment => comment.text.trim()).length ?? 0;
+  const reviewComments = annotation?.comments.filter(comment => comment.text.trim()) ?? [];
+  // The draft ID is only a temporary key for the preview. The send saves
+  // this as a real comment (with its own durable ID) before uploading.
+  const pending = annotation && pendingTypedComment(annotation, annotation.id);
+  if (pending) reviewComments.push(pending);
+  const commented = reviewComments.length;
+  const firstComment = reviewComments[0]?.text;
   useEffect(() => {
-    if (!creates || !annotation || prefilled.current) return;
-    const comment = annotation.comments.find(comment => comment.text.trim())?.text;
-    if (!comment) return;
+    if (!creates || !firstComment || prefilled.current) return;
     prefilled.current = true;
     if (!draft?.text.trim()) {
-      ui.saveDraft(projectId, taskId, { text: comment });
+      ui.saveDraft(projectId, taskId, { text: firstComment });
       setFromComment(true);
     }
-  }, [annotation, creates, draft?.text, projectId, taskId, ui]);
+  }, [firstComment, creates, draft?.text, projectId, taskId, ui]);
   const projectWriter = useHost((s) => writerHold(s.projects[projectId]?.active_writer, s), shallowEqual);
   const writer = alone ? null : projectWriter;
   const openTask = useOpenTask();
@@ -348,7 +355,8 @@ function RequestReview({ route }: RouteProps<"review">) {
   };
   const { title, stopWhen: stop } = details;
   // Reviewing any card never resumes a Next up the person paused.
-  const authorization = cardOrigin && queue?.paused ? "ask_before_start" : details.authorization;
+  const queuePaused = queue?.paused ?? !!cardOrigin;
+  const authorization = cardOrigin && queuePaused ? "ask_before_start" : details.authorization;
   const setAuthorization = (a: QueueAuthorization) => setDetails({ authorization: a });
   const setTitle = (t: string) => setDetails({ title: t });
   const setStop = (t: string) => setDetails({ stopWhen: t });
@@ -458,7 +466,7 @@ function RequestReview({ route }: RouteProps<"review">) {
     : link.type === "issue" && link.when_green && !whenGreenSupported ? WHEN_GREEN_UPDATE
     : !githubView ? githubProject.error ?? "Checking the project’s GitHub setting…"
     : githubView.settings.mode === "off" ? "Turn on the GitHub workflow for this project in Tasks › GitHub first."
-    : ordered && !readOnlyLink(link) && githubView.settings.mode === "through_merge" && !githubView.settings.warning_answered ? "Confirm the project’s merge setting below before creating this task."
+    : (ordered || cardOrigin) && !readOnlyLink(link) && githubView.settings.mode === "through_merge" && !githubView.settings.warning_answered ? "Confirm the project’s merge setting below before creating this task."
     : readOnlyLink(link) && mode !== "plan" ? planOnlyText(link)
     : fixBlocker ? `Fix with: ${fixBlocker}`
     : null;
@@ -480,6 +488,8 @@ function RequestReview({ route }: RouteProps<"review">) {
       ? `${writerHoldText(writer!, project.name)} Wait for it to finish before starting this task independently.`
     : ordered && (!orderedSupported || !cardOrigin?.reviewed)
       ? "Update Øphio on this computer to keep these tasks in order through Review."
+    : waitForOtherProject
+      ? waitForOtherProject
     : chatChoice && chatChoice.harness !== (run?.harness ?? task?.harness) && (intent === "steer" || intent === "interrupt_and_send")
       ? "Another agent can reply after this turn. Go back and choose After this turn."
     : controlReason
@@ -517,9 +527,9 @@ function RequestReview({ route }: RouteProps<"review">) {
   const cardRetryBlocker = cardOrigin && unresolved
     ? predecessorFailed
       ? "The previous task didn’t succeed. Check whether the computer received this task before choosing independent work."
-      : !online || !grants?.tasks || (storedOrdered && !orderedSupported) ? newRequestBlocked
+      : !online || !grants?.tasks || (storedOrdered && !orderedSupported) || waitForOtherProject ? newRequestBlocked
       : unresolved.body?.command === "create_task" && unresolved.body.placement.mode === "queue"
-        && unresolved.body.placement.authorization === "auto_start" && queue?.paused
+        && unresolved.body.placement.authorization === "auto_start" && queuePaused
         ? "Next up is paused. Check whether the computer received this task before trying again."
         : null
     : null;
@@ -560,7 +570,7 @@ function RequestReview({ route }: RouteProps<"review">) {
       // Whether Work gets its own pull request, as the person sent it, for a suggestion's card.
       if (!alone && mode === "work" && githubOn && (link === null || link.type === "new_pr")) rememberPr(profile.profileId, projectId, link?.type === "new_pr");
       const p: TaskPlacement = placement === "queue" ? { mode: "queue", position: null,
-        authorization: cardOrigin && app.session.state.get().queues[projectId]?.paused ? "ask_before_start" : authorization,
+        authorization: cardOrigin && app.session.state.get().queues[projectId]?.paused !== false ? "ask_before_start" : authorization,
       } : { mode: "start_now" };
       // On its own, the task's new project is named for it and made with it.
       const place: TaskPlace | null = alone ? { type: "one_off", name: title.trim() || firstLine(prompt, 60), date: localDate() } : null;
@@ -684,7 +694,6 @@ function RequestReview({ route }: RouteProps<"review">) {
   };
 
   const account = harness?.account;
-  const queuePaused = queue?.paused ?? false;
   // Where linked work goes when no branch is chosen: the link names it.
   const prefix = githubView?.settings.branch_prefix ?? "";
   const writesLink = !!link && !readOnlyLink(link);
@@ -713,6 +722,7 @@ function RequestReview({ route }: RouteProps<"review">) {
       footer={
         <div className="review-foot">
           {(requestError || attempt?.phase === "rejected") && !sending && <p className="review-foot__why" role="alert">Not sent · {requestError ?? attempt?.detail}</p>}
+          {!requestError && attempt?.phase === "rejected" && attempt.update && !sending && <span className="review-foot__update"><UpdateButton update={attempt.update} /></span>}
           {sending && (
             <p className="review-foot__progress" role="status">
               <span className="stateline__spinner" aria-hidden />
@@ -770,6 +780,7 @@ function RequestReview({ route }: RouteProps<"review">) {
           <AttemptNotice body={attempt?.body}
             phase={attempt.phase}
             detail={attempt.detail}
+            update={attempt.update}
             checking={checking}
             canCheck={attempt.commandId !== null}
             repeatable={repeatable(attempt, app.session)}
@@ -793,7 +804,7 @@ function RequestReview({ route }: RouteProps<"review">) {
                 <Paperclip aria-hidden strokeWidth={2.1} />
                 <span>
                   <span className="review__attach-what">Markup</span>
-                  <span className="review__attach-desc">{describe(summarize(annotation))}</span>
+                  <span className="review__attach-desc">{describe({ ...summarize(annotation), comments: commented })}</span>
                 </span>
                 <span className="review__attach-edit">Edit</span>
               </button>
@@ -807,12 +818,12 @@ function RequestReview({ route }: RouteProps<"review">) {
               </button>
             </div>
           )}
-          {annotation && <MarkupComments annotation={annotation} />}
+          {annotation && <MarkupComments annotation={annotation} comments={reviewComments} />}
         </Section>
 
         {carryingPlan && route.plan && (
           <Section title={`Plan from run ${route.plan.number}`} id="review-plan">
-            <blockquote className="plan-quote"><Markdown text={route.plan.text} /></blockquote>
+            <blockquote className="plan-quote"><TaskMarkdown taskId={taskId} text={route.plan.text} /></blockquote>
             <p className="review__sub">Sent after your message, as the agent wrote it.</p>
           </Section>
         )}

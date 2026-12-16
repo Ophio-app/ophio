@@ -2,11 +2,15 @@
 #![cfg(target_os = "linux")]
 use platform_linux::{Environment, LinuxDesktop, wayland::WaylandDriver};
 use ports::desktop::DesktopBackend;
-use protocol::control::{InputAction, PointerButton, TargetPoint};
+use protocol::control::{CONTROL_PASTE_FEATURE, InputAction, PointerButton, TargetPoint};
 use std::{
+    collections::BTreeMap,
     fs::File,
     io::{Read, Write},
-    os::unix::{fs::FileExt, net::UnixListener},
+    os::unix::{
+        fs::{FileExt, PermissionsExt},
+        net::UnixListener,
+    },
     sync::{
         Arc, Mutex,
         atomic::{AtomicBool, AtomicU8, Ordering},
@@ -19,6 +23,7 @@ use wayland_protocols_misc::zwp_virtual_keyboard_v1::server::{
     zwp_virtual_keyboard_v1::{self, ZwpVirtualKeyboardV1},
 };
 use wayland_protocols_wlr::{
+    data_control::v1::server::zwlr_data_control_manager_v1::ZwlrDataControlManagerV1,
     screencopy::v1::server::{
         zwlr_screencopy_frame_v1::{self, ZwlrScreencopyFrameV1},
         zwlr_screencopy_manager_v1::{self, ZwlrScreencopyManagerV1},
@@ -83,6 +88,9 @@ impl Server {
         Self::with_layout(ext, has_keyboard, "us")
     }
     fn with_layout(ext: bool, has_keyboard: bool, layout: &str) -> Self {
+        Self::with_features(ext, has_keyboard, layout, false)
+    }
+    fn with_features(ext: bool, has_keyboard: bool, layout: &str, data_control: bool) -> Self {
         let context = xkbcommon::xkb::Context::new(xkbcommon::xkb::CONTEXT_NO_FLAGS);
         let layout =
             xkbcommon::xkb::Keymap::new_from_names(&context, "evdev", "pc105", layout, "", None, 0)
@@ -111,6 +119,9 @@ impl Server {
             handle.create_global::<State, wl_output::WlOutput, _>(4, 0u32);
             handle.create_global::<State, wl_shm::WlShm, _>(1, ());
             handle.create_global::<State, wl_seat::WlSeat, _>(7, ());
+            if data_control {
+                handle.create_global::<State, ZwlrDataControlManagerV1, _>(2, ());
+            }
             if ext {
                 handle.create_global::<State, ExtOutputImageCaptureSourceManagerV1, _>(1, ());
                 handle.create_global::<State, ExtImageCopyCaptureManagerV1, _>(1, ());
@@ -147,6 +158,9 @@ impl Server {
         }
     }
     fn desktop(&self) -> LinuxDesktop {
+        self.desktop_with_environment(&BTreeMap::new())
+    }
+    fn desktop_with_environment(&self, environment: &BTreeMap<String, String>) -> LinuxDesktop {
         let env = Environment {
             session_type: "wayland".into(),
             wayland_globals: [
@@ -162,7 +176,7 @@ impl Server {
             ..Default::default()
         };
         LinuxDesktop::new(
-            Arc::new(WaylandDriver::new(self.path.clone())),
+            Arc::new(WaylandDriver::new(self.path.clone()).with_environment(environment)),
             LinuxDesktop::detect(&env).capabilities,
             None,
         )
@@ -645,6 +659,8 @@ use wayland_protocols::ext::{
         ext_image_copy_capture_session_v1::{self, ExtImageCopyCaptureSessionV1},
     },
 };
+global!(ZwlrDataControlManagerV1);
+noop!(ZwlrDataControlManagerV1, ());
 global!(ExtImageCopyCaptureManagerV1);
 global!(ExtOutputImageCaptureSourceManagerV1);
 noop!(ExtImageCaptureSourceV1, ());
@@ -749,6 +765,100 @@ async fn ext_image_copy_only_compositor() {
     let mut stream = desktop.open_stream(target, 20).await.unwrap();
     let first = stream.next_frame().await.unwrap().unwrap();
     assert_eq!(first.width, 64);
+}
+
+#[tokio::test]
+async fn wayland_paste_is_advertised_only_for_a_working_route_and_sends_the_focused_shortcut() {
+    let server = Server::with_features(false, true, "us", true);
+    let dir = server.path.parent().unwrap();
+    let helpers = [
+        (
+            "wl-copy",
+            r#"#!/bin/sh
+[ "$#" = 2 ] && [ "$1" = --type ] && [ "$2" = 'text/plain;charset=utf-8' ] &&
+  [ "$WAYLAND_DISPLAY" = "$XDG_RUNTIME_DIR/wayland-test" ] && [ -z "$WAYLAND_SOCKET" ] || exit 1
+if [ -e "$XDG_RUNTIME_DIR/hang" ]; then exec /bin/sleep 5; fi
+exec /bin/cat > "$XDG_RUNTIME_DIR/paste-received"
+"#,
+        ),
+        (
+            "hyprctl",
+            r#"#!/bin/sh
+[ "$*" = '-i test-instance -j activewindow' ] || exit 1
+exec /bin/cat "$XDG_RUNTIME_DIR/focused"
+"#,
+        ),
+    ];
+    let environment = BTreeMap::from([
+        ("PATH".into(), dir.to_str().unwrap().into()),
+        ("XDG_RUNTIME_DIR".into(), dir.to_str().unwrap().into()),
+        ("HYPRLAND_INSTANCE_SIGNATURE".into(), "test-instance".into()),
+        ("WAYLAND_SOCKET".into(), "should not be inherited".into()),
+    ]);
+    let desktop = server.desktop_with_environment(&environment);
+    let target = desktop.targets().await.unwrap().remove(0);
+    assert_eq!(target.features, Some(vec![]));
+    let mut sink = desktop.input_sink(target.target_id).await.unwrap();
+    let text = "café 雪\n".to_string();
+    let paste = InputAction::Paste { text: text.clone() };
+    assert!(matches!(
+        sink.inject(&paste, &target.geometry).await,
+        Err(ports::PlatformError::Unsupported(_))
+    ));
+    assert!(server.events.lock().unwrap().keys.is_empty());
+
+    for (name, script) in helpers {
+        let path = dir.join(name);
+        std::fs::write(&path, script).unwrap();
+        std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let without_protocol = Server::new();
+    let targets = without_protocol
+        .desktop_with_environment(&environment)
+        .targets()
+        .await
+        .unwrap();
+    assert_eq!(targets[0].features, Some(vec![]));
+    let target = desktop.targets().await.unwrap().remove(0);
+    assert_eq!(target.features, Some(vec![CONTROL_PASTE_FEATURE.into()]));
+    let focused = dir.join("focused");
+    let received = dir.join("paste-received");
+    std::fs::write(&focused, r#"{"class":"com.mitchellh.ghostty"}"#).unwrap();
+    let too_large = InputAction::Paste {
+        text: "雪".repeat(22_000),
+    };
+    assert!(matches!(
+        sink.inject(&too_large, &target.geometry).await,
+        Err(ports::PlatformError::Unsupported(_))
+    ));
+    assert!(!received.exists());
+    let hang = dir.join("hang");
+    std::fs::write(&hang, "").unwrap();
+    let timed_out = tokio::time::timeout(
+        Duration::from_secs(1),
+        sink.inject(&paste, &target.geometry),
+    )
+    .await
+    .unwrap();
+    assert!(matches!(
+        timed_out,
+        Err(ports::PlatformError::TemporarilyUnavailable(_))
+    ));
+    assert!(server.events.lock().unwrap().keys.is_empty());
+    std::fs::remove_file(hang).unwrap();
+
+    inject(&mut sink, &target, paste.clone()).await;
+    assert_eq!(std::fs::read_to_string(&received).unwrap(), text);
+    assert_eq!(
+        server.events.lock().unwrap().keys,
+        [(29, 1), (42, 1), (47, 1), (47, 0), (42, 0), (29, 0)]
+    );
+    std::fs::write(focused, r#"{"class":"org.mozilla.firefox"}"#).unwrap();
+    inject(&mut sink, &target, paste).await;
+    assert_eq!(
+        server.events.lock().unwrap().keys[6..],
+        [(29, 1), (47, 1), (47, 0), (29, 0)]
+    );
 }
 
 async fn wait_for_captures(server: &Server, tone: u8, count: usize) {

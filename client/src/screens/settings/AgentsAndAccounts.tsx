@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { Orbit } from "lucide-react";
 import { useApp, useHost } from "../../app/context";
 import { Button } from "../../design/Button";
 import { Section } from "../../design/ListRow";
@@ -51,7 +52,7 @@ function Agents({ control }: { control: AgentUpdateControl | null }) {
           const installed = availabilityText(h.installed);
           return (
             <article className="settings-card" key={h.kind}>
-              <h3>{h.display_name}</h3>
+              <h3>{h.kind === "antigravity" && <Orbit className="settings-agent-mark" aria-hidden="true" />}{h.display_name}</h3>
               <p className="settings-meta">
                 {/* One the app can't use yet says so once, in the line below. */}
                 {[

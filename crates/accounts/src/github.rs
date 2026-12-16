@@ -37,19 +37,26 @@ impl GithubApi {
         }
     }
 
-    async fn send(&self, request: reqwest::RequestBuilder) -> Result<Value, GithubError> {
+    async fn send_authenticated(
+        &self,
+        request: reqwest::RequestBuilder,
+    ) -> Result<reqwest::Response, GithubError> {
         let token = self
             .accounts
             .token("github")
             .await
             .map_err(|_| GithubError::NotSignedIn)?;
-        let mut answer = request
+        request
             .bearer_auth(token.as_str())
             .header("Accept", "application/vnd.github+json")
             .header("X-GitHub-Api-Version", "2022-11-28")
             .send()
             .await
-            .map_err(|e| GithubError::Failed(format!("GitHub couldn't be reached: {e}")))?;
+            .map_err(|e| GithubError::Failed(format!("GitHub couldn't be reached: {e}")))
+    }
+
+    async fn send(&self, request: reqwest::RequestBuilder) -> Result<Value, GithubError> {
+        let mut answer = self.send_authenticated(request).await?;
         let status = answer.status();
         let mut body = Vec::new();
         while let Some(chunk) = answer
@@ -97,8 +104,41 @@ fn message(value: &Value) -> Option<String> {
     })
 }
 
+/// A branch name `git check-ref-format --branch` takes, including `+` and
+/// letters outside ASCII. None of them can be read as an option, a
+/// pattern or another kind of ref.
+fn branch_ok(branch: &str) -> bool {
+    !branch.is_empty()
+        && branch != "HEAD"
+        && !branch.starts_with('-')
+        && !branch.ends_with('.')
+        && !branch.contains("..")
+        && !branch.contains("@{")
+        && !branch
+            .chars()
+            .any(|c| c.is_ascii_control() || " ~^:?*[\\".contains(c))
+        && branch
+            .split('/')
+            .all(|part| !part.is_empty() && !part.starts_with('.') && !part.ends_with(".lock"))
+}
+
 #[async_trait::async_trait]
 impl Github for GithubApi {
+    async fn star_ophio(&self) -> Result<(), GithubError> {
+        let request = self
+            .http
+            .put(format!("{}/user/starred/ophio-app/ophio", self.base))
+            .header(reqwest::header::CONTENT_LENGTH, "0");
+        let status = self.send_authenticated(request).await?.status();
+        if status == reqwest::StatusCode::NO_CONTENT {
+            return Ok(());
+        }
+        Err(GithubError::Status {
+            code: status.as_u16(),
+            message: "GitHub did not confirm the star.".into(),
+        })
+    }
+
     async fn report_git(
         &self,
         repository: &str,
@@ -125,9 +165,14 @@ impl Github for GithubApi {
         let authorization = base64::engine::general_purpose::STANDARD
             .encode(format!("x-access-token:{}", token.as_str()));
         let mut command = tokio::process::Command::new("git");
+        // Git where the system keeps it; on Windows, wherever Ophio finds it.
+        #[cfg(not(windows))]
+        let path = std::ffi::OsString::from("/usr/bin:/bin");
+        #[cfg(windows)]
+        let path = std::env::var_os("PATH").unwrap_or_default();
         command
             .env_clear()
-            .env("PATH", "/usr/bin:/bin")
+            .env("PATH", path)
             .env("GIT_CONFIG_NOSYSTEM", "1")
             .env("GIT_CONFIG_GLOBAL", "/dev/null")
             .env("GIT_TERMINAL_PROMPT", "0")
@@ -182,6 +227,19 @@ impl Github for GithubApi {
                     "--no-verify",
                     &remote,
                     &format!("{commit}:refs/heads/{branch}"),
+                ]);
+            }
+            ports::github::ReportGit::FetchBranch { branch } => {
+                if !branch_ok(&branch) {
+                    return Err(GithubError::Failed("Invalid branch".into()));
+                }
+                command.args([
+                    "fetch",
+                    "--no-tags",
+                    "--no-recurse-submodules",
+                    "--end-of-options",
+                    &remote,
+                    &format!("+refs/heads/{branch}:refs/remotes/origin/{branch}"),
                 ]);
             }
         }
@@ -240,5 +298,61 @@ impl Github for GithubApi {
             .get_mut("data")
             .map(Value::take)
             .unwrap_or(Value::Null))
+    }
+}
+
+#[cfg(test)]
+mod branch_tests {
+    #[test]
+    fn branch_names_are_those_git_takes() {
+        let names = [
+            "main",
+            "ophio/dependency-updates-2026-11-21-a1b2c3",
+            "release_1.2",
+            "livraison/stable+1",
+            "livraison/stable+1/ophio-nächste/x",
+            "機能/ブランチ",
+            "a@b",
+            "a{b}",
+            "@x",
+            "",
+            "-main",
+            "--upload-pack=x",
+            "/main",
+            "main/",
+            "a..b",
+            "a//b",
+            "a/.b",
+            ".a",
+            "main.lock",
+            "a.lock/b",
+            "main.",
+            "a b",
+            "a:b",
+            "a~1",
+            "a^",
+            "a?",
+            "a[b",
+            "a\\b",
+            "a\tb",
+            "a\u{7f}b",
+            "refs/heads/x*",
+            "a@{1}",
+            "@",
+            "HEAD",
+        ];
+        for name in names {
+            let git = std::process::Command::new("git")
+                .args(["check-ref-format", "--branch", name])
+                .env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", "/dev/null")
+                .current_dir(std::env::temp_dir())
+                .output()
+                .unwrap()
+                .status
+                .success();
+            assert_eq!(super::branch_ok(name), git, "{name:?}");
+        }
+        assert!(super::branch_ok("livraison/stable+1"));
     }
 }

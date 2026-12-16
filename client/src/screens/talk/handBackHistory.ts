@@ -3,7 +3,7 @@ import type { HostSession } from "../../host/session";
 import { Store } from "../../state/store";
 import type { Row } from "./timeline";
 
-export interface HandBackRecord {
+interface HandBackRecord {
   id: string; taskId: string; runId: string; at: number; requestedAt: number; history: string; summary: string;
 }
 const stores = new WeakMap<HostSession, Store<HandBackRecord[]>>();

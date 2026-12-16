@@ -7,6 +7,8 @@ export const MAX_REPORT_WORDS = 2000;
 export const MAX_TRAIL_EVENTS = 400;
 export const PHONE_TRAIL_MS = 10 * 60 * 1000;
 export const MAX_REPORT_CODE = 160;
+/** How much of a message the scrubber reads; see protocol::reports::scrub. */
+export const MAX_SCRUB_INPUT = 1024;
 export const MAX_FRAMES = 40;
 export const MAX_STATUS_IDS = 200;
 export const REPORTS_FEATURE = "reports_v1";

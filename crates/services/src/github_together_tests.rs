@@ -335,6 +335,28 @@ async fn one_github_keeps_refusing_is_left_out_and_the_rest_tested_again() {
 }
 
 #[tokio::test]
+async fn one_left_out_after_lost_answers_isnt_waited_for_by_stop() {
+    let r = open_at_def().await;
+    r.act(&Caller::local_owner(), r.pick(&[7, 8, 9], "def"))
+        .await
+        .unwrap();
+    r.gh.query("pullRequest(number:$number", read_at_def(Some("SUCCESS")));
+    // Each answer is lost, and #7 still reads open after each.
+    r.gh.refuse("PUT /repos/octo/app/pulls/7/merge", 502);
+    for _ in 0..4 {
+        r.advance_together().await;
+    }
+    // The fifth time #7 is left out, and Stop comes while the rest are
+    // tested again: it ends at once rather than wait on #7's merge.
+    r.stop_during("POST /repos/octo/app/git/refs", r.advance_together())
+        .await;
+    let t = r.together().unwrap();
+    assert!(t.view.ended_at.is_some() && t.dispatched.is_none());
+    assert_eq!(r.states(), [(7, LeftOut), (8, LeftOut), (9, LeftOut)]);
+    r.f.close().await;
+}
+
+#[tokio::test]
 async fn one_green_and_up_to_date_merges_at_once() {
     let r = repo(true).await;
     answer_making(&r);

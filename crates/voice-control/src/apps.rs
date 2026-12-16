@@ -1,7 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Which installed app a spoken "open …" means. The app list never leaves the
-//! computer: Jev only says that the person asked to open something, and the
-//! words naming it are matched here against the computer's own app list.
+//! Which installed app or open window a spoken "open …" means. The installed
+//! app list stays on the computer; only labels of open windows go to Jev.
 
 /// A kind of app a person may ask for without naming it: "the browser",
 /// "a terminal".
@@ -161,6 +160,19 @@ const POLITE: &[&str] = &[
 /// The words after "open", "launch" or "start" that name what to open,
 /// copied from the transcript. None when nothing follows.
 pub fn launch_phrase(text: &str) -> Option<String> {
+    let words = launch_words(text).join(" ");
+    let phrase = normalize(words.strip_suffix(" new window").unwrap_or(&words));
+    (!phrase.is_empty()).then_some(phrase)
+}
+pub fn wants_new(text: &str) -> bool {
+    let words = launch_words(text);
+    words
+        .iter()
+        .take_while(|w| ["the", "a", "an", "my", "new", "another"].contains(&w.as_str()))
+        .any(|w| matches!(w.as_str(), "new" | "another"))
+        || words.windows(2).any(|w| w[0] == "new" && w[1] == "window")
+}
+fn launch_words(text: &str) -> Vec<String> {
     let words = normalize_keep(text);
     const VERBS: &[&[&str]] = &[
         &["open", "up"],
@@ -185,8 +197,7 @@ pub fn launch_phrase(text: &str) -> Option<String> {
         .iter()
         .find(|verb| rest.len() >= verb.len() && rest.iter().zip(verb.iter()).all(|(a, b)| a == b))
         .map_or(rest, |verb| &rest[verb.len()..]);
-    let phrase = normalize(&rest.join(" "));
-    (!phrase.is_empty()).then_some(phrase)
+    rest.to_vec()
 }
 /// Lowercase words with punctuation as spaces; nothing removed.
 fn normalize_keep(text: &str) -> Vec<String> {
@@ -205,6 +216,72 @@ pub fn role(phrase: &str) -> Option<AppRole> {
         .iter()
         .find(|(words, _)| *words == phrase)
         .map(|(_, role)| *role)
+}
+// Desktop IDs may end in .desktop; X11 reports both an instance and a class.
+fn app_classes(app: &str) -> impl Iterator<Item = &str> {
+    app.split(',')
+        .map(|s| s.trim_matches(|c: char| c.is_whitespace() || c == '"'))
+}
+fn app_key(app: &str) -> String {
+    app.trim_end_matches(".desktop")
+        .trim_end_matches(".exe")
+        .to_lowercase()
+}
+pub fn matches_window(app: &LaunchApp, class: &str) -> bool {
+    app_classes(class)
+        .filter(|class| !class.is_empty())
+        .any(|class| {
+            let class = app_key(class);
+            [&app.id, &app.name]
+                .into_iter()
+                .chain(&app.aliases)
+                .any(|name| {
+                    let name = app_key(name);
+                    name == class
+                        || name.rsplit('.').next() == Some(class.as_str())
+                        || class.rsplit('.').next() == Some(name.as_str())
+                })
+        })
+}
+pub fn window_named(class: &str, phrase: &str) -> bool {
+    app_classes(class).any(|class| {
+        let class = app_key(class);
+        normalize(&class) == phrase
+            || class
+                .rsplit('.')
+                .next()
+                .is_some_and(|last| normalize(last) == phrase)
+            || browser_name(&class).is_some_and(|name| normalize(name) == phrase)
+    })
+}
+pub fn browser_name(class: &str) -> Option<&'static str> {
+    app_classes(class).find_map(|class| {
+        Some(match app_key(class).as_str() {
+            "chromium" | "chromium-browser" | "org.chromium.chromium" => "Chromium",
+            "google-chrome"
+            | "google-chrome-stable"
+            | "google-chrome-beta"
+            | "chrome"
+            | "com.google.chrome"
+            | "com.google.chrome.beta" => "Google Chrome",
+            "firefox"
+            | "firefox-esr"
+            | "org.mozilla.firefox"
+            | "org.mozilla.firefoxdeveloperedition" => "Firefox",
+            "brave" | "brave-browser" | "com.brave.browser" => "Brave",
+            "edge"
+            | "msedge"
+            | "microsoft-edge"
+            | "microsoft-edge-stable"
+            | "com.microsoft.edge" => "Microsoft Edge",
+            "safari" | "com.apple.safari" => "Safari",
+            "vivaldi" | "vivaldi-stable" | "com.vivaldi.vivaldi" => "Vivaldi",
+            "opera" | "com.opera.opera" => "Opera",
+            "zen" | "zen-browser" | "app.zen_browser.zen" => "Zen Browser",
+            "epiphany" | "org.gnome.epiphany" => "GNOME Web",
+            _ => return None,
+        })
+    })
 }
 /// How well `phrase` names `app`: 0 is not at all.
 fn score(phrase: &str, app: &LaunchApp) -> u32 {
@@ -273,7 +350,7 @@ fn distance(a: &str, b: &str) -> usize {
 pub fn resolve(phrase: &str, apps: &[LaunchApp]) -> Resolution {
     let phrase = normalize(phrase);
     if phrase.is_empty() {
-        return Resolution::None("Say which app to open, such as “open the browser”".into());
+        return Resolution::None("Say which app to open, such as “open a terminal”.".into());
     }
     let mut ranked: Vec<(u32, &LaunchApp)> = apps
         .iter()
@@ -346,6 +423,143 @@ pub fn label(app: &LaunchApp, others: &[LaunchApp]) -> String {
         }
         (None, true) => format!("{} ({})", app.name, app.id),
     }
+}
+/// Whether `app` is a terminal, command shell or interpreter: what is typed
+/// in one runs as the person, so an agent never opens one on the person's
+/// screen. Its categories say so for most; the names catch the rest, such as
+/// a Windows shortcut or a Mac bundle, which carry no categories. A word
+/// other apps share counts only as the app's whole name or beside the word
+/// that settles it, so the Mac's log viewer Console or Cloudflare's WARP is
+/// not taken for one.
+pub fn terminal(app: &LaunchApp) -> bool {
+    if app.roles.contains(&AppRole::Terminal) || app.defaults.contains(&AppRole::Terminal) {
+        return true;
+    }
+    let words = normalize_keep(&format!(
+        "{} {} {}",
+        app.name,
+        app.id,
+        app.aliases.join(" ")
+    ));
+    let has = |w: &str| words.iter().any(|x| x == w);
+    let pair = |a: &[&str], b: &str| {
+        words
+            .windows(2)
+            .any(|p| a.contains(&p[0].as_str()) && p[1] == b)
+    };
+    let name = normalize_keep(&app.name);
+    let whole = |w: &str| {
+        std::iter::once(&app.name)
+            .chain(&app.aliases)
+            .any(|n| normalize_keep(n) == [w])
+    };
+    // Reading about a language is not running it.
+    let reading = ["manual", "manuals", "docs", "documentation", "website"]
+        .iter()
+        .any(|w| has(w));
+    // Python's IDLE carries Python's name; IDLE alone could be a game.
+    let interpreter = ["python", "python3", "nodejs"].iter().any(|w| has(w))
+        || pair(&["node"], "js")
+        || whole("idle");
+    TERMINAL_WORDS.iter().any(|w| has(w))
+        || ["warp", "hyper"].iter().any(|w| whole(w))
+        || pair(&["command", "anaconda", "miniconda", "miniforge", "conda"], "prompt")
+        || pair(&["dev"], "warp")
+        || pair(&["zeit"], "hyper")
+        || pair(&["gnome"], "console")
+        || pair(&["script"], "editor")
+        // A shell named as such, but not the desktop's extensions app.
+        || name
+            .iter()
+            .enumerate()
+            .any(|(i, w)| w == "shell" && !name.get(i + 1).is_some_and(|n| n.starts_with("extension")))
+        || wsl_distro(&name)
+        || !reading && interpreter
+}
+/// Words that only name a terminal, shell or command runner.
+const TERMINAL_WORDS: &[&str] = &[
+    "terminal",
+    "terminals",
+    "konsole",
+    "xterm",
+    "uxterm",
+    "urxvt",
+    "rxvt",
+    "kitty",
+    "alacritty",
+    "wezterm",
+    "foot",
+    "ghostty",
+    "tilix",
+    "terminator",
+    "guake",
+    "yakuake",
+    "tilda",
+    "ptyxis",
+    "kgx",
+    "iterm",
+    "iterm2",
+    "tabby",
+    "cmd",
+    "powershell",
+    "pwsh",
+    "wt",
+    "wsl",
+    "bash",
+    "zsh",
+    "nushell",
+    "cygwin",
+    "msys",
+    "msys2",
+    "mingw32",
+    "mingw64",
+    "ucrt64",
+    "clang32",
+    "clang64",
+    "clangarm64",
+    "automator",
+    "scripteditor",
+    "scripteditor2",
+];
+/// Whether `name` is a Linux system Windows runs as an app, such as
+/// "Ubuntu 22.04 LTS" or "Kali Linux": opening one opens its shell. On
+/// Linux an app only starting with a system's name, such as Ubuntu
+/// Software, is not one.
+fn wsl_distro(name: &[String]) -> bool {
+    const SYSTEMS: &[&str] = &[
+        "ubuntu",
+        "debian",
+        "kali",
+        "opensuse",
+        "suse",
+        "oracle",
+        "almalinux",
+        "fedora",
+        "alpine",
+        "arch",
+        "archlinux",
+        "pengwin",
+        "rocky",
+    ];
+    const MORE: &[&str] = &[
+        "linux",
+        "gnu",
+        "lts",
+        "leap",
+        "tumbleweed",
+        "enterprise",
+        "server",
+        "remix",
+        "for",
+        "wsl",
+    ];
+    name.first().is_some_and(|w| SYSTEMS.contains(&w.as_str()))
+        && name[1..].iter().all(|w| {
+            MORE.contains(&w.as_str())
+                || w.chars().all(|c| c.is_ascii_digit())
+                || w.strip_prefix("sp")
+                    .is_some_and(|n| n.chars().all(|c| c.is_ascii_digit()))
+        })
 }
 /// Whether opening this app could be consequential by its own name: power,
 /// session and removal tools are confirmed first.

@@ -29,6 +29,7 @@ import { attentionGroups } from "./attention";
 import { taskMatches } from "./logic";
 import { AttentionList, EarlierTasks, listedAttention, SeenRow, TaskRow } from "./shared";
 import { StageRow } from "./StageRow";
+import { ScheduledRow } from "./ScheduledRow";
 import { SetupChecksOffer } from "./SetupChecksOffer";
 import { SignInNeedsYou } from "../settings/SignInAgain";
 
@@ -130,7 +131,7 @@ export function WorkRoot({ v }: { v: WorkView }) {
       ) : (
         <>{checklist}<Archived v={v} /></>
       )}
-      <ProjectDoors v={v} />
+      <ProjectDoors v={v} showScheduled={part !== "open"} />
     </>
   );
 }
@@ -262,7 +263,7 @@ function LiveAgents() {
 /** Everything about the project that isn't today's work, behind one door
  * each. `bare` is a project with nothing yet, whose body has no Running or
  * Next up, so their doors join these. */
-function ProjectDoors({ v, bare = false }: { v: WorkView; bare?: boolean }) {
+function ProjectDoors({ v, bare = false, showScheduled = false }: { v: WorkView; bare?: boolean; showScheduled?: boolean }) {
   const { ui } = useApp();
   const p = v.project;
   const where = [p.vcs?.branch, p.vcs?.dirty_files != null ? `${p.vcs.dirty_files} changed ${p.vcs.dirty_files === 1 ? "file" : "files"}` : null]
@@ -272,6 +273,7 @@ function ProjectDoors({ v, bare = false }: { v: WorkView; bare?: boolean }) {
       <div className="group">
         <GithubDoors project={p} />
         {bare && <ListRow icon={Workflow} title="Next up" subtitle={v.nextUpNote} chevron onClick={() => ui.push({ screen: "next_up" })} />}
+        {(bare || showScheduled) && <ScheduledRow />}
         {bare && <LiveAgents />}
         <ListRow icon={InboxIcon} title="Capture inbox" subtitle={inboxNote(v)} chevron onClick={() => ui.push({ screen: "inbox" })} />
         <StageRow project={p} />

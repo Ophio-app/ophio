@@ -11,7 +11,7 @@ import { useApp } from "../../app/context";
 import type { UiStore } from "../../app/ui";
 import { Store, useStore } from "../../state/store";
 
-export type ChatAsk = "model" | "into_task";
+type ChatAsk = "model" | "into_task";
 type Request = { taskId: string; ask: ChatAsk; at: number };
 
 const STALE_MS = 10_000;

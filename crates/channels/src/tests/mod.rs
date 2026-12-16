@@ -160,6 +160,7 @@ impl FakeHub {
         let task = self.task();
         let a = Approval {
             headline: None,
+            why_asked: None,
             facts: Vec::new(),
             outcome: None,
             approval_id: ApprovalId::new(),
@@ -291,6 +292,7 @@ impl Hub for FakeHub {
             } => {
                 let id = TaskId::new();
                 snapshot.tasks.push(Task {
+                    goal: None,
                     checking: None,
                     github: None,
                     mode: protocol::model::TaskMode::Work,
@@ -321,10 +323,13 @@ impl Hub for FakeHub {
                     start: None,
                     browser: false,
                     conversation: false,
+                    continued_from: None,
                     origin: None,
                     from_chat: None,
+                    instructions_from_person: false,
                     review: None,
                     notify_done: false,
+                    repeat_offer: None,
                 });
                 Some(CommandResult::TaskCreated {
                     task_id: id,

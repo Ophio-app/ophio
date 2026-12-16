@@ -404,6 +404,34 @@ async fn keyframe_adjust_geometry_and_end_order() {
     ));
 }
 
+/// A capture that ends while the stream is paused ends the stream, even when
+/// the viewer asked for a fresh picture meanwhile: it used to wait for a
+/// picture that would never come, and the viewer kept showing "paused".
+#[tokio::test]
+async fn a_capture_ending_while_paused_ends_the_stream() {
+    let (tx, rx) = mpsc::channel(1);
+    let mut stream = TileEncoder.start(Box::new(Frames(rx)), params());
+    tx.send(Ok(frame(10))).await.unwrap();
+    let seq = parse_tile_frame(&encoded(&mut stream.output).await)
+        .unwrap()
+        .0
+        .seq;
+    stream.control.ack(seq).await;
+    tx.send(Err(PlatformError::TemporarilyUnavailable("locked".into())))
+        .await
+        .unwrap();
+    assert!(matches!(
+        next(&mut stream.output).await,
+        EncodedOut::Paused { .. }
+    ));
+    stream.control.request_keyframe().await;
+    drop(tx);
+    assert!(matches!(
+        next(&mut stream.output).await,
+        EncodedOut::Ended { .. }
+    ));
+}
+
 #[tokio::test]
 async fn bounded_output_pause_resume_close() {
     let (tx, rx) = mpsc::channel(1);

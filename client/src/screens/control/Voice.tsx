@@ -13,10 +13,16 @@ import { NotAllowed } from "../../shell/NotAllowed";
 import type { RouteProps } from "../types";
 import { useVoice, useVoiceVisible } from "./VoiceState";
 import VoiceSession from "./VoiceSession";
+import { prepareVoiceMicrophone } from "./VoiceSpeech";
 import { startVoice } from "./voiceHold";
 import "./voice.css";
-export function VoiceDisclosure() {
-  return <div className="voice-stack"><p>Voice control sends what you said, as text, and the names and roles of up to 100 on-screen controls to TypeSafe’s Jev.</p><p>Pictures, other page text and field values are not sent. Audio stays between this device and the computer’s local speech recognizer and is not saved.</p><p>Charges go to your own Jev access, separate from native agent usage. Every command and its result are recorded on the computer.</p></div>;
+export function VoiceDisclosure({ target = "desktop" }: { target?: VoiceTarget } = {}) {
+  return <div className="voice-stack">
+    <p>Voice control sends what you said, as text, and the names and roles of up to 100 on-screen controls to TypeSafe’s Jev.</p>
+    {target === "desktop" && <p>Desktop voice control also sends Jev app names and window titles for the window in front and a limited number of other open windows.</p>}
+    <p>Pictures, other page text and field values are not sent. Audio stays between this device and the computer’s local speech recognizer and is not saved.</p>
+    <p>Charges go to your own Jev access, separate from native agent usage. Every command and its result are recorded on the computer.</p>
+  </div>;
 }
 export default function Voice({ route }: RouteProps<"voice">) { return route.sessionId ? <VoiceSession sessionId={route.sessionId} /> : <VoiceStart />; }
 function VoiceStart() {
@@ -49,7 +55,7 @@ function VoiceStart() {
 /** Accept the disclosure and start voice control of `choice`: on `targetId`
  * when a display already chose it, or on one picked here. */
 export function StartVoice({ choice, onClose, targetId: fixed, title }: { choice: VoiceTarget | null; onClose: () => void; targetId?: string; title?: string }) {
-  const { session, ui, profile } = useApp();
+  const { session, ui, profile, platform } = useApp();
   const targets = useHost(s => s.targets);
   const online = useLink().state === "online";
   const [targetId, setTargetId] = useState<string | null>(null);
@@ -61,6 +67,7 @@ export function StartVoice({ choice, onClose, targetId: fixed, title }: { choice
     if (!choice || !target) return;
     setPending(true); setError(null);
     try {
+      await prepareVoiceMicrophone(platform);
       const started = await startVoice(session, profile.profileId, target, choice, dryRun);
       if (started) { onClose(); ui.push({ screen: "voice", sessionId: started.session_id }); }
       else setError("The computer hasn’t confirmed a voice session. Check Control before starting again.");
@@ -73,7 +80,7 @@ export function StartVoice({ choice, onClose, targetId: fixed, title }: { choice
         {!fixed && targets.length > 1 && <label className="voice-stack">Control target<select value={target?.target_id ?? ""} onChange={e => setTargetId(e.target.value)}>{targets.map(t => <option key={t.target_id} value={t.target_id}>{t.label}</option>)}</select></label>}
         {!target && <Notice tone="warn">No control target is available. Enable desktop sharing on the computer first.</Notice>}
         <label className="voice-check"><input type="checkbox" checked={dryRun} onChange={e => setDryRun(e.target.checked)} /><span>Preview only · send no input</span></label>
-        <VoiceDisclosure />{error && <Notice tone="unknown">{error}</Notice>}{pending && <StateLine phase="sending" />}
+        <VoiceDisclosure target={choice ?? "desktop"} />{error && <Notice tone="unknown">{error}</Notice>}{pending && <StateLine phase="sending" />}
       </div>
     </Sheet>;
 }

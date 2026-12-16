@@ -75,6 +75,22 @@ it("offers and carries run 1's proposal after a textless follow-up, naming its s
   expect(screen.getByRole("button", { name: "Start Work" })).toHaveProperty("disabled", false);
 });
 
+it("opens a project file from the plan being reviewed", async () => {
+  const { task, append } = setup(false);
+  const plan = "Read the [retry policy](docs/retry-policy.md) before making changes.";
+  append({ ...proposal, detail: JSON.stringify({ plan }) });
+  const pending = reviewPlan(app, task);
+  await tick(); await pending;
+  const route = app.ui.route();
+  if (route.screen !== "review") throw Error("Review missing");
+  const openExternal = vi.spyOn(app.platform, "openExternal").mockResolvedValue(undefined);
+  view(<Review route={route} />, route);
+  const quote = within(screen.getByRole("region", { name: "Plan from run 1" }));
+  fireEvent.click(quote.getByRole("link", { name: "retry policy" }));
+  expect(app.ui.route()).toEqual({ screen: "file", rootId: ids.rootInstr, path: "docs/retry-policy.md", taskId: task.task_id });
+  expect(openExternal).not.toHaveBeenCalled();
+});
+
 it("keeps the person's words apart from the agent's plan in Review, the sent text and Chat", async () => {
   const { task, run, append } = setup(false);
   append(proposal);

@@ -267,8 +267,7 @@ impl Results {
     ) {
         let failed = block["is_error"] == true;
         let raw = raw_text_of(&block["content"]);
-        let first_line = raw.lines().next().unwrap_or_default();
-        let blocked = failed && first_line.contains("hook") && first_line.contains("PreToolUse");
+        let blocked = pre_tool_hook_stopped(&raw, failed);
         if !blocked {
             // Whatever it may have written counts, whether or not it was a
             // check and whatever its status.
@@ -427,6 +426,7 @@ impl Results {
                 usage: None,
                 report: None,
                 verification: Some(verification),
+                struggle: None,
             },
             MAX_OUTCOME,
         )
@@ -448,8 +448,16 @@ impl Check {
         ));
     }
 }
+pub(crate) fn pre_tool_hook_stopped(text: &str, failed: bool) -> bool {
+    failed
+        && text
+            .lines()
+            .next()
+            .is_some_and(|line| line.contains("hook") && line.contains("PreToolUse"))
+}
+
 /// A tool result's whole text, whether given as a string or as text blocks.
-fn raw_text_of(content: &Value) -> String {
+pub(crate) fn raw_text_of(content: &Value) -> String {
     content.as_str().map_or_else(
         || {
             content

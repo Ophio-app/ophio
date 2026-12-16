@@ -40,7 +40,7 @@ export function AgentStopFeedback({ stopKey }: { stopKey: string }) {
     {intent.phase !== "sending" && intent.phase !== "refused" && <Button disabled={link.state !== "online"} onClick={() => void store.check(stopKey)}>Check Stop result</Button>}
   </div>;
 }
-export function ChildRow({ child, run, task }: { child: ChildAgent; run: Run; task: Task }) {
+function ChildRow({ child, run, task }: { child: ChildAgent; run: Run; task: Task }) {
   const link = useLink();
   const granted = useHost(s => s.grants?.tasks === true);
   const key = `${run.run_id}:${child.child_id}`;

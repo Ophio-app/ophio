@@ -344,8 +344,6 @@ fn full_ref(name: &str) -> String {
 /// `revision`: changed, added or not yet tracked.
 async fn edited_here(project: &Path, revision: &str) -> bool {
     let spec = format!(":(glob)**/{FILE}");
-    // Compares the index's saved times, as `git::CHANGED` does, so no
-    // filter a repository's settings name is run.
     let changed = text(
         project,
         &[
@@ -371,7 +369,8 @@ async fn edited_here(project: &Path, revision: &str) -> bool {
 /// Every rule file at `revision`, read as the tree is listed so a large one
 /// is never held whole.
 async fn everywhere(project: &Path, revision: &str) -> Option<Vec<String>> {
-    let mut command = crate::git::read_only(project);
+    let repository = crate::git::Repository::open(project).await?;
+    let mut command = repository.command();
     command.args([
         "ls-tree",
         "-r",
@@ -407,9 +406,13 @@ fn add_protected(rules: &mut LoadedRules, path: &str, whole: &str) {
     let folder = path.strip_suffix(FILE).unwrap_or_default();
     for (label, glob) in protected(whole) {
         if rules.protected.len() < MAX_PROTECTED {
-            let glob = match folder {
-                "" => glob,
-                folder => format!("{folder}{}", glob.trim_start_matches('/')),
+            // As at the root, a glob with no slash but at its end matches
+            // at any depth: in a folder, at any depth under it.
+            let anchored = glob.starts_with('/') || glob.trim_end_matches('/').contains('/');
+            let glob = match (folder, anchored) {
+                ("", _) => glob,
+                (folder, true) => format!("{folder}{}", glob.trim_start_matches('/')),
+                (folder, false) => format!("{folder}**/{glob}"),
             };
             rules.protected.push((label, glob));
         } else {
@@ -489,7 +492,8 @@ async fn text(project: &Path, args: &[&str]) -> Option<String> {
 /// At most `limit` bytes of a read-only `git` command's output, and whether
 /// there was more. None when it fails or takes too long.
 async fn bytes(project: &Path, args: &[&str], limit: usize) -> Option<(Vec<u8>, bool)> {
-    let mut command = crate::git::read_only(project);
+    let repository = crate::git::Repository::open(project).await?;
+    let mut command = repository.command();
     command.args(args);
     let mut child = containment::inherit::tokio_spawn(&mut command).ok()?;
     let stdout = child.stdout.take()?;

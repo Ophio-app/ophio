@@ -158,8 +158,9 @@ main() {
   esac
 
   work=$(mktemp -d "${TMPDIR:-/tmp}/ophio-get.XXXXXX") || fail "couldn't make a temporary folder."
-  # shellcheck disable=SC2064 # $work is fixed now, and must be removed even if it changes.
-  trap "rm -rf '$work'" EXIT
+  # Expanded when the trap runs, so no quote in TMPDIR can change the command.
+  # Nothing assigns work again.
+  trap 'rm -rf -- "$work"' EXIT
   trap 'exit 130' INT TERM HUP
 
   if [ -n "$version" ]; then

@@ -322,6 +322,11 @@ pub(crate) mod unix {
     // Tokio's, so that tests can let time pass.
     use tokio::time::Instant;
 
+    #[cfg(unix)]
+    mod unix_job {
+        include!("update_unix_job.rs");
+    }
+
     #[cfg(any(windows, test))]
     pub(super) mod windows {
         include!("update_windows.rs");
@@ -576,7 +581,12 @@ pub(crate) mod unix {
             let text = text.as_ref();
             say!("{text}");
             if let Some(file) = &mut self.file {
-                let _ = writeln!(file, "{} {text}", stamp(now()));
+                // Every line carries the time, which `follow` and `status`
+                // strip, and goes in one write: a reader following the log
+                // never sees part of a line.
+                let at = stamp(now());
+                let lines: String = text.lines().map(|line| format!("{at} {line}\n")).collect();
+                let _ = file.write_all(lines.as_bytes());
             }
         }
     }
@@ -985,6 +995,8 @@ pub(crate) mod unix {
             ));
         };
         sweep(layout, Some(id))?;
+        #[cfg(unix)]
+        let job = unix_job::Job::start(layout, id, now_)?;
         let before = host.before().await?;
         let mut from = installed(layout, None);
         // An install from before `installed.json` gets one, so the version
@@ -1008,7 +1020,16 @@ pub(crate) mod unix {
             None => log.line(format!("Installing {}.", release.named())),
         }
         let result = carry_out(
-            layout, &root, &release, &before, now_, host, cancel, &mut log,
+            layout,
+            &root,
+            &release,
+            &before,
+            now_,
+            host,
+            cancel,
+            #[cfg(unix)]
+            &job,
+            &mut log,
         )
         .await;
         let _ = remove_all(&root);
@@ -1047,8 +1068,18 @@ pub(crate) mod unix {
         now_: bool,
         host: &impl Host,
         cancel: &mut (impl std::future::Future<Output = ()> + Unpin),
+        #[cfg(unix)] job: &unix_job::Job,
         log: &mut Log,
     ) -> Result<(Result_, String)> {
+        #[cfg(unix)]
+        let mut combined_cancel = std::pin::pin!(async {
+            tokio::select! {
+                () = &mut *cancel => {}
+                () = job.wait_for_cancel(layout) => {}
+            }
+        });
+        #[cfg(unix)]
+        let cancel = &mut combined_cancel;
         // A persisted Windows cancellation can already be ready after a helper
         // restart, even when the companion is stopped (so idle is not entered).
         #[cfg(windows)]
@@ -1059,6 +1090,12 @@ pub(crate) mod unix {
             ));
         }
         if before.running && !now_ && !idle(host, cancel, log).await? {
+            let message = "The update was cancelled before it changed anything.".to_owned();
+            log.line(&message);
+            return Ok((Result_::Cancelled, message));
+        }
+        #[cfg(unix)]
+        if !job.begin_applying(layout)? {
             let message = "The update was cancelled before it changed anything.".to_owned();
             log.line(&message);
             return Ok((Result_::Cancelled, message));
@@ -1180,7 +1217,11 @@ pub(crate) mod unix {
         let mut idle_since: Option<Instant> = None;
         let mut said: Option<Vec<String>> = None;
         loop {
-            let reasons = match host.busy().await {
+            let reasons = match tokio::select! {
+                biased;
+                busy = host.busy() => busy,
+                () = &mut *cancel => return Ok(false),
+            } {
                 Ok(reasons) => reasons,
                 Err(error) => vec![format!("Øphio didn't answer ({error})")],
             };
@@ -1735,6 +1776,7 @@ pub(crate) mod unix {
                 Query::Snapshot {
                     reads_withheld: Some(true),
                     account_items: false,
+                    schedule_digest: false,
                 },
             )
             .await?
@@ -1804,7 +1846,12 @@ pub(crate) mod unix {
         async fn version(&self, program: &Path) -> Result<String> {
             let output = tokio::time::timeout(
                 Duration::from_secs(30),
-                crate::executable::output(tokio::process::Command::new(program).arg("--version")),
+                // A program that hangs is ended with the wait, not left running.
+                crate::executable::output(
+                    tokio::process::Command::new(program)
+                        .arg("--version")
+                        .kill_on_drop(true),
+                ),
             )
             .await;
             let said = match output {
@@ -2433,8 +2480,10 @@ pub(crate) mod unix {
                 if file.seek(SeekFrom::Start(offset)).is_ok()
                     && file.read_to_string(&mut text).is_ok()
                 {
-                    offset += text.len() as u64;
-                    for line in text.lines() {
+                    // Only whole lines; the rest is read again next time.
+                    let whole = text.rfind('\n').map_or(0, |at| at + 1);
+                    offset += whole as u64;
+                    for line in text[..whole].lines() {
                         // Each line starts with its date and time.
                         let line = line.splitn(3, ' ').nth(2).unwrap_or(line);
                         say!("{line}");
@@ -2466,8 +2515,9 @@ pub(crate) mod unix {
         match read_json::<Outcome>(&layout.last()) {
             Some(outcome) if outcome.id == id => match outcome.result {
                 Result_::Installed => Ok(()),
-                Result_::Cancelled => Err(Error::Ended(outcome.message)),
-                Result_::RolledBack | Result_::NotInstalled => Err(Error::Ended(outcome.message)),
+                Result_::Cancelled | Result_::RolledBack | Result_::NotInstalled => {
+                    Err(Error::Ended(outcome.message))
+                }
             },
             _ => Err(Error::Ended(format!(
                 "The update ended without saying how. `{COMMAND} update` shows what is installed."
@@ -2497,32 +2547,57 @@ pub(crate) mod unix {
 
     #[cfg(unix)]
     async fn cancel(layout: &Layout) -> Result<()> {
-        if !active(&unit()).await {
-            say!("No update is waiting.");
-            return Ok(());
-        }
-        #[cfg(target_os = "linux")]
-        let output = systemctl(&["stop", &unit()]).await?;
-        #[cfg(target_os = "macos")]
-        let output = containment::inherit::tokio_output(
-            tokio::process::Command::new("/bin/launchctl").args([
-                "kill",
-                "SIGTERM",
-                &format!("gui/{}/{}", rustix::process::getuid().as_raw(), unit()),
-            ]),
-        )
-        .await?;
-        if !output.status.success() {
-            return Err(Error::Ended("Couldn't stop the waiting update.".into()));
-        }
-        match read_json::<Outcome>(&layout.last()) {
-            Some(outcome) if outcome.result == Result_::Cancelled => {
-                say!("{}", outcome.message)
-            }
-            Some(outcome) => say!("{}", outcome.message),
-            None => say!("The update was stopped."),
-        }
+        let name = unit();
+        let message = request_update_cancel(layout, active(&name)).await?;
+        say!("{message}");
         Ok(())
+    }
+
+    #[cfg(unix)]
+    #[derive(Debug, PartialEq, Eq)]
+    enum UpdateActivity {
+        Idle,
+        Tracked(unix_job::Phase),
+        UntrackedBackground,
+    }
+
+    #[cfg(unix)]
+    async fn update_activity(
+        layout: &Layout,
+        cancel_waiting: bool,
+        background_active: impl std::future::Future<Output = bool>,
+    ) -> Result<UpdateActivity> {
+        if let Some(phase) = unix_job::inspect(layout, cancel_waiting)? {
+            return Ok(UpdateActivity::Tracked(phase));
+        }
+        Ok(if background_active.await {
+            UpdateActivity::UntrackedBackground
+        } else {
+            UpdateActivity::Idle
+        })
+    }
+
+    #[cfg(unix)]
+    async fn request_update_cancel(
+        layout: &Layout,
+        background_active: impl std::future::Future<Output = bool>,
+    ) -> Result<&'static str> {
+        use unix_job::Phase;
+        match update_activity(layout, true, background_active).await? {
+            UpdateActivity::Tracked(Phase::Waiting | Phase::Cancelling) => {
+                Ok("Cancellation requested. The waiting update will stop without installing.")
+            }
+            UpdateActivity::Tracked(Phase::Applying) => Err(Error::Ended(
+                "The update has already started applying and can't be cancelled safely.".into(),
+            )),
+            // An older updater may still run as a background job. Without a
+            // live record we can't tell if stopping it would interrupt a swap.
+            UpdateActivity::UntrackedBackground => Err(Error::Ended(
+                "A background update is under way, but it's not safe to cancel it from here."
+                    .into(),
+            )),
+            UpdateActivity::Idle => Ok("No update is waiting."),
+        }
     }
 
     async fn rollback(layout: &Layout, host: &System, now_: bool) -> Result<()> {
@@ -2585,6 +2660,14 @@ pub(crate) mod unix {
                 })
             });
         let last: Option<Outcome> = read_json(&layout.last());
+        #[cfg(unix)]
+        let (activity, waiting) = {
+            let name = unit();
+            let activity = update_activity(layout, false, active(&name)).await?;
+            let waiting = activity != UpdateActivity::Idle;
+            (activity, waiting)
+        };
+        #[cfg(windows)]
         let waiting = active(&unit()).await;
         let size = folder_size(&layout.opt);
         let check = release_check().await;
@@ -2648,9 +2731,22 @@ pub(crate) mod unix {
                         .map(|l| l.splitn(3, ' ').nth(2).unwrap_or(l).to_owned())
                 })
                 .unwrap_or_default();
-            say!(
-                "An update is under way: {line} `{COMMAND} update --cancel` stops it while it waits."
-            );
+            #[cfg(unix)]
+            let next = match activity {
+                UpdateActivity::Tracked(unix_job::Phase::Waiting) => {
+                    format!("`{COMMAND} update --cancel` stops it while it waits.")
+                }
+                UpdateActivity::Tracked(unix_job::Phase::Cancelling) => {
+                    "Cancellation has been requested.".into()
+                }
+                UpdateActivity::Tracked(unix_job::Phase::Applying) => {
+                    "It has started applying and can't be cancelled safely.".into()
+                }
+                _ => "Its phase isn't known, so it can't be cancelled safely from here.".into(),
+            };
+            #[cfg(windows)]
+            let next = format!("`{COMMAND} update --cancel` stops it while it waits.");
+            say!("An update is under way: {line} {next}");
         }
         if installed.is_some() {
             say!("{} uses {}.", layout.opt.display(), size_text(size));
@@ -3259,6 +3355,7 @@ pub(crate) mod unix {
             busy: RefCell<VecDeque<Vec<String>>>,
             health: RefCell<VecDeque<std::result::Result<(), String>>>,
             calls: RefCell<Vec<String>>,
+            stop_gate: Option<tokio::sync::Notify>,
         }
 
         impl Fake {
@@ -3293,6 +3390,9 @@ pub(crate) mod unix {
             }
             async fn stop(&self, _: &Before) -> Result<()> {
                 self.calls.borrow_mut().push("stop".into());
+                if let Some(gate) = &self.stop_gate {
+                    gate.notified().await;
+                }
                 Ok(())
             }
             async fn start(&self, _: &Before, program: &Path) -> Result<()> {
@@ -3593,6 +3693,25 @@ pub(crate) mod unix {
             );
         }
 
+        #[test]
+        fn every_logged_line_carries_its_time() {
+            // `follow` and `status` drop each line's date and time; a line
+            // written without them lost its first two words.
+            let home = home();
+            std::fs::create_dir_all(home.layout.log().parent().unwrap()).unwrap();
+            Log::open(&home.layout).line("The update stopped.\nCheck the network and try again.");
+            let log = std::fs::read_to_string(home.layout.log()).unwrap();
+            let shown: Vec<_> = log
+                .lines()
+                .map(|line| line.splitn(3, ' ').nth(2).unwrap_or(line))
+                .collect();
+            assert_eq!(
+                shown,
+                ["The update stopped.", "Check the network and try again."],
+                "{log}"
+            );
+        }
+
         #[tokio::test]
         async fn goes_back_to_the_version_it_kept() {
             let home = home();
@@ -3833,6 +3952,116 @@ pub(crate) mod unix {
             assert!(!home.layout.staging().exists());
         }
 
+        #[tokio::test(start_paused = true)]
+        async fn unix_update_job_manual_waiting_is_visible_and_cancels_without_touching_service() {
+            use unix_job::Phase;
+            let home = home();
+            let layout = &home.layout;
+            update(&home, "1.0", &Fake::default()).await;
+            let host = Fake {
+                running: true,
+                ..Fake::default()
+            };
+            let (id, _) = stage(layout, &download(&home, "2.0"), &host).await.unwrap();
+            let control = async {
+                assert_eq!(
+                    update_activity(layout, false, std::future::ready(false))
+                        .await
+                        .unwrap(),
+                    UpdateActivity::Tracked(Phase::Waiting)
+                );
+                // Even if a service job also appears active, cancel only the
+                // job that owns the live record, without consulting the service.
+                let no_service = async { panic!("the service must not be queried") };
+                assert!(
+                    request_update_cancel(layout, no_service)
+                        .await
+                        .unwrap()
+                        .contains("Cancellation requested")
+                );
+                assert_eq!(
+                    update_activity(layout, false, std::future::ready(true))
+                        .await
+                        .unwrap(),
+                    UpdateActivity::Tracked(Phase::Cancelling)
+                );
+            };
+            let mut no_signal = std::future::pending();
+            let (outcome, ()) = tokio::join!(biased;
+                apply(layout, &id, false, &host, &mut no_signal),
+                control
+            );
+            assert_eq!(outcome.unwrap().result, Result_::Cancelled);
+            assert_eq!(host.calls(), ["busy"]);
+            assert_eq!(installed_version(&home), "1.0");
+            assert!(!layout.staging().exists());
+            assert_eq!(
+                request_update_cancel(layout, std::future::ready(false))
+                    .await
+                    .unwrap(),
+                "No update is waiting."
+            );
+            // The completed job's record cannot authorize cancellation of an
+            // unrelated (or older) background updater.
+            assert_eq!(
+                update_activity(layout, false, std::future::ready(true))
+                    .await
+                    .unwrap(),
+                UpdateActivity::UntrackedBackground
+            );
+            assert!(
+                request_update_cancel(layout, std::future::ready(true))
+                    .await
+                    .unwrap_err()
+                    .to_string()
+                    .contains("not safe to cancel")
+            );
+        }
+
+        #[tokio::test(start_paused = true)]
+        async fn unix_update_job_cancel_is_refused_once_applying_begins() {
+            use unix_job::Phase;
+            let home = home();
+            let layout = &home.layout;
+            update(&home, "1.0", &Fake::default()).await;
+            let host = Fake {
+                running: true,
+                stop_gate: Some(tokio::sync::Notify::new()),
+                ..Fake::default()
+            };
+            let (id, _) = stage(layout, &download(&home, "2.0"), &host).await.unwrap();
+            let control = async {
+                tokio::time::timeout(IDLE_FOR * 2, async {
+                    while !host.calls.borrow().iter().any(|call| call == "stop") {
+                        tokio::time::sleep(Duration::from_secs(1)).await;
+                    }
+                })
+                .await
+                .expect("update never started applying");
+                assert_eq!(
+                    update_activity(layout, false, std::future::ready(false))
+                        .await
+                        .unwrap(),
+                    UpdateActivity::Tracked(Phase::Applying)
+                );
+                assert!(
+                    request_update_cancel(layout, std::future::ready(false))
+                        .await
+                        .unwrap_err()
+                        .to_string()
+                        .contains("already started applying")
+                );
+                // Nothing has been replaced yet, but it's too late to stop now.
+                assert_eq!(installed_version(&home), "1.0");
+                host.stop_gate.as_ref().unwrap().notify_one();
+            };
+            let mut no_signal = std::future::pending();
+            let (outcome, ()) =
+                tokio::join!(apply(layout, &id, false, &host, &mut no_signal), control);
+            assert_eq!(outcome.unwrap().result, Result_::Installed);
+            assert_eq!(installed_version(&home), "2.0");
+        }
+
         #[tokio::test]
         async fn rejects_a_download_without_its_programs() {
             let home = home();
@@ -3987,6 +4216,7 @@ pub(crate) mod unix {
                             Query::Snapshot {
                                 reads_withheld: Some(true),
                                 account_items: false,
+                                schedule_digest: false,
                             },
                         )
                         .await
@@ -4005,6 +4235,7 @@ pub(crate) mod unix {
                         .submit(
                             &owner,
                             CommandEnvelope::new(Command::CreateTask {
+                                goal: false,
                                 origin: None,
                                 from_chat: None,
                                 github: None,
@@ -4027,6 +4258,7 @@ pub(crate) mod unix {
                                 place: None,
                                 browser: None,
                                 conversation: None,
+                                continue_outside: None,
                                 access: None,
                                 review: None,
                             }),

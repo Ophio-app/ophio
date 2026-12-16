@@ -25,12 +25,19 @@ it("names a model as the computer does, and a catalog's own name as published", 
 
 it("reads the ids harnesses and the simulator report as their catalogs name them, once beside the agent", () => {
   for (const { id, agent, shown } of names.beside) expect(modelName(id, undefined, agent), id).toBe(shown);
-  for (const h of [...harnesses, ...simCatalog(harnesses)]) for (const m of h.models) expect(modelName(m.id), m.id).toBe(m.label);
+  for (const h of [...harnesses, ...simCatalog(harnesses)]) for (const m of h.models) expect(modelName(m.id, h.kind === "antigravity" ? h : undefined), m.id).toBe(m.label);
   const reported = [...runs(0).flatMap(r => [r.requested_model, r.actual_model]), ...tasks(0).map(t => t.model)];
   for (const id of reported) if (id) expect(modelName(id), id).not.toBe(id);
 });
 
-import { rememberEffort, switchEffort } from "./effortMemory";
+import { keepEffort, readEffortMemory, saveEffortMemory, switchEffort } from "./effortMemory";
+import type { AgentChoice } from "../../app/ui";
+/** What the agent sheet saves when a choice is applied outside a chat. */
+function rememberEffort(profile: string, choice: AgentChoice): void {
+  const value = readEffortMemory(profile);
+  keepEffort(value, choice);
+  saveEffortMemory(profile, value);
+}
 it("restores applied Astra effort after Sol, including a fresh memory read", () => {
   localStorage.clear();
   const h = simCatalog(harnesses).find(h => h.kind === "codex")!;
@@ -52,4 +59,22 @@ it("explains effort fallback when changing agents", () => {
   const claude = simCatalog(harnesses).find(h => h.kind === "claude_code")!;
   expect(switchEffort("test", claude, "claude-opus-5-5", { harness: "codex", model: "gpt-6-astra", effort: "minimal" }).notice)
     .toBe("Claude Code · Opus 5.5 doesn’t offer Minimal effort. Effort changed to the agent’s default.");
+});
+
+
+it.each(["paid", "api-key"])("uses the Antigravity %s account fixture without changing the base catalog", (variant) => {
+  const current = location.href;
+  try {
+    history.replaceState(null, "", `/?antigravity=${variant}`);
+    const h = simCatalog(harnesses).find(h => h.kind === "antigravity")!;
+    const neon = h.models.find(m => m.id === "gemini-4-neon");
+    if (variant === "paid") expect(neon?.label).toBe("Gemini 4 Neon");
+    else {
+      expect(h.account).toMatchObject({ state: "signed_in", account_label: "Gemini API key" });
+      expect(neon).toBeUndefined();
+    }
+    expect(harnesses.find(h => h.kind === "antigravity")?.models).toHaveLength(4);
+  } finally {
+    history.replaceState(null, "", current);
+  }
 });

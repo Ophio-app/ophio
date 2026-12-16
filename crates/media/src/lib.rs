@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Bounded, latest-frame-wins TDV1 desktop encoding.
+//! Bounded, latest-frame-wins TDV1 desktop encoding, and copies of a
+//! person's pictures sized for an agent ([`agent_image`]).
+pub mod agent_image;
 mod image;
 mod stream;
 mod tiles;

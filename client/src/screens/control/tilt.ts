@@ -9,8 +9,8 @@ import { useEffect, useRef } from "react";
 import type { Point } from "./gestures";
 
 /** Degrees from level that do nothing, and where the speed stops rising. */
-export const TILT_DEAD = 4;
-export const TILT_FULL = 25;
+const TILT_DEAD = 4;
+const TILT_FULL = 25;
 /** CSS pixels a second at full tilt. */
 export const TILT_SPEED = 900;
 

@@ -1,0 +1,57 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.schedule-row__line {
+  display: block;
+  margin-block-start: 2px;
+}
+.schedule-heading {
+  display: grid;
+  gap: var(--s1);
+  overflow-wrap: anywhere;
+}
+.schedule-heading > * {
+  margin: 0;
+}
+.schedule-heading__next {
+  color: var(--ink-3);
+  font-size: var(--text-sm);
+}
+.schedule-work {
+  display: grid;
+  gap: var(--s3);
+  padding: var(--s3) var(--s4);
+  border: 1px solid var(--line);
+  background: var(--surface-raised);
+  border-radius: var(--r-md);
+  overflow-wrap: anywhere;
+}
+.schedule-work__prompt {
+  margin: 0;
+  white-space: pre-wrap;
+}
+.schedule-work__facts {
+  display: grid;
+  grid-template-columns: max-content minmax(0, 1fr);
+  gap: var(--s1) var(--s4);
+  margin: 0;
+  font-size: var(--text-sm);
+}
+.schedule-work__facts dt {
+  color: var(--ink-3);
+}
+.schedule-work__facts dd {
+  margin: 0;
+}
+
+.schedule-detail {
+  gap: var(--s4);
+}
+.schedule-detail > .section + .section {
+  margin-block-start: 0;
+}
+.schedule-detail__delete {
+  justify-self: start;
+}
+.schedule-detail .section__head {
+  min-height: 0;
+  padding-block: var(--s1);
+}

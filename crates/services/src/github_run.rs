@@ -33,6 +33,8 @@ const CARRY_ON: &str = "Carry on where you stopped.";
 const STARTING_MS: i64 = 10 * 60_000;
 /// Why Next up waits while Run all is paused.
 const PAUSED: &str = "Run all is paused. Resume it to carry on.";
+/// Next up's own pause, as its Pause gives it.
+const QUEUE_PAUSED: &str = "Next up is paused. Resume it to let tasks start.";
 
 /// A project's Run all as kept: what the phone sees, and whose go-ahead its
 /// fixes start on.
@@ -165,17 +167,6 @@ pub(crate) fn issue_run(
 fn active(r: &store::Read<'_>, project_id: ProjectId) -> store::Result<Option<Running>> {
     Ok(r.get::<Running>(RUN, project_id)?
         .filter(|r| r.view.ended_at.is_none()))
-}
-
-/// Whether a run's end moves Run all on: one of its fixes, or its Sort.
-/// Any end does, not only a finished one: a fix that failed or that the
-/// person stopped is theirs now, and the rest carry on.
-pub(crate) fn moves_run(r: &store::Read<'_>, task_id: TaskId) -> store::Result<bool> {
-    let Some(task) = r.get::<Task>("task", task_id)? else {
-        return Ok(false);
-    };
-    Ok(active(r, task.project_id)?
-        .is_some_and(|run| run.has(task_id) || run.view.sorting == Some(task_id)))
 }
 
 /// Keeps the go-ahead of each fix Run all is waiting to start, as Next up
@@ -412,6 +403,7 @@ fn create(
     placement: TaskPlacement,
 ) -> Command {
     Command::CreateTask {
+        goal: false,
         origin: None,
         from_chat: None,
         project_id,
@@ -434,6 +426,7 @@ fn create(
         placement,
         agent_chosen: Some(true),
         conversation: None,
+        continue_outside: None,
         access: None,
         review: None,
     }
@@ -453,6 +446,11 @@ fn from_card(
     let chat: Task = r
         .require("task", origin.chat)
         .map_err(|_| refuse("This chat does not exist."))?;
+    if chat.project_id == project_id
+        && crate::schedules::prompt::is_launch(r, chat.task_id, origin.run)?
+    {
+        return Err(refuse(crate::work_card_binding::SCHEDULED_BATCH));
+    }
     if !chat.conversation || chat.project_id != project_id {
         return Err(refuse(
             "This work must come from a chat in the same project.",
@@ -548,6 +546,14 @@ impl CompanionHub {
         let listed = self
             .github_items(project_id, GithubItemKind::Issues, None)
             .await?;
+        // Start on a paused run resumes it first: the fixes Pause stopped
+        // would otherwise stay stopped while the run goes on without them.
+        if self
+            .read(|r| active(r, project_id))?
+            .is_some_and(|run| run.view.paused)
+        {
+            self.resume_run_all(caller, project_id).await?;
+        }
         let now = self.inner.clock.now();
         // One run a project: a second Start carries on the first.
         self.write(|tx| {
@@ -996,7 +1002,8 @@ impl CompanionHub {
 
     /// Ends the run first, so no fix follows the one stopping; takes the
     /// fixes that haven't started out of Next up; then stops those under
-    /// way. Next up itself is left as it was.
+    /// way. Next up stays paused or not as it was, but a pause that was Run
+    /// all's own no longer points at Run all's Resume, which is gone.
     async fn stop_run_all(
         &self,
         caller: &Caller,
@@ -1022,6 +1029,9 @@ impl CompanionHub {
                         "Taken out of Next up when Run all stopped",
                         now,
                     )?;
+                }
+                if q.pause_reason.as_deref() == Some(PAUSED) {
+                    q.pause_reason = Some(QUEUE_PAUSED.into());
                 }
                 put_queue(self, tx, q, now)?;
             }
@@ -1061,8 +1071,10 @@ impl CompanionHub {
             envelope,
             self.inner.clock.now(),
             None,
-            None,
-            Some(admission),
+            crate::commands::AdmissionContext {
+                issue_run: Some(admission),
+                ..Default::default()
+            },
         ))
     }
 

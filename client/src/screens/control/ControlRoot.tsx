@@ -231,8 +231,8 @@ function ControlParts({ queries }: { queries: ControlQueries }) {
         ]}
       />
       {part === "screens" ? <LiveScreens />
-        : part === "terminals" ? <Terminals queries={queries} compact title={null} />
-        : <Previews previews={previews} compact title={null} />}
+        : part === "terminals" ? <Terminals queries={queries} />
+        : <Previews previews={previews} />}
     </>
   );
 }

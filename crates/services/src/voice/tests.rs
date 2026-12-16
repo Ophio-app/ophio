@@ -31,6 +31,8 @@ struct Fake {
     /// Jev fails this way instead of answering.
     jev_error: Mutex<Option<::jev::Error>>,
     assessed: AtomicU64,
+    jev_request: Mutex<Option<::jev::questions::VoiceRequest>>,
+    fail_open: AtomicBool,
     /// Jev's answer waits for a permit here while `holding` is set.
     holding: AtomicBool,
     hold: Hold,
@@ -108,6 +110,11 @@ impl Launcher for Fake {
             }
             return Err(VoiceError::LaunchUnstopped);
         }
+        if self.fail_open.load(Ordering::SeqCst) {
+            return Err(VoiceError::Unavailable(
+                "native failure: Desktop tool failed".into(),
+            ));
+        }
         self.launched.lock().unwrap().push(app.id.clone());
         Ok(())
     }
@@ -117,6 +124,11 @@ impl Launcher for Fake {
         authority: &dyn voice_control::Authority,
     ) -> Result<(), VoiceError> {
         authority.check()?;
+        if self.fail_open.load(Ordering::SeqCst) {
+            return Err(VoiceError::Unavailable(
+                "native failure: The desktop could not open the address".into(),
+            ));
+        }
         self.opened.lock().unwrap().push(url.into());
         Ok(())
     }
@@ -155,8 +167,12 @@ impl ports::LaunchCheck for FakeCheck {
     }
 }
 /// The compositor's focused window, as Hyprland reports it.
-#[derive(Debug)]
-struct Focus;
+#[derive(Debug, Default)]
+struct Focus {
+    windows: Mutex<Vec<WindowInfo>>,
+    requested: Mutex<Vec<String>>,
+    ignore_focus: AtomicBool,
+}
 #[async_trait]
 impl ports::windows::WindowActions for Focus {
     async fn capabilities(&self) -> protocol::windows::WindowCapabilities {
@@ -170,19 +186,45 @@ impl ports::windows::WindowActions for Focus {
         &self,
         _: &str,
     ) -> Result<protocol::windows::WindowCatalog, ports::PlatformError> {
-        Err(ports::PlatformError::Unsupported("synthetic".into()))
+        let windows = self.windows.lock().unwrap().clone();
+        Ok(protocol::windows::WindowCatalog {
+            capabilities: self.capabilities().await,
+            windows,
+            apps: vec![],
+            observed_at: FakeClock::default().now(),
+            truncated: false,
+        })
     }
     async fn act(
         &self,
-        _: &protocol::windows::WindowAction,
-        _: Arc<dyn ports::windows::WindowAuthority>,
+        action: &protocol::windows::WindowAction,
+        authority: Arc<dyn ports::windows::WindowAuthority>,
     ) -> Result<(protocol::windows::WindowOutcome, String), ports::PlatformError> {
-        Err(ports::PlatformError::Unsupported("synthetic".into()))
+        authority.check()?;
+        let WindowAction::Focus { window_id } = action else {
+            panic!("only focus")
+        };
+        self.requested.lock().unwrap().push(window_id.clone());
+        let mut windows = self.windows.lock().unwrap();
+        if !windows.iter().any(|w| &w.window_id == window_id) {
+            return Err(PlatformError::TargetNotFound);
+        }
+        if !self.ignore_focus.load(Ordering::SeqCst) {
+            for window in &mut *windows {
+                window.focused = &window.window_id == window_id;
+            }
+        }
+        Ok((
+            protocol::windows::WindowOutcome::FocusRequested,
+            "Synthetic focus request".into(),
+        ))
     }
     async fn focused(&self) -> Option<ports::windows::FocusedWindow> {
+        let windows = self.windows.lock().unwrap();
+        let front = windows.iter().find(|w| w.focused);
         Some(ports::windows::FocusedWindow {
-            id: "0x1234".into(),
-            app: "Alacritty".into(),
+            id: front.map_or_else(|| "0x1234".into(), |w| w.window_id.clone()),
+            app: front.map_or_else(|| "Alacritty".into(), |w| w.app.clone()),
             x: 0.,
             y: 0.,
             width: 16.,
@@ -225,7 +267,7 @@ impl Driver for Fake {
     }
     async fn act(
         &self,
-        _: &VoiceAction,
+        action: &VoiceAction,
         _: &Snapshot,
         authority: Arc<dyn voice_control::Authority>,
     ) -> Result<(), VoiceError> {
@@ -235,6 +277,11 @@ impl Driver for Fake {
         }
         // A driver asks last of all, just before it sends anything.
         authority.check()?;
+        if action.kind == VoiceActionKind::Navigate && self.fail_open.load(Ordering::SeqCst) {
+            return Err(VoiceError::Unavailable(
+                "The browser could not open that address".into(),
+            ));
+        }
         self.actions.fetch_add(1, Ordering::SeqCst);
         Ok(())
     }
@@ -288,8 +335,9 @@ impl ::jev::questions::VoiceAssessor for Fake {
     }
     async fn assess_voice(
         &self,
-        _: &::jev::questions::VoiceRequest,
+        request: &::jev::questions::VoiceRequest,
     ) -> Result<::jev::questions::VoiceAnswer, ::jev::Error> {
+        *self.jev_request.lock().unwrap() = Some(request.clone());
         self.assessed.fetch_add(1, Ordering::SeqCst);
         if self.holding.load(Ordering::SeqCst) {
             self.hold.0.acquire().await.unwrap().forget();
@@ -351,6 +399,7 @@ struct Fixture {
     target: TargetId,
     indicator: Arc<Indicator>,
     desktop: Arc<FakeDesktop>,
+    focus: Arc<Focus>,
 }
 impl Fixture {
     async fn new() -> Self {
@@ -380,8 +429,9 @@ impl Fixture {
             .data_dir(&path)
             .clock(clock.clone())
             .desktop(desktop.clone());
+        let windows = Arc::new(Focus::default());
         if focus {
-            builder = builder.window_actions(Arc::new(Focus));
+            builder = builder.window_actions(windows.clone());
         }
         if computer_use {
             builder = builder.media(Arc::new(crate::testing::FakeMedia)).bridge(
@@ -430,6 +480,7 @@ impl Fixture {
             target,
             indicator,
             desktop,
+            focus: windows,
         }
     }
     async fn start_desktop(&self) -> Arc<LiveSession> {
@@ -782,6 +833,44 @@ async fn an_unrecorded_voice_stop_is_kept_until_the_expiry_tick_records_it() {
     f.close().await;
 }
 #[tokio::test]
+async fn a_session_whose_lease_went_unfenced_lets_go_once_and_leaves_the_tick() {
+    let f = Fixture::new().await;
+    let live = f.start(false).await;
+    let id = live.state.lock().await.view.session_id.clone();
+    // Something ended the display's lease without fencing this session.
+    f.hub
+        .target(f.target)
+        .await
+        .unwrap()
+        .lock()
+        .await
+        .view
+        .lease = None;
+    f.hub
+        .voice_command(
+            &f.caller,
+            &VoiceOperation::Stop {
+                session_id: id.clone(),
+            },
+            CommandId::new(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(
+        live.state.lock().await.view.ended,
+        Some(VoiceStopCause::Stop)
+    );
+    // It let go of its own input, so the expiry tick forgets it rather than
+    // saving it again on every tick.
+    assert_eq!(f.fake.detaches.load(Ordering::SeqCst), 1);
+    f.hub.expire_voice().await.unwrap();
+    assert!(!f.hub.voice_pending());
+    assert!(f.hub.voice_session(&f.caller, &id).is_err());
+    let view = f.hub.voice_view(&f.caller, Some(&id)).await.unwrap();
+    assert_eq!(view.session.unwrap().ended, Some(VoiceStopCause::Stop));
+    f.close().await;
+}
+#[tokio::test]
 async fn stale_decision_cannot_claim_newer_utterance() {
     let f = Fixture::new().await;
     let live = f.start(false).await;
@@ -800,6 +889,7 @@ async fn stale_decision_cannot_claim_newer_utterance() {
         scroll_y: 0,
         previous_tab: false,
         app: None,
+        window_id: None,
     };
     assert!(
         f.hub
@@ -882,10 +972,7 @@ async fn desktop_voice_works_when_no_app_exposes_its_controls() {
 
     f.fake.answer("launch", 0.01);
     let v = f.say(&live, "Open the browser.", true).await.unwrap();
-    assert_eq!(
-        v.understood,
-        "Open Chromium · The computer confirmed the input"
-    );
+    assert_eq!(v.understood, "Asked the computer to open Chromium.");
     f.say(&live, "Could you open a terminal for me?", true)
         .await
         .unwrap();
@@ -921,10 +1008,7 @@ async fn desktop_voice_works_when_no_app_exposes_its_controls() {
 
     f.fake.answer("type", 0.04);
     let v = f.say(&live, "Type hello world.", true).await.unwrap();
-    assert_eq!(
-        v.understood,
-        "Type into the focused app · The computer confirmed the input"
-    );
+    assert_eq!(v.understood, "Sent text to Alacritty.");
     f.fake.answer("scroll", 0.);
     f.say(&live, "Scroll down.", true).await.unwrap();
     f.fake.answer("back", 0.01);
@@ -1031,10 +1115,7 @@ async fn a_misheard_app_opens_and_a_missing_one_is_named() {
     let live = f.start_desktop().await;
     f.fake.answer("launch", 0.);
     let v = f.say(&live, "Open Chromiun", true).await.unwrap();
-    assert_eq!(
-        v.understood,
-        "Open Chromium · The computer confirmed the input"
-    );
+    assert_eq!(v.understood, "Asked the computer to open Chromium.");
     let v = f.say(&live, "Open the calculator", true).await.unwrap();
     assert_eq!(v.phase, VoicePhase::Refused);
     assert_eq!(v.understood, "No calculator is installed on the computer");
@@ -1857,5 +1938,170 @@ async fn clearing_a_mark_never_marks_the_display_again_for_the_same_launch() {
     assert_eq!(target.lock().await.view.input_state, InputState::Paused);
     assert_eq!(summaries(&f).len(), 1);
     drop(live);
+    f.close().await;
+}
+
+fn test_window(id: &str, app: &str, title: &str, focused: bool) -> WindowInfo {
+    WindowInfo {
+        window_id: id.into(),
+        app: app.into(),
+        title: title.into(),
+        focused,
+        monitor: Some("not for Jev".into()),
+        workspace: Some("not for Jev".into()),
+    }
+}
+
+#[tokio::test]
+async fn desktop_go_to_google_uses_the_browser_in_front_even_if_jev_says_task() {
+    let f = Fixture::new().await;
+    f.fake.unreadable.store(true, Ordering::SeqCst);
+    *f.focus.windows.lock().unwrap() = vec![
+        test_window("alternate", "firefox", "Other page", false),
+        test_window("front", "chromium", "Personal tab", true),
+    ];
+    let live = f.start_desktop().await;
+    f.fake.answer("task", 0.);
+    let view = f.say(&live, "go to Google", true).await.unwrap();
+    assert_eq!(view.understood, "Asked the computer to open the address.");
+    assert_eq!(view.steps.last().unwrap().outcome, VoiceOutcome::Applied);
+    // Addresses never go in as typed keys.
+    assert!(f.injected().is_empty());
+    assert!(f.focus.requested.lock().unwrap().is_empty());
+    assert_eq!(*f.fake.opened.lock().unwrap(), ["https://www.google.com"]);
+    let request = f.fake.jev_request.lock().unwrap().clone().unwrap();
+    assert!(request.controls.is_empty());
+    let state = serde_json::to_value(request).unwrap();
+    assert_eq!(
+        state,
+        serde_json::json!({
+            "transcript":"go to Google", "controls":[],
+            "focused_window":{"app":"chromium", "title":"Personal tab"},
+            "open_windows":[{"app":"chromium", "title":"Personal tab"}, {"app":"firefox", "title":"Other page"}]
+        })
+    );
+    for (text, intent, expected) in [
+        ("type hello world", "type", "Sent text to Chromium."),
+        ("press Tab", "press_key", "Sent the keys to Chromium."),
+        ("go back", "back", "Sent the keys to Chromium."),
+        ("go forward", "forward", "Sent the keys to Chromium."),
+    ] {
+        f.fake.answer(intent, 0.);
+        let view = f.say(&live, text, true).await.unwrap();
+        assert_eq!(view.understood, expected);
+        assert_eq!(view.steps.last().unwrap().detail, expected);
+    }
+    f.close().await;
+}
+
+#[tokio::test]
+async fn desktop_uses_existing_windows_for_launch_or_search_unless_asked_for_new() {
+    let f = Fixture::new().await;
+    *f.focus.windows.lock().unwrap() = vec![
+        test_window("term", "Alacritty", "Terminal", true),
+        test_window("web", "chromium", "Browser", false),
+    ];
+    let live = f.start_desktop().await;
+    f.fake.answer("launch", 0.);
+    let view = f.say(&live, "open the browser", true).await.unwrap();
+    assert_eq!(view.understood, "Chromium is in front.");
+    assert_eq!(*f.focus.requested.lock().unwrap(), ["web"]);
+    assert!(f.injected().is_empty());
+    assert!(f.fake.launched.lock().unwrap().is_empty());
+    let view = f.say(&live, "open Alacritty", true).await.unwrap();
+    assert_eq!(view.understood, "Alacritty is in front.");
+    f.fake.answer("navigate", 0.);
+    let view = f
+        .say(&live, "search for weather & café", true)
+        .await
+        .unwrap();
+    assert_eq!(view.understood, "Asked the computer to open the address.");
+    // The terminal was in front: the browser comes forward, and no key is
+    // sent that the terminal could still receive.
+    assert_eq!(*f.focus.requested.lock().unwrap(), ["web", "term", "web"]);
+    assert!(f.injected().is_empty());
+    assert_eq!(
+        *f.fake.opened.lock().unwrap(),
+        ["https://www.google.com/search?q=weather+%26+caf%C3%A9"]
+    );
+    f.fake.answer("launch", 0.);
+    f.say(&live, "open another browser window", true)
+        .await
+        .unwrap();
+    assert_eq!(*f.focus.requested.lock().unwrap(), ["web", "term", "web"]);
+    assert_eq!(*f.fake.launched.lock().unwrap(), ["chromium.desktop"]);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn desktop_address_or_launch_refusal_stays_in_the_same_session() {
+    let f = Fixture::new().await;
+    let live = f.start_desktop().await;
+    f.fake.fail_open.store(true, Ordering::SeqCst);
+    for (text, intent, detail) in [
+        (
+            "go to youtube.com",
+            "navigate",
+            "Couldn't open that address.",
+        ),
+        ("open Chromium", "launch", "Couldn't open Chromium."),
+    ] {
+        f.fake.answer(intent, 0.);
+        let view = f.say(&live, text, true).await.unwrap();
+        assert_eq!((view.phase, view.ended), (VoicePhase::Refused, None));
+        assert_eq!(view.understood, detail);
+        assert_eq!(view.steps.last().unwrap().outcome, VoiceOutcome::Refused);
+        assert_eq!(view.steps.last().unwrap().detail, detail);
+    }
+    f.fake.fail_open.store(false, Ordering::SeqCst);
+    f.fake.answer("task", 0.);
+    let view = f.say(&live, "look up the weather", true).await.unwrap();
+    assert_eq!(view.understood, "Asked the computer to open the address.");
+    assert_eq!(
+        *f.fake.opened.lock().unwrap(),
+        ["https://www.google.com/search?q=the+weather"]
+    );
+    assert!(f.injected().is_empty());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn desktop_address_never_types_even_if_the_browser_never_comes_forward() {
+    let f = Fixture::new().await;
+    *f.focus.windows.lock().unwrap() = vec![
+        test_window("term", "Alacritty", "Terminal", true),
+        test_window("web", "chromium", "Browser", false),
+    ];
+    f.focus.ignore_focus.store(true, Ordering::SeqCst);
+    let live = f.start_desktop().await;
+    f.fake.answer("navigate", 0.);
+    let view = f.say(&live, "go to Google", true).await.unwrap();
+    // The terminal stays in front here. The address opener needs no
+    // keyboard focus, so nothing reaches the terminal.
+    assert!(view.ended.is_none());
+    assert_eq!(view.understood, "Asked the computer to open the address.");
+    assert_eq!(*f.focus.requested.lock().unwrap(), ["web"]);
+    assert!(f.injected().is_empty());
+    assert_eq!(*f.fake.opened.lock().unwrap(), ["https://www.google.com"]);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn separate_browser_refusal_also_keeps_the_session() {
+    let f = Fixture::new().await;
+    let live = f.start(false).await;
+    f.fake.fail_open.store(true, Ordering::SeqCst);
+    f.fake.answer("navigate", 0.);
+    let view = f.say(&live, "go to youtube.com", true).await.unwrap();
+    assert_eq!((view.phase, view.ended), (VoicePhase::Refused, None));
+    assert_eq!(view.understood, "Couldn't open that address.");
+    assert_eq!(f.fake.actions.load(Ordering::SeqCst), 0);
+    f.fake.fail_open.store(false, Ordering::SeqCst);
+    let view = f.say(&live, "go to Google", true).await.unwrap();
+    assert_eq!(view.understood, "Asked the browser to open the address.");
+    assert_eq!(f.fake.actions.load(Ordering::SeqCst), 1);
+    f.fake.answer("back", 0.);
+    let view = f.say(&live, "go back", true).await.unwrap();
+    assert_eq!(view.understood, "Asked the browser to go back.");
     f.close().await;
 }

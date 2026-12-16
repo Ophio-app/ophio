@@ -63,6 +63,8 @@ async fn native_parent_delegates_seven_tools_child_identity_and_late_call_is_fen
     let gate = UnixListener::bind(dir.path().join("child.sock")).unwrap();
     let broker = Arc::new(Broker {
         binding: BridgeBinding {
+            helper_exposure: Default::default(),
+            proposal_exposure: Default::default(),
             run_id: RunId::new(),
             target_id: Some(TargetId::new()),
             computer_use: true,
@@ -92,6 +94,7 @@ async fn native_parent_delegates_seven_tools_child_identity_and_late_call_is_fen
     .await
     .unwrap();
     let spec = RunSpec {
+        started_by: ports::RunStarter::Ophio,
         run_id: broker.binding.run_id,
         task_id: TaskId::new(),
         cwd: dir.path().into(),
@@ -104,11 +107,14 @@ async fn native_parent_delegates_seven_tools_child_identity_and_late_call_is_fen
         effort: None,
         launch_policy: None,
         resume_session: None,
+        fork_from: None,
         resume_from_mode: None,
         mission: None,
         branch: None,
         start: None,
         bridge: Some(ToolBridge {
+            helper_exposure: Default::default(),
+            proposal_exposure: Default::default(),
             server_name: "computer".into(),
             command: env!("CARGO_BIN_EXE_computer-mcp").into(),
             args: Vec::new(),
@@ -135,6 +141,7 @@ async fn native_parent_delegates_seven_tools_child_identity_and_late_call_is_fen
         sandbox: None,
         web: false,
         disabled: Default::default(),
+        helper_policy: None,
     };
     let mut run = harness_claude::ClaudeAdapter::with_binary(binary)
         .start_run(spec)

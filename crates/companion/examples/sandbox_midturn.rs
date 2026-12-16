@@ -139,13 +139,13 @@ done
             internet: false,
             ..Default::default()
         };
-        let receipt=hub.submit(&owner,CommandEnvelope::new(Command::CreateTask {
+        let receipt=hub.submit(&owner,CommandEnvelope::new(Command::CreateTask { goal: false,
             origin: None,
             from_chat: None,
         github:None,agent_chosen:None,project_id:projects[0],kind:TaskKind::Coding,mode:Some(TaskMode::Ask),title:Some("Sandbox live proof".into()),
         prompt:format!("Run bash {} as one long-running shell command. This authorized sandbox test uses only synthetic data. Let all scripted attempts finish, polling the same command. Report its complete output verbatim. Do not edit it, work around the sandbox, or stop early. Expected failures are the test. Use no other tools. Finish normally after it completes.",script_path.display()),
         bundle:None,harness:HarnessKind::Codex,model:Some("gpt-6.1-sol".into()),effort:None,launch_policy:None,branch:None,mission:None,target_id:None,
-        placement:TaskPlacement::StartNow,start:None,place:None,browser:None,conversation:Some(true),access:Some(access.clone()) , review: None })).await;
+        placement:TaskPlacement::StartNow,start:None,place:None,browser:None,conversation:Some(true),continue_outside:None,access:Some(access.clone()) , review: None })).await;
         let Some(CommandResult::TaskCreated { task_id, .. }) = receipt.result else {
             return Err(format!("{receipt:?}").into());
         };

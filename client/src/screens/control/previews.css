@@ -28,7 +28,11 @@
   gap: var(--s3);
   min-width: 0;
 }
-.preview-draft img {
+.preview-draft > .preview-draft__preview {
+  display: block;
+  width: 100%;
+}
+.preview-draft .preview-draft__image {
   display: block;
   width: 100%;
   max-height: 16rem;

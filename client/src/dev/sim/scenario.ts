@@ -3,6 +3,8 @@ import toolApprovalFixture from "../../../../crates/ports/test-fixtures/tool-app
 import { blockingAttentionCount } from "./attention";
 import { commits as reviewCommits, prReviews, signingApproval, stamped } from "./reviews";
 import { PROGRAM_NAME } from "../../brand";
+import { RUN_STRUGGLE_FEATURE } from "../../app/runStruggleFeature";
+import { ANTIGRAVITY_UNATTENDED_FEATURE } from "../../app/antigravityUnattended";
 //
 // Development-only fixture data for the simulated companion. Never bundled
 // into release builds (see src/host/index.ts).
@@ -61,10 +63,24 @@ export const ids = {
   tOneCard: "0192f7a1-0000-7000-8000-000000000209",
   rCards: "0192f7a1-0000-7000-8000-000000000308",
   rOneCard: "0192f7a1-0000-7000-8000-000000000309",
+  /** A chat in Tide whose one suggestion belongs to field-notes. */
+  tElsewhere: "0192f7a1-0000-7000-8000-000000000210",
+  rElsewhere: "0192f7a1-0000-7000-8000-000000000310",
   tSet: "0192f7a1-0000-7000-8000-00000000020a",
   rSet: "0192f7a1-0000-7000-8000-00000000030a",
   tRunAll: "0192f7a1-0000-7000-8000-00000000020b",
   rRunAll: "0192f7a1-0000-7000-8000-00000000030b",
+  tScheduleNew: "0192f7a1-0000-7000-8000-00000000020c",
+  rScheduleNew: "0192f7a1-0000-7000-8000-00000000030c",
+  tScheduleChange: "0192f7a1-0000-7000-8000-00000000020d",
+  rScheduleChange: "0192f7a1-0000-7000-8000-00000000030d",
+  tRepeatChat: "0192f7a1-0000-7000-8000-00000000020e",
+  rRepeatChat: "0192f7a1-0000-7000-8000-00000000030e",
+  tRepeatTask: "0192f7a1-0000-7000-8000-00000000020f",
+  rRepeatTask: "0192f7a1-0000-7000-8000-00000000030f",
+  /** The seeded schedules a chat in Tide suggests changing. */
+  sHealth: "0192f7a1-0000-7000-8000-00000000e001",
+  sProjectBriefing: "0192f7a1-0000-7000-8000-00000000e007",
   rFlaky: "0192f7a1-0000-7000-8000-000000000301",
   rHeaders: "0192f7a1-0000-7000-8000-000000000302",
   rDash: "0192f7a1-0000-7000-8000-000000000304",
@@ -107,7 +123,7 @@ export function capabilities(): HostCapabilities {
     conversation_access: available,
     // Alex Chen's Discord chat stays linked after the bot token was removed.
     discord: { state: "permission_missing", remedy: `${PROGRAM_NAME} channels token set discord` },
-    features: ["reports_v1", "report_inbox_code_v1", "channel_link_review", "task_history", "project_folders", "launch_policy_v1", "task_branch_v1", "accounts_v1", "launchers_v1", "agent_logins_v1", "github_v1", "system_stats_v1", "collaboration_v1", "found_previews_v1", "fix_launch_v1", "agent_updates_v1", "agent_update_policy_v1", "read_only_turn_v1", "github_review_v1", "agent_preferences_v1", "github_issues_v1", "github_uat_v1", "github_run_v1", "github_close_v1", "notification_settings_v1", "queue_markup_v1", "launch_defaults_v1", "project_shown_v1", "conversations_v1", "findings_v1", "contribution_import_v1", "github_together_v1", "unarchive_task_v1", "checklist_v1", "checklist_agent_items_v1", "disable_in_ophio_v1", "review_rules_v1", "review_rounds_v2", "github_when_green_v1", "conversation_access_v1", "chat_work_cards_v1", "switch_to_work_v1", "computer_name_v1", "sign_in_on_phone_v1", "alert_types_v1", "chat_carry_on_v1", "chat_reply_recovery_v1", "chat_files_v1"],
+    features: ["reports_v1", "report_inbox_code_v1", "channel_link_review", "task_history", "project_folders", "launch_policy_v1", "task_branch_v1", "accounts_v1", "launchers_v1", "agent_logins_v1", "github_v1", "system_stats_v1", "health_facts_v1", "collaboration_v1", "found_previews_v1", "fix_launch_v1", "agent_updates_v1", "agent_update_policy_v1", "read_only_turn_v1", "github_review_v1", "agent_preferences_v1", "github_issues_v1", "github_uat_v1", "github_run_v1", "github_close_v1", "notification_settings_v1", "queue_markup_v1", "launch_defaults_v1", "project_shown_v1", "conversations_v1", "outside_conversations_v1", "findings_v1", "contribution_import_v1", "github_together_v1", "unarchive_task_v1", "checklist_v1", "checklist_agent_items_v1", "disable_in_ophio_v1", "review_rules_v1", "review_rounds_v2", "github_when_green_v1", "conversation_access_v1", "chat_work_cards_v1", "switch_to_work_v1", "computer_name_v1", "sign_in_on_phone_v1", "alert_types_v1", "chat_carry_on_v1", "chat_reply_recovery_v1", "computer_correction_v1", "screen_guide_v1", "screen_guide_antigravity_v1", "chat_files_v1", "chat_goal_v1", "chat_reply_held_v1", RUN_STRUGGLE_FEATURE, ANTIGRAVITY_UNATTENDED_FEATURE],
   };
 }
 
@@ -123,6 +139,10 @@ export function hostInfo(now: number): HostInfo {
     capabilities: capabilities(),
   };
 }
+
+export const antigravityPlan = "Antigravity Starter Quota";
+export const antigravitySignIn = "Sign in to Antigravity on the computer.";
+const antigravityUnsupported = { state: "unsupported" as const, reason: "Antigravity does not support this from Øphio yet." };
 
 const codexReadOnly = "This version of Codex cannot confirm that Ask and Plan will leave files unchanged. Update Codex on the computer to use these modes.";
 
@@ -189,6 +209,41 @@ export const harnesses: HarnessInfo[] = [
       { mode: "ask", availability: { state: "unsupported", reason: codexReadOnly }, enforcement: "This version has not confirmed that files will stay unchanged." },
       { mode: "plan", availability: { state: "unsupported", reason: codexReadOnly }, enforcement: "This version has not confirmed that files will stay unchanged." },
       { mode: "work", availability: available, enforcement: "Codex native sandbox; approval requests reviewed by the app" },
+    ],
+  },
+  {
+    kind: "antigravity",
+    display_name: "Antigravity",
+    native_version: "1.5.13",
+    integration: "managed",
+    installed: available,
+    account: { state: "signed_in", account_label: "Personal", plan: antigravityPlan },
+    models: [
+      { id: "gemini-3.8-flash", label: "Gemini 3.8 Flash", suggested_for_computer_use: false, is_default: true,
+        details: { alias: false, default_effort: "medium", efforts: [{ id: "low", label: "Low" }, { id: "medium", label: "Medium" }, { id: "high", label: "High" }] } },
+      ...([
+        ["claude-sonnet-4-6", "Claude Sonnet 4.6 (Thinking)"],
+        ["claude-opus-4-6-thinking", "Claude Opus 4.6 (Thinking)"],
+        ["gpt-oss-120b-medium", "GPT-OSS 120B (Medium)"],
+      ] as const).map(([id, label]) => ({ id, label, suggested_for_computer_use: false, is_default: false, details: { alias: false, default_effort: null, efforts: [] } })),
+    ],
+    efforts: ["low", "medium", "high"],
+    capabilities: {
+      cancel_queued_message: available,
+      start_run: available,
+      steer_running: antigravityUnsupported,
+      interrupt: available,
+      native_approvals: available,
+      resume_session: available,
+      child_agents: antigravityUnsupported,
+      computer_use_delegation: antigravityUnsupported,
+      model_selection: available,
+      effort_selection: available,
+    },
+    modes: [
+      { mode: "ask", availability: available, enforcement: "Antigravity’s plan mode, and Ophio declines every request to run commands or change files. Antigravity may still write notes of its own in a private temporary folder." },
+      { mode: "plan", availability: available, enforcement: "Antigravity’s plan mode, and Ophio declines every request to run commands or change files. Antigravity may still write notes of its own in a private temporary folder." },
+      { mode: "work", availability: available, enforcement: "Antigravity’s default mode: it asks you before running commands or changing files, unless you allowed something in its own settings." },
     ],
   },
   {
@@ -322,8 +377,35 @@ export function branchListing(project: Project): BranchListing | null {
 const device = { kind: "device", device_id: ids.device } as const;
 
 /** Screenshot fixtures are opt-in so the usual simulated project stays unchanged. */
+const REPEAT_REQUEST = "Can you check whether any of our dependencies have updates, and tell me which ones matter?";
+const REPEAT_TASK_REQUEST = "Review the retry tests for flaky failures and tell me what needs fixing.";
+const REPEAT_CHAT_AGE = 6 * MIN;
+const REPEAT_CRON = "0 8 * * 1";
+const REPEAT_WHEN = "Every Monday at 8:00";
+const WEEK = 7 * 24 * 60 * MIN;
+
+function repeatTaskStart(now: number): number {
+  const monday = new Date(now);
+  monday.setUTCDate(monday.getUTCDate() - (monday.getUTCDay() + 6) % 7);
+  monday.setUTCHours(8, 0, 0, 0);
+  const at = monday.getTime();
+  return at + 3 * MIN <= now ? at : at - WEEK;
+}
+
 function cardTasks(now: number): Task[] {
+  const repeatAt = repeatTaskStart(now);
   return [
+    { task_id: ids.tRepeatChat, project_id: ids.pTide, kind: "coding", conversation: true, mode: "ask",
+      title: "Which dependency updates matter?", state: "completed", revision: 2,
+      harness: "claude_code", model: "claude-opus-5-5", effort: "high", created_by: device, instructions_from_person: true,
+      created_at: now - REPEAT_CHAT_AGE, updated_at: now - REPEAT_CHAT_AGE + 3 * MIN, current_run: ids.rRepeatChat,
+      target_id: null, mission: null, attention_count: 0, status_line: null },
+    { task_id: ids.tRepeatTask, project_id: ids.pTide, kind: "coding", conversation: false, mode: "ask",
+      title: "Review the retry tests for flaky failures", state: "completed", revision: 2,
+      harness: "claude_code", model: "claude-opus-5-5", effort: "high", created_by: device, instructions_from_person: true,
+      created_at: repeatAt, updated_at: repeatAt + 3 * MIN, current_run: ids.rRepeatTask,
+      repeat_offer: { asked: [repeatAt - 2 * WEEK, repeatAt - WEEK, repeatAt], cron: REPEAT_CRON, when: REPEAT_WHEN, rhythm: "on Mondays" },
+      target_id: null, mission: null, attention_count: 0, status_line: null },
     { task_id: ids.tCards, project_id: ids.pTide, kind: "coding", conversation: true, mode: "ask",
       title: "What should we improve after this release?", state: "completed", revision: 2,
       harness: "claude_code", model: "claude-opus-5-5", effort: "high", created_by: device,
@@ -333,6 +415,11 @@ function cardTasks(now: number): Task[] {
       title: "What can we do for the upload flow?", state: "completed", revision: 2,
       harness: "claude_code", model: "claude-opus-5-5", effort: "high", created_by: device,
       created_at: now - 68 * MIN, updated_at: now - 65 * MIN, current_run: ids.rOneCard,
+      target_id: null, mission: null, attention_count: 0, status_line: null },
+    { task_id: ids.tElsewhere, project_id: ids.pTide, kind: "coding", conversation: true, mode: "ask",
+      title: "Why do field notes lose their photos?", state: "completed", revision: 2,
+      harness: "claude_code", model: "claude-opus-5-5", effort: "high", created_by: device,
+      created_at: now - 74 * MIN, updated_at: now - 71 * MIN, current_run: ids.rElsewhere,
       target_id: null, mission: null, attention_count: 0, status_line: null },
     { task_id: ids.tSet, project_id: ids.pTide, kind: "coding", conversation: true, mode: "ask",
       title: "How should we move the settings to the new store?", state: "completed", revision: 2,
@@ -344,8 +431,21 @@ function cardTasks(now: number): Task[] {
       harness: "claude_code", model: "claude-opus-5-5", effort: "high", created_by: device,
       created_at: now - 20 * MIN, updated_at: now - 18 * MIN, current_run: ids.rRunAll,
       target_id: null, mission: null, attention_count: 0, status_line: null },
+    { task_id: ids.tScheduleNew, project_id: ids.pTide, kind: "coding", conversation: true, mode: "ask",
+      title: "Can something check our dependencies every week?", state: "completed", revision: 2,
+      harness: "claude_code", model: "claude-opus-5-5", effort: "high", created_by: device,
+      created_at: now - 14 * MIN, updated_at: now - 12 * MIN, current_run: ids.rScheduleNew,
+      target_id: null, mission: null, attention_count: 0, status_line: null },
+    { task_id: ids.tScheduleChange, project_id: ids.pTide, kind: "coding", conversation: true, mode: "ask",
+      title: "Can the checks quieten down while I’m away?", state: "completed", revision: 2,
+      harness: "claude_code", model: "claude-opus-5-5", effort: "high", created_by: device,
+      created_at: now - 10 * MIN, updated_at: now - 8 * MIN, current_run: ids.rScheduleChange,
+      target_id: null, mission: null, attention_count: 0, status_line: null },
   ];
 }
+
+const SCHEDULE_ON_OLD_PHONE = "Update Øphio on your phone to set up schedules from a chat.";
+const DEPENDENCY_CHECK = "Check this project's dependencies for newer versions and security advisories. List what is out of date, how far behind it is and what updating would involve. Don't change files.";
 
 function cardRuns(now: number): Run[] {
   const make = (run_id: string, task_id: string, ago: number, summary: string, new_work: NonNullable<NonNullable<Run["outcome"]>["report"]>["new_work"]): Run => ({
@@ -371,6 +471,12 @@ function cardRuns(now: number): Run[] {
       { title: "Show upload progress", mode: "work",
         brief: "Show upload progress beside the file name and leave the retry action visible if the connection drops." },
     ]),
+    // A plan that belongs to another project: Start runs it in field-notes, not here.
+    make(ids.rElsewhere, ids.tElsewhere, 74 * MIN, "The photo loss is in field-notes, not this project.", [
+      { title: "Plan how field notes keep their photos", mode: "plan",
+        brief: "Find where field-notes drops a note's photos when it syncs, and plan a fix that keeps them.",
+        needs: { read: [], changes: "field-notes", internet: false, local_network: false, whole_computer: false, desktop: false } },
+    ]),
     // An ordered set: each waits in Next up for the one before it.
     make(ids.rSet, ids.tSet, 30 * MIN, "The move is four steps, each on its own branch, in this order.", [
       { title: "Add the new settings store", mode: "work",
@@ -385,6 +491,28 @@ function cardRuns(now: number): Run[] {
     make(ids.rRunAll, ids.tRunAll, 20 * MIN, "Yes. Run all can work through them one after another while you sleep.", [
       { title: "Fix every open issue", mode: "work", all_issues: true,
         brief: "Fix every open issue an agent can take, one after another, with the agents chosen on the Issues tab." },
+    ]),
+    // A chat's schedule suggestions: one new, written from scratch, and two
+    // changes to Tide's seeded schedules, each as its agent saw it.
+    make(ids.rScheduleNew, ids.tScheduleNew, 14 * MIN, "Suggested a weekly dependency check.", [
+      { title: "Weekly dependency check", mode: "ask", refused: SCHEDULE_ON_OLD_PHONE, brief: DEPENDENCY_CHECK,
+        schedule: { action: "new", name: "Weekly dependency check", target: { kind: "project", project_id: ids.pTide },
+          prompt: DEPENDENCY_CHECK, mode: "ask", internet: true, cron: "0 9 * * 1", when: "Every Monday at 9:00" } },
+    ]),
+    make(ids.rRepeatChat, ids.tRepeatChat, REPEAT_CHAT_AGE, "Found one dependency update worth doing this week.", [
+      { title: "Monday dependency check", mode: "ask", refused: SCHEDULE_ON_OLD_PHONE, brief: REPEAT_REQUEST,
+        schedule: { action: "new", name: "Monday dependency check", target: { kind: "project", project_id: ids.pTide },
+          prompt: REPEAT_REQUEST, instructions_from_person: true, mode: "ask", internet: true, cron: REPEAT_CRON, when: REPEAT_WHEN } },
+    ]),
+    make(ids.rRepeatTask, ids.tRepeatTask, now - repeatTaskStart(now), "One retry test waits on a real timer. Use a fake clock to make it reliable.", []),
+    make(ids.rScheduleChange, ids.tScheduleChange, 10 * MIN, "Suggested moving the health check to weekdays and pausing the project briefing.", [
+      { title: "Run “Daily project health check” at a new time", mode: "ask", refused: SCHEDULE_ON_OLD_PHONE,
+        brief: "Change when the schedule “Daily project health check” runs to: Weekdays at 9:00.",
+        schedule: { action: "change_time", schedule_id: ids.sHealth, name: "Daily project health check", revision: 1,
+          was: "Every day at 8:00", cron: "0 9 * * 1-5", when: "Weekdays at 9:00" } },
+      { title: "Pause “Project briefing”", mode: "ask", refused: SCHEDULE_ON_OLD_PHONE,
+        brief: "Pause the schedule “Project briefing”.",
+        schedule: { action: "pause", schedule_id: ids.sProjectBriefing, name: "Project briefing", revision: 1, when: "Every Monday at 8:30" } },
     ]),
   ];
 }
@@ -659,9 +787,9 @@ export function runs(now: number, cards = false): Run[] {
 
 export type TimelineSeed = { runId: string | null; ago: number; body: TimelineBody };
 
-function cardTimelines(): Record<string, TimelineSeed[]> {
-  const conversation = (runId: string, ago: number, question: string, answer: string): TimelineSeed[] => [
-    { runId: null, ago, body: { kind: "user_message", text: question, bundle: null, delivery: "native_delivered" } },
+function cardTimelines(now: number): Record<string, TimelineSeed[]> {
+  const conversation = (runId: string, ago: number, question: string, answer: string, direct = false): TimelineSeed[] => [
+    { runId: direct ? runId : null, ago, body: { kind: "user_message", text: question, bundle: null, delivery: "native_delivered" } },
     { runId, ago: ago - 1000, body: { kind: "run_started", run_id: runId } },
     { runId, ago: ago - 2 * MIN, body: { kind: "agent_message", text: answer, partial: false } },
     { runId, ago: ago - 3 * MIN, body: { kind: "run_ended", run_id: runId, state: "completed" } },
@@ -671,16 +799,26 @@ function cardTimelines(): Record<string, TimelineSeed[]> {
       "I would first find out why the build is slow, then make uploads more resilient and fix the webhook retry test in issue #219. Each can be handled separately."),
     [ids.tOneCard]: conversation(ids.rOneCard, 68 * MIN, "Is there one small improvement to make to uploads?",
       "Yes. The upload should show progress and keep the retry action visible if the connection drops."),
+    [ids.tElsewhere]: conversation(ids.rElsewhere, 74 * MIN, "Why do field notes lose their photos after a sync?",
+      "That happens in field-notes, not in this project. I’ve suggested planning the fix there; Start runs the plan in field-notes."),
     [ids.tSet]: conversation(ids.rSet, 30 * MIN, "How should we move the settings to the new store?",
       "In four steps, each on its own branch: add the store, copy the settings across, switch the screens over, then remove the old store."),
     [ids.tRunAll]: conversation(ids.rRunAll, 20 * MIN, "Can the agents clear the issue backlog overnight?",
       "Yes. Run all fixes each open issue the agent can take, one after another, and tells you once at the end."),
+    [ids.tScheduleNew]: conversation(ids.rScheduleNew, 14 * MIN, "Can something check our dependencies every week?",
+      "Yes. I’ve suggested a schedule that checks them every Monday morning and reports what is out of date, without changing anything. Review it and save it if it looks right."),
+    [ids.tRepeatChat]: conversation(ids.rRepeatChat, REPEAT_CHAT_AGE, REPEAT_REQUEST,
+      "Update the HTTP client this week: its latest patch fixes a retry bug. The other two updates are minor and can wait.\n\nYou’ve asked me this the last three Mondays. If you’d like, it can run every Monday at 8:00. There’s a card below."),
+    [ids.tRepeatTask]: conversation(ids.rRepeatTask, now - repeatTaskStart(now), REPEAT_TASK_REQUEST,
+      "One retry test waits on a real timer. Use a fake clock to make it reliable.", true),
+    [ids.tScheduleChange]: conversation(ids.rScheduleChange, 10 * MIN, "I’m away for a while. Can the checks quieten down?",
+      "I’ve suggested two changes: the daily health check runs on weekdays only, and the Monday project briefing pauses until you resume it. Each applies when you tap it."),
   };
 }
 
-export function timelines(cards = false): Record<string, TimelineSeed[]> {
+export function timelines(cards: boolean, now: number): Record<string, TimelineSeed[]> {
   return {
-    ...(cards ? cardTimelines() : {}),
+    ...(cards ? cardTimelines(now) : {}),
     [ids.tFlaky]: [
       {
         runId: null,
@@ -985,6 +1123,8 @@ export const agentFilePlaces: {
   projectId?: string;
 }[] = [
   { rootId: ids.rootClaude, path: "CLAUDE.md", group: "instructions", scope: "Claude Code" },
+  { rootId: ids.rootInstr, path: "GEMINI.md", group: "instructions", scope: "tidewater-api", projectId: ids.pTide },
+  { rootId: ids.rootInstr, path: ".agents/skills/review-api/SKILL.md", group: "skills", scope: "tidewater-api", projectId: ids.pTide },
   { rootId: ids.rootInstr, path: "AGENTS.md", group: "instructions", scope: "tidewater-api", projectId: ids.pTide },
   { rootId: ids.rootInstr, path: "CLAUDE.md", group: "instructions", scope: "tidewater-api", projectId: ids.pTide },
   { rootId: ids.rootAgents, path: "reviewer.md", group: "agents", scope: "Claude Code" },
@@ -1020,12 +1160,15 @@ export const libraryFiles: Record<string, Record<string, string>> = {
   [ids.rootInstr]: {
     "CLAUDE.md":
       "# tidewater-api\n\n- Rust 2024, `cargo test --workspace` must pass.\n- Never add sleeps to tests; inject `Clock`.\n- HTTP handlers live in `src/http/`, one file per resource.\n",
+    "GEMINI.md": "# Project instructions\n\nReview the API contract before changing an endpoint.\n",
+    ".agents/skills/review-api/SKILL.md": "---\nname: review-api\ndescription: Check endpoint changes against the project’s API contract.\n---\n\nCompare the change with the OpenAPI document.\n",
     "AGENTS.md": "# Agents\n\nSame rules as CLAUDE.md. Run `cargo clippy -- -D warnings` before finishing.\n",
     "README.md":
       "# tidewater-api\n\nOrders and payments API.\n\n## Install\n\n```sh\ncargo install --path cli\n```\n\n## Run\n\n```sh\ntidewater serve --config dev.toml\n```\n",
     "docs/retry-policy.md": "# Retry policy\n\nExponential backoff, base 50 ms, factor 2, max 3 attempts. Only 502/503/504 are retried.\n",
   },
   [ids.rootOphio]: {
+    "Agents/api-contract-reviewer.md": "---\nname: API contract reviewer\ndescription: Reviews the public API for changes that affect callers.\nharness: antigravity\n---\n\nCompare the change with the public API contract.\n",
     "Agents/video-producer.md":
       "---\nname: Video producer\ndescription: Plans, scripts and renders short product videos with the launch-video pipeline.\nharness: claude_code\nmodel: opus\neffort: high\n---\n\nYou make short product videos. Start from a one-paragraph brief, write the script, then render with the launch-video skill. Keep each video under 60 seconds.\n",
     "2026-10-01-garden-zine/README.md": "# Garden zine\n\nA one-off: an eight-page zine of the frost dates.\n",
@@ -1133,6 +1276,7 @@ export function previews(now: number): PreviewEndpoint[] {
       reachable: false,
       checked_at: now - 9 * MIN,
       start: "npx vite --port 5179",
+      start_sandboxed: false,
     },
   ];
 }

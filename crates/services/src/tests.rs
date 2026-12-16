@@ -34,8 +34,21 @@ fn written_anywhere(dir: &std::path::Path, value: &str) -> bool {
 #[path = "message_origin_tests.rs"]
 mod message_origin;
 
+#[path = "agent_images_tests.rs"]
+mod agent_images_tests;
+
+#[path = "health_facts_hub_tests.rs"]
+mod health_facts_hub;
+
+#[path = "outside_tests.rs"]
+mod outside_tests;
+
 #[path = "access_tests.rs"]
 mod conversation_access;
+#[path = "goal_tests.rs"]
+mod goal_tests;
+#[path = "repeat_requests_tests.rs"]
+mod repeat_requests_tests;
 pub(crate) use conversation_access::Backend as FakeSandboxes;
 #[path = "chat_writer_tests.rs"]
 mod chat_writer_tests;
@@ -106,6 +119,10 @@ mod release_check_tests;
 
 #[path = "chat_news_tests.rs"]
 mod chat_news_tests;
+#[path = "chat_report_tests.rs"]
+mod chat_report_tests;
+#[path = "chat_schedules_tests.rs"]
+mod chat_schedules_tests;
 #[path = "proposals_tests.rs"]
 mod proposals_tests;
 #[path = "rollback_tests.rs"]
@@ -132,6 +149,9 @@ mod expiry;
 
 #[path = "busy_wake_tests.rs"]
 mod busy_wakes;
+
+#[path = "schedules_tests.rs"]
+mod schedules_tests;
 
 struct Fixture {
     path: PathBuf,
@@ -243,6 +263,7 @@ impl Fixture {
         computer: bool,
     ) -> (TaskId, CommandEnvelope) {
         let command = CommandEnvelope::new(Command::CreateTask {
+            goal: false,
             origin: None,
             from_chat: None,
             github: None,
@@ -269,6 +290,7 @@ impl Fixture {
             place: None,
             browser: None,
             conversation: None,
+            continue_outside: None,
             access: None,
             review: None,
         });
@@ -491,6 +513,7 @@ async fn concurrent_journal_subscribe_has_no_gap_or_duplicate() {
             Query::Snapshot {
                 reads_withheld: None,
                 account_items: false,
+                schedule_digest: false,
             },
         )
         .await
@@ -1281,6 +1304,8 @@ async fn stop_is_idempotent_and_fences_late_bridge_calls() {
     let run = run_started(&f, task).await;
     let target = f.desktop.target.lock().unwrap().target_id;
     let binding = BridgeBinding {
+        proposal_exposure: Default::default(),
+        helper_exposure: Default::default(),
         checks: false,
         run_id: run,
         target_id: Some(target),
@@ -1619,23 +1644,23 @@ async fn queue_edits_invalidate_authority_and_reconnect_never_starts() {
             &owner,
             edit(
                 Command::QueueSetDependencies {
-                    item_id: q.items[0].item_id,
-                    depends_on: vec![q.items[1].item_id],
+                    item_id: q.items[1].item_id,
+                    depends_on: vec![q.items[0].item_id],
                 },
                 q.revision,
             ),
         )
         .await;
     assert_eq!(r.status, ReceiptStatus::Accepted);
-    // Only the edited item asks again: what it now waits on is unchanged.
+    // Only the edited item asks again. The prerequisite did not change.
     let q: QueueView = f.hub.read(|r| r.require("queue", project)).unwrap();
     assert_eq!(
         (q.items.iter())
             .map(|i| i.authorization)
             .collect::<Vec<_>>(),
         [
-            QueueAuthorization::AskBeforeStart,
-            QueueAuthorization::AutoStart
+            QueueAuthorization::AutoStart,
+            QueueAuthorization::AskBeforeStart
         ]
     );
     let r = f
@@ -1644,8 +1669,8 @@ async fn queue_edits_invalidate_authority_and_reconnect_never_starts() {
             &owner,
             edit(
                 Command::QueueSetDependencies {
-                    item_id: q.items[1].item_id,
-                    depends_on: vec![q.items[0].item_id],
+                    item_id: q.items[0].item_id,
+                    depends_on: vec![q.items[1].item_id],
                 },
                 q.revision,
             ),
@@ -1660,6 +1685,7 @@ async fn queue_edits_invalidate_authority_and_reconnect_never_starts() {
             Query::Snapshot {
                 reads_withheld: None,
                 account_items: false,
+                schedule_digest: false,
             },
         )
         .await
@@ -1735,6 +1761,7 @@ async fn channels_never_receive_control_and_revocation_blocks_existing_caller() 
                 Query::Snapshot {
                     reads_withheld: None,
                     account_items: false,
+                    schedule_digest: false,
                 }
             )
             .await
@@ -1742,6 +1769,108 @@ async fn channels_never_receive_control_and_revocation_blocks_existing_caller() 
             .code,
         ErrorCode::Unauthenticated
     );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn computer_use_status_tracks_late_confirmation_without_repeating_the_correction() {
+    let f = Fixture::new().await;
+    let owner = Caller::local_owner();
+    let (task_id, _) = f
+        .task(f.project().await, TaskPlacement::StartNow, &owner, true)
+        .await;
+    let run = run_started(&f, task_id).await;
+    f.harness
+        .emit(
+            run,
+            ports::HarnessEvent::SessionStarted {
+                native_session: "session".into(),
+                actual_model: None,
+                actual_effort: None,
+                account_label: None,
+            },
+        )
+        .await;
+    tokio::time::timeout(WAIT, async {
+        while f
+            .hub
+            .read(|r| r.require::<Task>("task", task_id))
+            .unwrap()
+            .state
+            != TaskState::Working
+        {
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+    })
+    .await
+    .unwrap();
+    *f.harness.controls.delivery.lock().unwrap() = DeliveryState::Unknown;
+    for (state, expected) in [
+        (DeliveryState::NativeDelivered, CommandStage::Observed),
+        (DeliveryState::Failed, CommandStage::Failed),
+    ] {
+        let admission = f
+            .hub
+            .submit(
+                &owner,
+                CommandEnvelope::new(Command::SendMessage {
+                    task_id,
+                    text: "Use the other tab".into(),
+                    delivery: MessageDelivery::Steer,
+                    harness: None,
+                    model: None,
+                    effort: None,
+                    bundle: None,
+                }),
+            )
+            .await;
+        assert_eq!(admission.status, ReceiptStatus::Accepted, "{admission:?}");
+        let command_id = admission.command_id;
+        settle(&f.hub, command_id).await;
+        assert_eq!(
+            f.hub
+                .read(|r| r.command(command_id))
+                .unwrap()
+                .unwrap()
+                .stage,
+            CommandStage::ReconciliationRequired
+        );
+        f.harness
+            .emit(
+                run,
+                ports::HarnessEvent::MessageDelivery {
+                    message_ref: ports::MessageRef(command_id),
+                    state,
+                },
+            )
+            .await;
+        tokio::time::timeout(WAIT, async {
+            loop {
+                let QueryData::CommandStatus {
+                    receipt,
+                    stage,
+                    error,
+                    ..
+                } = f
+                    .hub
+                    .query(&owner, Query::CommandStatus { command_id })
+                    .await
+                    .unwrap()
+                else {
+                    panic!("expected a command status")
+                };
+                assert_eq!(receipt.as_ref(), Some(&admission));
+                if stage == Some(expected) {
+                    assert_eq!(error.is_some(), expected == CommandStage::Failed);
+                    break;
+                }
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .unwrap();
+    }
+    assert_eq!(f.harness.controls.message_refs.lock().unwrap().len(), 2);
     f.close().await;
 }
 
@@ -2463,6 +2592,62 @@ async fn project_symlink_escape_is_refused_by_filesystem_capability() {
     std::fs::remove_dir_all(outside).unwrap();
 }
 
+/// When the Library's watcher misses changes, phones are told to list every
+/// folder again, as when the hub's own change feed falls behind.
+#[tokio::test]
+async fn a_library_watcher_overflow_has_phones_list_folders_again() {
+    use ports::LibraryFs;
+    let directory = tempfile::tempdir().unwrap();
+    let library = Arc::new(FakeLibrary::default());
+    let root = LibraryRootId::new();
+    library
+        .set_roots(vec![ports::RootSpec {
+            root_id: root,
+            label: "Drafts".into(),
+            path: "synthetic".into(),
+            kind: protocol::library::RootKind::Drafts,
+            writable: true,
+            project_id: None,
+            harness: None,
+            only: None,
+        }])
+        .await
+        .unwrap();
+    let hub = CompanionHub::builder()
+        .data_dir(directory.path())
+        .library(library.clone())
+        .build()
+        .await
+        .unwrap();
+    let mut live = hub
+        .subscribe(&Caller::local_owner(), None)
+        .await
+        .unwrap()
+        .live;
+    library.rescans.send_modify(|n| *n += 1);
+    let (mut listed, mut rooted) = (false, false);
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !(listed && rooted) {
+            if let Ok(crate::api::Outbound::Event(e)) = live.recv().await {
+                match &e.event {
+                    Event::LibraryFileChanged {
+                        root_id,
+                        path,
+                        revision: None,
+                    } if *root_id == root && path.is_empty() => listed = true,
+                    Event::LibraryRootsChanged { roots } => {
+                        rooted = roots.iter().any(|r| r.root_id == root)
+                    }
+                    _ => {}
+                }
+            }
+        }
+    })
+    .await
+    .expect("an overflow must reach the phones");
+    hub.shutdown().await.unwrap();
+}
+
 #[tokio::test]
 async fn library_saves_return_current_content_on_conflict() {
     use ports::LibraryFs;
@@ -3104,6 +3289,8 @@ async fn bridge_permissions_use_typed_mcp_ids_instead_of_optional_tool_ids() {
     // Exercise the broker boundary directly with the trusted run binding.
     // Transport authentication and token handling are covered separately.
     let binding = BridgeBinding {
+        proposal_exposure: Default::default(),
+        helper_exposure: Default::default(),
         checks: false,
         run_id: run,
         target_id: None,
@@ -3194,13 +3381,14 @@ async fn initial_start_admission_preserves_availability_remedy_without_dispatch(
         let mut info = ports::HarnessAdapter::probe(f.harness.as_ref()).await;
         info.capabilities.start_run = availability.clone();
         f.hub
-            .write(|tx| tx.put("meta", "harnesses", &vec![info]))
+            .write(|tx| tx.put("meta", crate::CATALOG, &vec![info]))
             .unwrap();
         let receipt = f
             .hub
             .submit(
                 &Caller::local_owner(),
                 CommandEnvelope::new(Command::CreateTask {
+                    goal: false,
                     origin: None,
                     from_chat: None,
                     github: None,
@@ -3223,6 +3411,7 @@ async fn initial_start_admission_preserves_availability_remedy_without_dispatch(
                     place: None,
                     browser: None,
                     conversation: None,
+                    continue_outside: None,
                     access: None,
                     review: None,
                 }),
@@ -3341,9 +3530,9 @@ async fn device_grants_change_end_input_and_repairing_after_revoking_all_restore
     assert!(third.grants.admin && third.grants.control_input && !third.grants.accounts);
     f.close().await;
 }
-/// Every agent step moves a task's revision on, so a rename is fenced by the
-/// title it replaces instead: it goes through while the agent works, and one
-/// made from a title that has changed since is refused with the current one.
+/// A task's revision moves on as its agent's turn does, so a rename is fenced
+/// by the title it replaces instead: it goes through while the agent works, and
+/// one made from a title that has changed since is refused with the current one.
 #[tokio::test]
 async fn a_rename_is_fenced_by_the_title_it_replaces_not_by_agent_steps() {
     let f = Fixture::new().await;
@@ -3355,25 +3544,22 @@ async fn a_rename_is_fenced_by_the_title_it_replaces_not_by_agent_steps() {
     let run = run_started(&f, task).await;
     let current = || f.hub.read(|r| r.require::<Task>("task", task)).unwrap();
     let reviewed = current().revision;
-    for step in ["Read the index", "Ran the tests"] {
-        f.harness
-            .emit(
-                run,
-                ports::HarnessEvent::Activity {
-                    key: step.into(),
-                    tool: "Bash".into(),
-                    summary: step.into(),
-                    status: ActivityStatus::Succeeded,
-                    detail: None,
-                },
-            )
-            .await;
-    }
+    f.harness
+        .emit(
+            run,
+            ports::HarnessEvent::SessionStarted {
+                native_session: "session".into(),
+                actual_model: None,
+                actual_effort: None,
+                account_label: None,
+            },
+        )
+        .await;
     let mut more = waiting();
-    while current().revision < reviewed + 2 && more() {
+    while current().revision == reviewed && more() {
         tokio::task::yield_now().await;
     }
-    assert!(current().revision >= reviewed + 2);
+    assert!(current().revision > reviewed);
     let rename = |from: &str, to: &str| {
         edit(
             Command::RenameTask {
@@ -3590,6 +3776,7 @@ async fn activity_keeps_the_native_tool_call_key() {
                 run,
                 ports::HarnessEvent::Activity {
                     key: key.into(),
+                    evidence: None,
                     tool: "Bash".into(),
                     summary: "Bash finished".into(),
                     status: ActivityStatus::Succeeded,
@@ -3644,6 +3831,8 @@ mod outlives_turn_tests;
 mod report_task_tests;
 #[path = "reported_tests.rs"]
 mod reported_tests;
+#[path = "run_struggle_tests.rs"]
+mod run_struggle_tests;
 #[path = "unarchive_tests.rs"]
 mod unarchive_tests;
 #[path = "usage_limit_tests.rs"]

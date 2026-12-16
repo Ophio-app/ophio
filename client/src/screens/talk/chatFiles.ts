@@ -25,7 +25,7 @@ export const MAX_FILE_BYTES = 100_000_000;
 /** Files on one message. */
 export const MAX_FILES = 10;
 /** All the files on one message. */
-export const MAX_MESSAGE_BYTES = 250_000_000;
+const MAX_MESSAGE_BYTES = 250_000_000;
 /** A name kept to what people read: the computer shortens it further when it tells the agent. */
 const MAX_SHOWN_NAME = 255;
 /** The computer's limit on a transfer's name is 200 bytes. */
@@ -172,7 +172,7 @@ export function consumeFiles(ui: UiStore, projectId: string, taskId: string | nu
 }
 
 /** How far each file's upload has got, by key, while it goes. */
-export const fileProgress = new Store<Record<string, number>>({});
+const fileProgress = new Store<Record<string, number>>({});
 const progressOf = (key: string) => (s: Record<string, number>) => s[key];
 export const useFileProgress = (key: string): number | undefined => useStore(fileProgress, progressOf(key));
 const setProgress = (key: string, fraction: number | null) =>
@@ -233,8 +233,9 @@ export async function uploadFiles(
         try {
           r = await go(f.transferId);
         } catch (e) {
-          // An earlier upload the computer has closed can't be continued: start it again.
-          if (!f.transferId || !(e instanceof TransferError) || e.resumable) throw e;
+          // Start over only after a definite failure. A missing receipt can
+          // mean the computer already has the file under this transfer ID.
+          if (!f.transferId || !(e instanceof TransferError) || e.resumable || e.unconfirmed) throw e;
           record(f.key, { transferId: undefined });
           r = await go();
         }

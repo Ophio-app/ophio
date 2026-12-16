@@ -55,8 +55,6 @@ struct Fixture {
     deps: ServerDeps,
     terminal: Arc<FakeTerminal>,
     record: Record,
-    /// What the computer allowed the phone when it paired.
-    grants: Grants,
     vault: Vault,
     stop: CancellationToken,
     server: tokio::task::JoinHandle<companion::Result<()>>,
@@ -133,7 +131,6 @@ impl Fixture {
             deps,
             terminal,
             record,
-            grants: response.grants,
             vault,
             stop,
             server,
@@ -198,6 +195,7 @@ async fn authenticates_all_five_channels_pin_and_device_are_required() {
             query: Query::Snapshot {
                 reads_withheld: None,
                 account_items: false,
+                schedule_digest: false,
             },
         }),
     )
@@ -576,7 +574,10 @@ async fn control_link(
         )
         .await
         .unwrap();
-    links.connect(id).await.unwrap();
+    links
+        .connect(id, phone_shell::backoff::Ask::Page)
+        .await
+        .unwrap();
     (links, id, seen)
 }
 /// The next attempt's outcome: how long the link waits before the one after

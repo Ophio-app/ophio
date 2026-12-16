@@ -33,9 +33,9 @@ afterEach(() => { cleanup(); app.session.stop(); window.__sim?.host.dispose(); v
 function view(route: Route = { screen: "talk" }) {
   return render(<AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: route.screen === "review" ? 1 : 0, active: true, route }}>{route.screen === "review" ? <Review route={route} /> : <Talk route={{ screen: "talk" }} />}</RouteProvider></AppProvider>);
 }
-function unavailableCodex() {
+function unavailableCodex(reason = "Command helper is missing") {
   const host = window.__sim!.host;
-  host.emit({ type: "harnesses_changed", harnesses: app.session.state.get().harnesses.map(h => h.kind === "codex" ? { ...h, capabilities: { ...h.capabilities, start_run: { state: "temporarily_unavailable", reason: "Command helper is missing" } } } : h) });
+  host.emit({ type: "harnesses_changed", harnesses: app.session.state.get().harnesses.map(h => h.kind === "codex" ? { ...h, capabilities: { ...h.capabilities, start_run: { state: "temporarily_unavailable", reason } } } : h) });
 }
 function oldTask(chosen = true) {
   const host = window.__sim!.host;
@@ -174,6 +174,41 @@ it("blocks Start rather than rewriting a selected agent after readiness changes"
   expect(screen.getByText(/Command helper is missing/)).toBeTruthy();
   expect(Object.values(app.session.commands.get()).some(c => c.body.command === "create_task")).toBe(false);
 });
+it("keeps a long Codex readiness reason in the composer and lets the person unfold it", async () => {
+  const reason = "The app-server did not confirm shell-tool support. Update Codex or choose an installation that reports it. Øphio supports Codex 0.153.2 and later. Øphio checked /home/you/.local/share/ophio/agents/codex/0.177.1/vendor/x86_64-unknown-linux-musl/bin/codex (codex-cli 0.177.1).";
+  // jsdom doesn't lay out text. Simulate a two-line preview with extra lines.
+  vi.spyOn(HTMLElement.prototype, "clientHeight", "get").mockReturnValue(32);
+  vi.spyOn(HTMLElement.prototype, "scrollHeight", "get").mockReturnValue(96);
+  const task = { ...app.session.state.get().tasks[ids.tHeaders]!, conversation: true, mode: "ask" as const, state: "interrupted" as const };
+  app.session.state.set(s => ({ ...s, tasks: { ...s.tasks, [task.task_id]: task } }));
+  app.ui.selectTask(task.project_id, task.task_id);
+  app.ui.saveDraft(task.project_id, task.task_id, { text: "Read the git history" });
+  view(); await tick();
+  const send = screen.getByRole<HTMLButtonElement>("button", { name: "Send" });
+  expect(send.disabled).toBe(false);
+  act(() => unavailableCodex(reason));
+  expect(send.disabled).toBe(true);
+
+  const hint = screen.getByText(reason, { exact: false });
+  expect(hint.getAttribute("role")).toBe("status");
+  expect(hint.classList.contains("composer__reason")).toBe(true);
+  expect(hint.classList.contains("is-clamped")).toBe(true);
+  const toggle = screen.getByRole("button", { name: "Show more" });
+  expect(toggle.getAttribute("aria-controls")).toBe(hint.id);
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+
+  fireEvent.click(toggle);
+  expect(screen.getByRole("button", { name: "Show less" })).toBe(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("true");
+  expect(hint.classList.contains("is-clamped")).toBe(false);
+  expect(hint.textContent).toContain(reason);
+  expect(send.disabled).toBe(true);
+
+  fireEvent.click(toggle);
+  expect(toggle.getAttribute("aria-expanded")).toBe("false");
+  expect(hint.classList.contains("is-clamped")).toBe(true);
+  expect(hint.textContent).toContain(reason);
+});
 it("requires an explicit recipient decision before resuming an old Claude task with a Codex draft", async () => {
   oldTask();
   view(); await tick();
@@ -205,8 +240,7 @@ it("honors Codex/Astra chosen through the real picker when returning to an older
   const mounted = view(); await tick();
   fireEvent.click(screen.getByRole("button", { name: /Claude Code ·/ })); await tick();
   const sheet = within(screen.getByRole("dialog", { name: "Agent for this task" }));
-  fireEvent.click(within(sheet.getByRole("group", { name: "Agent" })).getByRole("button", { name: /Codex/ }));
-  fireEvent.click(within(sheet.getByRole("group", { name: "Model" })).getByRole("button", { name: /GPT-6-Astra/ }));
+  fireEvent.click(within(sheet.getByRole("group", { name: "Model" })).getByRole("button", { name: "GPT-6-Astra" }));
   fireEvent.click(within(sheet.getByRole("group", { name: "Effort" })).getByRole("button", { name: "High" }));
   fireEvent.click(sheet.getByRole("button", { name: "Use this agent" })); await tick();
   expect(app.ui.draft(task.project_id, null)?.agent).toEqual({ ...astra, launchPolicy: "bypass_permissions" });

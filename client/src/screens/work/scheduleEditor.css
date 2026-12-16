@@ -1,0 +1,42 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.schedule-editor__fields {
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+.schedule-editor__fields > legend {
+  margin-block-end: var(--s2);
+  padding: 0;
+}
+
+.schedule-editor__preview:empty {
+  display: none;
+}
+.schedule-editor__preview ul {
+  margin: 0;
+  padding: 0;
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  list-style: none;
+}
+.schedule-editor__footer {
+  display: grid;
+  gap: var(--s2);
+  max-width: var(--content-max);
+  margin-inline: auto;
+  padding: var(--s2) max(var(--s4), var(--safe-left)) var(--s2) max(var(--s4), var(--safe-right));
+  background: var(--bg);
+  border-block-start: 1px solid var(--line);
+}
+.schedule-editor__origin {
+  display: grid;
+  gap: var(--s1);
+  padding: var(--s3) var(--s4);
+  border: 1px solid var(--line);
+  border-inline-start: 3px solid var(--filament);
+  border-radius: var(--r-md);
+  background: var(--surface-raised);
+}
+.schedule-editor__origin > p {
+  margin: 0;
+}

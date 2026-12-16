@@ -1,10 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::{
-    Core, State, decode,
+    Core, State,
+    antigravity::{
+        ANTIGRAVITY_BUILTIN_SKILLS, ANTIGRAVITY_CONFIG_FILES, ANTIGRAVITY_CONFIG_SWITCHES,
+        ANTIGRAVITY_CUSTOMIZATION_DIRS, ANTIGRAVITY_GLOBAL_CONFIG, ANTIGRAVITY_INSTRUCTION_FILES,
+        ANTIGRAVITY_PROJECT_CONFIGS, ANTIGRAVITY_SETTINGS, is_project_config_name,
+    },
+    decode,
     path::{Root, normalize},
     revision,
 };
-use ports::library::RootSpec;
+use ports::library::{LibraryError, RootSpec};
 use protocol::{
     capability::HarnessKind,
     ids::LibraryRootId,
@@ -13,6 +19,7 @@ use protocol::{
 use std::{
     collections::HashSet,
     path::{Path, PathBuf},
+    sync::Arc,
 };
 
 /// Host-supplied native discovery settings. No environment or credential/config
@@ -28,6 +35,10 @@ pub struct InstructionConfig {
     pub ancestor_boundary: Option<PathBuf>,
 }
 impl InstructionConfig {
+    pub fn antigravity_home(&self) -> PathBuf {
+        self.home.join(".gemini")
+    }
+
     pub fn new(home: PathBuf) -> Self {
         Self {
             claude_home: home.join(".claude"),
@@ -84,17 +95,30 @@ pub(crate) fn suggested_roots(config: &InstructionConfig, project: &Path) -> Vec
             HarnessKind::Codex,
         ),
     ];
+    let gemini = config.antigravity_home();
+    let global = is_directory(&gemini).then(|| gemini.join(ANTIGRAVITY_GLOBAL_CONFIG));
+    let antigravity = global
+        .into_iter()
+        .chain(ANTIGRAVITY_CUSTOMIZATION_DIRS.map(|name| project.join(name)))
+        .filter(|directory| is_directory(directory))
+        .flat_map(|directory| {
+            [("skills", RootKind::Skills), ("agents", RootKind::Agents)]
+                .map(|(name, kind)| (directory.join(name), kind, HarnessKind::Antigravity))
+        });
     candidates
         .into_iter()
-        .filter(|(p, _, _)| {
-            std::fs::symlink_metadata(p).is_ok_and(|m| m.is_dir() && !crate::path::is_link(&m))
-        })
+        .chain(antigravity)
+        .filter(|(p, _, _)| is_directory(p))
         .map(|(path, kind, harness)| SuggestedRoot {
             path,
             kind,
             harness,
         })
         .collect()
+}
+
+fn is_directory(path: &Path) -> bool {
+    std::fs::symlink_metadata(path).is_ok_and(|m| m.is_dir() && !crate::path::is_link(&m))
 }
 
 struct Inspector<'a> {
@@ -106,6 +130,66 @@ struct Inspector<'a> {
     visited: HashSet<PathBuf>,
 }
 impl Inspector<'_> {
+    fn registered_root(&self, path: &Path) -> Option<(&Arc<Root>, PathBuf, String)> {
+        let mut matches = self
+            .state
+            .roots
+            .values()
+            .filter_map(|root| root.within(path).map(|(base, rel)| (root, base, rel)));
+        if self.harness != HarnessKind::Antigravity {
+            return matches.next();
+        }
+        // Codex and Antigravity share `.agents/skills`. Prefer an Antigravity
+        // grant over a generic or another harness's root.
+        matches.min_by_key(|(root, _, _)| match root.spec.harness {
+            Some(HarnessKind::Antigravity) => 0,
+            None => 1,
+            Some(_) => 2,
+        })
+    }
+
+    fn native_root(&self, path: &Path) -> Option<Root> {
+        let config = &self.core.config.instructions;
+        let homes = [
+            config.claude_home.clone(),
+            config.codex_home.clone(),
+            under(&config.home, ".agents/skills"),
+        ];
+        let gemini = config.antigravity_home();
+        let home = if self.harness == HarnessKind::Antigravity {
+            let relative = path.strip_prefix(&gemini).ok()?;
+            let config_dir = Path::new(ANTIGRAVITY_GLOBAL_CONFIG);
+            let allowed = ANTIGRAVITY_INSTRUCTION_FILES
+                .into_iter()
+                .any(|name| relative == Path::new(name) || relative == config_dir.join(name))
+                || ["rules", "skills", "agents"]
+                    .into_iter()
+                    .any(|name| relative.starts_with(config_dir.join(name)))
+                || relative.starts_with(ANTIGRAVITY_BUILTIN_SKILLS)
+                || relative == Path::new(ANTIGRAVITY_SETTINGS)
+                || relative == Path::new(ANTIGRAVITY_CONFIG_SWITCHES)
+                || relative.starts_with(config_dir.join("hooks"))
+                || relative.starts_with(ANTIGRAVITY_PROJECT_CONFIGS)
+                || ANTIGRAVITY_CONFIG_FILES
+                    .into_iter()
+                    .any(|name| relative == config_dir.join(name));
+            allowed.then_some(&gemini)?
+        } else {
+            homes.iter().find(|home| path.starts_with(home))?
+        };
+        Root::new(RootSpec {
+            root_id: LibraryRootId::new(),
+            label: String::new(),
+            path: home.clone(),
+            kind: RootKind::Instructions,
+            writable: false,
+            project_id: None,
+            harness: Some(self.harness),
+            only: None,
+        })
+        .ok()
+    }
+
     fn observe(
         &self,
         path: &Path,
@@ -115,47 +199,30 @@ impl Inspector<'_> {
         Option<LibraryRootId>,
         Option<String>,
     ) {
-        for root in self.state.roots.values() {
-            if let Some((_, relative)) = root.within(path) {
-                let read = root
-                    .parent(&relative)
-                    .and_then(|(dir, name)| {
-                        crate::path::read_file(&dir, &name, self.core.config.max_file_bytes)
-                    })
-                    .map(|p| p.0);
-                return observation(read, Some(root.spec.root_id), Some(relative));
-            }
-        }
-        // The instruction inspector may read only documented instruction/resource
-        // names in explicitly supplied native homes. It never reads auth/config.
-        let config = &self.core.config.instructions;
-        for home in [
-            &config.claude_home,
-            &config.codex_home,
-            &under(&config.home, ".agents/skills"),
-        ] {
-            if let Ok(relative) = path.strip_prefix(home)
-                && let Some(relative) = relative.to_str()
-                && relative.to_ascii_lowercase().ends_with(".md")
-                && let Ok(relative) = normalize(&relative.replace(std::path::MAIN_SEPARATOR, "/"))
-            {
-                let read = Root::new(RootSpec {
-                    root_id: LibraryRootId::new(),
-                    label: String::new(),
-                    path: home.to_owned(),
-                    kind: RootKind::Instructions,
-                    writable: false,
-                    project_id: None,
-                    harness: Some(self.harness),
-                    only: None,
-                })
-                .and_then(|r| r.parent(&relative))
+        if let Some((root, _, relative)) = self.registered_root(path) {
+            let read = root
+                .parent(&relative)
                 .and_then(|(dir, name)| {
                     crate::path::read_file(&dir, &name, self.core.config.max_file_bytes)
                 })
                 .map(|p| p.0);
-                return observation(read, None, None);
-            }
+            return observation(read, Some(root.spec.root_id), Some(relative));
+        }
+        // The instruction inspector may read only documented instruction/resource
+        // names in explicitly supplied native homes. It never reads auth/config.
+        if path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("md"))
+            && let Some(root) = self.native_root(path)
+            && let Some((_, relative)) = root.within(path)
+        {
+            let read = root
+                .parent(&relative)
+                .and_then(|(dir, name)| {
+                    crate::path::read_file(&dir, &name, self.core.config.max_file_bytes)
+                })
+                .map(|p| p.0);
+            return observation(read, None, None);
         }
         // Elsewhere, such as the project's ancestors above every Library root,
         // a candidate is only checked for existence and never opened: an absent
@@ -233,14 +300,41 @@ impl Inspector<'_> {
     }
 
     /// A settings file is listed by whether it exists; it is never read.
-    fn setting(&mut self, path: PathBuf, label: &str, applies: bool) {
+    fn setting(
+        &mut self,
+        path: PathBuf,
+        label: &str,
+        applies: bool,
+        workspace_customization: Option<&Root>,
+    ) {
         if self.out.len() >= 1024 || !self.visited.insert(path.clone()) {
             return;
         }
-        let state = match std::fs::metadata(&path) {
-            Ok(metadata) if metadata.is_file() && applies => InstructionState::Discovered,
-            Ok(metadata) if metadata.is_file() => InstructionState::NotApplied,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => InstructionState::Missing,
+        let status = if self.harness == HarnessKind::Antigravity {
+            if let Some((root, _, relative)) = self.registered_root(&path) {
+                setting_status(root, &relative)
+            } else if let Some(root) = self.native_root(&path)
+                && let Some((_, relative)) = root.within(&path)
+            {
+                setting_status(&root, &relative)
+            } else if let Some(root) = workspace_customization
+                && let Some((_, relative)) = root.within(&path)
+            {
+                setting_status(root, &relative)
+            } else {
+                // No grant or native folder we can safely inspect. Don't follow
+                // ambient parent paths to check for a configuration file.
+                Err(LibraryError::NotEditable)
+            }
+        } else {
+            std::fs::metadata(&path)
+                .map(|m| m.is_file())
+                .map_err(crate::path::io_error)
+        };
+        let state = match status {
+            Ok(true) if applies => InstructionState::Discovered,
+            Ok(true) => InstructionState::NotApplied,
+            Err(LibraryError::NotFound) => InstructionState::Missing,
             _ => InstructionState::Unknown,
         };
         self.out.push(InstructionSource {
@@ -259,37 +353,132 @@ impl Inspector<'_> {
         });
     }
 
-    fn resources(&mut self, directory: &Path, scope: InstructionScope, applies: bool) {
-        let mut anchor = self
-            .state
-            .roots
-            .values()
-            .find(|r| r.within(directory).is_some())
-            .cloned();
-        if anchor.is_none() {
-            let config = &self.core.config.instructions;
-            for home in [
-                &config.claude_home,
-                &config.codex_home,
-                &under(&config.home, ".agents/skills"),
-            ] {
-                if directory.starts_with(home) {
-                    anchor = Root::new(RootSpec {
-                        root_id: LibraryRootId::new(),
-                        label: String::new(),
-                        path: home.to_owned(),
-                        kind: RootKind::Instructions,
-                        writable: false,
-                        project_id: None,
-                        harness: Some(self.harness),
-                        only: None,
-                    })
-                    .ok()
-                    .map(std::sync::Arc::new);
-                    break;
+    fn antigravity_customizations(&mut self, directory: &Path, scope: InstructionScope) {
+        // Like Claude's project settings, identify workspace settings even
+        // when their folder was not shared in Library. Pin the directory only
+        // for the existence check; never register this as a Library grant.
+        let workspace = (scope != InstructionScope::User)
+            .then(|| {
+                Root::new(RootSpec {
+                    root_id: LibraryRootId::new(),
+                    label: String::new(),
+                    path: directory.to_owned(),
+                    kind: RootKind::Instructions,
+                    writable: false,
+                    project_id: None,
+                    harness: Some(self.harness),
+                    only: Some(
+                        ANTIGRAVITY_CONFIG_FILES
+                            .into_iter()
+                            .chain(["hooks"])
+                            .map(str::to_owned)
+                            .collect(),
+                    ),
+                })
+                .ok()
+            })
+            .flatten();
+        for name in ANTIGRAVITY_CONFIG_FILES {
+            self.setting(directory.join(name), name, true, workspace.as_ref());
+        }
+        self.antigravity_setting_files(&directory.join("hooks"), workspace.as_ref(), false);
+        for (folder, scope, depth, label) in [
+            ("rules", scope, 0, "Antigravity rule"),
+            ("skills", InstructionScope::Skill, 1, "Available skill"),
+            ("agents", InstructionScope::Agent, 0, "Agent definition"),
+        ] {
+            self.resource_files(&directory.join(folder), scope, true, Some((depth, label)));
+        }
+    }
+
+    /// Inventory names only. Bound the scan, and never follow a link or read
+    /// hook contents or project settings even when a shared root reaches them.
+    fn antigravity_setting_files(
+        &mut self,
+        directory: &Path,
+        workspace: Option<&Root>,
+        projects: bool,
+    ) {
+        let native;
+        let root = if let Some((root, _, _)) = self.registered_root(directory) {
+            root.as_ref()
+        } else if let Some(root) = workspace {
+            root
+        } else {
+            native = self.native_root(directory);
+            let Some(root) = native.as_ref() else { return };
+            root
+        };
+        let Some((base, relative)) = root.within(directory) else {
+            return;
+        };
+        let mut pending = vec![(relative, 0)];
+        let mut remaining = 4096;
+        let mut found = Vec::new();
+        while let Some((relative, depth)) = pending.pop() {
+            let Ok(dir) = root.directory(&relative) else {
+                continue;
+            };
+            let Ok(entries) = dir.entries() else { continue };
+            for entry in entries.take(remaining) {
+                remaining -= 1;
+                let Ok(entry) = entry else { continue };
+                let Ok(name) = entry.file_name().into_string() else {
+                    continue;
+                };
+                if !normalize(&name).is_ok_and(|normal| normal == name) {
+                    continue;
+                }
+                let Ok(meta) = dir.symlink_metadata(&name) else {
+                    continue;
+                };
+                let path = if relative.is_empty() {
+                    name
+                } else {
+                    format!("{relative}/{name}")
+                };
+                if meta.is_dir() && !meta.file_type().is_symlink() && !projects && depth < 16 {
+                    pending.push((path, depth + 1));
+                } else if meta.is_file()
+                    && !meta.file_type().is_symlink()
+                    && (!projects
+                        || Path::new(&path)
+                            .file_name()
+                            .is_some_and(is_project_config_name))
+                {
+                    found.push(under(&base, &path));
                 }
             }
+            if remaining == 0 {
+                break;
+            }
         }
+        found.sort();
+        let label = if projects {
+            "Antigravity project settings"
+        } else {
+            "Antigravity hook"
+        };
+        for path in found {
+            self.setting(path, label, true, workspace);
+        }
+    }
+
+    fn resources(&mut self, directory: &Path, scope: InstructionScope, applies: bool) {
+        self.resource_files(directory, scope, applies, None);
+    }
+
+    fn resource_files(
+        &mut self,
+        directory: &Path,
+        scope: InstructionScope,
+        applies: bool,
+        antigravity: Option<(usize, &'static str)>,
+    ) {
+        let anchor = self
+            .registered_root(directory)
+            .map(|(root, _, _)| Arc::clone(root))
+            .or_else(|| self.native_root(directory).map(Arc::new));
         let Some(root) = anchor else { return };
         let Some((base, relative)) = root.within(directory) else {
             return;
@@ -321,11 +510,14 @@ impl Inspector<'_> {
                 if meta.file_type().is_symlink() {
                     continue;
                 }
-                if meta.is_dir() && depth < 16 {
+                if meta.is_dir() && depth < antigravity.map_or(16, |(depth, _)| depth) {
                     pending.push((path, depth + 1));
                 } else if meta.is_file()
-                    && ((scope == InstructionScope::Skill && name == "SKILL.md")
-                        || (scope == InstructionScope::Agent && name.ends_with(".md")))
+                    && if scope == InstructionScope::Skill {
+                        name == "SKILL.md" && (antigravity.is_none() || depth == 1)
+                    } else {
+                        name.ends_with(".md")
+                    }
                 {
                     paths.push(under(&base, &path));
                 }
@@ -336,17 +528,26 @@ impl Inspector<'_> {
             self.add(
                 path,
                 scope,
-                match scope {
-                    InstructionScope::Skill => "Available skill",
-                    _ => "Agent definition",
-                }
-                .into(),
+                antigravity
+                    .map(|(_, label)| label)
+                    .unwrap_or(match scope {
+                        InstructionScope::Skill => "Available skill",
+                        _ => "Agent definition",
+                    })
+                    .into(),
                 0,
                 false,
                 applies,
             );
         }
     }
+}
+
+fn setting_status(root: &Root, relative: &str) -> Result<bool, LibraryError> {
+    let (dir, name) = root.parent(relative)?;
+    let metadata = dir.symlink_metadata(name).map_err(crate::path::io_error)?;
+    root.verify_parent(relative, &dir)?;
+    Ok(metadata.is_file() && !metadata.file_type().is_symlink())
 }
 
 fn observation(
@@ -455,7 +656,7 @@ pub(crate) fn sources(
                 (".claude/settings.json", "Project settings"),
                 (".claude/settings.local.json", "Local project settings"),
             ] {
-                inspector.setting(under(&project, name), label, project_settings);
+                inspector.setting(under(&project, name), label, project_settings, None);
             }
         }
         HarnessKind::Codex => {
@@ -512,6 +713,64 @@ pub(crate) fn sources(
                 }
                 remaining = remaining.saturating_sub(used);
             }
+        }
+        HarnessKind::Antigravity => {
+            let home = config.antigravity_home();
+            let global = home.join(ANTIGRAVITY_GLOBAL_CONFIG);
+            for directory in [&home, &global] {
+                for name in ANTIGRAVITY_INSTRUCTION_FILES {
+                    inspector.add(
+                        directory.join(name),
+                        InstructionScope::User,
+                        name.into(),
+                        0,
+                        false,
+                        true,
+                    );
+                }
+            }
+            // These are displayed from broadest to nearest; the list does not
+            // claim prompt insertion order or choose between the two basenames.
+            for directory in ancestors.iter().filter(|p| p.starts_with(&repo)) {
+                let scope = if directory == &repo {
+                    InstructionScope::Project
+                } else {
+                    InstructionScope::Directory
+                };
+                for name in ANTIGRAVITY_INSTRUCTION_FILES {
+                    inspector.add(directory.join(name), scope, name.into(), 0, false, true);
+                }
+                for dot_dir in ANTIGRAVITY_CUSTOMIZATION_DIRS {
+                    let customization = directory.join(dot_dir);
+                    if is_directory(&customization) {
+                        inspector.antigravity_customizations(&customization, scope);
+                    }
+                }
+            }
+            inspector.setting(
+                under(&home, ANTIGRAVITY_SETTINGS),
+                "CLI settings",
+                true,
+                None,
+            );
+            inspector.setting(
+                under(&home, ANTIGRAVITY_CONFIG_SWITCHES),
+                "Antigravity plugin switches",
+                true,
+                None,
+            );
+            inspector.antigravity_setting_files(
+                &home.join(ANTIGRAVITY_PROJECT_CONFIGS),
+                None,
+                true,
+            );
+            inspector.antigravity_customizations(&global, InstructionScope::User);
+            inspector.resource_files(
+                &under(&home, ANTIGRAVITY_BUILTIN_SKILLS),
+                InstructionScope::Skill,
+                true,
+                Some((1, "Bundled skill")),
+            );
         }
         _ => {
             // No guessed native discovery rules for terminal-only harnesses.

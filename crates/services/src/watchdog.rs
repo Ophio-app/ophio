@@ -12,13 +12,13 @@ use crate::{
     CompanionHub,
     github_watch::{as_creator, headline_item, raise_item},
 };
-use ports::{HarnessEvent, MessageRef, PromptInput};
+use ports::HarnessEvent;
 use protocol::{
-    CommandId, ErrorCode, Event, ProtocolError, RunId,
-    command::{Command, CommandEnvelope, MessageDelivery},
+    ErrorCode, Event, ProtocolError, RunId,
+    command::{Command, CommandEnvelope},
     model::{
-        ActivityStatus, AttentionItem, AttentionKind, ChildState, Project, Run, RunState, Task,
-        TaskKind, TimelineBody, TimelineItem,
+        ActivityStatus, AttentionItem, AttentionKind, ChildState, DeliveryState, Project, Run,
+        RunState, Task, TaskKind, TimelineBody, TimelineItem,
     },
 };
 use std::{
@@ -121,6 +121,7 @@ impl Liveness {
                 summary,
                 status: ActivityStatus::Running,
                 detail,
+                ..
             } => {
                 let kind =
                     if matches!(tool.as_str(), "Task" | "Agent") || summary == ports::HELPER_STEP {
@@ -322,16 +323,19 @@ impl CompanionHub {
         for run_id in live {
             let guarded = self.read(|r| guarded(r, run_id))?;
             let now = self.inner.clock.monotonic();
-            let verdict = {
+            let (verdict, told_before) = {
                 let mut liveness = self.inner.liveness.lock().expect("liveness lock");
                 let Some(l) = liveness.get_mut(&run_id) else {
                     continue;
                 };
-                match &guarded {
+                let told_before = l.told;
+                let verdict = match &guarded {
                     Some((_, stopping)) => {
                         l.release(now);
                         let verdict = l.verdict(now, *stopping);
-                        // Marked as it is decided, so it is acted on once.
+                        // Marked as it is decided, so it is acted on once; a
+                        // reminder or alert that fails is unmarked below, so the
+                        // next pass tries it again.
                         match &verdict {
                             Verdict::Remind(why) => l.told = Some(*why),
                             Verdict::Alert(_) => l.alerted = true,
@@ -343,13 +347,31 @@ impl CompanionHub {
                         l.hold(now);
                         Verdict::Fine
                     }
-                }
+                };
+                (verdict, told_before)
             };
             let Some((task, _)) = guarded else { continue };
             let acted = match verdict {
                 Verdict::Fine => Ok(()),
-                Verdict::Remind(why) => self.remind(&task, run_id, why).await,
-                Verdict::Alert(step) => self.alert_step(&task, run_id, &step),
+                Verdict::Remind(why) => match self.remind(&task, run_id, why).await {
+                    Ok(true) => Ok(()),
+                    // Not taken by the agent: try again on the next pass.
+                    Ok(false) => {
+                        self.mark(run_id, |l| l.told = told_before);
+                        Ok(())
+                    }
+                    Err(e) => {
+                        self.mark(run_id, |l| l.told = told_before);
+                        Err(e)
+                    }
+                },
+                Verdict::Alert(step) => {
+                    let raised = self.alert_step(&task, run_id, &step);
+                    if raised.is_err() {
+                        self.mark(run_id, |l| l.alerted = false);
+                    }
+                    raised
+                }
                 Verdict::Stop(why) => self.guard_stop(&task, run_id, why, false).await,
                 Verdict::Force => self.guard_stop(&task, run_id, Why::Quiet, true).await,
             };
@@ -366,35 +388,31 @@ impl CompanionHub {
         }
     }
 
-    async fn remind(&self, task: &Task, run_id: RunId, why: Why) -> Result<(), ProtocolError> {
-        let Some(control) = self.inner.runs.lock().await.get(&run_id).cloned() else {
-            return Ok(());
-        };
+    /// Sends a reminder and notes it on the timeline. `false` when the agent
+    /// did not take it, so nothing was noted and it should be tried again.
+    async fn remind(&self, task: &Task, run_id: RunId, why: Why) -> Result<bool, ProtocolError> {
         let text = match why {
             Why::Waiting => WAIT_TEXT,
             _ => QUIET_TEXT,
         };
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            control.send_message(
-                MessageRef(CommandId::new()),
-                PromptInput {
-                    text: text.into(),
-                    images: Vec::new(),
-                },
-                MessageDelivery::Steer,
-            ),
-        )
-        .await;
-        let note = match why {
-            Why::Waiting => {
+        let Some(delivery) = self.send_run_reminder(run_id, text).await else {
+            return Ok(false);
+        };
+        let note = match (why, delivery) {
+            (Why::Waiting, DeliveryState::QueuedForBoundary) => {
+                "The agent has spent 15 minutes waiting while it holds the project. A reminder to end its turn was queued, but hasn't reached the agent yet."
+            }
+            (_, DeliveryState::QueuedForBoundary) => {
+                "No sign of work from the agent in 20 minutes. A reminder to end its turn if it's waiting or blocked was queued, but hasn't reached the agent yet."
+            }
+            (Why::Waiting, _) => {
                 "The agent has spent 15 minutes waiting while it holds the project, so Ophio told it to end its turn and ask to be woken instead."
             }
             _ => {
                 "No sign of work from the agent in 20 minutes, so Ophio told it to end its turn if it's waiting or blocked."
             }
         };
-        self.note(task, Some(run_id), note)
+        self.note(task, Some(run_id), note).map(|()| true)
     }
 
     pub(crate) fn alert_step(
@@ -438,11 +456,16 @@ impl CompanionHub {
         }
         let command_id = envelope.command_id;
         self.write(|tx| tx.put(GUARD_STOP, command_id, &true))?;
-        envelope.expected_revision = None;
+        // The turn judged, not one of the task's that started since.
+        envelope.expected_revision = Some(task.revision);
         let receipt = self.admit(&as_creator(task), envelope).await;
         if let Some(e) = receipt.error {
             self.write(|tx| tx.delete(GUARD_STOP, command_id))?;
-            if e.code != ErrorCode::AlreadyResolved {
+            // It ended, or another turn took its place, meanwhile.
+            if !matches!(
+                e.code,
+                ErrorCode::AlreadyResolved | ErrorCode::StaleRevision
+            ) {
                 return Err(e);
             }
             return Ok(());
@@ -492,7 +515,10 @@ impl CompanionHub {
                     seq: 0,
                     at: now,
                     run_id,
-                    item: TimelineBody::Note { text: text.into() },
+                    item: TimelineBody::Note {
+                        text: text.into(),
+                        update: None,
+                    },
                 },
             })?;
             Ok(())
@@ -534,6 +560,7 @@ mod tests {
     fn running(tool: &str, summary: &str) -> HarnessEvent {
         HarnessEvent::Activity {
             key: "step".into(),
+            evidence: None,
             tool: tool.into(),
             summary: summary.into(),
             status: ActivityStatus::Running,

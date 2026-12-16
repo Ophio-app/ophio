@@ -24,7 +24,7 @@ export const CHECK_LIFETIME_S = 300;
  * the future. It only shortens how long the check counts. */
 const CLOCK_MARGIN_S = 30;
 /** The one publisher this receiver profile knows: the person's check names it. */
-export const PUBLISHER = "clankerhub";
+const PUBLISHER = "clankerhub";
 const POLL_MS = 1500;
 
 /** Whether the connected computer can take a handoff at all. */
@@ -41,7 +41,7 @@ export type Reach =
 
 /** Library folders that can hold contribution projects: ones Øphio may
  * write as a whole, that aren't a project's own or an agent's files. */
-export function contributionFolders(roots: LibraryRoot[]): LibraryRoot[] {
+function contributionFolders(roots: LibraryRoot[]): LibraryRoot[] {
   return roots.filter((r) => r.writable && !r.only && r.project_id === null && r.harness === null
     && (r.kind === "project" || r.kind === "notes" || r.kind === "drafts"));
 }

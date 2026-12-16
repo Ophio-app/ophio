@@ -15,7 +15,7 @@ export class ChildrenSim {
       ? { state: "available" } : { state: "unsupported", reason: "This helper has no native task control. Stop it in the agent’s terminal on the computer." };
     const project = host.projects[0];
     const now = Date.now();
-    this.observed = { checked_at: now, coverage: ["Claude Code and Codex processes and session metadata are checked. Hermes, OpenClaw and Pi are not checked."], error: null,
+    this.observed = { checked_at: now, coverage: ["Claude Code and Codex processes and session metadata are checked. Antigravity, Hermes, OpenClaw and Pi are not checked."], error: null,
       sessions: [{ observed_id: "outside-fixture", revision: 1, harness: "claude_code", native_session: null, process_id: 4242,
         executable: "/usr/bin/claude", cwd: project?.host_path ?? "/workspace/checkout", project_id: project?.project_id ?? null,
         started_at: now - 120000, last_activity: null, observed_at: now, running: true, stop: { state: "available" } }] };

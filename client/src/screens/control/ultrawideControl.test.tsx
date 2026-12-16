@@ -129,7 +129,7 @@ it("losing capture cancels the contact and releases a held drag before the next 
   send.mockClear();
   touch("Down", 100, 400, 2); touch("Up", 100, 400, 2);
   expect(send.mock.calls).toHaveLength(1);
-  expect(send.mock.calls[0]![0]).toMatchObject({ action: "pointer_move" });
+  expect(send.mock.calls[0]![0]).toMatchObject({ action: "click", button: "left" });
 });
 
 it("pausing input discards a gesture so it cannot resume as a remote drag", () => {

@@ -39,6 +39,14 @@ const STARTING: Duration = Duration::from_secs(300);
 fn waited() -> String {
     format!("{} minutes", STARTING.as_secs() / 60)
 }
+/// How long a start command may have ended, with the app not answering,
+/// before the wait for it ends. Not at once: a command that hands the app to
+/// something else (`docker compose up -d`) ends before its app answers.
+const ENDED: Duration = if cfg!(test) {
+    Duration::from_millis(50)
+} else {
+    Duration::from_secs(30)
+};
 /// How often a starting app is asked.
 const ASKED_EVERY: Duration = Duration::from_secs(1);
 /// How long an app with no address is given before the review starts.
@@ -100,7 +108,7 @@ fn browser_hint(at: &str) -> String {
         "xdg-open"
     };
     format!(
-        "When no browser is open there, start one from the app menu or launcher, or run `{opener} {at}` in a terminal."
+        "When no browser is open there, start one from the app menu or launcher, or run `{opener} {at}` in a terminal already on the screen."
     )
 }
 
@@ -183,6 +191,8 @@ enum Up {
     Running,
     /// Nothing answered at its address in time.
     Silent,
+    /// The start command ended, and nothing answered at its address.
+    Ended,
     /// It has no address to ask; it was given a while.
     Started,
     /// Its terminal closed.
@@ -236,6 +246,7 @@ impl CompanionHub {
         };
         let title = cut(&format!("How to start {}", project.name), 79);
         let envelope = CommandEnvelope::new(Command::CreateTask {
+            goal: false,
             origin: None,
             from_chat: None,
             project_id: task.project_id,
@@ -259,6 +270,7 @@ impl CompanionHub {
             placement: TaskPlacement::StartNow,
             agent_chosen: None,
             conversation: None,
+            continue_outside: None,
             access: None,
             review: None,
         });
@@ -279,7 +291,7 @@ impl CompanionHub {
             }
         };
         let now = self.inner.clock.now();
-        self.write(|tx| {
+        let waits = self.write(|tx| {
             tx.put(
                 SETUP,
                 helper,
@@ -288,10 +300,24 @@ impl CompanionHub {
                     run: run_id,
                 },
             )?;
+            let mut ended = None;
             if let Some(mut asked) = tx.read().get::<Task>("task", helper)? {
                 asked.asked_by = Some(task_id);
                 tx.put("task", helper, &asked)?;
+                // A helper that could not start, say, has already ended,
+                // before anything was waiting to hear how: it is heard now.
+                if let Some(run) = asked.current_run
+                    && let Some(state) = (tx.read().get::<Run>("run", run)?)
+                        .filter(|r| r.ended_at.is_some())
+                        .map(|r| r.state)
+                {
+                    ended = Some((asked.clone(), run, state));
+                }
                 tx.emit(Event::TaskUpserted { task: asked })?;
+            }
+            if let Some((asked, run, state)) = ended {
+                answered(tx, &asked, run, state)?;
+                return Ok(false);
             }
             tx.emit(Event::TimelineAppended {
                 task_id,
@@ -304,12 +330,13 @@ impl CompanionHub {
                             "Working out how to start {} first, in “{title}”. The review starts once it has answered.",
                             project.name
                         ),
+                        update: None,
                     },
                 },
             })?;
-            Ok(())
+            Ok(true)
         })?;
-        Ok(true)
+        Ok(waits)
     }
 
     /// Starts the app before `task`'s turn when the person has allowed how,
@@ -587,6 +614,8 @@ impl CompanionHub {
                     false => (SETTLING, false),
                 };
                 let until = Instant::now() + wait;
+                // Since when the shell has run nothing but itself.
+                let mut ended: Option<Instant> = None;
                 loop {
                     if self.run_stopped(run_id)? {
                         return Err(error(ErrorCode::Expired, "Run was stopped"));
@@ -596,6 +625,18 @@ impl CompanionHub {
                     }
                     if !running(id).await {
                         break Up::Closed;
+                    }
+                    // A start command that failed leaves its shell open:
+                    // waiting out the rest would hold the review for nothing.
+                    if asks {
+                        match terminal.has_running_children(id).await {
+                            Ok(Some(false)) => {
+                                if ended.get_or_insert_with(Instant::now).elapsed() >= ENDED {
+                                    break Up::Ended;
+                                }
+                            }
+                            _ => ended = None,
+                        }
                     }
                     if Instant::now() >= until {
                         break if asks { Up::Silent } else { Up::Started };
@@ -637,6 +678,14 @@ impl CompanionHub {
                 ),
                 Some(format!(
                     "Ophio ran `{command}` in the project's folder for this review, in a terminal of its own that isn't on the screen, but nothing answered at {at} within {waited}. Try {at} in the browser on the screen. {browser} When it doesn't answer, bring the app up yourself as below."
+                )),
+            ),
+            Up::Ended => (
+                format!(
+                    "`{command}` ended in the terminal “{title}” in Control, and nothing answered at {at}; what it printed there says why. The reviewer tries it, and brings {name} up itself if it isn't there."
+                ),
+                Some(format!(
+                    "Ophio ran `{command}` in the project's folder for this review, in a terminal of its own that isn't on the screen, but the command ended and nothing answered at {at}. Try {at} in the browser on the screen. {browser} When it doesn't answer, bring the app up yourself as below."
                 )),
             ),
             Up::Started => (
@@ -702,7 +751,7 @@ impl CompanionHub {
                     seq: 0,
                     at: now,
                     run_id: Some(run_id),
-                    item: TimelineBody::Note { text },
+                    item: TimelineBody::Note { text, update: None },
                 },
             })?;
             Ok(())

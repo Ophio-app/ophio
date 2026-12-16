@@ -3,7 +3,7 @@
 // One authenticated session with one computer: the projection, queries,
 // commands and their honest delivery states.
 
-import { commandPolicy, queryPolicy, requestRefusal } from "./requestPolicy";
+import { commandPolicy, OUTSIDE_CONVERSATIONS_FEATURE, SCHEDULE_DIGEST_FEATURE, STAR_PROMPT_FEATURE, queryPolicy, requestRefusal } from "./requestPolicy";
 import { FIX_LAUNCH_FEATURE, FIX_LAUNCH_UPDATE, LAUNCH_POLICY_FEATURE, LAUNCH_POLICY_UPDATE } from "../app/launchPolicy";
 import { TASK_BRANCH_FEATURE, TASK_BRANCH_UPDATE } from "../app/taskBranch";
 import { GITHUB_FEATURE, GITHUB_UPDATE } from "../app/githubFeature";
@@ -38,6 +38,7 @@ import {
   applySnapshot,
   applyTaskRecords,
   applyTimelinePage,
+  boundCommandStages,
   emptyHostState,
   interruptLive,
   readsHistory,
@@ -79,6 +80,15 @@ export class CommandError extends Error {
   ) {
     super(error.message);
   }
+}
+
+/**
+ * A request this device holds back because the computer's Øphio doesn't
+ * advertise it yet. It names that update, so the error can lead to it; a
+ * request with no compatibility policy at all names none.
+ */
+export function computerOutdated(message: string, updatable = true): CommandError {
+  return new CommandError({ code: "incompatible_version", message, ...(updatable ? { update: { of: "computer" as const } } : {}) }, null);
 }
 
 export class NotConnectedError extends Error {
@@ -154,8 +164,8 @@ export class HostSession {
   readonly negotiated = new Store<ProtocolVersion | null>(null);
   readonly commands = new Store<Record<string, PendingCommand>>({});
   /** Whether an open link may be dead: something sent has gone unanswered
-   * for ANSWER_MS, or this device reports no network. The next answer, or
-   * the network coming back, clears it. */
+   * for ANSWER_MS, or this device reports no network. An answer to a
+   * request made after the offline report can clear that report. */
   readonly unanswered = new Store<boolean>(false);
 
   #queries = new Map<string, Waiter<QueryData>>();
@@ -164,11 +174,14 @@ export class HostSession {
   #receipts = new Map<string, Waiter<CommandReceipt>>();
   #inputAcks = new Set<(ack: InputAck) => void>();
   #unlisten: (() => void) | null = null;
+  #canConnect = true;
   #ping: ReturnType<typeof setInterval> | null = null;
   /** Requests on this connection still waiting for an answer, by when sent. */
-  #asked = new Map<string, number>();
+  #asked = new Map<string, { at: number; order: number }>();
   #answerTimer: ReturnType<typeof setTimeout> | null = null;
-  #deviceOffline = false;
+  // Order requests against the offline report even when they share a millisecond.
+  #askOrder = 0;
+  #deviceOfflineSince: number | null = null;
   #snapshotLoaded = false;
   #generation = 0;
   #bootstrapError = false;
@@ -205,15 +218,16 @@ export class HostSession {
 
   }
 
-  start(): void {
+  start(connect = true): void {
     if (this.#unlisten) return;
+    this.#canConnect = connect;
     this.#unlisten = this.control.listen((e) => this.#onLink(e));
-    this.#deviceOffline = !navigator.onLine;
+    this.#deviceOfflineSince = navigator.onLine ? null : this.#askOrder;
     window.addEventListener("offline", this.#networkLost);
     window.addEventListener("online", this.#networkBack);
     document.addEventListener("visibilitychange", this.#shown);
     this.#judge();
-    this.control.connect();
+    if (connect) this.control.connect();
   }
 
   stop(): void {
@@ -233,9 +247,17 @@ export class HostSession {
     this.link.set({ state: "idle" });
   }
 
+  /** The first dial can wait for the person’s local network choice. */
+  allowConnection(): void {
+    if (!this.#unlisten || this.#canConnect) return;
+    this.#canConnect = true;
+    this.control.connect();
+  }
+
   /** Try now. `ask` says why, which the native link uses to tell the
    * person's Retry from other reasons. */
   reconnect(ask: ConnectAsk = "event"): void {
+    if (!this.#canConnect) return;
     // A refused query leaves the transport usable; native disconnect disposes it.
     if (this.#bootstrapError) {
       this.#bootstrapError = false;
@@ -281,30 +303,34 @@ export class HostSession {
 
   query<K extends QueryData["kind"]>(q: Query & { kind: K }): Promise<Extract<QueryData, { kind: K }>> {
     if (CHECKS_QUERIES.includes(q.kind) && !this.state.get().capabilities?.features.includes(CHECKS_FEATURE)) {
-      return Promise.reject(new CommandError({ code: "incompatible_version", message: CHECKS_UPDATE }, null));
+      return Promise.reject(computerOutdated(CHECKS_UPDATE));
     }
     if (q.kind === "inbox_report_code" && !this.state.get().capabilities?.features.includes("report_inbox_code_v1")) {
-      return Promise.reject(new CommandError({ code: "incompatible_version", message: "This computer needs an update to show report tests." }, null));
+      return Promise.reject(computerOutdated("This computer needs an update to show report tests."));
     }
     if (q.kind === "report_task_project" && !this.state.get().capabilities?.features.includes(REPORT_TASK_FEATURE)) {
-      return Promise.reject(new CommandError({ code: "incompatible_version", message: "This computer needs an update to have an agent look into reports." }, null));
+      return Promise.reject(computerOutdated("This computer needs an update to have an agent look into reports."));
     }
     if (["reports", "report", "report_preview"].includes(q.kind) && !this.state.get().capabilities?.features.includes(REPORTS_FEATURE)) {
-      return Promise.reject(new CommandError({ code: "incompatible_version", message: "This computer needs an update to receive reports." }, null));
+      return Promise.reject(computerOutdated("This computer needs an update to receive reports."));
     }
     return this.#request<K>(q).then((data) => this.#complete(data));
   }
 
   #request<K extends QueryData["kind"]>(q: Query & { kind: K }): Promise<Extract<QueryData, { kind: K }>> {
     const refusal = requestRefusal(queryPolicy[q.kind], this.state.get().capabilities?.features);
-    if (refusal) return Promise.reject(new CommandError({ code: "incompatible_version", message: refusal }, null));
+    if (refusal) return Promise.reject(computerOutdated(refusal, !!queryPolicy[q.kind]));
     const query_id = uuidv7(this.#now());
     // A computer that reads history names the pending approvals a snapshot
     // leaves out only for a phone that says it reads them itself.
     // This app shows the computer's notices about an account, so it asks
     // for them (older computers ignore the word). It finishes sign-ins in
     // its own browser, so it asks for their links where the computer can.
-    const query: Query = q.kind === "snapshot" ? { kind: "snapshot", account_items: true, ...(this.readsHistory ? { reads_withheld: true } : {}) }
+    const query: Query = q.kind === "snapshot" ? {
+      kind: "snapshot", account_items: true,
+      ...(this.readsHistory ? { reads_withheld: true } : {}),
+      ...(this.state.get().capabilities?.features.includes(SCHEDULE_DIGEST_FEATURE) ? { schedule_digest: true } : {}),
+    }
       : q.kind === "accounts" && this.state.get().capabilities?.features.includes(SIGN_IN_ON_PHONE_FEATURE) ? { kind: "accounts", on_phone: true }
       : q;
     return new Promise((resolve, reject) => {
@@ -437,53 +463,59 @@ export class HostSession {
     opts: { label: string; expectedRevision?: number | null; expiresInMs?: number; commandId?: string } = { label: "" },
   ): Promise<CommandReceipt> {
     if (CHECKS_COMMANDS.includes(body.command) && !this.state.get().capabilities?.features.includes(CHECKS_FEATURE)) {
-      return Promise.reject(new CommandError({ code: "incompatible_version", message: CHECKS_UPDATE }, null));
+      return Promise.reject(computerOutdated(CHECKS_UPDATE));
     }
     if (["submit_report", "answer_report_question", "withdraw_report", "set_report_settings"].includes(body.command)
       && !this.state.get().capabilities?.features.includes(REPORTS_FEATURE)) {
-      return Promise.reject(new CommandError({ code: "incompatible_version", message: "This computer needs an update to receive reports." }, null));
+      return Promise.reject(computerOutdated("This computer needs an update to receive reports."));
     }
     if (body.command === "set_report_verdict" && !this.state.get().capabilities?.features.includes(REPORT_INBOX_FEATURE)) {
-      return Promise.reject(new CommandError({ code: "incompatible_version", message: "This computer needs an update to answer problem reports." }, null));
+      return Promise.reject(computerOutdated("This computer needs an update to answer problem reports."));
     }
     if (body.command === "start_report_task" && !this.state.get().capabilities?.features.includes(REPORT_TASK_FEATURE)) {
-      return Promise.reject(new CommandError({ code: "incompatible_version", message: "This computer needs an update to have an agent look into reports." }, null));
+      return Promise.reject(computerOutdated("This computer needs an update to have an agent look into reports."));
     }
     if (body.command === "look_into_report" && !this.state.get().capabilities?.features.includes(REPORT_LOOK_INTO_FEATURE)) {
       return Promise.reject(new CommandError({ code: "unsupported", message: "The report fixer isn't on for this computer." }, null));
     }
+    if (body.command === "create_task" && body.continue_outside != null
+      && !this.state.get().capabilities?.features.includes(OUTSIDE_CONVERSATIONS_FEATURE)) {
+      return Promise.reject(computerOutdated("Update this computer to carry on an outside conversation."));
+    }
     if (body.command === "create_task" && body.launch_policy != null
       && !this.state.get().capabilities?.features.includes(LAUNCH_POLICY_FEATURE)) {
-      return Promise.reject(new CommandError({ code: "incompatible_version", message: LAUNCH_POLICY_UPDATE }, null));
+      return Promise.reject(computerOutdated(LAUNCH_POLICY_UPDATE));
     }
     if (body.command === "create_task" && body.github?.type === "find" && body.github.fix_with.launch_policy != null
       && !this.state.get().capabilities?.features.includes(FIX_LAUNCH_FEATURE)) {
-      return Promise.reject(new CommandError({ code: "incompatible_version", message: FIX_LAUNCH_UPDATE }, null));
+      return Promise.reject(computerOutdated(FIX_LAUNCH_UPDATE));
     }
     if (body.command === "create_task" && body.branch != null
       && !this.state.get().capabilities?.features.includes(TASK_BRANCH_FEATURE)) {
-      return Promise.reject(new CommandError({ code: "incompatible_version", message: TASK_BRANCH_UPDATE }, null));
+      return Promise.reject(computerOutdated(TASK_BRANCH_UPDATE));
     }
     if (body.command === "create_task" && (body.start != null || body.place != null)
       && !this.state.get().capabilities?.features.includes(LAUNCHERS_FEATURE)) {
-      return Promise.reject(new CommandError({ code: "incompatible_version", message: LAUNCHERS_UPDATE }, null));
+      return Promise.reject(computerOutdated(LAUNCHERS_UPDATE));
     }
     if (body.command === "create_task" && body.github != null
       && !this.state.get().capabilities?.features.includes(GITHUB_FEATURE)) {
-      return Promise.reject(new CommandError({ code: "incompatible_version", message: GITHUB_UPDATE }, null));
+      return Promise.reject(computerOutdated(GITHUB_UPDATE));
     }
     // An older computer would keep only the words and drop the markup.
     if (body.command === "queue_continuation" && body.bundle != null
       && !this.state.get().capabilities?.features.includes(QUEUE_MARKUP_FEATURE)) {
-      return Promise.reject(new CommandError({ code: "incompatible_version", message: QUEUE_MARKUP_UPDATE }, null));
+      return Promise.reject(computerOutdated(QUEUE_MARKUP_UPDATE));
     }
     // An older computer refuses what it doesn't know, and a code for it is a secret.
     if (body.command === "account" && (body.action.action === "submit_sign_in_code" || (body.action.action === "sign_in" && body.action.on_phone !== undefined))
       && !this.state.get().capabilities?.features.includes(SIGN_IN_ON_PHONE_FEATURE)) {
-      return Promise.reject(new CommandError({ code: "incompatible_version", message: SIGN_IN_ON_PHONE_UPDATE }, null));
+      return Promise.reject(computerOutdated(SIGN_IN_ON_PHONE_UPDATE));
     }
-    const refusal = requestRefusal(commandPolicy[body.command], this.state.get().capabilities?.features);
-    if (refusal) return Promise.reject(new CommandError({ code: "incompatible_version", message: refusal }, null));
+    const policy = body.command === "github" && body.action.action === "star_ophio"
+      ? { feature: STAR_PROMPT_FEATURE } : commandPolicy[body.command];
+    const refusal = requestRefusal(policy, this.state.get().capabilities?.features);
+    if (refusal) return Promise.reject(computerOutdated(refusal, !!commandPolicy[body.command]));
     // A caller that persisted its intent first passes that id, so a retry of
     // an unknown outcome is deduplicated by the host instead of repeated.
     if (this.#bootstrapError) return Promise.reject(new NotConnectedError());
@@ -819,7 +851,10 @@ export class HostSession {
    * up; the replay is held until then. */
   #subscribe(afterSeq: number): boolean {
     this.#hold("caught_up");
-    return this.control.send({ type: "subscribe", after_seq: afterSeq, account_items: true });
+    return this.control.send({
+      type: "subscribe", after_seq: afterSeq, account_items: true,
+      ...(this.state.get().capabilities?.features.includes(SCHEDULE_DIGEST_FEATURE) ? { schedule_digest: true } : {}),
+    });
   }
 
   #hold(key: string): void {
@@ -853,8 +888,11 @@ export class HostSession {
     if (this.#held.length === 0) return;
     const held = this.#held;
     this.#held = [];
-    this.state.set((s) => applyReplay(s, held));
-    this.#history.head = Math.max(this.#history.head, this.state.get().journalHead);
+    this.state.set((s) => boundCommandStages(applyReplay(s, held), this.commands.get()));
+    // Live text moves no journal position; only a new head is worth a write.
+    const head = this.state.get().journalHead;
+    if (head <= this.#history.head) return;
+    this.#history.head = head;
     this.#rememberHistory();
   }
 
@@ -864,12 +902,16 @@ export class HostSession {
     // Kept in the order asked, which is not always the order of the clock:
     // two requests can share a millisecond.
     this.#asked.delete(key);
-    this.#asked.set(key, this.#now());
+    this.#asked.set(key, { at: this.#now(), order: ++this.#askOrder });
     this.#judge();
   }
 
   #answered(key: string): void {
-    if (!this.#asked.has(key)) return;
+    const asked = this.#asked.get(key);
+    if (!asked) return;
+    if (this.#deviceOfflineSince !== null && asked.order > this.#deviceOfflineSince) {
+      this.#deviceOfflineSince = null;
+    }
     // The computer answers in the order it was asked, so whatever was asked
     // before this has been answered as well; nothing asked after it has.
     for (const k of this.#asked.keys()) {
@@ -883,25 +925,28 @@ export class HostSession {
   #judge(): void {
     if (this.#answerTimer) clearTimeout(this.#answerTimer);
     this.#answerTimer = null;
-    const wait = Math.min(...this.#asked.values()) + ANSWER_MS - this.#now();
+    let oldest = Infinity;
+    for (const { at } of this.#asked.values()) oldest = Math.min(oldest, at);
+    const wait = oldest + ANSWER_MS - this.#now();
     if (Number.isFinite(wait) && wait > 0) this.#answerTimer = setTimeout(() => this.#judge(), wait);
-    this.unanswered.set(this.#deviceOffline || wait <= 0);
+    this.unanswered.set(this.#deviceOfflineSince !== null || wait <= 0);
   }
 
   /** The device reports no network, so an open link is in doubt at once. */
   #networkLost = (): void => {
-    this.#deviceOffline = true;
+    this.#deviceOfflineSince = this.#askOrder;
     this.#judge();
+    if (this.online) this.#sendPing();
   };
 
   /** The network is back: connect now instead of after the wait between
    * attempts, or confirm a link that still looks open. */
   #networkBack = (): void => {
-    this.#deviceOffline = false;
+    this.#deviceOfflineSince = null;
     this.#judge();
     const { state } = this.link.get();
     if (state === "online") this.#sendPing();
-    else if (state !== "idle" && state !== "failed") this.control.connect("event");
+    else if (state !== "idle" && state !== "failed" && this.#canConnect) this.control.connect("event");
   };
 
   #stopPing(): void {

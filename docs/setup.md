@@ -34,13 +34,23 @@ unless something is changed.
    the computer; Codex installed by setup with npm inside your home folder
    works for tasks but not for those chats, and setup says so. It then asks
    once whether Øphio keeps them up to date, and recommends it (see
-   [Keeping Claude Code and Codex up to date](upgrading.md#keeping-claude-code-and-codex-up-to-date)).
+   [Keeping the agents up to date](upgrading.md#keeping-the-agents-up-to-date)).
+   Setup doesn't install or sign in Antigravity, Google's agent: install it
+   with Google's own installer, then sign it in from the phone under
+   Settings › Accounts (see [Accounts](accounts.md#antigravity)).
 4. **Phone.** Gets the app onto the phone and pairs it. Setup shows how to
    install it, or installs it from this computer over the phone's Wireless
    debugging (below), and asks whether the phone gets alerts while the app is
    closed. The phone then shows this computer's fingerprint and a code; pair
    only if it shows the same code as setup. Setup then asks what the phone may
-   do.
+   do: **Everything**, **Everyday**, or each permission in turn. **Everyday**
+   lets the phone run and answer agent tasks, watch the desktop and read the
+   Library, but not open terminals, control the desktop or change who has
+   access. It is not a limit on what agents can do, though: a task started
+   from the phone can run with its agent's approvals skipped (see
+   [Native launch flags](launch-flags.md)), and such a task can run any
+   command as you. Give **Everyday** only to a phone you would trust with
+   that.
 5. **Extras.** Ticks for adding projects, choosing where a checklist's files
    go, watching and controlling the desktop, speaking instead of typing,
    Telegram and Discord bots, other accounts, the GitHub workflow, agent

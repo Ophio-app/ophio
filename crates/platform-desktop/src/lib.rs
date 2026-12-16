@@ -41,6 +41,9 @@ pub trait Capture: Send {
 pub trait Driver: Send + Sync + std::fmt::Debug + 'static {
     fn monitors(&self) -> Result<Vec<Monitor>, PlatformError>;
     fn capabilities(&self) -> DesktopCapabilities;
+    fn paste_supported(&self) -> bool {
+        false
+    }
     fn capture(&self) -> Result<Box<dyn Capture>, PlatformError>;
     fn injector(&self) -> Result<Box<dyn Injector>, PlatformError>;
     fn lock(&self) -> Result<(), PlatformError>;
@@ -154,6 +157,11 @@ impl ManagedDesktop {
             catalog.layout = Some(layout.clone());
         }
         let cap = self.driver.capabilities();
+        let features = if self.driver.paste_supported() {
+            vec![protocol::control::CONTROL_PASTE_FEATURE.into()]
+        } else {
+            Vec::new()
+        };
         let revision = catalog.revision;
         let mut outputs = layout.monitors.clone();
         if outputs.len() > 1 {
@@ -177,6 +185,7 @@ impl ManagedDesktop {
                 geometry: m.geometry(revision),
                 capture: cap.capture.clone(),
                 input: cap.input.clone(),
+                features: Some(features.clone()),
             })
             .collect();
         Ok((layout, targets))
@@ -385,16 +394,13 @@ impl InputSink for Sink {
         let mut input = self.input.lock().await;
         let input = input.as_mut().ok_or_else(session_closed)?;
         let deadline = self.backend.clock.monotonic() + Duration::from_millis(250);
-        let result = async {
-            let (layout, monitor, current) = self.backend.resolve(self.target).await?;
-            geometry::check_geometry(geometry, &current)?;
-            input.inject_before(action, &layout, &monitor, deadline)
-        }
-        .await;
-        if result.is_err() {
-            input.fail();
-        }
-        result
+        let (layout, monitor, current) = self
+            .backend
+            .resolve(self.target)
+            .await
+            .map_err(|error| input.after_failure(error))?;
+        geometry::check_geometry(geometry, &current).map_err(|error| input.after_failure(error))?;
+        input.inject_before(action, &layout, &monitor, deadline)
     }
     async fn release_all(&mut self) -> Result<(), PlatformError> {
         // The same mutex serializes injection and release. ManagedInput calls

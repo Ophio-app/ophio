@@ -127,16 +127,7 @@ impl Results {
                                 text: bounded(&combined),
                             }
                         });
-                        let counts = raw.map(|s| {
-                            (
-                                s.lines()
-                                    .filter(|l| l.starts_with('+') && !l.starts_with("+++"))
-                                    .count() as u32,
-                                s.lines()
-                                    .filter(|l| l.starts_with('-') && !l.starts_with("---"))
-                                    .count() as u32,
-                            )
-                        });
+                        let counts = raw.map(|s| line_counts(s, kind));
                         self.files.insert(
                             path.into(),
                             ChangedFile {
@@ -242,6 +233,7 @@ impl Results {
                 usage: None,
                 report: None,
                 verification: Some(verification),
+                struggle: None,
             },
             MAX_OUTCOME,
         )
@@ -270,6 +262,37 @@ impl Results {
             .collect()
     }
 }
+// Each change is for one file. Codex can provide a unified patch, a bare
+// edit fragment, or the entire contents of a newly added or deleted file.
+fn line_counts(diff: &str, kind: FileChange) -> (u32, u32) {
+    // For these two event kinds Codex sends contents, not a patch. Even a
+    // complete patch can be the ordinary contents of a newly added file.
+    if matches!(kind, FileChange::Added | FileChange::Deleted) {
+        let count = diff.lines().count() as u32;
+        return if kind == FileChange::Added {
+            (count, 0)
+        } else {
+            (0, count)
+        };
+    }
+    // Only a unified hunk establishes that its preamble is metadata. In a
+    // bare edit fragment, `--- example` and `+++ example` are changed lines.
+    let mut lines = diff.lines();
+    let mut patch = lines.clone();
+    if patch.any(|line| line.starts_with("@@ ")) {
+        lines = patch;
+    }
+    let (mut added, mut removed) = (0, 0);
+    for line in lines {
+        if line.starts_with('+') {
+            added += 1;
+        } else if line.starts_with('-') {
+            removed += 1;
+        }
+    }
+    (added, removed)
+}
+
 fn bounded(text: &str) -> String {
     let mut end = text.len().min(MAX_TEXT);
     while !text.is_char_boundary(end) {
@@ -537,5 +560,29 @@ mod tests {
         let verification = results.outcome().verification.unwrap();
         assert_eq!(verification.status, VerificationStatus::Unknown);
         assert!(verification.incomplete.unwrap().contains("background"));
+    }
+    #[test]
+    fn receipts_count_source_lines_that_look_like_diff_headers() {
+        let mut results = Results::default();
+        let diff = "--- a/x\n+++ b/x\n@@ -1,2 +1,2 @@\n---i;\n--- example\n+++i;\n+++ example";
+        results.observe(
+            "item/completed",
+            &serde_json::json!({"item":{
+                "id":"f1", "type":"fileChange", "status":"completed",
+                "changes":[{"path":"x", "kind":"update", "diff":diff}]
+            }}),
+        );
+        let change = &results.outcome().changed_files[0];
+        assert_eq!((change.added, change.removed), (Some(2), Some(2)));
+        assert_eq!(line_counts("+++-\n---i;", FileChange::Modified), (1, 1));
+        assert_eq!(
+            line_counts("--- example\n+++ example", FileChange::Modified),
+            (1, 1)
+        );
+        let patch_file = "--- a/f\n+++ b/f\n@@ -1 +1 @@\n-old\n+new\n";
+        assert_eq!(line_counts(patch_file, FileChange::Added), (5, 0));
+        assert_eq!(line_counts(patch_file, FileChange::Deleted), (0, 5));
+        assert_eq!(line_counts("plain\n++i;\n", FileChange::Added), (2, 0));
+        assert_eq!(line_counts("plain\n--i;\n", FileChange::Deleted), (0, 2));
     }
 }

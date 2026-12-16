@@ -161,6 +161,8 @@ fn a_browsing_work_run_gets_the_browser_tools_with_the_token_kept_off_the_comman
     let (_dir, _adapter, mut spec) = fixture();
     spec.mode = TaskMode::Work;
     spec.bridge = Some(ports::ToolBridge {
+        helper_exposure: Default::default(),
+        proposal_exposure: Default::default(),
         server_name: "computer".into(),
         command: "/opt/ophio/computer \"mcp\"".into(),
         args: vec![],
@@ -217,13 +219,17 @@ fn a_browsing_work_run_gets_the_browser_tools_with_the_token_kept_off_the_comman
     // person things, and only that.
     spec.mode = TaskMode::Plan;
     assert!(bridge_server(&spec).unwrap().is_none());
-    // A read-only run's bridge offers request_access and ophio_propose.
+    // A read-only chat's bridge offers request_access, ophio_propose and
+    // ophio_schedules.
     spec.bridge.as_mut().unwrap().read_only = true;
+    spec.bridge.as_mut().unwrap().proposal_exposure = ports::bridge::ProposalExposure::Chat;
     for mode in [TaskMode::Plan, TaskMode::Ask] {
         spec.mode = mode;
         let (_file, server) = bridge_server(&spec).unwrap().unwrap();
         assert!(
-            server.contains("enabled_tools=[\"request_access\",\"ophio_propose\"]"),
+            server.contains(
+                "enabled_tools=[\"request_access\",\"ophio_propose\",\"ophio_schedules\"]"
+            ),
             "{server}"
         );
     }
@@ -234,6 +240,7 @@ fn a_browsing_work_run_gets_the_browser_tools_with_the_token_kept_off_the_comman
     let tools: Vec<String> = (ports::bridge::PERSON_TOOLS.iter())
         .chain([&ports::bridge::ACCESS_TOOL])
         .chain(ports::bridge::WORK_TOOLS)
+        .chain([&ports::bridge::SCHEDULES_TOOL])
         .map(|t| format!("\"{t}\""))
         .collect();
     assert!(server.contains(&format!("enabled_tools=[{}]", tools.join(","))));
@@ -255,6 +262,8 @@ fn a_run_linked_to_github_gets_the_github_tools_and_is_told_how_to_use_them() {
     let (_dir, _adapter, mut spec) = fixture();
     spec.mode = TaskMode::Work;
     spec.bridge = Some(ports::ToolBridge {
+        helper_exposure: Default::default(),
+        proposal_exposure: Default::default(),
         server_name: "computer".into(),
         command: "/opt/ophio/computer".into(),
         args: vec![],
@@ -338,6 +347,8 @@ fn a_turn_answering_on_the_checklist_gets_its_read_and_reply_tools_alone() {
     let (_dir, _adapter, mut spec) = fixture();
     spec.mode = TaskMode::Ask;
     spec.bridge = Some(ports::ToolBridge {
+        helper_exposure: Default::default(),
+        proposal_exposure: Default::default(),
         server_name: "computer".into(),
         command: "/opt/ophio/computer".into(),
         args: vec![],
@@ -369,4 +380,157 @@ fn a_turn_answering_on_the_checklist_gets_its_read_and_reply_tools_alone() {
     spec.mode = TaskMode::Ask;
     spec.bridge.as_mut().unwrap().checklist_answers = false;
     assert!(bridge_server(&spec).unwrap().is_none());
+}
+
+#[test]
+fn proposal_allowlist_tracks_the_bridge_capability() {
+    use ports::bridge::ProposalExposure;
+
+    let (_dir, _adapter, mut spec) = fixture();
+    for (mode, read_only, github, computer_use, checklist, exposure, visible) in [
+        (
+            TaskMode::Work,
+            false,
+            false,
+            false,
+            false,
+            ProposalExposure::Off,
+            false,
+        ),
+        (
+            TaskMode::Work,
+            false,
+            false,
+            false,
+            false,
+            ProposalExposure::Chat,
+            true,
+        ),
+        (
+            TaskMode::Work,
+            false,
+            true,
+            false,
+            false,
+            ProposalExposure::Chat,
+            false,
+        ),
+        (
+            TaskMode::Work,
+            false,
+            true,
+            false,
+            false,
+            ProposalExposure::Scheduled,
+            true,
+        ),
+        (
+            TaskMode::Plan,
+            true,
+            true,
+            false,
+            false,
+            ProposalExposure::Scheduled,
+            true,
+        ),
+        (
+            TaskMode::Ask,
+            true,
+            false,
+            false,
+            false,
+            ProposalExposure::Off,
+            false,
+        ),
+        (
+            TaskMode::Work,
+            false,
+            false,
+            true,
+            false,
+            ProposalExposure::Scheduled,
+            false,
+        ),
+        (
+            TaskMode::Ask,
+            true,
+            false,
+            false,
+            true,
+            ProposalExposure::Scheduled,
+            false,
+        ),
+    ] {
+        spec.mode = mode;
+        let bridge = spec.bridge.as_mut().unwrap();
+        bridge.read_only = read_only;
+        bridge.github = github;
+        bridge.computer_use = computer_use;
+        bridge.checklist_answers = checklist;
+        bridge.proposal_exposure = exposure;
+        let (_file, server) = bridge_server(&spec).unwrap().unwrap();
+        assert_eq!(server.contains("\"ophio_propose\""), visible, "{server}");
+        if github {
+            assert!(!server.contains("\"github_start_issue\""), "{server}");
+        }
+    }
+}
+
+#[test]
+fn bridge_helper_exposure_is_explicit_and_does_not_add_other_tools() {
+    use ports::bridge::{
+        ACCESS_TOOL, ANSWER_TOOLS, ASK_TOOL, COMPUTER_TOOLS, DELEGATE_HELPER_TOOL, HelperExposure,
+    };
+
+    let (_dir, _adapter, mut spec) = fixture();
+    let tools = |spec: &RunSpec| {
+        bridge_server(spec).unwrap().map(|(_file, server)| {
+            let config: toml::Value = toml::from_str(&server).unwrap();
+            config["mcp_servers"]["computer"]["enabled_tools"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|tool| tool.as_str().unwrap().to_owned())
+                .collect::<Vec<String>>()
+        })
+    };
+
+    for github in [false, true] {
+        spec.bridge.as_mut().unwrap().github = github;
+        for (exposure, old, managed) in [
+            (HelperExposure::Native, true, false),
+            (HelperExposure::Off, false, false),
+            (HelperExposure::Managed, false, true),
+        ] {
+            spec.bridge.as_mut().unwrap().helper_exposure = exposure;
+            let tools = tools(&spec).unwrap();
+            assert_eq!(tools.iter().any(|name| name == ASK_TOOL), old);
+            assert_eq!(
+                tools.iter().any(|name| name == DELEGATE_HELPER_TOOL),
+                managed
+            );
+        }
+    }
+
+    spec.mode = TaskMode::Ask;
+    spec.bridge.as_mut().unwrap().checks = true;
+    assert_eq!(tools(&spec).unwrap(), [DELEGATE_HELPER_TOOL]);
+    let bridge = spec.bridge.as_mut().unwrap();
+    bridge.checks = false;
+    bridge.read_only = true;
+    assert_eq!(tools(&spec).unwrap(), [ACCESS_TOOL, DELEGATE_HELPER_TOOL]);
+    spec.bridge.as_mut().unwrap().helper_exposure = HelperExposure::Off;
+    assert_eq!(tools(&spec).unwrap(), [ACCESS_TOOL]);
+
+    let bridge = spec.bridge.as_mut().unwrap();
+    bridge.helper_exposure = HelperExposure::Managed;
+    bridge.read_only = false;
+    bridge.checklist_answers = true;
+    assert_eq!(tools(&spec).unwrap(), ANSWER_TOOLS);
+
+    spec.mode = TaskMode::Work;
+    let bridge = spec.bridge.as_mut().unwrap();
+    bridge.checklist_answers = false;
+    bridge.computer_use = true;
+    assert_eq!(tools(&spec).unwrap(), COMPUTER_TOOLS);
 }

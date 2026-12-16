@@ -8,7 +8,7 @@ import { Notice } from "../../design/Notice";
 import { Screen, useRoute } from "../../shell/Screen";
 import { isActiveTask, openAttention, projectTasks, type HostState } from "../../state/projection";
 import { useStore } from "../../state/store";
-import type { QueueView, Run, Task } from "../../protocol/types";
+import type { Command, QueueView, Run, Task } from "../../protocol/types";
 import type { RouteProps } from "../types";
 import { hasEndedTask } from "./logic";
 import { needsYouFirst, taskAttentionReasons } from "./taskActivity";
@@ -18,15 +18,17 @@ import { inboxStore } from "./inbox";
 import { useProjectPages, useProjectShown } from "./useProjectShown";
 import { useVisitCutoff } from "./local";
 import ProjectSheet from "./ProjectSheet";
-import { CommandFeedback, ConnectionNote, listedAttention, useCanWork, useOpenTask } from "./shared";
+import { ConnectionNote, listedAttention, useCanWork, useOpenTask } from "./shared";
 import { writerHold, writerHoldText } from "../talk/intent";
-import { pendingQueueItems, queueItemState, queueState, useQueue } from "./useQueue";
+import { expectQueue, pendingQueueItems, queueItemState, queueState, useQueue } from "./useQueue";
 import "./work.css";
 import { ContextHeader } from "../../shell/ContextHeader";
 import { ProjectSheet as Projects } from "../../shell/ProjectSheet";
 import { WorkRoot, type WorkView } from "./WorkRoot";
+import { ScheduledRow } from "./ScheduledRow";
 import { WaitingHandoffs } from "../contribute/Waiting";
 import { SignInNeedsYou } from "../settings/SignInAgain";
+import { StarPrompt } from "./StarPrompt";
 // All's list loads only when All is chosen, so a project's Tasks stays as quick to open.
 const AllWork = lazy(() => import("./AllWork").then((m) => ({ default: m.AllWork })));
 import { useEveryProject } from "../../app/everyProject";
@@ -171,6 +173,7 @@ function ProjectWork({ projectId }: { projectId: string | null }) {
     <Screen header={<ContextHeader heading />} className="work-screen work-root">
       <ConnectionNote />
       {view ? <WorkRoot v={view} /> : <><WaitingHandoffs /><SignInNeedsYou />{noProject}</>}
+      {project && <StarPrompt covered={settings || switcher} />}
       {settings && <ProjectSheet project={project} onClose={() => setSettings(false)} />}
       <Projects open={switcher} onClose={() => setSwitcher(false)} />
     </Screen>
@@ -190,6 +193,7 @@ function NothingNextUp({ queue }: { queue: QueueView | null | undefined }) {
         chevron
         onClick={() => ui.push({ screen: "next_up" })}
       />
+      <ScheduledRow />
     </div>
   );
 }
@@ -197,9 +201,11 @@ function NothingNextUp({ queue }: { queue: QueueView | null | undefined }) {
 /**
  * The first task waiting in Next up, since a paused queue starts nothing and
  * is easy to forget. One action: Resume while paused, otherwise open Next up.
+ * Resume shows at once, and comes back with a stop toast if the computer
+ * refuses.
  */
 function QueuedWork({ queue, needsYou }: { queue: QueueView; needsYou: string[] }) {
-  const { ui } = useApp();
+  const { ui, session } = useApp();
   const items = pendingQueueItems(queue);
   // One waiting on the person, as for its go-ahead, is under Needs you.
   const index = items.findIndex((i) => !needsYou.includes(i.task_id));
@@ -209,12 +215,12 @@ function QueuedWork({ queue, needsYou }: { queue: QueueView; needsYou: string[] 
   const hold = useHost((s) => (s.tasks[front.task_id]?.mode ?? "work") === "work" ? writerHold(queue.writer, s) : null, shallowEqual);
   const can = useCanWork();
   const send = useCommand();
-  const [pending, setPending] = useState(false);
   const state = queueState(queue);
-  const resume = async () => {
-    setPending(true);
-    await send({ command: "queue_resume", project_id: queue.project_id }, { label: "Resume queue", expectedRevision: queue.revision, toastErrors: false });
-    setPending(false);
+  const resume = () => {
+    const body: Command = { command: "queue_resume", project_id: queue.project_id };
+    const expected = expectQueue(session.state, queue.project_id, body, queue.revision);
+    expected.sending(queue.revision);
+    void send(body, { label: "Resume queue", expectedRevision: queue.revision }).then((r) => expected.settled(!!r));
   };
   const row = (
     <ListRow
@@ -229,11 +235,10 @@ function QueuedWork({ queue, needsYou }: { queue: QueueView; needsYou: string[] 
   const paused = queue.paused && (
     <>
       <p className="work-muted">{queue.pause_reason ?? "Next up is paused. Resume it to let tasks start."}</p>
-      <Button variant="secondary" icon={Play} disabled={!can || pending} pending={pending} onClick={() => void resume()}>
+      <Button variant="secondary" icon={Play} disabled={!can} onClick={resume}>
         Resume queue
       </Button>
-      <CommandFeedback limit={1} match={(c) => c.command === "queue_resume" && c.project_id === queue.project_id} />
     </>
   );
-  return <div className="group">{row}{paused && <div className="work-paused">{paused}</div>}</div>;
+  return <div className="group">{row}<ScheduledRow />{paused && <div className="work-paused">{paused}</div>}</div>;
 }

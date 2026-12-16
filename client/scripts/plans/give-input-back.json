@@ -683,7 +683,7 @@
    ],
    [
     "log",
-    "document.querySelector('main h1, .screen__title')?.textContent"
+    "document.querySelector('main h1')?.textContent"
    ],
    [
     "shot",
@@ -785,7 +785,7 @@
    ],
    [
     "log",
-    "document.querySelector('main h1, .screen__title')?.textContent"
+    "document.querySelector('main h1')?.textContent"
    ],
    [
     "shot",
@@ -887,7 +887,7 @@
    ],
    [
     "log",
-    "document.querySelector('main h1, .screen__title')?.textContent"
+    "document.querySelector('main h1')?.textContent"
    ],
    [
     "shot",
@@ -989,7 +989,7 @@
    ],
    [
     "log",
-    "document.querySelector('main h1, .screen__title')?.textContent"
+    "document.querySelector('main h1')?.textContent"
    ],
    [
     "shot",
@@ -1091,7 +1091,7 @@
    ],
    [
     "log",
-    "document.querySelector('main h1, .screen__title')?.textContent"
+    "document.querySelector('main h1')?.textContent"
    ],
    [
     "shot",
@@ -1193,7 +1193,7 @@
    ],
    [
     "log",
-    "document.querySelector('main h1, .screen__title')?.textContent"
+    "document.querySelector('main h1')?.textContent"
    ],
    [
     "shot",

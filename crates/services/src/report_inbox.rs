@@ -713,6 +713,8 @@ fn raise(entry: &Entry, group: ReportId, now: Timestamp, quiet: bool) -> Attenti
         account_id: None,
         alert: None,
         alert_handled_at: None,
+        schedule_digest: false,
+        schedule_digest_deferred: false,
         agent_update: None,
         new_version: None,
     }
@@ -778,6 +780,7 @@ fn detail(bundle: &ReportBundle) -> String {
         let harness = match test.investigator.harness {
             capability::HarnessKind::ClaudeCode => "Claude Code",
             capability::HarnessKind::Codex => "Codex",
+            capability::HarnessKind::Antigravity => "Antigravity",
             capability::HarnessKind::Hermes => "Hermes",
             capability::HarnessKind::OpenClaw => "OpenClaw",
             capability::HarnessKind::Pi => "Pi",
@@ -1977,6 +1980,7 @@ mod tests {
         let query = Query::Snapshot {
             reads_withheld: None,
             account_items: false,
+            schedule_digest: false,
         };
         let person = hub.query(&owner, query.clone()).await.unwrap();
         let agent = hub.query_for_agent(&owner, query.clone()).await.unwrap();

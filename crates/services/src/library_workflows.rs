@@ -14,7 +14,7 @@ impl CompanionHub {
     ) -> Result<QueryData, ProtocolError> {
         let text = self.reusable_text(id)?;
         let infos: Vec<protocol::capability::HarnessInfo> =
-            self.read(|r| Ok(r.get("meta", "harnesses")?.unwrap_or_default()))?;
+            self.read(|r| Ok(r.get("meta", crate::CATALOG)?.unwrap_or_default()))?;
         let info = infos.iter().find(|i| i.kind == harness);
         let data = QueryData::ReusableFormats {
             native_version: info.and_then(|i| i.native_version.clone()),

@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::capability::HarnessKind;
+
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS,
 )]
@@ -74,6 +76,28 @@ pub struct ProtocolError {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional, type = "unknown")]
     pub detail: Option<serde_json::Value>,
+    /// Set when the refusal goes away once something is updated, so the
+    /// error can offer a way to that update. Older peers leave it out.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub update: Option<UpdateNeeded>,
+}
+
+/// What has to be updated before a refused request can work. Each names a
+/// screen where the update happens: an agent's tool on the computer, Øphio on
+/// the computer, or the app on the device that asked.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS,
+)]
+#[serde(tag = "of", rename_all = "snake_case")]
+#[ts(export)]
+pub enum UpdateNeeded {
+    /// The agent's own command-line tool on the computer is too old.
+    Agent { harness: HarnessKind },
+    /// Øphio on the computer is too old for the request.
+    Computer,
+    /// The app on the device that asked is too old for the computer.
+    App,
 }
 
 impl ProtocolError {
@@ -82,11 +106,56 @@ impl ProtocolError {
             code,
             message: message.into(),
             detail: None,
+            update: None,
         }
     }
 
     pub fn with_detail(mut self, detail: serde_json::Value) -> Self {
         self.detail = Some(detail);
         self
+    }
+
+    /// Say what update would let the request through.
+    pub fn with_update(mut self, update: Option<UpdateNeeded>) -> Self {
+        self.update = update;
+        self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_update_is_optional_on_the_wire_both_ways() {
+        // An older peer's error, without the field, still reads.
+        let old: ProtocolError =
+            serde_json::from_str(r#"{"code":"unsupported","message":"No."}"#).unwrap();
+        assert_eq!(old.update, None);
+        // An error without one is written as before.
+        let plain =
+            serde_json::to_value(ProtocolError::new(ErrorCode::Unsupported, "No.")).unwrap();
+        assert_eq!(
+            plain,
+            serde_json::json!({"code": "unsupported", "message": "No."})
+        );
+        let agent = ProtocolError::new(ErrorCode::Unsupported, "Update Codex.").with_update(Some(
+            UpdateNeeded::Agent {
+                harness: HarnessKind::Codex,
+            },
+        ));
+        let wire = serde_json::to_value(&agent).unwrap();
+        assert_eq!(
+            wire["update"],
+            serde_json::json!({"of": "agent", "harness": "codex"})
+        );
+        assert_eq!(
+            serde_json::from_value::<ProtocolError>(wire).unwrap(),
+            agent
+        );
+        assert_eq!(
+            serde_json::to_value(UpdateNeeded::Computer).unwrap(),
+            serde_json::json!({"of": "computer"})
+        );
     }
 }

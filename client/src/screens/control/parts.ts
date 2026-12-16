@@ -12,3 +12,9 @@ export function showPreviews(ui: UiStore): void {
   controlPart.set("previews");
   ui.reset("control");
 }
+
+/** Control, at its Terminals. */
+export function showTerminals(ui: UiStore): void {
+  controlPart.set("terminals");
+  ui.reset("control");
+}

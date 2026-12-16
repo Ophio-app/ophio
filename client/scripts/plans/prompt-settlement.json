@@ -1,6 +1,6 @@
 [
   {
-    "name": "U22-1-denial",
+    "name": "denial",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -29,7 +29,7 @@
     ]
   },
   {
-    "name": "U22-2-helpers",
+    "name": "helpers",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -54,7 +54,7 @@
     ]
   },
   {
-    "name": "U22-3-first-receipt",
+    "name": "first-receipt",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -79,7 +79,7 @@
     ]
   },
   {
-    "name": "U22-4-undelivered-receipt",
+    "name": "undelivered-receipt",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -104,7 +104,7 @@
     ]
   },
   {
-    "name": "U22-6-welcome-unconfigured",
+    "name": "welcome-unconfigured",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -126,7 +126,7 @@
     "path": "/?unpaired"
   },
   {
-    "name": "U22-7-ended-terminal",
+    "name": "ended-terminal",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -164,7 +164,7 @@
     ]
   },
   {
-    "name": "U22-8-blocked-continue",
+    "name": "blocked-continue",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -185,7 +185,7 @@
     ]
   },
   {
-    "name": "U22-5-send-again-draft",
+    "name": "send-again-draft",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -200,7 +200,7 @@
       ],
       [
         "eval",
-        "(async()=>{const h=window.__sim.host;const {ids}=await import('/src/dev/sim/scenario.ts');const {previewDrafts}=await import('/src/screens/control/previewDrafts.ts');const {previewDeliveries}=await import('/src/screens/control/previewDelivery.ts');const preview=h.previews.find(p=>p.project_id===ids.pNotes);const a=h.work.artifacts()[0];const draft={id:'U22-retry',profileId:'sim-studio',previewId:preview.preview_id,previewLabel:'Notes',computerId:ids.host,computerName:'studio',projectId:ids.pNotes,taskId:ids.tNotes,blob:new Blob([h.artifactBytes.get(a.artifact_id)],{type:'image/png'}),at:Date.now(),artifactId:a.artifact_id};await previewDrafts.put(draft);previewDeliveries('sim-studio').set({'U22-retry':{taskId:ids.tNotes,taskTitle:'Summarize the project',at:Date.now(),state:'failed'}});})()"
+        "(async()=>{const h=window.__sim.host;const {ids}=await import('/src/dev/sim/scenario.ts');const {previewDrafts}=await import('/src/screens/control/previewDrafts.ts');const {previewDeliveries}=await import('/src/screens/control/previewDelivery.ts');const preview=h.previews.find(p=>p.project_id===ids.pNotes);const a=h.work.artifacts()[0];const draft={id:'preview-retry',profileId:'sim-studio',previewId:preview.preview_id,previewLabel:'Notes',computerId:ids.host,computerName:'studio',projectId:ids.pNotes,taskId:ids.tNotes,blob:new Blob([h.artifactBytes.get(a.artifact_id)],{type:'image/png'}),at:Date.now(),artifactId:a.artifact_id};await previewDrafts.put(draft);previewDeliveries('sim-studio').set({'preview-retry':{taskId:ids.tNotes,taskTitle:'Summarize the project',at:Date.now(),state:'failed'}});})()"
       ],
       [
         "click",
@@ -225,7 +225,7 @@
     ]
   },
   {
-    "name": "U22-9-preview-delivery-confirmed",
+    "name": "preview-delivery-confirmed",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -335,7 +335,7 @@
     "fresh": false
   },
   {
-    "name": "U22-1-waiting-fallback",
+    "name": "waiting-fallback",
     "width": 390,
     "height": 844,
     "scale": 1,

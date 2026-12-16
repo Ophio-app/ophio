@@ -17,10 +17,10 @@ export interface InboxItem {
   receivedAt: number;
   projectId: string | null;
 }
-export type InboxInput = Omit<InboxItem, "id" | "receivedAt"> & {
+type InboxInput = Omit<InboxItem, "id" | "receivedAt"> & {
   receivedAt?: number;
 };
-export interface InboxState {
+interface InboxState {
   items: InboxItem[];
   error: string | null;
 }

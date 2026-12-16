@@ -119,7 +119,13 @@ it("an acknowledgement arriving before the admission response is never resurrect
 it("unchosen Chat fallback and collapsed Stop both name the newest conversation still going", () => {
   // Talk picks up only a conversation; a task opens there when chosen.
   expect(taskOnScreen(app.session.state.get(), app.ui.get())).toBeNull();
-  act(() => app.session.state.set((s) => ({ ...s, tasks: { ...s.tasks, [ids.tDash]: { ...s.tasks[ids.tDash]!, conversation: true } } })));
+  // Make this chat the newest activity: a scheduled briefing in another
+  // project can otherwise change which project opens when none was chosen.
+  act(() => app.session.state.set((s) => ({ ...s, tasks: {
+    ...s.tasks,
+    [ids.tFlaky]: { ...s.tasks[ids.tFlaky]!, conversation: true },
+    [ids.tDash]: { ...s.tasks[ids.tDash]!, conversation: true, updated_at: Date.now() },
+  } })));
   const state = app.session.state.get();
   const shown = taskOnScreen(state, app.ui.get());
   expect(shown?.task_id).toBe(ids.tDash);

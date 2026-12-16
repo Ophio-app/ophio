@@ -17,8 +17,8 @@ let listeners: Set<(ack: InputAck) => void>;
 let sent: MockInstance<HostSession["sendInput"]>;
 const wrapper = ({ children }: { children: ReactNode }) => <AppProvider app={app}>{children}</AppProvider>;
 const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
-const ack = (env: InputEnvelope, outcome: InputAck["outcome"] = "injected") => {
-  act(() => { for (const listener of [...listeners]) listener({ lease_id: env.lease_id, seq: env.seq, outcome }); });
+const ack = (env: InputEnvelope, outcome: InputAck["outcome"] = "injected", refusal?: InputAck["refusal"]) => {
+  act(() => { for (const listener of [...listeners]) listener({ lease_id: env.lease_id, seq: env.seq, outcome, refusal }); });
 };
 
 beforeEach(async () => {
@@ -67,7 +67,6 @@ it("accepts only the exact lease and sequence, including an immediate ack; does 
   act(() => { first = result.current.sendLive({ action: "text", text: "secret 🦊" }, new AbortController().signal); });
   expect(await first).toBe(true);
   expect(result.current.savedText).toBe("");
-  expect(result.current.confirmedText).toBeNull();
   expect(result.current.textPending).toBe(false);
   expect(result.current.pasteOffered).toBe(false);
   expect(localStorage.getItem(`control.pending.${app.profile.profileId}.${ids.tgHdmi}`)).toBeNull();
@@ -117,6 +116,48 @@ it("fails on refusal, abort, timeout and local send refusal without keeping sens
   expect(await result.current.sendLive({ action: "text", text: "not sent" }, new AbortController().signal)).toBe(false);
   expect(result.current.savedText).toBe("");
   expect(listeners.size).toBe(1);
+});
+
+it("shows a paste refusal without ending control, then accepts the next key", async () => {
+  const { result } = await ready();
+  const command = vi.spyOn(app.session, "command");
+  // Older computers did not advertise target features, but still get an explicit attempt.
+  expect(result.current.pasteSupported).toBe(true);
+  const send = (action: InputEnvelope["action"]) => result.current.sendLive(action, new AbortController().signal);
+  const paste = send({ action: "paste", text: "private text" });
+  ack(sent.mock.calls.at(-1)![0], "failed", { kind: "not_applied", code: "unsupported" });
+  expect(await paste).toBe(false);
+  expect(result.current.error).toBe("Paste isn’t available here.");
+  expect(result.current.enabled).toBe(true);
+  expect(result.current.savedText).toBe("");
+  expect(command.mock.calls.some(([body]) => body.command === "release_lease")).toBe(false);
+  const key = send({ action: "key_chord", keys: ["Tab"] });
+  ack(sent.mock.calls.at(-1)![0]);
+  expect(await key).toBe(true);
+  const uncertain = send({ action: "key_chord", keys: ["Escape"] });
+  ack(sent.mock.calls.at(-1)![0], "unknown");
+  expect(await uncertain).toBe(false);
+  expect(result.current.enabled).toBe(false);
+  expect(result.current.error).toMatch(/couldn’t confirm/);
+});
+
+it("does not transmit paste for a target that advertises other features but not paste", async () => {
+  const { result } = await ready();
+  const setFeatures = (features: string[]) => act(() => app.session.state.set(s => ({
+    ...s, targets: s.targets.map(t => t.target_id === ids.tgHdmi ? { ...t, features } : t),
+  })));
+  setFeatures(["other"]);
+  expect(result.current.pasteSupported).toBe(false);
+  const action = { action: "paste", text: "private text" } as const;
+  expect(await result.current.sendLive(action, new AbortController().signal)).toBe(false);
+  expect(result.current.send(action)).toBe(false);
+  expect(sent).not.toHaveBeenCalled();
+  setFeatures(["other", "paste"]);
+  expect(result.current.pasteSupported).toBe(true);
+  const pending = result.current.sendLive(action, new AbortController().signal);
+  expect(sent.mock.calls.at(-1)?.[0].action).toEqual(action);
+  ack(sent.mock.calls.at(-1)![0]);
+  expect(await pending).toBe(true);
 });
 
 it("keeps stale-geometry recovery active for live input without retaining text", async () => {

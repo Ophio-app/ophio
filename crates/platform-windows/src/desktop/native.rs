@@ -294,6 +294,9 @@ impl NativeDriver {
     }
 }
 impl Driver for NativeDriver {
+    fn paste_supported(&self) -> bool {
+        true
+    }
     fn monitors(&self) -> Result<Vec<Monitor>, PlatformError> {
         monitors()
     }

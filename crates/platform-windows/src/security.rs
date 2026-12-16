@@ -46,16 +46,9 @@ impl fmt::Display for UserSid {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ObjectKind {
-    File,
-    Directory,
-    Pipe,
-}
-
 /// Exactly two explicit grants; protected from any parent DACL. Directory
 /// inheritance is deliberately disabled: children must be created explicitly.
-pub fn owner_sddl(owner: &UserSid, _kind: ObjectKind) -> String {
+pub fn owner_sddl(owner: &UserSid) -> String {
     format!("O:{owner}D:P(A;;FA;;;{owner})(A;;FA;;;SY)")
 }
 
@@ -69,12 +62,10 @@ mod tests {
     #[test]
     fn only_owner_and_system_protected_without_inheritance() {
         let sid = UserSid::parse("S-1-5-21-123-456-789-1001").unwrap();
-        for kind in [ObjectKind::File, ObjectKind::Directory, ObjectKind::Pipe] {
-            assert_eq!(
-                owner_sddl(&sid, kind),
-                "O:S-1-5-21-123-456-789-1001D:P(A;;FA;;;S-1-5-21-123-456-789-1001)(A;;FA;;;SY)"
-            );
-        }
+        assert_eq!(
+            owner_sddl(&sid),
+            "O:S-1-5-21-123-456-789-1001D:P(A;;FA;;;S-1-5-21-123-456-789-1001)(A;;FA;;;SY)"
+        );
     }
     #[test]
     fn stable_user_specific_pipe_and_strict_sid() {

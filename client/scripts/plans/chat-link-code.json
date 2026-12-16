@@ -1,6 +1,6 @@
 [
  {
-  "name": "U45-1-link-review-390x844-light",
+  "name": "link-review-390x844-light",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -41,7 +41,7 @@
   ]
  },
  {
-  "name": "U45-1-linked-card-390x844-light",
+  "name": "linked-card-390x844-light",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -94,7 +94,7 @@
   ]
  },
  {
-  "name": "U45-1-link-review-390x844-dark",
+  "name": "link-review-390x844-dark",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -136,7 +136,7 @@
   ]
  },
  {
-  "name": "U45-1-linked-card-390x844-dark",
+  "name": "linked-card-390x844-dark",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -190,7 +190,7 @@
   ]
  },
  {
-  "name": "U45-1-link-review-360x780-200-light",
+  "name": "link-review-360x780-200-light",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -232,7 +232,7 @@
   ]
  },
  {
-  "name": "U45-1-linked-card-360x780-200-light",
+  "name": "linked-card-360x780-200-light",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -286,7 +286,7 @@
   ]
  },
  {
-  "name": "U45-1-link-review-360x780-200-dark",
+  "name": "link-review-360x780-200-dark",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -329,7 +329,7 @@
   ]
  },
  {
-  "name": "U45-1-linked-card-360x780-200-dark",
+  "name": "linked-card-360x780-200-dark",
   "settle": 900,
   "width": 360,
   "height": 780,

@@ -3,4 +3,4 @@
 /**
  * Which native harness an adapter drives.
  */
-export type HarnessKind = "claude_code" | "codex" | "hermes" | "open_claw" | "pi";
+export type HarnessKind = "claude_code" | "codex" | "antigravity" | "hermes" | "open_claw" | "pi";

@@ -22,6 +22,7 @@ import type { Project, Run, Task } from "../../protocol/types";
 import type { AgentChoice } from "../../app/ui";
 import { isTaskRunning, openAttention } from "../../state/projection";
 import { useStore } from "../../state/store";
+import { settle } from "../../host/expected";
 import { tabLabel } from "../../app/ui";
 import { StatusButton } from "../../shell/ContextHeader";
 import { useChatShown, useRailOpen } from "../../shell/focus";
@@ -38,6 +39,8 @@ import { wakeSaid } from "../work/outcome";
 import { taskAttentionReason } from "../work/taskActivity";
 import { AccessBar } from "./AccessBar";
 import { ReportPin } from "../work/ReportTask";
+import { GoalLine } from "./GoalLine";
+import { CHAT_GOAL_FEATURE, goalMayStop } from "./goal";
 import { CHAT_AGENT_SWITCH_FEATURE, conversationBadge, nextChoice } from "./conversation";
 import { askChat, newAsk } from "./chatRequests";
 import { FromChatLink } from "./FromChatLink";
@@ -54,12 +57,13 @@ import "./talkHeader.css";
 
 type HeaderSheet = "more" | "media" | "status" | "rename";
 
-export function TalkHeader({ project, task, run, agent }: {
+export function TalkHeader({ project, task, run, agent, goal = false }: {
   project: Project; task: Task | undefined; run: Run | undefined;
   /** Before a task or chat starts: the agent, model and effort it would start with. */
   agent?: AgentChoice | null;
+  goal?: boolean;
 }) {
-  const { ui, profile, profiles } = useApp();
+  const { ui, profile, profiles, session } = useApp();
   // With more than one computer paired, a chat names the one it is on.
   const computer = profiles.length > 1 ? profile.name : null;
   const [sheet, setSheet] = useState<HeaderSheet | null>(null);
@@ -97,6 +101,10 @@ export function TalkHeader({ project, task, run, agent }: {
     : conversation ? "Conversations" : "Tasks";
   const media = useMediaPermitted();
   const held = useHost((s) => accessHeld(s.capabilities));
+  const goals = useHost((s) => !!s.capabilities?.features.includes(CHAT_GOAL_FEATURE));
+  // Keep only one Stop while the goal can be stopped, including while its
+  // optimistic stop is being confirmed. A later ordinary turn has its own Stop.
+  const goalHasStop = goals && !!task?.conversation && goalMayStop(session.state.base().tasks[task.task_id]?.goal ?? task.goal);
 
   return (
     <header className={`ctx chat-head${task?.state === "working" && task.checking ? " chat-head--checking" : ""}`}>
@@ -110,7 +118,7 @@ export function TalkHeader({ project, task, run, agent }: {
       <Heading ref={heading} className="chat-head__heading" tabIndex={-1}>
         <div className="chat-head__main">
           <span className="chat-head__title">
-            <span className="chat-head__title-text">{task ? task.title : conversing ? "New conversation" : "New task"}</span>
+            <span className="chat-head__title-text">{task ? task.title : goal ? "New goal" : conversing ? "New conversation" : "New task"}</span>
           </span>
           <span className="chat-head__sub">
             {st && (
@@ -137,13 +145,13 @@ export function TalkHeader({ project, task, run, agent }: {
         {task && <TaskBell task={task} />}
         {task && <IconButton icon={MoreHorizontal} label={`More about this ${conversation ? "conversation" : "task"}`} onClick={() => setSheet("more")} />}
       </div>
-      {task && <StopTask task={task} iconOnly className="chat-head__stop" />}
+      {task && !goalHasStop && <StopTask task={task} iconOnly className="chat-head__stop" />}
       {/* Model and effort get the full row: the title's buttons must not
           squeeze the next message's choice into an ellipsis. */}
       {task?.conversation && <ChatModel task={task} run={run} running={running} />}
-      {!task && agent && <NewModel project={project} agent={agent} conversing={conversing} />}
+      {!task && agent && <NewModel project={project} agent={agent} purpose={goal ? "goal" : conversing ? "conversation" : "task"} />}
       {task && <TaskMoreSheet open={sheet === "more"} onClose={close} task={task} onMedia={media ? () => setSheet("media") : undefined} onRename={() => setSheet("rename")}
-        onIntoTask={task.conversation && !running ? () => { close(); askChat(ui, task.task_id, "into_task"); } : undefined} />}
+        onIntoTask={task.conversation && !running && !goalHasStop ? () => { close(); askChat(ui, task.task_id, "into_task"); } : undefined} />}
       {task && sheet === "rename" && <RenameSheet task={task} onClose={close} />}
       {task && <MayDoSheet task={task} />}
       {task && <MediaSheet open={sheet === "media"} onClose={close} taskId={task.task_id} projectId={task.project_id} />}
@@ -176,10 +184,10 @@ function ChatModel({ task, run, running }: { task: Task; run?: Run; running: boo
 /** The same chip on a new task or chat, before it starts: what it will start
  * with, opening the message box's picker, which remembers the person's own
  * pick for that kind of work. */
-function NewModel({ project, agent, conversing }: { project: Project; agent: AgentChoice; conversing: boolean }) {
+function NewModel({ project, agent, purpose }: { project: Project; agent: AgentChoice; purpose: "goal" | "conversation" | "task" }) {
   const { ui } = useApp();
   const harnesses = useHost((s) => s.harnesses);
-  return <ModelChip label={agentLabel(harnesses, agent)} said={conversing ? "Agent for this conversation:" : "Agent for this task:"} onClick={() => askChat(ui, newAsk(project.project_id), "model")} />;
+  return <ModelChip label={agentLabel(harnesses, agent)} said={`Agent for this ${purpose}:`} onClick={() => askChat(ui, newAsk(project.project_id), "model")} />;
 }
 
 function ModelChip({ label, said, onClick, prefix }: { label: string; said: string; onClick: () => void; prefix?: string }) {
@@ -197,11 +205,13 @@ function ModelChip({ label, said, onClick, prefix }: { label: string; said: stri
 /** Under the chat header: in a conversation, what its agent may reach; what
  * the task is watching or waiting for, the task that asked it, its pull
  * request, and a row summing up what else is running or holding a display. */
-export function TalkPins({ task, project }: { task: Task | undefined; project?: Project | null }) {
+export function TalkPins({ task, project, goal = false }: { task: Task | undefined; project?: Project | null; goal?: boolean }) {
   useChatShown(task?.task_id ?? null);
+  const goals = useHost((s) => !!s.capabilities?.features.includes(CHAT_GOAL_FEATURE));
   return (
     <div className="chat-pins">
-      {project && <AccessBar project={project} task={task} />}
+      {project && <AccessBar project={project} task={task} goal={goal} />}
+      {goals && task?.conversation && task.goal && <GoalLine task={task} goal={task.goal} />}
       {task && <WatchPin task={task} />}
       {task && <AskedPin task={task} />}
       {task?.report && <ReportPin task={task} />}
@@ -220,19 +230,34 @@ export function TalkPins({ task, project }: { task: Task | undefined; project?: 
 const withoutStop = (text: string) => text.trim().replace(/[.。]+$/, "");
 
 function WatchPin({ task }: { task: Task }) {
+  const { session } = useApp();
   const execute = useCommand();
   const allowed = useMay("tasks");
   const online = useLink().state === "online";
   const running = useHost((s) => isTaskRunning(s, task));
   const now = useNow();
   const wake = task.wake;
+  // The pin goes at the tap, and a second tap before the computer answers
+  // finds nothing to stop; a refusal puts the pin back beside its toast.
+  const stop = async (label: string, success: string) => {
+    const id = task.task_id;
+    const state = session.state;
+    if (!state.get().tasks[id]?.wake) return;
+    const drop = state.expect((s) => {
+      const current = s.tasks[id];
+      return current?.wake ? { ...s, tasks: { ...s.tasks, [id]: { ...current, wake: undefined } } } : s;
+    });
+    const receipt = await execute({ command: "stop_task", task_id: id }, { label, success });
+    if (!receipt) { drop(); return; }
+    settle(state, drop, (s) => !s.tasks[id]?.wake);
+  };
   if (!wake || running) return null;
   if (wake.answer) return (
     <div className="chat-watch" role="group" aria-label="Waiting">
       <Hourglass className="chat-watch__icon" aria-hidden />
       <span className="chat-watch__text">{wake.person_reason?.trim() ? withoutStop(wake.person_reason) : <>Waiting for {wake.reason}</>} · wakes it when it comes</span>
       <Button variant="quiet" size="sm" className="chat-watch__stop" disabled={!allowed || !online}
-        onClick={() => void execute({ command: "stop_task", task_id: task.task_id }, { label: "Stop waiting", success: "Stopped waiting. The answer stays in its own task." })}>
+        onClick={() => void stop("Stop waiting", "Stopped waiting. The answer stays in its own task.")}>
         Stop waiting
       </Button>
     </div>
@@ -245,7 +270,7 @@ function WatchPin({ task }: { task: Task }) {
       <Eye className="chat-watch__icon" aria-hidden />
       <span className="chat-watch__text">Watching · {said ? <>{withoutStop(said)} · </> : null}{when}</span>
       <Button variant="quiet" size="sm" className="chat-watch__stop" disabled={!allowed || !online}
-        onClick={() => void execute({ command: "stop_task", task_id: task.task_id }, { label: "Stop watching", success: "Stopped watching" })}>
+        onClick={() => void stop("Stop watching", "Stopped watching")}>
         Stop watching
       </Button>
     </div>

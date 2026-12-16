@@ -28,6 +28,14 @@ function save(profileId: string, next: Record<string, PreviewDelivery>): void {
   try { localStorage.setItem(key(profileId), JSON.stringify(next)); } catch { /* Retain the known delivery in memory. */ }
   previewDeliveries(profileId).set(next);
 }
+/** A removed picture's delivery record, with its copy of the sent bundle, goes with it. */
+export function forgetPreviewDelivery(profileId: string, captureId: string): void {
+  const current = previewDeliveries(profileId).get();
+  if (!(captureId in current)) return;
+  const next = { ...current };
+  delete next[captureId];
+  save(profileId, next);
+}
 
 /** Loaded host messages take precedence; acceptance is never proof of delivery. */
 export function resolvePreviewDelivery(record: PreviewDelivery, host: HostState): PreviewDelivery {

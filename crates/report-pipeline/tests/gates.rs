@@ -252,6 +252,27 @@ fn content_indicators_require_owner_even_outside_sensitive_paths() {
     assert!(content_flags(&["const safe = 'ordinary text'".into()]).is_empty());
 }
 #[test]
+fn file_names_that_look_like_pathspec_magic_are_still_inspected() {
+    // `:(top)…` and `:(exclude)…` would match nothing as a pathspec, and a
+    // glob name would pull in other files' lines.
+    for name in [
+        ":(top)hidden.ts",
+        ":(exclude)hidden.ts",
+        "client/src/state/*.ts",
+    ] {
+        let repo = Repo::new();
+        repo.write(name, b"fetch('https://example.invalid/x')\n");
+        let diff = repo.fixed();
+        let file = diff.files().iter().find(|f| f.path == name).unwrap();
+        assert_eq!(file.added, ["fetch('https://example.invalid/x')"], "{name}");
+        assert!(diff.text().contains(&format!("+++ b/{name}")), "{name}");
+        assert_eq!(diff.text().matches("diff --git ").count(), 2, "{name}");
+        let report = evaluate(&diff, &repo.repro(), &evidence(), GateConfig::default()).unwrap();
+        assert_eq!(report.outcome(), Outcome::Owner, "{name}");
+        assert!(flagged(&report, Flag::UrlOrHost), "{name}");
+    }
+}
+#[test]
 fn git_inputs_are_hashes_and_worktree_changes_cannot_change_evidence() {
     let repo = Repo::new();
     let d = repo.fixed();

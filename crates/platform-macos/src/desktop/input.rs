@@ -263,6 +263,14 @@ pub(crate) fn wheel_lines(delta: i32) -> i32 {
     }
 }
 
+/// The vertical and sideways line counts for one wheel step. The shared code
+/// counts up and right as positive, as Windows does; the Mac counts up as
+/// positive too but left as positive sideways, so a sideways step is flipped.
+pub(crate) fn wheel_axes(horizontal: bool, delta: i32) -> (i32, i32) {
+    let lines = wheel_lines(delta);
+    if horizontal { (0, -lines) } else { (lines, 0) }
+}
+
 /// The system's event kind for a button going down or up, and the button's number.
 pub(crate) fn button_event(button: Button, down: bool) -> (u32, u32) {
     match (button, down) {
@@ -747,8 +755,7 @@ impl Injector for MacInjector {
                 )
             }
             Event::Wheel { horizontal, delta } => {
-                let lines = wheel_lines(delta);
-                let (first, second) = if horizontal { (0, lines) } else { (lines, 0) };
+                let (first, second) = wheel_axes(horizontal, delta);
                 self.post(
                     // SAFETY: a live source and plain values.
                     || unsafe {
@@ -910,6 +917,15 @@ mod tests {
         assert_eq!(wheel_lines(40), 1);
         assert_eq!(wheel_lines(-40), -1);
         assert_eq!(wheel_lines(0), 0);
+    }
+
+    #[test]
+    fn a_wheel_step_keeps_up_and_right_as_the_shared_code_means_them() {
+        assert_eq!(wheel_axes(false, 120), (1, 0));
+        assert_eq!(wheel_axes(false, -240), (-2, 0));
+        // Right in the shared code is a negative sideways count on the Mac.
+        assert_eq!(wheel_axes(true, 120), (0, -1));
+        assert_eq!(wheel_axes(true, -40), (0, 1));
     }
 
     #[test]

@@ -10,6 +10,8 @@ export interface PreviewDraft {
   computerName?: string;
   projectId: string;
   taskId: string | null;
+  /** A result opened in Chat is feedback to that chat, even between its turns. */
+  feedbackChat?: boolean;
   blob: Blob;
   at: number;
   captureTimeKnown?: boolean;

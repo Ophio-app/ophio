@@ -5,12 +5,13 @@
 // opens large, to draw or talk over, or to delete from the computer.
 
 import { ArrowLeft, Film, Mic, Pencil, Trash2 } from "lucide-react";
-import { useState } from "react";
+import { useRef, useState } from "react";
 import { COLLABORATION_FEATURE } from "../../app/collaborationFeature";
 import { describeError, shallowEqual, useApp, useHost } from "../../app/context";
 import { Age } from "../../design/Age";
 import { Button } from "../../design/Button";
 import { Notice } from "../../design/Notice";
+import { PictureViewerSheet } from "../../design/PictureViewer";
 import { Sheet } from "../../design/Sheet";
 import type { ArtifactMeta } from "../../protocol/types";
 import type { HostState } from "../../state/projection";
@@ -51,7 +52,7 @@ function MediaList({ taskId, projectId }: { taskId: string; projectId: string })
   const [shownCount, setShownCount] = useState(PAGE);
   const [selected, setSelected] = useState<string | null>(null);
   const picked = media.find((a) => a.artifact_id === selected);
-  if (picked) return <MediaDetail artifact={picked} taskId={taskId} projectId={projectId} onBack={() => setSelected(null)} />;
+  if (picked) return <MediaDetail key={picked.artifact_id} artifact={picked} taskId={taskId} projectId={projectId} onBack={() => setSelected(null)} zoomOnOpen />;
   return (
     <div className="talk-media">
       {loading.error && <Notice tone="stop" action={<Button size="sm" onClick={() => setRetry((n) => n + 1)}>Try again</Button>}>{loading.error}</Notice>}
@@ -62,7 +63,7 @@ function MediaList({ taskId, projectId }: { taskId: string; projectId: string })
         {media.slice(0, shownCount).map((a) => (
           <li key={a.artifact_id}>
             <button type="button" className="talk-media__tile" onClick={() => setSelected(a.artifact_id)}
-              aria-label={`${provenance(a)}: ${a.label ?? kind(a)}`}>
+              aria-label={`${provenance(a)}: ${a.label ?? kind(a)}`} aria-haspopup={kind(a) === "Picture" ? "dialog" : undefined}>
               <Thumbnail artifact={a} />
               <span className="talk-media__tag">{fromAgent(a) ? "Agent" : provenance(a)}</span>
             </button>
@@ -93,12 +94,30 @@ export function Thumbnail({ artifact: a }: { artifact: ArtifactMeta }) {
     : <span className="talk-media__thumb" />;
 }
 
-export function MediaDetail({ artifact: a, taskId, projectId, onBack }: { artifact: ArtifactMeta; taskId: string; projectId: string; onBack: () => void }) {
+export function MediaDetail({ artifact: a, taskId, projectId, onBack, zoomOnOpen = false }: {
+  artifact: ArtifactMeta; taskId: string; projectId: string; onBack: () => void; zoomOnOpen?: boolean;
+}) {
   const { session, profile } = useApp();
   const deletes = useHost((s) => !!s.capabilities?.features.includes(COLLABORATION_FEATURE));
   const video = a.media_type.startsWith("video/");
   const sent = !!a.links?.some((l) => l.role === "source");
   const picture = usePicture(a.artifact_id, a.sha256);
+  const name = a.label || kind(a);
+  const [zoomOpen, setZoomOpen] = useState(zoomOnOpen && !video);
+  const back = useRef<HTMLButtonElement>(null);
+  const openedFromGallery = useRef(zoomOnOpen && !video);
+  function closeZoom() {
+    setZoomOpen(false);
+    // The gallery tile was replaced by the details, and those may not have
+    // been focusable yet when the viewer opened above them. After it closes,
+    // leave focus on the details' Back button for keyboard and spoken access.
+    if (openedFromGallery.current) {
+      openedFromGallery.current = false;
+      requestAnimationFrame(() => {
+        if (back.current?.closest("dialog[open]")) back.current.focus({ preventScroll: true });
+      });
+    }
+  }
   const answer = useAnswerOver(taskId, projectId);
   const [confirming, setConfirming] = useState(false);
   const [deleting, setDeleting] = useState(false);
@@ -118,13 +137,22 @@ export function MediaDetail({ artifact: a, taskId, projectId, onBack }: { artifa
   };
   return (
     <div className="talk-media talk-shown">
-      <Button size="sm" variant="quiet" icon={ArrowLeft} onClick={onBack} className="talk-media__back">All pictures and videos</Button>
+      <Button ref={back} size="sm" variant="quiet" icon={ArrowLeft} onClick={onBack} className="talk-media__back">All pictures and videos</Button>
       {picture.error
         ? <Notice tone="unknown" action={<Button size="sm" onClick={picture.retry}>Try again</Button>}>{picture.error}</Notice>
         : picture.picture
           ? video
             ? <video className="talk-shown__media" src={picture.picture.url} controls playsInline />
-            : <img className="talk-shown__media" src={picture.picture.url} alt={a.label ?? kind(a)} />
+            : <>
+                <button type="button" aria-label={`View picture: ${name}`} aria-haspopup="dialog"
+                  className="talk-shown__picture" onClick={(event) => {
+                    event.currentTarget.focus({ preventScroll: true });
+                    setZoomOpen(true);
+                  }}>
+                  <img className="talk-shown__media" src={picture.picture.url} alt={name} />
+                </button>
+                <PictureViewerSheet open={zoomOpen} onClose={closeZoom} src={picture.picture.url} alt={name} title={name} />
+              </>
           : <div className="talk-shown__poster" role="status" aria-label="Loading"><span className="stateline__spinner" aria-hidden /></div>}
       <p className="talk-shown__caption">
         <span className="talk-shown__meta">

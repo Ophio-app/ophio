@@ -15,6 +15,8 @@ async fn pending_bridge_approval_expires_on_restart_with_its_flag_intact() {
     let pending = tokio::spawn(async move {
         hub.handle(
             &BridgeBinding {
+                proposal_exposure: Default::default(),
+                helper_exposure: Default::default(),
                 checks: false,
                 run_id: run,
                 target_id: None,
@@ -106,6 +108,8 @@ async fn bridge_flag_routes_both_requests_and_does_not_capture_native_approvals(
         .await;
     let run = run_started(&f, task).await;
     let binding = BridgeBinding {
+        proposal_exposure: Default::default(),
+        helper_exposure: Default::default(),
         checks: false,
         run_id: run,
         target_id: None,
@@ -403,4 +407,32 @@ async fn backup_restore_can_preserve_identity_and_catch_up_after_losing_receipts
     run_started(&f, task_id).await;
     assert_eq!(f.harness.starts.load(Ordering::SeqCst), 2);
     f.close().await;
+}
+
+/// Shutdown gives the background jobs one shared allowance: jobs that never
+/// finish are stopped together, not after 35 seconds each.
+#[tokio::test(start_paused = true)]
+async fn shutdown_waits_for_slow_jobs_together() {
+    let path = std::env::temp_dir().join(format!("shutdown-jobs-{}", CommandId::new()));
+    let hub = CompanionHub::builder()
+        .data_dir(&path)
+        .clock(Arc::new(FakeClock::default()))
+        .build()
+        .await
+        .unwrap();
+    {
+        let mut jobs = hub.inner.jobs.lock().unwrap();
+        for _ in 0..3 {
+            jobs.push(tokio::spawn(std::future::pending::<()>()));
+        }
+    }
+    let started = tokio::time::Instant::now();
+    hub.shutdown().await.unwrap();
+    let took = started.elapsed();
+    assert!(
+        took < Duration::from_secs(70),
+        "three stuck jobs held shutdown for {took:?}"
+    );
+    drop(hub);
+    std::fs::remove_dir_all(path).unwrap();
 }

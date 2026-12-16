@@ -45,12 +45,23 @@ redacted report of the full committed source, including workflows, run:
 python3 scripts/source_candidate.py --revision "$revision" --require-private-terms
 ```
 
-The **official export refuses a missing or empty Git-only private-term list**;
-there is no fallback that can silently omit that check. Trusted review uses
-`--require-private-terms` for the standalone audit too. The list stays outside
-the committed source, export and receipt; only a boolean records that it ran.
-A fixed fingerprint also catches a retired private name as a case-insensitive
-substring in file bytes or paths without placing that name in public code.
+The **official export refuses a missing or empty Git-only private-term list**.
+Trusted review uses `--require-private-terms` for the standalone audit too. The
+list is `info/private-terms` under the directory reported by
+`git rev-parse --git-common-dir`, so linked worktrees share it. Keep the whole
+file outside Git and copy it only to trusted private audit clones. The receipt
+only records whether the list was used, never its values.
+
+In addition to one literal term per line, the list accepts one optional
+comment directive: `# fingerprint-sha256 <byte-length> <hex-digest>`. Use the
+byte length (1 to 1024) and the 64 hexadecimal digits of the SHA-256 of the
+lowercase bytes. The scanner uses it to catch mixed-case substrings in source
+contents and filenames, and masks matches in reported paths. A malformed or
+repeated directive stops the audit without printing its values. The directive
+never counts as a literal term. Keep it in the private release policy and in
+copies used by trusted audits; a list without the directive does not check
+for that fingerprint.
+
 Contributors without the private list can run the standalone audit without the
 flag and run all synthetic tests, but cannot make an official export. A local
 pass without the list does not certify the official privacy check.

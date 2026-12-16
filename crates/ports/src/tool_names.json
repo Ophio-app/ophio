@@ -1,4 +1,5 @@
 {
+  "ophio_goal": "Report on the goal",
   "checks_read": "Read project checks",
   "checks_propose": "Suggest check changes",
   "browser_open": "Open a page",
@@ -42,7 +43,9 @@
   "checklist_reply": "Answer on the checklist",
   "ophio_agents": "List agents",
   "ophio_propose": "Propose work",
+  "ophio_schedules": "Read schedules",
   "ask_agent": "Ask another agent",
+  "delegate_helper": "Use an allowed helper",
   "request_access": "Ask for more access",
   "permission_prompt": "Ask your permission"
 }

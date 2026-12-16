@@ -99,8 +99,8 @@ pub const QUESTIONS_TOOL: &str = "can_ask";
 /// it may choose, another agent it asks for help, issues it files on the
 /// project's repository and work it starts on them. Every run with the
 /// bridge has them except the computer-use specialist's; a run working on
-/// GitHub has only [`ASK_TOOLS`] of them. A read-only run (Plan, Ask) has
-/// [`PROPOSE_TOOL`] and [`ACCESS_TOOL`] instead of the other work tools.
+/// GitHub has only [`ASK_TOOLS`] of them, plus [`PROPOSE_TOOL`] if scheduled.
+/// A read-only run (Plan, Ask) has [`ACCESS_TOOL`] and may have [`PROPOSE_TOOL`].
 pub const WORK_TOOLS: &[&str] = &[
     "ophio_agents",
     PROPOSE_TOOL,
@@ -112,8 +112,85 @@ pub const WORK_TOOLS: &[&str] = &[
 /// The tool an agent asks another agent with (Codex from Claude Code, say):
 /// Ophio runs it read-only and brings its answer back.
 pub const ASK_TOOL: &str = "ask_agent";
-/// The tool an agent uses to propose work as a card in this chat.
+/// One fixed, owner-controlled helper list on this run. No task, path or
+/// model can be supplied by the caller; a numbered slot selects the route.
+pub const DELEGATE_HELPER_TOOL: &str = "delegate_helper";
+/// JSON Schema string lengths count Unicode characters, not UTF-8 bytes.
+pub const MAX_HELPER_PROMPT: usize = 12_000;
+
+pub fn valid_helper_prompt(prompt: &str) -> bool {
+    prompt.chars().nth(MAX_HELPER_PROMPT).is_none() && !prompt.trim().is_empty()
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum HelperExposure {
+    #[default]
+    Native,
+    Off,
+    Managed,
+}
+
+impl HelperExposure {
+    pub fn is_native(&self) -> bool {
+        *self == Self::Native
+    }
+}
+/// The trusted run context in which the bridge may expose work suggestions.
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProposalExposure {
+    #[default]
+    Off,
+    Chat,
+    Scheduled,
+    /// A chat working toward a goal: it suggests nothing, does the work
+    /// itself, and says when the goal is done with [`GOAL_TOOL`].
+    Goal,
+}
+
+impl ProposalExposure {
+    pub fn is_off(&self) -> bool {
+        *self == Self::Off
+    }
+
+    /// A scheduled occurrence can still save suggestions when linked to GitHub.
+    /// This does not grant any other work tool or permission to start a task.
+    pub fn allows(self, computer_use: bool, checklist_answers: bool, github: bool) -> bool {
+        !computer_use
+            && !checklist_answers
+            && match self {
+                Self::Off | Self::Goal => false,
+                Self::Chat => !github,
+                Self::Scheduled => true,
+            }
+    }
+
+    /// Only a chat working toward a goal reports on it.
+    pub fn allows_goal(self, computer_use: bool, checklist_answers: bool) -> bool {
+        self == Self::Goal && !computer_use && !checklist_answers
+    }
+
+    /// Schedules are suggested and read only from a chat: never by a
+    /// scheduled run, an ordinary task, or a chat working on GitHub.
+    pub fn allows_schedules(
+        self,
+        computer_use: bool,
+        checklist_answers: bool,
+        github: bool,
+    ) -> bool {
+        self == Self::Chat && self.allows(computer_use, checklist_answers, github)
+    }
+}
+
+/// The tool an agent uses to suggest work for the person to start.
 pub const PROPOSE_TOOL: &str = "ophio_propose";
+/// The tool a chat's agent working toward a goal says with that the goal is
+/// done, or that it can't go on without the person. Only such a chat has it.
+pub const GOAL_TOOL: &str = "ophio_goal";
+/// The tool a chat's agent reads its project's schedules with, to suggest
+/// one or a change to one through [`PROPOSE_TOOL`]. Only a chat has it.
+pub const SCHEDULES_TOOL: &str = "ophio_schedules";
 /// What every run with [`WORK_TOOLS`] has, working on GitHub too: the
 /// agents there are, and asking one of them.
 pub const ASK_TOOLS: &[&str] = &["ophio_agents", ASK_TOOL];
@@ -121,11 +198,10 @@ pub const ASK_TOOLS: &[&str] = &["ophio_agents", ASK_TOOL];
 /// project, the internet, the person's own network or the whole computer.
 /// Ophio puts it to the person as one card. Every run with the bridge has
 /// it except the computer-use specialist's and a turn answering on the
-/// checklist; a read-only run (Plan, Ask) has it and [`PROPOSE_TOOL`].
+/// checklist; it is available to read-only runs (Plan, Ask) too.
 pub const ACCESS_TOOL: &str = "request_access";
-/// What a read-only run (Plan, Ask) may call: ask for more, or propose work,
-/// which starts nothing until the person does. Each agent's program is
-/// allowed exactly these on such a turn.
+/// Access and work planning tools for a read-only run (Plan, Ask).
+/// [`ProposalExposure`] further limits [`PROPOSE_TOOL`].
 pub const READ_ONLY_TOOLS: &[&str] = &[ACCESS_TOOL, PROPOSE_TOOL];
 
 /// Read the approved checks of the project bound to an ordinary run.
@@ -210,6 +286,11 @@ pub enum BridgeRequest {
     /// Something the run posts on its task's GitHub repository.
     Github {
         action: GithubCall,
+    },
+    /// List eligible frozen slots (both fields absent), or run one with a prompt.
+    DelegateHelper {
+        slot: Option<u8>,
+        prompt: Option<String>,
     },
     /// Something the run shows the person, or asks them to do, in Talk.
     Person {
@@ -327,7 +408,15 @@ pub enum WorkCall {
         /// Fix every issue Agent can take, as Run all does; `tasks` empty.
         #[serde(default)]
         all_issues: bool,
+        /// A schedule, or a change to one of the project's schedules, on
+        /// its own: `tasks` empty. Only a chat proposes one.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        schedule: Option<serde_json::Value>,
     },
+    /// The schedules of the run's project and the templates there are, to
+    /// suggest one from: names, timing, paused and how the last run went,
+    /// never a schedule's instructions. Only a chat reads them.
+    Schedules,
 }
 
 /// What an agent puts in front of the person. Files come from the task's
@@ -376,6 +465,9 @@ pub enum PersonCall {
     },
     /// Whether the person has questions on now, and what to do if not.
     CanAsk,
+    /// The chat's goal is done, or the agent can't go on without the
+    /// person: `note` is the summary or exactly what it needs.
+    Goal { done: bool, note: String },
     /// The project's checklist as the agent reads it, with every id.
     ChecklistRead,
     /// Add items to a section of the project's checklist, making the
@@ -538,14 +630,18 @@ pub enum BridgeResponse {
         /// (`ANSWER_TOOLS`).
         #[serde(default)]
         checklist_answers: bool,
-        /// The run only reads (Plan, Ask): its tools are [`ACCESS_TOOL`]
-        /// and [`PROPOSE_TOOL`].
+        /// The run only reads (Plan, Ask); it may ask for access or, with
+        /// proposal exposure, suggest work.
         #[serde(default)]
         read_only: bool,
         /// The ordinary run has a project whose approved checks it may read.
         /// Work runs may also draft changes, even when no checks exist yet.
         #[serde(default)]
         checks: bool,
+        #[serde(default, skip_serializing_if = "HelperExposure::is_native")]
+        helper_exposure: HelperExposure,
+        #[serde(default, skip_serializing_if = "ProposalExposure::is_off")]
+        proposal_exposure: ProposalExposure,
     },
     /// Claude permission-prompt-tool answer, already in the shape Claude Code
     /// expects (`{"behavior":"allow","updatedInput":…}` or
@@ -593,6 +689,9 @@ pub enum BridgeResponse {
     PersonResult {
         text: String,
     },
+    HelperResult {
+        text: String,
+    },
     /// What planning the work did, for the model.
     WorkResult {
         text: String,
@@ -632,6 +731,8 @@ pub trait BridgeHandler: Send + Sync + 'static {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BridgeBinding {
     pub run_id: RunId,
+    pub helper_exposure: HelperExposure,
+    pub proposal_exposure: ProposalExposure,
     pub target_id: Option<TargetId>,
     pub computer_use: bool,
     /// The run may use the agent browser and its logins.
@@ -642,8 +743,8 @@ pub struct BridgeBinding {
     /// (`ANSWER_TOOLS`): it answers the person's question for an agent that
     /// was put away.
     pub checklist_answers: bool,
-    /// The run only reads (Plan, Ask): it may call [`ACCESS_TOOL`] and
-    /// [`PROPOSE_TOOL`].
+    /// The run only reads (Plan, Ask); it may ask for access or, with
+    /// proposal exposure, suggest work.
     pub read_only: bool,
     /// The ordinary run has a project. This allows reading approved checks,
     /// including an empty list, and proposing drafts in Work runs only.
@@ -655,14 +756,35 @@ mod tests {
     use super::*;
 
     #[test]
-    fn older_bridge_welcome_does_not_enable_checks() {
+    fn bridge_proposal_exposures_use_snake_case() {
+        for (exposure, wire) in [
+            (ProposalExposure::Off, "off"),
+            (ProposalExposure::Chat, "chat"),
+            (ProposalExposure::Scheduled, "scheduled"),
+            (ProposalExposure::Goal, "goal"),
+        ] {
+            let value = serde_json::to_value(exposure).unwrap();
+            assert_eq!(value, wire);
+            assert_eq!(
+                serde_json::from_value::<ProposalExposure>(value).unwrap(),
+                exposure
+            );
+        }
+    }
+
+    #[test]
+    fn older_bridge_welcome_does_not_enable_checks_or_proposals() {
         let value = serde_json::json!({
             "result": "welcome", "run_id": RunId::new(), "target_id": null,
             "computer_use": false,
         });
         assert!(matches!(
             serde_json::from_value::<BridgeResponse>(value).unwrap(),
-            BridgeResponse::Welcome { checks: false, .. }
+            BridgeResponse::Welcome {
+                checks: false,
+                proposal_exposure: ProposalExposure::Off,
+                ..
+            }
         ));
     }
 }

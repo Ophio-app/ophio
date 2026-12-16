@@ -70,12 +70,16 @@ impl Namespaces {
     /// A TCP connection made inside the sandbox's network to the first of
     /// `addresses` that answers. A helper joins the network, as only a
     /// single-threaded process can, connects and hands the socket back; the
-    /// socket keeps the sandbox's network once it is here.
-    pub fn connect(&self, shim: &Path, addresses: &[SocketAddr]) -> io::Result<TcpStream> {
+    /// socket keeps the sandbox's network once it is here. The helper is
+    /// `shim`, run from the open file, never looked up by its path.
+    pub fn connect(&self, shim: &File, addresses: &[SocketAddr]) -> io::Result<TcpStream> {
         let (ours, theirs) = UnixStream::pair()?;
         let user = self.net_user.try_clone()?;
         let net = self.net.try_clone()?;
-        let mut command = Command::new(shim);
+        // The kernel opens what this names before it closes the descriptor
+        // as the program starts, as it does for a program it is given as a
+        // descriptor.
+        let mut command = Command::new(format!("/proc/self/fd/{}", shim.as_raw_fd()));
         command.arg("connect");
         command.args(addresses.iter().map(SocketAddr::to_string));
         command
@@ -102,41 +106,144 @@ impl Namespaces {
         }
         receive_socket(&ours)
     }
-    pub fn change(&self, shim: &Path, operation: &str, path: &Path) -> io::Result<()> {
-        let user = self.user.try_clone()?;
-        let mount = self.mount.try_clone()?;
-        let root = self.root.try_clone()?;
-        let mut command = Command::new(shim);
-        command.args([
-            std::ffi::OsStr::new("mount"),
-            std::ffi::OsStr::new(operation),
-            path.as_os_str(),
-        ]);
-        // SAFETY: only setns syscalls after fork. Files own the namespace fds until exec.
-        unsafe {
-            command.pre_exec(move || {
-                if libc::setns(user.as_raw_fd(), libc::CLONE_NEWUSER) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::setns(mount.as_raw_fd(), libc::CLONE_NEWNS) < 0 {
-                    return Err(io::Error::last_os_error());
-                }
-                if libc::fchdir(root.as_raw_fd()) < 0
-                    || libc::chroot(c".".as_ptr()) < 0
-                    || libc::chdir(c"/".as_ptr()) < 0
-                {
-                    return Err(io::Error::last_os_error());
-                }
-                Ok(())
-            });
+    /// The folder holding `path` inside the sandbox, held open so a later
+    /// [`Namespaces::change`] reaches the mount Ophio made there whatever
+    /// the agent renames or links around it afterwards. Call it only once
+    /// bubblewrap has finished building the sandbox and before the agent
+    /// starts: what the path leads to then is Ophio's own.
+    pub fn pin(&self, path: &Path) -> io::Result<Pinned> {
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            return Err(io::Error::other("a folder at the top cannot change"));
+        };
+        let relative = parent.strip_prefix("/").map_err(io::Error::other)?;
+        let relative = if relative.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            relative
+        };
+        let relative = cpath(relative)?;
+        // SAFETY: open_how is plain integers; all zero is a valid start.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = (libc::O_PATH | libc::O_DIRECTORY | libc::O_CLOEXEC) as u64;
+        how.resolve =
+            libc::RESOLVE_IN_ROOT | libc::RESOLVE_NO_SYMLINKS | libc::RESOLVE_NO_MAGICLINKS;
+        // SAFETY: a live directory descriptor, a nul-terminated path and an
+        // open_how of the size passed.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                self.root.as_raw_fd(),
+                relative.as_ptr(),
+                &how,
+                std::mem::size_of::<libc::open_how>(),
+            )
+        };
+        Ok(Pinned {
+            parent: File::from(owned(fd as i32)?),
+            name: CString::new(name.as_bytes()).map_err(io::Error::other)?,
+        })
+    }
+    /// Uncovers, or makes writable or read-only, the mount at `pinned`.
+    ///
+    /// A forked copy of this process joins the sandbox's namespaces and
+    /// makes the one system call, naming the mount by the pinned folder and
+    /// its own name, never following a link. Nothing inside the sandbox is
+    /// run, so nothing the agent leaves there can stand in for Ophio.
+    pub fn change(&self, pinned: &Pinned, change: Change) -> io::Result<()> {
+        // mount_setattr changes only RDONLY, preserving nosuid/nodev/noexec and locked flags.
+        #[repr(C)]
+        struct MountAttr {
+            set: u64,
+            clear: u64,
+            propagation: u64,
+            userns: u64,
         }
-        let status = command.status()?;
-        match status.code() {
+        let attr = MountAttr {
+            set: u64::from(change == Change::Read),
+            clear: u64::from(change == Change::Write),
+            propagation: 0,
+            userns: 0,
+        };
+        let (user, mount) = (self.user.as_raw_fd(), self.mount.as_raw_fd());
+        let (parent, name) = (pinned.parent.as_raw_fd(), pinned.name.as_ptr());
+        // SAFETY: the child is a copy of one thread. It makes only raw system
+        // calls on descriptors and memory prepared above, then _exit, which is
+        // all that is safe after fork in a threaded process.
+        let pid = unsafe { libc::fork() };
+        if pid < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        if pid == 0 {
+            // SAFETY: as above; joining a user namespace needs a single-threaded
+            // caller, which the forked child is.
+            unsafe {
+                let done = libc::setns(user, libc::CLONE_NEWUSER) == 0
+                    && libc::setns(mount, libc::CLONE_NEWNS) == 0
+                    && if change == Change::Uncover {
+                        // No lazy unmount: busy covers must fail.
+                        libc::fchdir(parent) == 0 && libc::umount2(name, libc::UMOUNT_NOFOLLOW) == 0
+                    } else {
+                        libc::syscall(
+                            libc::SYS_mount_setattr,
+                            parent,
+                            name,
+                            libc::AT_RECURSIVE | libc::AT_SYMLINK_NOFOLLOW,
+                            &attr,
+                            std::mem::size_of::<MountAttr>(),
+                        ) == 0
+                    };
+                let code = if done {
+                    0
+                } else {
+                    (*libc::__errno_location()).clamp(1, 255)
+                };
+                libc::_exit(code);
+            }
+        }
+        let mut status = 0;
+        // SAFETY: waits only for the child forked above.
+        while unsafe { libc::waitpid(pid, &mut status, 0) } < 0 {
+            let error = io::Error::last_os_error();
+            if error.kind() != io::ErrorKind::Interrupted {
+                return Err(error);
+            }
+        }
+        match libc::WIFEXITED(status).then(|| libc::WEXITSTATUS(status)) {
             Some(0) => Ok(()),
-            Some(16) => Err(io::Error::from_raw_os_error(libc::EBUSY)),
-            _ => Err(io::Error::other("namespace mount helper failed")),
+            Some(code) => Err(io::Error::from_raw_os_error(code)),
+            None => Err(io::Error::other("the namespace mount change was killed")),
         }
     }
+}
+
+/// What [`Namespaces::change`] does to a mount.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Change {
+    Uncover,
+    Write,
+    Read,
+}
+
+/// A folder inside a sandbox, held open, and the name of a mount in it.
+#[derive(Debug)]
+pub struct Pinned {
+    parent: File,
+    name: CString,
+}
+
+/// Whether bubblewrap has finished building the sandbox of process `pid`.
+/// It drops its last capability just before it waits to be let go, so a
+/// process with none left has nothing more to mount.
+pub fn built(pid: u32) -> io::Result<bool> {
+    let status = std::fs::read_to_string(format!("/proc/{pid}/status"))?;
+    Ok(without_capabilities(&status))
+}
+fn without_capabilities(status: &str) -> bool {
+    status
+        .lines()
+        .find_map(|line| line.strip_prefix("CapEff:"))
+        .and_then(|value| u64::from_str_radix(value.trim(), 16).ok())
+        == Some(0)
 }
 
 /// The connect helper's exit status when nothing answered.
@@ -232,48 +339,20 @@ fn receive_socket(from: &UnixStream) -> io::Result<TcpStream> {
     }
 }
 
-pub fn mount_helper(args: Vec<OsString>) -> io::Result<i32> {
-    if args.len() != 2 {
-        return Err(io::Error::other("invalid mount request"));
-    }
-    let path = cpath(Path::new(&args[1]))?;
-    let result = if args[0] == "uncover" {
-        // SAFETY: a validated nul-terminated path. No lazy unmount: busy covers must fail.
-        unsafe { libc::umount2(path.as_ptr(), 0) }
-    } else if args[0] == "write" || args[0] == "read" {
-        // mount_setattr changes only RDONLY, preserving nosuid/nodev/noexec and locked flags.
-        #[repr(C)]
-        struct MountAttr {
-            set: u64,
-            clear: u64,
-            propagation: u64,
-            userns: u64,
-        }
-        let attr = MountAttr {
-            set: u64::from(args[0] == "read"),
-            clear: u64::from(args[0] == "write"),
-            propagation: 0,
-            userns: 0,
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn a_sandbox_is_built_once_its_process_has_no_capabilities_left() {
+        let status = |effective: &str| {
+            format!(
+                "Name:\tbwrap\nCapInh:\t0000000000000000\nCapPrm:\t000001ffffffffff\nCapEff:\t{effective}\nCapBnd:\t0000000000000000\n"
+            )
         };
-        // SAFETY: correct Linux mount_attr layout, live CString and struct, no pointer escape.
-        unsafe {
-            libc::syscall(
-                libc::SYS_mount_setattr,
-                libc::AT_FDCWD,
-                path.as_ptr(),
-                libc::AT_RECURSIVE,
-                &attr,
-                std::mem::size_of::<MountAttr>(),
-            ) as i32
-        }
-    } else {
-        return Err(io::Error::other("unknown mount operation"));
-    };
-    if result == 0 {
-        Ok(0)
-    } else if io::Error::last_os_error().raw_os_error() == Some(libc::EBUSY) {
-        Ok(16)
-    } else {
-        Err(io::Error::last_os_error())
+        assert!(!without_capabilities(&status("000001ffffffffff")));
+        assert!(!without_capabilities(&status("0000000000200000")));
+        assert!(without_capabilities(&status("0000000000000000")));
+        assert!(!without_capabilities("Name:\tbwrap\n"));
+        assert!(!without_capabilities(&status("nonsense")));
     }
 }

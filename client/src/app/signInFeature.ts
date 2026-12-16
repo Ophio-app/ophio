@@ -37,10 +37,10 @@ export function isSignInItem(item: AttentionItem): boolean {
 export const signInAttention = (s: HostState): AttentionItem[] => openAttention(s).filter(isSignInItem);
 
 /** The account behind each agent that can sign in on the phone. */
-export const HARNESS_ACCOUNT: Partial<Record<HarnessKind, string>> = { claude_code: "claude", codex: "codex" };
+export const HARNESS_ACCOUNT: Partial<Record<HarnessKind, string>> = { claude_code: "claude", codex: "codex", antigravity: "antigravity" };
 
 /** Short names, as the computer's notice and notification name them. */
-const SHORT: Record<string, string> = { claude: "Claude", codex: "Codex" };
+const SHORT: Record<string, string> = { claude: "Claude", codex: "Codex", antigravity: "Antigravity" };
 export function shortService(accountId: string, fallback?: string): string {
   return SHORT[accountId] ?? fallback ?? accountId;
 }

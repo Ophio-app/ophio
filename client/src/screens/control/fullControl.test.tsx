@@ -6,7 +6,10 @@ import { prefs } from "../../app/prefs";
 import { UiStore } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
-import { HostSession } from "../../host/session";
+import * as captures from "../../dev/sim/annotate";
+import { sha256Hex } from "../../host/transfer";
+import { CommandError, HostSession, OutcomeUnknownError } from "../../host/session";
+import { goalKey } from "./computerReview";
 import { Shell } from "../../shell/Shell";
 import { clampPan, followPointer, twoFingerIntent, TWO_FINGER_SLOP } from "./gestures";
 import { screenGravity, tiltVelocity, TILT_SPEED } from "./tilt";
@@ -65,6 +68,187 @@ async function open(targetId = ids.tgHdmi) {
 const full = () => document.querySelector(".app")!.classList.contains("app--full");
 const shown = () => within([...document.querySelectorAll<HTMLElement>(".route")].find((r) => !r.classList.contains("is-hidden") && r.closest(".tab:not(.is-hidden)"))!);
 
+// Synthetic pixels and decoding; use the real transfer, task and timeline paths.
+async function reviewPicture() {
+  const bytes = new Uint8Array([1, 2, 3, 4]);
+  const hash = await sha256Hex(new Blob([bytes]));
+  vi.spyOn(captures, "captureTarget").mockImplementation(async (host, target_id) => ({
+    kind: "artifact_captured", artifact: host.addArtifact(bytes, "image/png", hash, "Display", null,
+      { target_id, geometry: host.targets.find(t => t.target_id === target_id)!.geometry, captured_at: Date.now() }),
+  }));
+  vi.stubGlobal("createImageBitmap", async () => ({ width: 1920, height: 1080, close() {} }));
+  await open();
+  const commands = vi.spyOn(app.session, "command");
+  fireEvent.click(shown().getByRole("button", { name: "Show me" }));
+  expect(commands).not.toHaveBeenCalled();
+  fireEvent.change(screen.getByLabelText("Question"), { target: { value: "Where is the clock?" } });
+  fireEvent.click(screen.getByRole("button", { name: "Take a picture to review" }));
+  // SubtleCrypto resolves off the fake timer clock.
+  await vi.waitFor(async () => {
+    await flush();
+    expect(document.querySelector(".guide-preview img")).not.toBeNull();
+  });
+  expect(commands.mock.calls.map(([body]) => body.command)).toEqual(["capture_target", "create_download"]);
+  const btn = screen.getByRole("button", { name: "Send picture and ask" }) as HTMLButtonElement;
+  expect(btn.disabled).toBe(true);
+  fireEvent.load(screen.getByRole("img", { name: /screenshot/ }));
+  expect(btn.disabled).toBe(false);
+  return { commands, btn, hash };
+}
+
+it("dictates inside the guide, but cancels when another dialog covers it", async () => {
+  await open();
+  const commands = vi.spyOn(app.session, "command");
+  fireEvent.click(shown().getByRole("button", { name: "Show me" }));
+  const question = screen.getByLabelText("Question") as HTMLTextAreaElement;
+  const record = async () => {
+    fireEvent.click(screen.getByRole("button", { name: "Dictate question" }));
+    fireEvent.click(screen.getByRole("button", { name: "Record" }));
+    await flush();
+    expect(question.value).toContain("Give these");
+    expect((screen.getByRole("button", { name: "Take a picture to review" }) as HTMLButtonElement).disabled).toBe(true);
+  };
+  await record();
+  const cover = document.createElement("dialog");
+  document.body.append(cover);
+  try {
+    cover.showModal();
+    await flush();
+    expect(question.value).toBe("");
+    expect(screen.queryByRole("button", { name: "Done" })).toBeNull();
+  } finally { cover.remove(); }
+  await record();
+  fireEvent.click(screen.getByRole("button", { name: "Done" }));
+  await flush(); await flush();
+  expect(question.value).toBe("Give the heading and cards more breathing room.");
+  fireEvent.change(question, { target: { value: "Where is the clock?" } });
+  expect(question.value).toBe("Where is the clock?");
+  expect(commands).not.toHaveBeenCalled();
+});
+
+it("shows a point on the reviewed picture and never starts computer use from an answer", async () => {
+  const { commands, btn, hash } = await reviewPicture();
+  fireEvent.click(btn);
+  await flush(); await flush(); await flush();
+  const starts = commands.mock.calls.filter(([c]) => c.command === "create_task");
+  expect(starts).toHaveLength(1);
+  expect(starts[0]![0]).toMatchObject({ kind: "coding", mode: "ask", target_id: null, browser: false,
+    access: { read: [ids.pTide], write: [], internet: false, local_network: false },
+    bundle: { sources: [{ sha256: hash, width: 1920, height: 1080, origin: { kind: "host_capture", target_id: ids.tgHdmi } }] } });
+  expect(screen.getByText("The clock is on the top bar, at the far right.")).toBeTruthy();
+  expect(document.querySelector<HTMLElement>(".guide-preview .picture-ring")?.style.left).toBe("96%");
+  expect(document.querySelector(".live-picture .picture-ring")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Review computer use" }));
+  await flush();
+  expect(JSON.parse(localStorage.getItem(goalKey(app.profile.profileId, ids.pTide))!)).toMatchObject({ goal: "Where is the clock?", target: ids.tgHdmi });
+  expect(commands.mock.calls.filter(([c]) => c.command === "create_task")).toHaveLength(1);
+});
+
+it("checks an unanswered question without sending the screenshot twice", async () => {
+  landscape = true;
+  const { commands, btn } = await reviewPicture();
+  commands.mockRejectedValueOnce(new OutcomeUnknownError("unanswered"));
+  fireEvent.click(btn); await flush();
+  const query = vi.spyOn(app.session, "query");
+  fireEvent.click(screen.getByRole("button", { name: "Check status" })); await flush();
+  const starts = commands.mock.calls.filter(([c]) => c.command === "create_task");
+  expect(starts).toHaveLength(1);
+  expect(query).toHaveBeenCalledWith({ kind: "command_status", command_id: starts[0]![1]?.commandId });
+  expect(screen.queryByRole("button", { name: "Send picture and ask" })).toBeNull();
+});
+
+it("recovers a real task after a lost reply and a refused status lookup, without a second send", async () => {
+  const { commands, btn } = await reviewPicture();
+  commands.mockImplementationOnce((body, options) => {
+    void HostSession.prototype.command.call(app.session, body, options);
+    return new Promise(() => {});
+  });
+  fireEvent.click(btn);
+  await act(async () => { await vi.advanceTimersByTimeAsync(11_000); });
+  const query = vi.spyOn(app.session, "query");
+  query.mockRejectedValueOnce(new CommandError({ code: "unsupported", message: "Can't look up right now" }, null));
+  fireEvent.click(screen.getByRole("button", { name: "Check status" })); await flush();
+  expect(screen.queryByRole("button", { name: "Send picture and ask" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Check status" })); await flush(); await flush();
+  expect(screen.getByText("The clock is on the top bar, at the far right.")).toBeTruthy();
+  expect(commands.mock.calls.filter(([c]) => c.command === "create_task")).toHaveLength(1);
+});
+
+it("keeps a mismatched receipt uncertain, but unlocks editing after a confirmed refusal", async () => {
+  const { commands, btn } = await reviewPicture();
+  commands.mockRejectedValueOnce(new OutcomeUnknownError("lost"));
+  fireEvent.click(btn); await flush();
+  const id = commands.mock.calls.find(([c]) => c.command === "create_task")![1]!.commandId!;
+  const query = vi.spyOn(app.session, "query");
+  for (const command_id of ["other", id]) {
+    query.mockResolvedValueOnce({ kind: "command_status", receipt: { command_id, status: "rejected", seq: null,
+      result: null, error: { code: "unsupported", message: "Question refused" } } });
+    fireEvent.click(screen.getByRole("button", { name: "Check status" })); await flush();
+    expect(!!screen.queryByRole("button", { name: "Send picture and ask" })).toBe(command_id === id);
+  }
+  expect(commands.mock.calls.filter(([c]) => c.command === "create_task")).toHaveLength(1);
+});
+
+it.each(["grants", "private step elsewhere", "lock", "display size"])("drops a reviewed picture on a change to %s", async change => {
+  const { commands } = await reviewPicture();
+  act(() => app.session.state.set(s => {
+    if (change === "grants") return { ...s, grants: { ...s.grants!, transfers: false } };
+    if (change === "display size") return { ...s, targets: s.targets.map(t => t.target_id !== ids.tgHdmi ? t :
+      { ...t, geometry: { ...t.geometry, revision: t.geometry.revision + 1 } }) };
+    const control = { ...s.control };
+    if (change === "lock") control[ids.tgHdmi] = { ...control[ids.tgHdmi]!, desktop_lock: "locked" };
+    else control[ids.tgDp1] = { ...control[ids.tgDp1]!, private_step: { requested_at: 1, input_stopped: "requested",
+      managed_screenshots_stopped: "requested", uncovered_routes: [], prior_observations_delivered: 6, ready: false } };
+    return { ...s, control };
+  }));
+  expect(document.querySelector(".guide-preview")).toBeNull();
+  expect(commands.mock.calls.some(([c]) => c.command === "create_task")).toBe(false);
+});
+
+it.each(["older computer", "no folder limits"])('never falls back to a less restricted question: %s', async change => {
+  const { commands } = await reviewPicture();
+  act(() => app.session.state.set(s => ({ ...s, capabilities: { ...s.capabilities!, ...(change === "older computer"
+    ? { features: s.capabilities!.features.filter(f => f !== "screen_guide_v1") }
+    : { conversation_access: { state: "unsupported" as const, reason: "No folder limits" } }) } })));
+  expect(document.querySelector(".guide-preview")).toBeNull();
+  expect(shown().queryByRole("button", { name: "Show me" })).toBeNull();
+  expect(commands.mock.calls.some(([c]) => c.command === "create_task")).toBe(false);
+});
+
+it.each(["unsupported host", "key", "Google"])('checks Antigravity folder support and sign-in before capture: %s', async variant => {
+  await open();
+  const account = window.__sim!.host.accounts.view.accounts.find(a => a.account_id === "antigravity")!;
+  account.sign_in_method = variant === "key" ? "gemini_api_key" : "google";
+  act(() => app.session.state.set(s => ({ ...s, projects: { ...s.projects, [ids.pTide]: { ...s.projects[ids.pTide]!,
+    default_harness: "antigravity", default_model: null, default_effort: null } },
+    capabilities: variant === "unsupported host" ? { ...s.capabilities!,
+      features: s.capabilities!.features.filter(f => f !== "screen_guide_antigravity_v1") } : s.capabilities })));
+  const commands = vi.spyOn(app.session, "command");
+  fireEvent.click(shown().getByRole("button", { name: "Show me" }));
+  await flush();
+  const capture = screen.getByRole("button", { name: "Take a picture to review" }) as HTMLButtonElement;
+  if (variant === "unsupported host") expect(screen.getByText(/only answer screen questions on Linux/)).toBeTruthy();
+  if (variant === "key") expect(screen.getByText(/needs a Google sign-in/)).toBeTruthy();
+  expect(capture.disabled).toBe(variant !== "Google");
+  if (variant === "Google") {
+    account.sign_in_method = "gemini_api_key";
+    act(() => app.session.state.set(s => ({ ...s, accountsRevision: s.accountsRevision + 1 })));
+    expect(capture.disabled).toBe(true); // Do not accept the cached Google sign-in during refresh.
+    await flush();
+    expect(screen.getByText(/needs a Google sign-in/)).toBeTruthy();
+    expect(capture.disabled).toBe(true);
+  }
+  expect(commands).not.toHaveBeenCalled();
+});
+
+it.each(["missing", "no Ask support"])("doesn't silently switch or send when the selected agent has %s", async change => {
+  const { commands, btn } = await reviewPicture();
+  act(() => app.session.state.set(s => ({ ...s, harnesses: change === "missing" ? [] : s.harnesses.map(h => ({ ...h, modes: [] })) })));
+  expect(btn.disabled).toBe(true);
+  fireEvent.click(btn);
+  expect(commands.mock.calls.some(([c]) => c.command === "create_task")).toBe(false);
+});
+
 it("upright and only watching, a display keeps the shell", async () => {
   await open();
   expect(full()).toBe(false);
@@ -112,6 +296,25 @@ it("taking control fills the screen upright too, with the pointer and Leave cont
   expect(localStorage.getItem("control.pointer-mode")).toBe("touchpad");
 });
 
+it("frees up the zoomed portrait picture while keeping Leave and the Stop list reachable", async () => {
+  await open();
+  fireEvent.click(shown().getAllByRole("button", { name: "Take over" })[0]!);
+  await flush();
+  const view = shown();
+  fireEvent.click(view.getByRole("button", { name: "Zoom in" }));
+  expect(view.queryByRole("group", { name: "Picture controls" })).toBeNull();
+  expect(view.queryByRole("button", { name: "Keyboard" })).toBeNull();
+  expect(view.getByRole("button", { name: "Leave control" })).toBeTruthy();
+  const handle = within(view.getByRole("group", { name: "Controls hidden" }));
+  expect(handle.getByRole("button", { name: /running tasks?\. Show Stop$/ })).toBeTruthy();
+  fireEvent.click(handle.getByRole("button", { name: "Show controls" }));
+  expect(view.getByRole("button", { name: "Keyboard" })).toBeTruthy();
+  fireEvent.click(view.getByRole("button", { name: "Fit picture" }));
+  expect(view.queryByRole("button", { name: "Show controls" })).toBeNull();
+  fireEvent.click(view.getByRole("button", { name: "Zoom in" }));
+  expect(view.getByRole("button", { name: "Show controls" })).toBeTruthy();
+});
+
 it("hides in one tap, leaving Show controls and the running tasks' Stops two taps away", async () => {
   landscape = true;
   await open();
@@ -132,7 +335,12 @@ it("keeps the Stop of the task driving the display on the overlay itself", async
   landscape = true;
   await open(ids.tgDp1);
   const dash = app.session.state.get().tasks[ids.tDash]!;
-  expect(shown().getByRole("button", { name: new RegExp(`^Stop · ${dash.title}`) })).toBeTruthy();
+  const stop = new RegExp(`^Stop · ${dash.title}`);
+  expect(shown().getByRole("button", { name: stop })).toBeTruthy();
+  fireEvent.click(shown().getByRole("button", { name: "Zoom in" }));
+  expect(shown().getByRole("button", { name: "Hide controls" })).toBeTruthy();
+  fireEvent.click(shown().getByRole("button", { name: "Hide controls" }));
+  expect(shown().getByRole("button", { name: stop })).toBeTruthy();
 });
 
 it("offers Jev in place, and says when the computer can't let Jev control its desktop", async () => {
@@ -207,4 +415,83 @@ describe("tilt", () => {
     expect(tiltVelocity(level, { x: tipped(40), y: 0 }).x).toBeCloseTo(TILT_SPEED);
     expect(tiltVelocity(level, { x: 0, y: tipped(40) }).y).toBeCloseTo(-TILT_SPEED);
   });
+});
+
+async function openWindows() {
+  await open();
+  act(() => app.ui.push({ screen: "windows", targetId: ids.tgHdmi }));
+  await vi.waitFor(async () => {
+    await act(async () => { await vi.dynamicImportSettled(); });
+    expect(document.querySelector(".windows-screen")).not.toBeNull();
+  });
+  await flush();
+  picture.current.at = Date.now();
+}
+
+const windowLease = () => app.session.state.get().control[ids.tgHdmi]?.lease;
+const releaseCommands = () => Object.values(app.session.commands.get()).filter(c => c.body.command === "release_lease");
+
+it("keeps the same lease on Back from Apps and windows, then releases it on leaving the display", async () => {
+  await openWindows();
+  fireEvent.click(shown().getByRole("button", { name: "Enable control" }));
+  await flush();
+  const lease = windowLease();
+  expect(lease?.state).toBe("active");
+
+  fireEvent.click(shown().getByRole("button", { name: "Back" }));
+  await flush();
+  expect(shown().getByRole("status").textContent).toMatch(/You have control/);
+  expect(windowLease()).toMatchObject({ lease_id: lease?.lease_id, state: "active" });
+  expect(releaseCommands()).toHaveLength(0);
+
+  fireEvent.click(shown().getByRole("button", { name: "Back" }));
+  await flush();
+  expect(windowLease()?.state).toBe("revoked");
+  expect(releaseCommands()).toHaveLength(1);
+});
+
+it("does not carry control back after the phone backgrounds Apps and windows", async () => {
+  await openWindows();
+  fireEvent.click(shown().getByRole("button", { name: "Enable control" }));
+  await flush();
+  expect(windowLease()?.state).toBe("active");
+
+  act(() => window.dispatchEvent(new Event("pagehide")));
+  fireEvent.click(shown().getByRole("button", { name: "Back" }));
+  await flush();
+  expect(windowLease()?.state).toBe("revoked");
+  expect(releaseCommands()).toHaveLength(1);
+});
+
+it("still releases a late grant when Back leaves Apps and windows before the grant", async () => {
+  await openWindows();
+  fireEvent.click(shown().getByRole("button", { name: "Enable control" }));
+  expect(windowLease()?.state).not.toBe("active");
+  fireEvent.click(shown().getByRole("button", { name: "Back" }));
+  await flush();
+  expect(windowLease()?.state).toBe("revoked");
+  expect(releaseCommands()).toHaveLength(1);
+});
+
+it("does not release a continued lease when its Windows receipt arrives after Back", async () => {
+  await openWindows();
+  const original = app.session.command.bind(app.session);
+  let deliver = () => {};
+  const delayed = new Promise<void>((resolve) => { deliver = resolve; });
+  vi.spyOn(app.session, "command").mockImplementation(async (body, options) => {
+    const receipt = await original(body, options);
+    if (body.command === "request_human_lease") await delayed;
+    return receipt;
+  });
+  fireEvent.click(shown().getByRole("button", { name: "Enable control" }));
+  await flush();
+  const lease = windowLease();
+  expect(lease?.state).toBe("active");
+
+  fireEvent.click(shown().getByRole("button", { name: "Back" }));
+  await flush();
+  deliver();
+  await flush();
+  expect(windowLease()).toMatchObject({ lease_id: lease?.lease_id, state: "active" });
+  expect(releaseCommands()).toHaveLength(0);
 });

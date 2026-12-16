@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Input sequencing is OS-independent so failure cleanup can be exhaustively tested.
-use super::geometry::{Layout, Monitor, invalid};
+use super::geometry::{Layout, Monitor, refused};
 use ports::desktop::PlatformError;
 use ports::{Clock, SystemClock};
 use protocol::control::{InputAction, PointerButton, TargetPoint};
@@ -104,7 +104,7 @@ impl Wheel {
     /// Protocol scrolling matches the Linux 15-unit detent; Windows uses 120.
     pub fn accumulate(&mut self, dx: f64, dy: f64) -> Result<(i32, i32), PlatformError> {
         if !dx.is_finite() || !dy.is_finite() || dx.abs() > 1500.0 || dy.abs() > 1500.0 {
-            return Err(invalid());
+            return Err(refused("invalid scroll distance"));
         }
         self.x += dx * 8.0;
         self.y -= dy * 8.0;
@@ -176,11 +176,13 @@ impl ManagedInput {
         } else if !self.keys.contains(&key) {
             return Ok(());
         }
-        self.emit(Event::Key { key, down })?;
-        if !down {
+        let result = self.emit(Event::Key { key, down });
+        if (!down && result.is_ok())
+            || (down && result.as_ref().is_err_and(|error| error.is_input_refusal()))
+        {
             self.keys.remove(&key);
         }
-        Ok(())
+        result
     }
     fn button(&mut self, button: Button, down: bool) -> Result<(), PlatformError> {
         if down {
@@ -190,11 +192,13 @@ impl ManagedInput {
         } else if !self.buttons.contains(&button) {
             return Ok(());
         }
-        self.emit(Event::Button { button, down })?;
-        if !down {
+        let result = self.emit(Event::Button { button, down });
+        if (!down && result.is_ok())
+            || (down && result.as_ref().is_err_and(|error| error.is_input_refusal()))
+        {
             self.buttons.remove(&button);
         }
-        Ok(())
+        result
     }
     fn point(
         &mut self,
@@ -251,8 +255,11 @@ impl ManagedInput {
                     self.button((*button).into(), *pressed)?;
                 }
                 InputAction::Click { button, at, count } => {
-                    if !(1..=3).contains(count) || self.buttons.contains(&(*button).into()) {
-                        return Err(invalid());
+                    if !(1..=3).contains(count) {
+                        return Err(refused("click count must be 1..3"));
+                    }
+                    if self.buttons.contains(&(*button).into()) {
+                        return Err(refused("cannot click an already held button"));
                     }
                     self.point(layout, target, *at)?;
                     for _ in 0..*count {
@@ -296,7 +303,7 @@ impl ManagedInput {
                 }
                 InputAction::KeyChord { keys } => {
                     if keys.is_empty() || keys.len() > 16 {
-                        return Err(invalid());
+                        return Err(refused("key chord length must be 1..16"));
                     }
                     let keys: Vec<_> =
                         keys.iter().map(|k| key_code(k)).collect::<Result<_, _>>()?;
@@ -311,7 +318,7 @@ impl ManagedInput {
                         })
                         .collect();
                     if chord_keys.iter().collect::<BTreeSet<_>>().len() != chord_keys.len() {
-                        return Err(invalid());
+                        return Err(refused("key chord contains duplicate keys"));
                     }
                     let newly_pressed: Vec<_> = chord_keys
                         .into_iter()
@@ -325,8 +332,11 @@ impl ManagedInput {
                     }
                 }
                 InputAction::Text { text } => {
-                    if !self.keys.is_empty() || text.encode_utf16().count() > 4096 {
-                        return Err(invalid());
+                    if !self.keys.is_empty() {
+                        return Err(refused("release held keys before typing text"));
+                    }
+                    if text.encode_utf16().count() > 4096 {
+                        return Err(refused("text action exceeds 4096 characters"));
                     }
                     for unit in text.encode_utf16() {
                         self.key(Key::Unicode(unit), true)?;
@@ -343,7 +353,9 @@ impl ManagedInput {
                         || text.contains('\0')
                         || text.encode_utf16().count() > 65536
                     {
-                        return Err(invalid());
+                        return Err(refused(
+                            "paste needs released input and plain text up to 65536 characters",
+                        ));
                     }
                     if self.clock.monotonic() >= deadline {
                         return Err(PlatformError::TemporarilyUnavailable(
@@ -374,16 +386,16 @@ impl ManagedInput {
         } else {
             result
         };
-        if result.is_err() {
-            self.failed = true;
-            let _ = self.release_all();
-        }
-        result
+        result.map_err(|error| self.after_failure(error))
     }
-    /// Stop on a backend/geometry failure that happened before sequencing.
-    pub fn fail(&mut self) {
-        self.failed = true;
-        let _ = self.release_all();
+    /// Release held input after a failure, but keep the sink usable after a
+    /// definite refusal. An unconfirmed release cannot be called a refusal.
+    pub(crate) fn after_failure(&mut self, error: PlatformError) -> PlatformError {
+        self.failed |= !error.is_input_refusal();
+        match self.release_all() {
+            Ok(()) => error,
+            Err(_) => PlatformError::OutcomeUnknown("Held input could not be released".into()),
+        }
     }
     /// Explicit native barrier; a fresh lease may use the sink after success.
     pub fn barrier(&mut self) -> Result<(), PlatformError> {
@@ -561,6 +573,7 @@ mod tests {
     struct Log {
         events: Vec<Event>,
         fail_at: Option<usize>,
+        uncertain_press: bool,
         refuse_releases: bool,
     }
     struct Fake(Arc<Mutex<Log>>);
@@ -571,7 +584,13 @@ mod tests {
         fn emit(&mut self, event: Event) -> Result<(), PlatformError> {
             let mut log = self.0.lock().unwrap();
             log.events.push(event);
-            if log.fail_at == Some(log.events.len())
+            let failure = log.fail_at == Some(log.events.len());
+            if failure && log.uncertain_press {
+                return Err(PlatformError::OutcomeUnknown(
+                    "synthetic uncertain press".into(),
+                ));
+            }
+            if failure
                 || (log.refuse_releases
                     && matches!(
                         event,
@@ -843,13 +862,13 @@ mod tests {
                 assert!(matches!(error, PlatformError::OutcomeUnknown(_)));
             }
             assert!(sink.keys.is_empty());
-            assert!(
-                sink.inject(&InputAction::Text { text: "x".into() }, &l, &l.monitors[0])
-                    .is_err()
-            );
+            let next = sink.inject(&InputAction::Text { text: "x".into() }, &l, &l.monitors[0]);
+            assert_eq!(next.is_ok(), failure == 1);
             let log = log.lock().unwrap();
-            for e in &log.events {
-                if let Event::Key { key, down: true } = e {
+            for (i, event) in log.events.iter().enumerate() {
+                if i + 1 != failure
+                    && let Event::Key { key, down: true } = event
+                {
                     assert!(log.events.contains(&Event::Key {
                         key: *key,
                         down: false
@@ -888,6 +907,7 @@ mod tests {
         {
             let mut log = log.lock().unwrap();
             log.fail_at = Some(log.events.len() + 2);
+            log.uncertain_press = true;
         }
         assert!(matches!(
             sink.inject(
@@ -969,6 +989,80 @@ mod tests {
         .unwrap();
         assert_eq!(log.lock().unwrap().events.len(), 4);
         assert!(sink.keys.is_empty());
+    }
+    #[test]
+    fn actions_refused_before_any_effect_keep_the_sink_usable() {
+        // A wide and a smaller monitor: the entire desktop's picture has a
+        // black gap below the smaller one.
+        let l = Layout::new(vec![
+            Monitor {
+                name: "one".into(),
+                x: 0,
+                y: 0,
+                width: 1920,
+                height: 1080,
+                dpi: 96,
+                rotation: 0,
+            },
+            Monitor {
+                name: "two".into(),
+                x: 1920,
+                y: 0,
+                width: 1280,
+                height: 720,
+                dpi: 96,
+                rotation: 0,
+            },
+        ])
+        .unwrap();
+        let log = Arc::new(Mutex::new(Log::default()));
+        let mut sink = ManagedInput::new(Box::new(Fake(log.clone())))
+            .with_clock(Arc::new(FrozenClock(Instant::now())));
+        let gap = TargetPoint { x: 0.9, y: 0.9 };
+        let point = TargetPoint { x: 0.5, y: 0.5 };
+        for action in [
+            InputAction::Click {
+                button: PointerButton::Left,
+                at: gap,
+                count: 1,
+            },
+            InputAction::Click {
+                button: PointerButton::Left,
+                at: point,
+                count: 4,
+            },
+            InputAction::Scroll {
+                at: point,
+                dx: 0.0,
+                dy: 2000.0,
+            },
+            InputAction::Text {
+                text: "x".repeat(4097),
+            },
+            InputAction::KeyChord {
+                keys: vec!["a".into(); 17],
+            },
+            InputAction::KeyChord {
+                keys: vec!["a".into(), "a".into()],
+            },
+        ] {
+            let error = sink.inject(&action, &l, &l.desktop).unwrap_err();
+            // A native failure here made the companion revoke control.
+            assert!(error.is_input_refusal(), "{action:?}: {error:?}");
+            assert!(log.lock().unwrap().events.is_empty(), "{action:?}");
+            assert!(!sink.failed, "{action:?}");
+        }
+        sink.inject(
+            &InputAction::Click {
+                button: PointerButton::Left,
+                at: point,
+                count: 1,
+            },
+            &l,
+            &l.desktop,
+        )
+        .unwrap();
+        assert_eq!(log.lock().unwrap().events.len(), 3);
     }
 }
 

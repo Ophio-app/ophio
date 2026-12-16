@@ -6,6 +6,8 @@ import { Screen } from "../../shell/Screen";
 import type { RouteProps } from "../types";
 import { AgentsAndAccounts } from "./AgentsAndAccounts";
 import { DataAndVoice } from "./DataAndVoice";
+import { ScheduleDigestSettingsPage } from "./ScheduleDigestSettings";
+import { useScheduleDigestSupported } from "../../app/scheduleDigest";
 import { Notifications, ProjectNotificationsPage } from "./Notifications";
 import { Versions } from "./Versions";
 import { AppUpdate, useAppOffer } from "./AppUpdate";
@@ -17,12 +19,13 @@ import { Lock } from "./Lock";
 import { PairedComputers } from "./PairedComputers";
 import { ListRow, Section } from "../../design/ListRow";
 import {
-  Bell, Bot, Bug, Flag, FolderDown, GitPullRequest, Globe, KeyRound, Laptop, Link2, Lock as LockIcon, Mic, MonitorSmartphone, Package, Palette, TriangleAlert,
+  Bell, Bot, Bug, CalendarClock, Flag, FolderDown, GitPullRequest, Globe, KeyRound, Laptop, Link2, Lock as LockIcon, Mic, MonitorSmartphone, Package, Palette, TriangleAlert,
   type LucideIcon,
 } from "lucide-react";
 import { useGithubSupported } from "../../app/github";
 import { TextField } from "../../design/Field";
 import { Button } from "../../design/Button";
+import { ALERTS_WHEN_AWAY_SECTION } from "../../platform/alerts";
 import { acceptObjectLink, objectLinkProblem } from "../../platform/links";
 import { useApp, useLink } from "../../app/context";
 import "./settings.css";
@@ -39,18 +42,19 @@ interface Page {
   one?: boolean;
   /** The Settings section it's listed under. */
   group: Group;
-  body: () => ReactNode;
+  body: (section?: string) => ReactNode;
 }
 type Group = "agents" | "computer" | "device";
 
 /** The app's own settings, a page each, in the order Settings lists them. */
 const PAGES: readonly Page[] = [
   { id: "default-agent", title: "Default agent and permissions", subtitle: "Which agent new tasks start with, and whether agents ask first", icon: Flag, also: ["launch-flags"], group: "agents", body: () => <LaunchDefaults /> },
-  { id: "settings-agents", title: "Agent apps", subtitle: "Claude Code, Codex and others: sign-in, updates and questions", icon: Bot, one: true, group: "agents", body: () => <AgentsAndAccounts /> },
+  { id: "settings-agents", title: "Agent apps", subtitle: "Claude Code, Codex and Antigravity: sign-in, updates and questions", icon: Bot, one: true, group: "agents", body: () => <AgentsAndAccounts /> },
   { id: "settings-files", title: "Where files go", subtitle: "Files from your checklists: this phone, Taildrop, a folder or a drive", icon: FolderDown, also: ["settings-files-folders", "settings-files-drives"], group: "computer", body: () => <FileDelivery /> },
   { id: "settings-link", title: "Open a link from chat", subtitle: "A task, file or approval someone copied from a chat message", icon: Link2, one: true, group: "computer", body: () => <ItemLink /> },
   { id: "settings-computers", title: "Computers", subtitle: "Rename each computer, switch between them, or pair another", icon: Laptop, one: true, group: "device", body: () => <PairedComputers /> },
-  { id: "settings-notifications", title: "Notifications", subtitle: "What notifies you on this phone, and from each project", icon: Bell, group: "device", body: () => <Notifications /> },
+  { id: "settings-notifications", title: "Notifications", subtitle: "What notifies you on this phone, and from each project", icon: Bell, also: [ALERTS_WHEN_AWAY_SECTION], group: "device", body: (section) => <Notifications openAway={section === ALERTS_WHEN_AWAY_SECTION} /> },
+  { id: "settings-schedule-digest", title: "Morning schedule digest", subtitle: "Group overnight schedule results on this computer", icon: CalendarClock, one: true, group: "device", body: () => <ScheduleDigestSettingsPage /> },
   { id: "settings-appearance", title: "Appearance", subtitle: "Light or dark, and motion", icon: Palette, one: true, group: "device", body: () => <Appearance /> },
   { id: "settings-lock", title: "Lock", subtitle: "Biometrics or screen lock to open the app", icon: LockIcon, one: true, group: "device", body: () => <Lock /> },
   { id: "settings-warnings", title: "Warnings", subtitle: "Asking before actions, and the warnings you turned off", icon: TriangleAlert, one: true, group: "device", body: () => <Warnings /> },
@@ -71,21 +75,22 @@ export default function Settings({ route }: RouteProps<"settings">) {
     return () => { alive = false; };
   }, [session, connection.state]);
   const github = useGithubSupported();
+  const digestSupported = useScheduleDigestSupported();
   const page = pageOf(route.section);
   // Only the list checks here; Versions checks for itself.
   const update = useAppOffer(!page);
   useEffect(() => {
     // A link to a section further down its page opens there.
-    if (page && route.section !== page.id) document.getElementById(route.section ?? "")?.scrollIntoView();
+    if (page && route.section !== page.id && route.section !== ALERTS_WHEN_AWAY_SECTION) document.getElementById(route.section ?? "")?.scrollIntoView();
   }, [page, route.section]);
   if (page?.id === "settings-notifications" && route.projectId)
     return <ProjectNotificationsPage projectId={route.projectId} />;
   if (page?.id === "settings-reports") return <Screen title="Your reports" className="settings-screen"><YourReports reportId={route.reportId} /></Screen>;
   if (page)
     return <Screen title={page.title} className={`settings-screen${page.one ? " settings-page--one" : ""}`}>
-      <div className="settings-stack">{page.body()}</div>
+      <div className="settings-stack">{page.body(route.section)}</div>
     </Screen>;
-  const pages = (group: Group) => PAGES.filter((p) => p.group === group).map((p) =>
+  const pages = (group: Group) => PAGES.filter((p) => p.group === group && (p.id !== "settings-schedule-digest" || digestSupported)).map((p) =>
     <ListRow key={p.id} icon={p.icon} title={p.title} subtitle={p.subtitle} chevron onClick={() => ui.push({ screen: "settings", section: p.id })} />);
   return <Screen title="Settings" className="settings-screen"><div className="settings-stack">
     {update?.offer && <Section title="Update available" id="settings-update"><div className="settings-card settings-card--update settings-stack">

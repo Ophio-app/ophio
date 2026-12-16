@@ -2,7 +2,7 @@
 use super::*;
 use rusqlite::{Connection, params};
 const OLD_GRANTS: &str =
-    include_str!("../../store/tests/fixtures/cacab2d/command-set_device_grants.json");
+    include_str!("../../store/tests/fixtures/pre-grant-revisions/command-set_device_grants.json");
 
 fn insert_raw(path: &std::path::Path, id: &str, json: &str) {
     Connection::open(path.join("companion.sqlite"))

@@ -10,7 +10,7 @@ import { expectItem, useGithubAct } from "../../app/github";
 import { GITHUB_CLOSE_FEATURE } from "../../app/githubFeature";
 import type { Need } from "../../app/githubNeed";
 import { Button } from "../../design/Button";
-import { Markdown } from "../../design/Markdown";
+import { ExternalMarkdown } from "../../app/Markdown";
 import { Notice } from "../../design/Notice";
 import { toast } from "../../design/Toast";
 import type { GithubItem, GithubProjectView, Project } from "../../protocol/types";
@@ -20,7 +20,6 @@ import { useMay } from "../../shell/NotAllowed";
 const LONG = 360;
 
 export function NeedCard({ need, ask, action }: { need: Need; ask: string; action?: ReactNode }) {
-  const { platform } = useApp();
   const [all, setAll] = useState(false);
   const long = (need.said?.length ?? 0) > LONG;
   return (
@@ -28,7 +27,7 @@ export function NeedCard({ need, ask, action }: { need: Need; ask: string; actio
       {need.said && <>
         <p className="github-need__label">{need.saidBy}</p>
         <div className={["github-need__said", long && !all && "github-need__said--cut"].filter(Boolean).join(" ")}>
-          <Markdown text={need.said} onLink={(url) => void platform.openExternal(url)} />
+          <ExternalMarkdown text={need.said} />
         </div>
         {long && <Button variant="quiet" size="sm" aria-expanded={all} onClick={() => setAll(!all)}>{all ? "Show less" : "Show all"}</Button>}
       </>}

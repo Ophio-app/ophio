@@ -1,9 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useEffect, useRef, useState, type MouseEvent, type PointerEvent as ReactPointerEvent } from "react";
+import { useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
-import { AppWindow, Hand, Hourglass, Keyboard as KeyboardIcon, Lock, Mic, MoreHorizontal, Pencil, Square } from "lucide-react";
+import { AppWindow, Hand, Hourglass, Keyboard as KeyboardIcon, Lock, Mic, MoreHorizontal, Pencil, ScanSearch, Square } from "lucide-react";
 import { useImmersive } from "../../shell/focus";
-import { describeError, useApp, useCommand, useHost, useLink } from "../../app/context";
+import { describeError, useApp, useCommand, useHost, useLink, useUi } from "../../app/context";
+import { canGuide } from "./guideQuestion";
+import { ScreenGuide } from "./ScreenGuide";
 import { commandResult } from "../../host/commandResult";
 import { TAKEOVER_MS } from "../../app/ui";
 import { Button, IconButton } from "../../design/Button";
@@ -39,14 +41,15 @@ import { SignInStrip } from "./SignInStrip";
 import { Unlock } from "./Unlock";
 import { FullControl, useLandscape } from "./FullControl";
 import { VoiceDisclosure } from "./Voice";
-import { VoiceEnded, VoicePrompt, VoiceSteps } from "./VoiceSession";
+import { useVoiceTalkButton, VoiceEnded, VoicePrompt, VoiceSpeechFeedback, VoiceSteps } from "./VoiceSession";
 import { useVoice } from "./VoiceState";
+import { prepareVoiceMicrophone } from "./VoiceSpeech";
 import { useVoiceSession } from "./useVoiceSession";
 import { dropVoice, startVoice, useVoiceHold } from "./voiceHold";
 import "./control.css";
 
 export default function Desktop({ route }: RouteProps<"desktop">) {
-  const { profile, session, ui } = useApp();
+  const { profile, session, ui, platform } = useApp();
   const target = useHost((s) =>
     s.targets.find((t) => t.target_id === route.targetId),
   );
@@ -64,7 +67,8 @@ export default function Desktop({ route }: RouteProps<"desktop">) {
   const confirmedLocked = useHost((s) => s.control[route.targetId]?.desktop_lock === "locked");
   const displayChanged = target?.capture.state === "temporarily_unavailable" && target.capture.reason.includes("Display changed");
   const media = useMedia(target, visible && !accessUnavailable && !!grants?.view && !locked);
-  const control = useControl(route.targetId, media.latest, visible);
+  const navigation = useRoute();
+  const control = useControl(route.targetId, media.latest, visible, navigation);
   const task = useHost((s) => {
     const owner = s.control[route.targetId]?.lease?.owner;
     return owner?.kind === "agent"
@@ -88,6 +92,7 @@ export default function Desktop({ route }: RouteProps<"desktop">) {
   const [voiceId, setVoiceId] = useState<string | null>(null);
   useEffect(() => { if (hold?.sessionId) setVoiceId(hold.sessionId); }, [hold?.sessionId]);
   const voice = useVoiceSession(voiceId ?? undefined, visible && !accessUnavailable);
+  const talk = useVoiceTalkButton(voice);
   const voiceOn = !!hold && !voice.value?.ended;
   // A session the computer does not know is no longer this display's.
   useEffect(() => {
@@ -132,6 +137,7 @@ export default function Desktop({ route }: RouteProps<"desktop">) {
     setVoiceError(null);
     setKeyboard(false);
     try {
+      await prepareVoiceMicrophone(platform);
       const started = await startVoice(session, profile.profileId, target, "desktop", dryRun);
       if (started) {
         setVoiceId(started.session_id);
@@ -212,16 +218,6 @@ export default function Desktop({ route }: RouteProps<"desktop">) {
     // A detour made only to take over ends where it began.
     if (cameForTakeover) ui.finish(["desktop"]);
   };
-  // Hold to talk; a keyboard or switch presses it once to start and again to finish.
-  const talk = {
-    "aria-label": voice.listening ? "Release to finish speaking" : "Hold to talk",
-    "aria-pressed": voice.listening,
-    disabled: !voice.usable || voice.view?.speech.state !== "available",
-    onPointerDown: (e: ReactPointerEvent<HTMLButtonElement>) => { e.currentTarget.setPointerCapture(e.pointerId); voice.startSpeech(); },
-    onPointerUp: voice.finishSpeech,
-    onPointerCancel: voice.closeSpeech,
-    onClick: (e: MouseEvent<HTMLButtonElement>) => { if (e.detail === 0) { if (voice.listening) voice.finishSpeech(); else voice.startSpeech(); } },
-  };
   const voiceStop = (
     <Button
       variant="stop"
@@ -245,8 +241,8 @@ export default function Desktop({ route }: RouteProps<"desktop">) {
         <Notice icon={Lock}>{confirmedLocked ? "Locked · input off" : "Desktop state unknown · input off"}</Notice>
       ) : voiceOn ? (
         <div className="desktop-voice-actions">
-          <Button variant="primary" icon={Mic} {...talk}>
-            {voice.listening ? "Listening…" : "Hold to talk"}
+          <Button variant="primary" icon={Mic} {...talk.props}>
+            {talk.label}
           </Button>
           {voiceStop}
         </div>
@@ -324,7 +320,7 @@ export default function Desktop({ route }: RouteProps<"desktop">) {
   // picture fills the screen and its controls lie over it (FullControl.tsx).
   const tilt = useStore(prefs, (p) => p.tiltPan === true);
   const landscape = useLandscape();
-  const { active } = useRoute();
+  const { active } = navigation;
   const full = !!target && !accessUnavailable && !locked && !displayChanged &&
     target.capture.state !== "revoked" && grants?.view !== false && (control.mine || landscape);
   useImmersive(full && active);
@@ -359,6 +355,15 @@ export default function Desktop({ route }: RouteProps<"desktop">) {
 
   const voiceOffered = !!target && !typing && !voiceOn && !accessUnavailable && !locked
     && !!grants?.view && !!grants.control_input && target.capture.state !== "revoked";
+  const [guiding, setGuiding] = useState(false);
+  const projectId = useUi(s => s.projectId);
+  const eligible = useHost(s => canGuide(s, route.targetId)) && !accessUnavailable && !control.mine && !voiceOn && !waiting && !requesting;
+  const showGuide = eligible && online && caughtUp && visible ? () => setGuiding(true) : undefined;
+  useEffect(() => { if (!eligible || !visible) setGuiding(false); }, [eligible, visible]);
+  // A sibling in both layouts: rotating the phone keeps the reviewed picture
+  // and the identity of any pending request, not a new capture or a new send.
+  const guide = guiding && eligible && visible && target && <ScreenGuide
+    key={`${profile.profileId}:${projectId}:${target.target_id}:${target.geometry.revision}`} target={target} close={() => setGuiding(false)} />;
   const sessionError = voice.error ?? voice.queryError;
   const openVoice = () => { setVoiceError(null); setVoiceSheet(true); };
   // Full screen, the overlay keeps to what needs an answer.
@@ -374,6 +379,7 @@ export default function Desktop({ route }: RouteProps<"desktop">) {
             Stop voice and use keyboard
           </Button>
         )}
+        <VoiceSpeechFeedback voice={voice} />
         {(voice.heard || voice.value.transcript) && <p className="voice-transcript" aria-label="Live transcript">{voice.heard || voice.value.transcript}</p>}
         {!brief && <>
           {voice.view && <CapabilityNote what="Speech" availability={voice.view.speech} action={<Button onClick={() => ui.push({ screen: "settings", section: "settings-voice" })}>Set up local speech</Button>} />}
@@ -414,7 +420,7 @@ export default function Desktop({ route }: RouteProps<"desktop">) {
         </Sheet>
   );
   if (full && target)
-    return (
+    return <>
       <Screen bare fixed title={target.label} className={`control-screen desktop-screen desktop-screen--full${typing ? " desktop-screen--keyboard" : ""}`}>
         <LivePicture
           full
@@ -426,11 +432,13 @@ export default function Desktop({ route }: RouteProps<"desktop">) {
           onRegion={media.setRegion}
           picture={media.picture}
           enabled={control.enabled}
+          hasControl={control.mine}
           leaving={control.leaving}
           send={control.send}
           retry={media.retry}
           overlay={(tools) => <FullControl
             tools={tools}
+            portrait={!landscape}
             title={target.label}
             owner={ownerInfo}
             task={task}
@@ -458,10 +466,11 @@ export default function Desktop({ route }: RouteProps<"desktop">) {
               </Button>
             )}
             onKeyboard={control.mine && !control.leaving ? () => flushSync(() => setKeyboard(v => !v)) : undefined}
-            keyboard={typing && <LiveKeyboard bridge={liveKeyboard} targetId={target.target_id} enabled={control.enabled} send={control.sendLive} onClose={() => setKeyboard(false)} />}
+            keyboard={typing && <LiveKeyboard bridge={liveKeyboard} targetId={target.target_id} enabled={control.enabled} pasteSupported={control.pasteSupported} send={control.sendLive} onClose={() => setKeyboard(false)} />}
             onJev={voiceOffered ? openVoice : undefined}
-            voice={voiceOn && <button type="button" className={`full-tool${voice.listening ? " is-pressed" : ""}`} {...talk}>
-              <Mic aria-hidden /><span className="full-tool__label" aria-hidden>{voice.listening ? "Listening" : "Talk"}</span>
+            onGuide={showGuide}
+            voice={voiceOn && <button type="button" className={`full-tool${talk.listening ? " is-pressed" : ""}`} {...talk.props}>
+              <Mic aria-hidden /><span className="full-tool__label" aria-hidden>{talk.listening ? "Listening" : talk.finishing ? talk.label : "Talk"}</span>
             </button>}
             tilt={tilt}
             onTilt={() => prefs.set((p) => ({ ...p, tiltPan: !p.tiltPan }))}
@@ -479,8 +488,9 @@ export default function Desktop({ route }: RouteProps<"desktop">) {
         />
         {voiceStart}
       </Screen>
-    );
-  return (
+      {guide}
+    </>;
+  return <>
     <Screen
       title={target?.label ?? "Desktop"}
       subtitle={typing || notable ? undefined : ownerInfo.title}
@@ -545,12 +555,14 @@ export default function Desktop({ route }: RouteProps<"desktop">) {
               canvas={media.canvas} backdrop={media.backdrop} onRegion={media.setRegion}
               picture={media.picture}
               enabled={control.enabled}
+              hasControl={control.mine}
               leaving={control.leaving}
               voice={voiceOn}
               send={control.send}
               retry={media.retry}
             />
           )}
+          {showGuide && <Button icon={ScanSearch} size="sm" variant="quiet" onClick={showGuide}>Show me</Button>}
           {voicePanel(false)}
           {textFeedback}
           {target.input.state === "revoked" ? (
@@ -577,6 +589,7 @@ export default function Desktop({ route }: RouteProps<"desktop">) {
               bridge={liveKeyboard}
               targetId={target.target_id}
               enabled={control.enabled}
+              pasteSupported={control.pasteSupported}
               send={control.sendLive}
               onClose={() => setKeyboard(false)}
             />
@@ -600,5 +613,6 @@ export default function Desktop({ route }: RouteProps<"desktop">) {
       )}
       {voiceStart}
     </Screen>
-  );
+    {guide}
+  </>;
 }

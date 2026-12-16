@@ -98,6 +98,19 @@ impl CheckSandbox {
 }
 
 pub fn prepare(spec: CheckSandboxSpec, shell_command: &str) -> io::Result<CheckSandbox> {
+    prepare_with(
+        spec,
+        shell_command,
+        #[cfg(target_os = "linux")]
+        check_shim,
+    )
+}
+
+fn prepare_with(
+    spec: CheckSandboxSpec,
+    shell_command: &str,
+    #[cfg(target_os = "linux")] locate_shim: impl FnOnce() -> io::Result<PathBuf>,
+) -> io::Result<CheckSandbox> {
     if shell_command.trim().is_empty() || shell_command.contains('\0') {
         return Err(io::Error::new(
             io::ErrorKind::InvalidInput,
@@ -190,7 +203,7 @@ pub fn prepare(spec: CheckSandboxSpec, shell_command: &str) -> io::Result<CheckS
         proxy_socket: proxy.as_ref().map(crate::proxy::Proxy::socket),
         #[cfg(target_os = "linux")]
         shim: if proxy.is_some() {
-            Some(check_shim()?)
+            Some(locate_shim()?)
         } else {
             None
         },
@@ -251,20 +264,31 @@ fn check_shim() -> io::Result<PathBuf> {
         .parent()
         .ok_or_else(|| io::Error::other("The check's network helper could not be located"))?;
     let shim = directory.join("ophio-sandbox-shim");
-    // Cargo puts test executables in deps, alongside the ordinary bin folder.
-    let shim = if !shim.exists() && directory.file_name().is_some_and(|name| name == "deps") {
-        directory
-            .parent()
-            .unwrap_or(directory)
-            .join("ophio-sandbox-shim")
-    } else {
-        shim
+    let shim = match cargo_test_folder(directory) {
+        Some(folder) if !shim.exists() => folder.join("ophio-sandbox-shim"),
+        _ => shim,
     };
     shim.canonicalize().map_err(|error| {
         io::Error::other(format!(
             "The check's filtered network helper is unavailable. Reinstall Ophio before running checks that use the internet ({error})"
         ))
     })
+}
+
+/// Where Cargo puts built programs, when `directory` holds a Cargo test
+/// executable rather than an installed program: the profile folder above
+/// `deps` in Cargo's earlier layout, or above `build/<package>/<hash>/out`
+/// in its current one.
+#[cfg(target_os = "linux")]
+fn cargo_test_folder(directory: &Path) -> Option<&Path> {
+    let named = |path: &Path, name: &str| path.file_name().is_some_and(|n| n == name);
+    if named(directory, "deps") {
+        return directory.parent();
+    }
+    let build = directory.ancestors().nth(3)?;
+    (named(directory, "out") && named(build, "build"))
+        .then(|| build.parent())
+        .flatten()
 }
 
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -544,13 +568,38 @@ mod tests {
         );
         assert!(!state.exists());
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn test_executables_find_the_network_helper_in_either_cargo_layout() {
+        let target = Path::new("/home/you/target/debug");
+        for directory in [
+            target.join("deps"),
+            target.join("build/check-runner/0bba3281860f9b44/out"),
+        ] {
+            assert_eq!(super::cargo_test_folder(&directory), Some(target));
+        }
+        // An installed program looks only beside itself.
+        for directory in [
+            "/home/you/.local/opt/ophio/bin",
+            "/home/you/out",
+            "/home/you/build/x/out",
+            "/out",
+        ] {
+            assert_eq!(super::cargo_test_folder(Path::new(directory)), None);
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn network_on_bypasses_only_loopback_in_both_proxy_spellings() {
         let project = tempfile::tempdir().unwrap();
         let state = tempfile::tempdir().unwrap();
+        // This test inspects a command without running it. Give it its own
+        // helper fixture instead of depending on Cargo's test binary layout.
+        #[cfg(target_os = "linux")]
+        let helper = tempfile::NamedTempFile::new().unwrap();
         for restricted in [false, true] {
-            let mut sandbox = prepare(
+            let mut sandbox = prepare_with(
                 CheckSandboxSpec {
                     project: project.path().into(),
                     state: state.path().into(),
@@ -560,6 +609,8 @@ mod tests {
                     local_network: false,
                 },
                 "true",
+                #[cfg(target_os = "linux")]
+                || helper.path().canonicalize(),
             )
             .unwrap();
             let command = sandbox.take_command().unwrap();

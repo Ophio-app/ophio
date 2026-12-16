@@ -20,6 +20,7 @@ import { announce } from "../../design/Announcer";
 import { Button } from "../../design/Button";
 import { Empty, ListRow, Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
+import { PicturePreview } from "../../design/PictureViewer";
 import { Sheet } from "../../design/Sheet";
 import { StateLine } from "../../design/StateLine";
 import { Screen } from "../../shell/Screen";
@@ -501,7 +502,7 @@ function InboxPicture({ blobKey, name }: { blobKey: string; name: string }) {
     };
   }, [blobKey]);
   return url ? (
-    <img className="work-inbox-picture" src={url} alt={name} />
+    <PicturePreview src={url} alt={name} buttonClassName="work-inbox-picture-button" imageClassName="work-inbox-picture" />
   ) : (
     <p className="work-caption">Image preview unavailable</p>
   );

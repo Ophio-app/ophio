@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Library check approvals are admitted with the command, never by an agent tool.
+use crate::check_execution::{fill_missing_results, finish_open_proof};
 use crate::{CompanionHub, api::Caller, error};
 use protocol::{
     auth::Principal,
@@ -96,11 +97,14 @@ impl CompanionHub {
                                 last_task_id,
                                 last_task_title,
                                 last_finished_at: last.and_then(|(job, _)| job.finished_at),
+                                // A folder that can't be opened leaves every
+                                // input unconfirmed, without hiding the list.
                                 inputs_changed: store::checks::changed_inputs(
                                     Path::new(&project.host_path),
                                     &approved,
                                     check,
-                                )?,
+                                )
+                                .unwrap_or_else(|_| check.inputs.clone()),
                             })
                         })
                         .collect::<store::Result<Vec<_>>>()?;
@@ -334,56 +338,23 @@ impl CompanionHub {
                         )
                         .into());
                     }
-                    let inputs: std::collections::BTreeMap<CheckId, Vec<String>> = tx
-                        .read()
-                        .get("check_job_inputs", job.id)?
-                        .unwrap_or_default();
-                    for check in &job.checks {
-                        if !job
-                            .results
-                            .iter()
-                            .any(|result| result.check_id == check.check_id)
-                        {
-                            job.results.push(CheckResult {
-                                check_id: check.check_id,
-                                name: check.name.clone(),
-                                outcome: CheckOutcome::CouldNotRun {
-                                    reason:
-                                        "Not checked: the person resolved an uncertain check run"
-                                            .into(),
-                                },
-                                duration_secs: 0.0,
-                                exit_code: None,
-                                output: String::new(),
-                                inputs_changed: inputs
-                                    .get(&check.check_id)
-                                    .cloned()
-                                    .unwrap_or_default(),
-                            });
-                        }
-                    }
+                    let reason = "Not checked: the person resolved an uncertain check run";
+                    fill_missing_results(
+                        tx,
+                        &mut job,
+                        CheckOutcome::CouldNotRun {
+                            reason: reason.into(),
+                        },
+                    )?;
                     let now = self.inner.clock.now();
                     job.state = CheckJobState::Finished;
                     job.process = None;
                     job.finished_at = Some(now);
-                    job.message =
-                        Some("Not checked: the person resolved an uncertain check run".into());
+                    job.message = Some(reason.into());
                     tx.put_check_job(&job)?;
                     tx.record_check_durations(job.id)?;
                     tx.put("check_human_resolution", job.id, &serde_json::json!({ "at": now, "by": caller.principal, "confirmed_stopped": true }))?;
-                    if let CheckJobPurpose::DraftProof { draft_id } = job.purpose
-                        && tx
-                            .read()
-                            .get::<ChecksDraft>(store::checks::DRAFTS, draft_id)?
-                            .is_some_and(|draft| {
-                                matches!(
-                                    draft.state,
-                                    ChecksDraftState::Proving | ChecksDraftState::Stale
-                                )
-                            })
-                    {
-                        tx.finish_checks_proof(draft_id, job.results.clone())?;
-                    }
+                    finish_open_proof(tx, &job)?;
                     if let Some(task_id) = job.task_id {
                         for mut item in tx.read().list::<AttentionItem>("attention")? {
                             if item.task_id == Some(task_id)
@@ -452,43 +423,8 @@ impl CompanionHub {
                         job.state = CheckJobState::Finished;
                         job.finished_at = Some(self.inner.clock.now());
                         job.message = Some("Not checked: stopped before starting.".into());
-                        let inputs: std::collections::BTreeMap<CheckId, Vec<String>> = tx
-                            .read()
-                            .get("check_job_inputs", job.id)?
-                            .unwrap_or_default();
-                        for check in &job.checks {
-                            if !job
-                                .results
-                                .iter()
-                                .any(|result| result.check_id == check.check_id)
-                            {
-                                job.results.push(CheckResult {
-                                    check_id: check.check_id,
-                                    name: check.name.clone(),
-                                    outcome: CheckOutcome::Stopped,
-                                    duration_secs: 0.0,
-                                    exit_code: None,
-                                    output: String::new(),
-                                    inputs_changed: inputs
-                                        .get(&check.check_id)
-                                        .cloned()
-                                        .unwrap_or_default(),
-                                });
-                            }
-                        }
-                        if let CheckJobPurpose::DraftProof { draft_id } = job.purpose
-                            && tx
-                                .read()
-                                .get::<ChecksDraft>(store::checks::DRAFTS, draft_id)?
-                                .is_some_and(|draft| {
-                                    matches!(
-                                        draft.state,
-                                        ChecksDraftState::Proving | ChecksDraftState::Stale
-                                    )
-                                })
-                        {
-                            tx.finish_checks_proof(draft_id, job.results.clone())?;
-                        }
+                        fill_missing_results(tx, &mut job, CheckOutcome::Stopped)?;
+                        finish_open_proof(tx, &job)?;
                     }
                     CheckJobState::Pending | CheckJobState::Running => {
                         job.state = CheckJobState::Cancelling;
@@ -607,7 +543,7 @@ fn pending_job(
             ))
         })
         .collect::<store::Result<std::collections::BTreeMap<_, _>>>()?;
-    tx.put("check_job_inputs", job.id, &inputs)?;
+    tx.put(crate::check_lifecycle::JOB_INPUTS, job.id, &inputs)?;
     tx.put_check_job(&job)?;
     // The service dispatcher takes the writer slot before launching this frozen job.
     Ok(job)

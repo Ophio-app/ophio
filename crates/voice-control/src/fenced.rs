@@ -74,8 +74,11 @@ impl Driver for FencedDriver {
         for job in pending {
             let mut guard = job.lock().await;
             if let Some(handle) = guard.as_mut() {
-                handle.await.map_err(|_| Error::OutcomeUnknown)?;
+                // A finished handle must not be polled again, even when its task
+                // panicked; a cancelled wait leaves it here for the next barrier.
+                let joined = handle.await;
                 guard.take();
+                joined.map_err(|_| Error::OutcomeUnknown)?;
             }
         }
         self.inner.barrier().await

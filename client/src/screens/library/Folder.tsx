@@ -19,7 +19,7 @@ import { Sheet } from "../../design/Sheet";
 import { Age } from "../../design/Age";
 import { announce } from "../../design/Announcer";
 import { toast } from "../../design/Toast";
-import { basename, bytes, join, validName } from "./model";
+import { basename, bytes, join, RUNS_COMMANDS, validName } from "./model";
 import {
   Breadcrumbs,
   ConnectionNote,
@@ -64,8 +64,9 @@ export default function Folder({ route }: RouteProps<"folder">) {
   const warn = useWarning("file.delete");
   const nameKey = `name:${route.rootId}:${route.path}:${op?.kind ?? "new"}`,
     name = useStore(store, (s) => s.forms[nameKey] ?? "");
+  const nativeSettings = q.cached?.value.read_only;
   const online = link.state === "online",
-    writable = !!root?.writable && !!grants?.library_write;
+    writable = !!root?.writable && !!grants?.library_write && !nativeSettings;
   const entries = (q.cached?.value.entries ?? [])
     .filter((e) => !RESERVED.some((prefix) => e.name.startsWith(prefix)))
     .filter((e) => !e.hidden || hidden)
@@ -97,6 +98,10 @@ export default function Folder({ route }: RouteProps<"folder">) {
         root_id: route.rootId,
         path: entry.path,
       });
+      if (file.read_only) {
+        setError(RUNS_COMMANDS);
+        return;
+      }
       store.form(`name:${route.rootId}:${route.path}:${kind}`, entry.name);
       if (now) await run({ kind, entry, base: file });
       else start({ kind, entry, base: file });
@@ -150,15 +155,18 @@ export default function Folder({ route }: RouteProps<"folder">) {
         store.moveFile(route.rootId, op.entry.path,
           op.kind === "move" ? join(destination ?? route.path, op.entry.name) : join(route.path, name));
       if (op.kind === "new" && result?.kind !== "created") {
+        // The folder behind the sheet reads again, so it shows the outcome.
+        q.refresh();
         setError(
-          "The computer hasn’t confirmed file creation. Refresh the folder before trying again.",
+          "The computer hasn’t confirmed file creation. Close this and check the folder before trying again.",
         );
         return;
       }
       if (op.kind === "delete") {
         if (result?.kind !== "library_deleted") {
+          q.refresh();
           setError(
-            "The computer hasn’t confirmed a recoverable deletion. Refresh before trying again.",
+            "The computer hasn’t confirmed a recoverable deletion. Close this and check the folder before trying again.",
           );
           return;
         }
@@ -189,7 +197,7 @@ export default function Folder({ route }: RouteProps<"folder">) {
       setError(
         session.online
           ? describeError(e, profile.name)
-          : "The computer hasn’t confirmed this change. Reconnect and refresh the folder before trying again.",
+          : "The computer hasn’t confirmed this change. The folder reads again by itself once this phone reconnects. Check it before trying again.",
       );
     } finally {
       setBusy(false);
@@ -273,7 +281,7 @@ export default function Folder({ route }: RouteProps<"folder">) {
                 icon={e.kind === "directory" ? FolderIcon : FileText}
                 title={e.name}
                 subtitle={
-                  e.description ??
+                  (e.read_only ? "Read only" : e.description) ??
                   (e.kind === "directory"
                     ? "Folder"
                     : `${bytes(e.size)}${e.hidden ? " · Hidden" : ""}`)
@@ -287,11 +295,13 @@ export default function Folder({ route }: RouteProps<"folder">) {
                 }
                 chevron
               />
-              <IconButton
-                label={`Actions for ${e.name}`}
-                icon={MoreHorizontal}
-                onClick={() => start({ kind: "actions", entry: e })}
-              />
+              {!e.read_only && !nativeSettings && (
+                <IconButton
+                  label={`Actions for ${e.name}`}
+                  icon={MoreHorizontal}
+                  onClick={() => start({ kind: "actions", entry: e })}
+                />
+              )}
             </div>
           ))}
         </div>
@@ -312,7 +322,9 @@ export default function Folder({ route }: RouteProps<"folder">) {
           </Button>
         ) : (
           <Notice title="Read only">
-            {root?.writable
+            {nativeSettings
+              ? RUNS_COMMANDS
+              : root?.writable
               ? "This device isn’t granted Library writes."
               : "This folder is shared for reading."}
           </Notice>
@@ -380,6 +392,8 @@ export default function Folder({ route }: RouteProps<"folder">) {
                 <Notice>
                   Folder renaming and deletion aren’t available from this device.
                 </Notice>
+              ) : op.entry.read_only || nativeSettings ? (
+                <Notice title="Read only">{RUNS_COMMANDS}</Notice>
               ) : (
                 <>
                   <Button
@@ -403,7 +417,7 @@ export default function Folder({ route }: RouteProps<"folder">) {
                   </Button>
                 </>
               )}
-              {!writable && <Notice>This location is read only.</Notice>}
+              {!writable && !nativeSettings && !op.entry.read_only && <Notice>This location is read only.</Notice>}
             </>
           ) : op?.kind === "delete" ? (
             <>
@@ -425,6 +439,7 @@ export default function Folder({ route }: RouteProps<"folder">) {
               <FolderPicker
                 rootId={route.rootId}
                 initial={route.path}
+                writableOnly
                 onChoose={setDestination}
               />
               {destination !== null && (

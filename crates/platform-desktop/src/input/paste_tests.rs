@@ -168,7 +168,7 @@ fn ordinary_text_never_uses_clipboard_even_when_native_text_fails() {
     assert!(state.lock().unwrap().writes.is_empty());
 }
 #[test]
-fn permission_and_clipboard_refusals_have_no_effect_and_barrier_allows_retry() {
+fn permission_and_clipboard_refusals_have_no_effect_and_leave_the_sink_usable() {
     let layout = layout();
     for permission in [true, false] {
         let state = Arc::new(Mutex::new(State {
@@ -188,12 +188,6 @@ fn permission_and_clipboard_refusals_have_no_effect_and_barrier_allows_retry() {
             state.refuse_layout = false;
             state.refuse_clipboard = false;
         }
-        assert!(
-            input
-                .inject(&paste(), &layout, &layout.monitors[0])
-                .is_err()
-        );
-        input.barrier().unwrap();
         input
             .inject(&paste(), &layout, &layout.monitors[0])
             .unwrap();

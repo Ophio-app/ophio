@@ -16,6 +16,10 @@ across computers; a task-specific selection overrides them. Bypass permits
 native tools to act without approval, and Codex bypass also removes its command
 sandbox. Use it only for trusted work.
 
+A device with **Tasks** permission can choose these modes even without
+**Terminal** or **Approvals**. That includes the **Everyday** pairing choice.
+Give Tasks only to devices you trust to run commands as you.
+
 | Choice | Claude Code | Codex |
 |---|---|---|
 | Skip permissions | `--dangerously-skip-permissions` with `--permission-mode bypassPermissions` | Equivalent to `--dangerously-bypass-approvals-and-sandbox` |

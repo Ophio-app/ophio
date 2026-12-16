@@ -220,15 +220,32 @@ impl CompanionHub {
                 prompt,
                 title,
             } => self.ask_agent(run_id, task, agent, prompt, title).await,
-            _ if task.github.is_some() => Err(error(
-                ErrorCode::PermissionDenied,
-                "A task working on GitHub doesn't plan other work.",
-            )),
+            WorkCall::Propose {
+                schedule: Some(schedule),
+                ..
+            } => self.propose_schedule(run_id, task, &schedule).await,
             WorkCall::Propose {
                 tasks,
                 in_order,
                 all_issues,
+                schedule: None,
             } => self.propose(run_id, task, &tasks, in_order, all_issues),
+            WorkCall::Schedules => self.schedules_for_agent(run_id, task).await,
+            // Each of these ends on GitHub: filed, or worked on there.
+            WorkCall::NewIssue { .. }
+            | WorkCall::StartIssue { .. }
+            | WorkCall::StartReview { .. }
+                if self.scheduled(task)? =>
+            {
+                Err(error(
+                    ErrorCode::PermissionDenied,
+                    crate::scheduled_git::POSTS_NOTHING,
+                ))
+            }
+            _ if task.github.is_some() => Err(error(
+                ErrorCode::PermissionDenied,
+                "A task working on GitHub doesn't plan other work.",
+            )),
             // Filed on GitHub, it would carry what this chat read past the
             // internet the person kept it from.
             WorkCall::NewIssue { .. } | WorkCall::StartReview { .. }
@@ -296,7 +313,7 @@ impl CompanionHub {
         let now = self.inner.clock.now();
         let (catalog, project, settings, queue) = self.read(|r| {
             Ok((
-                r.get::<Vec<HarnessInfo>>("meta", "harnesses")?
+                r.get::<Vec<HarnessInfo>>("meta", crate::CATALOG)?
                     .unwrap_or_default(),
                 r.require::<Project>("project", task.project_id)?,
                 r.get::<GithubSettings>(crate::github::SETTINGS, task.project_id)?
@@ -460,6 +477,7 @@ impl CompanionHub {
                 approval: None,
                 review: None,
                 when_green: None,
+                scheduled: None,
             },
             repo,
             settings,
@@ -534,7 +552,7 @@ impl CompanionHub {
     ) -> Result<LaunchChoice, ProtocolError> {
         let (catalog, project, defaults) = self.read(|r| {
             Ok((
-                r.get::<Vec<HarnessInfo>>("meta", "harnesses")?
+                r.get::<Vec<HarnessInfo>>("meta", crate::CATALOG)?
                     .unwrap_or_default(),
                 r.require::<Project>("project", task.project_id)?,
                 Self::agent_preferences(r)?.launch_defaults,
@@ -670,6 +688,7 @@ impl CompanionHub {
         start: bool,
     ) -> Result<(String, Option<String>, bool), ProtocolError> {
         let envelope = CommandEnvelope::new(Command::CreateTask {
+            goal: false,
             origin: None,
             from_chat: None,
             project_id: task.project_id,
@@ -699,6 +718,7 @@ impl CompanionHub {
             },
             agent_chosen: None,
             conversation: None,
+            continue_outside: None,
             access: None,
             review: None,
         });
@@ -846,6 +866,7 @@ impl CompanionHub {
             Some(f) => format!("Find {} issues in {place}", profile_words(f)),
         };
         let envelope = CommandEnvelope::new(Command::CreateTask {
+            goal: false,
             origin: None,
             from_chat: None,
             project_id: task.project_id,
@@ -874,12 +895,15 @@ impl CompanionHub {
             placement: TaskPlacement::StartNow,
             agent_chosen: None,
             conversation: None,
+            continue_outside: None,
             // A review started by a restricted chat reads no more than it does.
             access: crate::access::held_to(crate::access::held(task), true),
             review: Some(protocol::review::ReviewRole::Find),
         });
         self.take_planned(run_id, Allowance::Start)?;
-        let receipt = self.admit(&as_creator(task), envelope).await;
+        let receipt = self
+            .admit_as(&as_creator(task), envelope, ports::RunStarter::Agent)
+            .await;
         let task_id = match (receipt.error, receipt.result) {
             (None, Some(CommandResult::TaskCreated { task_id, .. })) => task_id,
             (e, _) => {

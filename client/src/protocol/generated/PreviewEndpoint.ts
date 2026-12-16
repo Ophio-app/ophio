@@ -20,4 +20,13 @@ automatic?: boolean,
  * folder, as the agent that showed the page gave it. A server an agent
  * starts stops with its run, so the person can have Ophio start it again.
  */
-start?: string, };
+start?: string, 
+/**
+ * Whether the agent that last showed the page while it had a start
+ * command was held in a sandbox, as in a limited chat. Ophio starts the
+ * command outside the sandbox, with the person's own access, so a phone
+ * says so before it does. `None` when the computer didn't record it, as
+ * for a preview shown before it did or from an older computer: a phone
+ * treats that as possibly held, since it can't tell.
+ */
+start_sandboxed?: boolean, };

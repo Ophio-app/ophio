@@ -4,8 +4,11 @@ use super::*;
 mod boundary;
 mod computer;
 mod containment;
+mod fork;
+mod helpers;
 mod launch;
 mod sandbox;
+mod steer;
 use protocol::{
     ids::{RunId, TaskId},
     model::{ActivityStatus, ApprovalKind},
@@ -32,6 +35,7 @@ fn fixture() -> (tempfile::TempDir, CodexAdapter, RunSpec) {
     let binary = dir.path().join("fake-codex");
     test_support::executable(&binary, include_str!("../tests/fake_codex.py")).unwrap();
     let spec = RunSpec {
+        started_by: ports::RunStarter::Ophio,
         mode: protocol::model::TaskMode::Work,
         run_id: RunId::new(),
         task_id: TaskId::new(),
@@ -43,12 +47,16 @@ fn fixture() -> (tempfile::TempDir, CodexAdapter, RunSpec) {
         model: Some("requested-model".into()),
         effort: Some("high".into()),
         launch_policy: None,
+        helper_policy: None,
         resume_session: Some("resume-fixture".into()),
+        fork_from: None,
         resume_from_mode: None,
         mission: None,
         branch: None,
         start: None,
         bridge: Some(ToolBridge {
+            helper_exposure: Default::default(),
+            proposal_exposure: Default::default(),
             server_name: "computer".into(),
             command: "/fixture/computer-mcp".into(),
             args: vec!["--fixture".into()],
@@ -906,7 +914,12 @@ async fn missing_read_only_schema_is_unsupported_and_never_launches_inference() 
         spec.mode = support.mode;
         assert!(matches!(
             adapter.start_run(spec.clone()).await,
-            Err(HarnessError::Unsupported(_))
+            Err(HarnessError::Outdated {
+                update: protocol::UpdateNeeded::Agent {
+                    harness: protocol::capability::HarnessKind::Codex
+                },
+                ..
+            })
         ));
     }
     assert!(!dir.path().join("argv.json").exists());
@@ -1026,6 +1039,44 @@ async fn missing_native_instruction_field_frames_every_input_including_resume_an
 }
 
 #[test]
+fn chat_and_task_media_instructions_match_the_tools_codex_gets() {
+    use ports::bridge::ProposalExposure;
+
+    let (_dir, _adapter, mut spec) = fixture();
+    for (chat, exposure) in [
+        (false, ProposalExposure::Off),
+        (true, ProposalExposure::Chat),
+    ] {
+        let bridge = spec.bridge.as_mut().unwrap();
+        bridge.chat = chat;
+        bridge.proposal_exposure = exposure;
+        for mode in [TaskMode::Work, TaskMode::Ask, TaskMode::Plan] {
+            spec.mode = mode;
+            spec.bridge.as_mut().unwrap().read_only = mode != TaskMode::Work;
+            let (_file, server) = bridge_server(&spec).unwrap().unwrap();
+            let instructions = run_instructions(&spec, true).unwrap().unwrap();
+            let can_send = mode == TaskMode::Work;
+            assert_eq!(server.contains("\"show_person\""), can_send);
+            assert_eq!(instructions.contains("show_person"), can_send);
+            if can_send {
+                for cue in [
+                    "search your tools for show_person",
+                    "view_image only lets you inspect",
+                    "Markdown images, local paths and sandbox: links don't send media",
+                    "Only say you sent it if show_person succeeds",
+                    "show_preview for a live page",
+                ] {
+                    assert!(
+                        instructions.contains(cue),
+                        "missing {cue} in {instructions}"
+                    );
+                }
+            }
+        }
+    }
+}
+
+#[test]
 fn work_is_told_about_the_tasks_scratch_folder() {
     let (dir, _adapter, mut spec) = fixture();
     spec.scratch = Some(dir.path().join("scratch"));
@@ -1046,7 +1097,11 @@ fn work_is_told_about_the_tasks_scratch_folder() {
 #[test]
 fn mission_and_mode_share_developer_instructions_without_changing_work() {
     let (_dir, _adapter, mut spec) = fixture();
-    assert_eq!(task_instructions(&spec).unwrap(), Some(told(&spec, None)));
+    let prompt = task_instructions(&spec).unwrap().unwrap();
+    assert_eq!(prompt, told(&spec, None));
+    assert!(prompt.contains("For project and read, use the project name as shown in Ophio"));
+    assert!(prompt.contains("only when the task belongs to another project on this computer"));
+    assert!(prompt.contains("the absolute path to its folder"));
     let mission = protocol::model::Mission {
         goal: "Inspect".into(),
         bounds: vec![],
@@ -1425,6 +1480,41 @@ async fn sandbox_notification_updates_readiness_beyond_the_transcript() {
 }
 
 #[tokio::test]
+async fn skill_refresh_and_context_compaction_are_quiet_but_unknown_events_still_warn_once() {
+    let (dir, adapter, mut spec) = fixture();
+    let mut frames = vec![];
+    for method in ["skills/changed", "skills/future", "skills/future"] {
+        frames.push(json!({"method":method,"params":{}}).to_string());
+    }
+    for kind in ["contextCompaction", "futureItem"] {
+        for method in ["item/started", "item/completed"] {
+            frames.push(
+                json!({"method":method,"params":{
+                    "threadId":"thread-fixture","turnId":"turn-1","item":{"id":kind,"type":kind}
+                }})
+                .to_string(),
+            );
+        }
+    }
+    std::fs::write(dir.path().join("after-thread.jsonl"), frames.join("\n")).unwrap();
+    spec.prompt.text = "complete".into();
+    let mut run = adapter.start_run(spec).await.unwrap();
+    let mut warnings = vec![];
+    loop {
+        match event(&mut run.events).await {
+            HarnessEvent::Warning { text } => warnings.push(text),
+            HarnessEvent::Activity { .. } => panic!("bookkeeping is not a tool step"),
+            HarnessEvent::TurnStarted => break,
+            _ => {}
+        }
+    }
+    assert_eq!(warnings.len(), 2, "{warnings:?}");
+    assert!(warnings[0].contains("(skills/future)"));
+    assert!(warnings[1].contains("(futureItem)"));
+    while !matches!(event(&mut run.events).await, HarnessEvent::Exited { .. }) {}
+}
+
+#[tokio::test]
 async fn warnings_and_notices_reach_the_person_in_plain_words_once() {
     let (dir, adapter, mut spec) = fixture();
     // Codex 0.153.2 without its helper beside it (path replaced), sent at
@@ -1472,6 +1562,58 @@ async fn warnings_and_notices_reach_the_person_in_plain_words_once() {
                 .iter()
                 .any(|kind| n.contains(kind))
         ),
+        "{notes:?}"
+    );
+}
+
+// Codex 0.177.1 refusing Ophio's tool server: the chat carried on without
+// any of Ophio's tools and nobody was told.
+#[tokio::test]
+async fn codex_failing_to_start_ophios_tools_is_said_once() {
+    let (dir, adapter, mut spec) = fixture();
+    let status = |name: &str, status: &str, error: Option<&str>| {
+        json!({"method":"mcpServer/startupStatus/updated","params":{"threadId":"thread-fixture","name":name,"status":status,"error":error}}).to_string()
+    };
+    let failed = status(
+        "computer",
+        "failed",
+        Some("MCP client for `computer` failed to start: handshaking with MCP server failed\n"),
+    );
+    std::fs::write(
+        dir.path().join("after-thread.jsonl"),
+        [
+            status("computer", "starting", None),
+            failed.clone(),
+            failed,
+            // The person's own server is theirs to look after.
+            status("mine", "failed", Some("mine is broken")),
+            status("other", "ready", None),
+        ]
+        .join("\n"),
+    )
+    .unwrap();
+    spec.prompt.text = "complete".into();
+    let mut run = adapter.start_run(spec).await.unwrap();
+    let mut notes = vec![];
+    loop {
+        match event(&mut run.events).await {
+            HarnessEvent::Warning { text } => notes.push(text),
+            HarnessEvent::Exited { .. } => break,
+            _ => {}
+        }
+    }
+    let tools: Vec<_> = notes.iter().filter(|n| n.contains("tools")).collect();
+    assert_eq!(
+        tools,
+        [
+            "Codex couldn’t load Ophio’s tools, so in this chat it can’t show you pictures or previews, use checklists or ask for more access. Updating Ophio usually fixes this. Codex says: MCP client for `computer` failed to start: handshaking with MCP server failed"
+        ],
+        "{notes:?}"
+    );
+    assert!(
+        !notes
+            .iter()
+            .any(|n| n.contains("mine") || n.contains("startupStatus")),
         "{notes:?}"
     );
 }
@@ -1565,7 +1707,12 @@ async fn carrying_plan_requires_a_supported_mode_change_before_sending() {
     spec.resume_from_mode = Some(TaskMode::Plan);
     assert!(matches!(
         adapter.start_run(spec).await,
-        Err(HarnessError::Unsupported(_))
+        Err(HarnessError::Outdated {
+            update: protocol::UpdateNeeded::Agent {
+                harness: protocol::capability::HarnessKind::Codex
+            },
+            ..
+        })
     ));
     assert!(!dir.path().join("argv.json").exists());
 }
@@ -2104,4 +2251,107 @@ fn enabled_checks_prompt_is_conditional() {
             .unwrap_or_default()
             .contains("checks_read")
     );
+}
+#[cfg(unix)]
+#[tokio::test]
+async fn a_missed_check_reuses_the_last_answer_before_blocking_chats() {
+    let (dir, adapter, _) = fixture();
+    let good = adapter.probe().await;
+    assert!(good.capabilities.start_run.is_available());
+    assert!(!good.models.is_empty());
+    std::fs::write(dir.path().join("app-server-silent"), "").unwrap();
+    for _ in 0..remembered::REPEATS {
+        let info = adapter.probe().await;
+        assert!(info.capabilities.start_run.is_available());
+        assert_eq!(info.models, good.models);
+        assert!(info.catalog.unwrap().availability.is_available());
+    }
+    let info = adapter.probe().await;
+    let Availability::TemporarilyUnavailable { reason } = info.capabilities.start_run else {
+        panic!("a lasting failure must show")
+    };
+    assert!(
+        reason.contains("stopped before it answered Øphio’s readiness check"),
+        "{reason}"
+    );
+    assert!(info.models.is_empty());
+    // One good check makes the earlier answer usable again.
+    std::fs::remove_file(dir.path().join("app-server-silent")).unwrap();
+    assert!(adapter.probe().await.capabilities.start_run.is_available());
+    std::fs::write(dir.path().join("app-server-silent"), "").unwrap();
+    assert!(adapter.probe().await.capabilities.start_run.is_available());
+}
+
+/// A failed `--version` alone doesn't show Codex as missing: the last good
+/// answer stands in a few times while the program file is unchanged.
+#[tokio::test]
+async fn a_failed_version_check_reuses_the_last_version() {
+    let (dir, adapter, _) = fixture();
+    let good = adapter.probe().await;
+    assert!(good.installed.is_available());
+    let version = good.native_version.clone().unwrap();
+    std::fs::write(dir.path().join("version-fails"), "").unwrap();
+    for _ in 0..remembered::REPEATS {
+        let info = adapter.probe().await;
+        assert!(info.installed.is_available());
+        assert_eq!(info.native_version.as_deref(), Some(version.as_str()));
+        assert!(info.capabilities.start_run.is_available());
+        assert_eq!(info.models, good.models);
+    }
+    // A failure that lasts shows.
+    assert!(!adapter.probe().await.installed.is_available());
+    // A changed program file never borrows the old version.
+    std::fs::remove_file(dir.path().join("version-fails")).unwrap();
+    assert!(adapter.probe().await.installed.is_available());
+    std::fs::write(dir.path().join("version-fails"), "").unwrap();
+    let binary = dir.path().join("fake-codex");
+    let mut script = std::fs::read_to_string(&binary).unwrap();
+    script.push_str("\n# replaced\n");
+    std::fs::write(&binary, script).unwrap();
+    assert!(!adapter.probe().await.installed.is_available());
+}
+
+/// Codex's helpers ask under their own thread and turn. Their approvals reach
+/// the person and the run carries on; a thread nobody announced is declined.
+#[tokio::test]
+async fn a_helpers_approval_reaches_the_person_without_ending_the_run() {
+    let (dir, adapter, mut spec) = fixture();
+    spec.prompt.text = "helper".into();
+    let mut run = adapter.start_run(spec).await.unwrap();
+    let mut approval = None;
+    let mut declined = false;
+    while approval.is_none() || !declined {
+        match event(&mut run.events).await {
+            HarnessEvent::ApprovalRequested(event) => approval = Some(event),
+            HarnessEvent::Warning { text } if text.contains("doesn’t know") => declined = true,
+            HarnessEvent::Exited { exit, .. } => panic!("the run ended: {exit:?}"),
+            _ => {}
+        }
+    }
+    let approval = approval.unwrap();
+    assert_eq!(approval.kind, ApprovalKind::FileEdit);
+    assert!(
+        approval
+            .detail
+            .as_deref()
+            .is_some_and(|detail| detail.contains("/work/helper.txt")),
+        "{:?}",
+        approval.detail
+    );
+    run.control
+        .resolve_approval(&approval.native_request_id, &ApprovalDecision::Allow)
+        .await
+        .unwrap();
+    loop {
+        if let HarnessEvent::Exited { exit, .. } = event(&mut run.events).await {
+            assert_eq!(exit, RunExit::Completed);
+            break;
+        }
+    }
+    let raw = std::fs::read_to_string(dir.path().join("stdin.jsonl")).unwrap();
+    assert!(raw.contains("{\"id\":81,\"result\":{\"decision\":\"accept\"}}"));
+    let refused = |line: &str| {
+        serde_json::from_str::<Value>(line).is_ok_and(|v| v["id"] == 82 && v["error"].is_object())
+    };
+    assert!(raw.lines().any(refused));
 }

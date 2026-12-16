@@ -388,12 +388,14 @@ impl Approvals for OwnerApprovals {
                 }
                 let task_id = TaskId::new();
                 let task = Task {
+                    goal: None,
                     checking: None,
                     task_id,
                     project_id: self.project_id,
                     kind: TaskKind::Coding,
                     origin: None,
                     from_chat: None,
+                    instructions_from_person: false,
                     mode: TaskMode::Work,
                     title: title.clone(),
                     state: TaskState::Completed,
@@ -406,6 +408,7 @@ impl Approvals for OwnerApprovals {
                     start: None,
                     browser: false,
                     conversation: false,
+                    continued_from: None,
                     access: None,
                     access_blocked: None,
                     github: Some(Box::new(TaskGithub {
@@ -441,6 +444,7 @@ impl Approvals for OwnerApprovals {
                         approval: None,
                         review: None,
                         when_green: None,
+                        scheduled: None,
                     })),
                     wake: None,
                     asked_by: None,
@@ -455,6 +459,7 @@ impl Approvals for OwnerApprovals {
                     status_line: None,
                     review: None,
                     notify_done: false,
+                    repeat_offer: None,
                 };
                 tx.put("task", task_id, &task)?;
                 tx.emit(Event::TaskUpserted { task })?;
@@ -476,6 +481,8 @@ impl Approvals for OwnerApprovals {
                     account_id: None,
                     alert: None,
                     alert_handled_at: None,
+                    schedule_digest: false,
+                    schedule_digest_deferred: false,
                     agent_update: None,
                     new_version: None,
                 };

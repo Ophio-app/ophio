@@ -55,6 +55,8 @@ export async function stageRecovery(
     throw new Error(
       "The destination changed after you compared it. Nothing was written. Your choice is kept; refresh and compare again.",
     );
+  if (store.draft(base.root_id, base.path) !== existing)
+    throw new Error("The draft changed while checking the destination. Review the latest draft first. The recovery copy is kept.");
   store.saveDraft({
     base,
     text: lf(selected.text),

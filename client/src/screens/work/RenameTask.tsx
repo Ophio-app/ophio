@@ -14,7 +14,7 @@ import { useLocalText } from "./local";
 import { CommandFeedback, useCanWork, useUnconfirmedCommand } from "./shared";
 
 /** The title field and Save title, for a sheet that renames `task`. */
-export function RenameFields({ task, onDone }: { task: Task; onDone: () => void }) {
+function RenameFields({ task, onDone }: { task: Task; onDone: () => void }) {
   const { profile } = useApp();
   const send = useCommand();
   const can = useCanWork();

@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { PRODUCT_NAME } from "../../brand";
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
+import { Star } from "lucide-react";
+import { canAnswerStarPrompt, saveStarPromptAnswer, starOphio } from "../../app/starOphio";
 import { useApp, useHost, useLink } from "../../app/context";
 import { Button } from "../../design/Button";
 import { onIPhone } from "../../design/formFactor";
@@ -78,6 +80,34 @@ function Notices() {
   return <pre className="settings-notices">{text}</pre>;
 }
 
+function StarOphioEntry() {
+  const { platform, session } = useApp();
+  const [pending, setPending] = useState(false);
+  const [message, setMessage] = useState("");
+  const acting = useRef(false);
+  const star = async () => {
+    if (acting.current) return;
+    acting.current = true;
+    setPending(true);
+    setMessage("");
+    try {
+      setMessage(await starOphio(session, platform));
+      if (canAnswerStarPrompt(session)) {
+        await saveStarPromptAnswer(session, "handled").catch(() => undefined);
+      }
+    } catch {
+      setMessage("Couldn’t open the GitHub page. Try again when you’re ready.");
+    } finally {
+      acting.current = false;
+      setPending(false);
+    }
+  };
+  return <>
+    <Button variant="quiet" icon={Star} pending={pending} onClick={() => void star()}>Star Ophio on GitHub</Button>
+    {message && <p className="settings-meta" role="status">{message}</p>}
+  </>;
+}
+
 export function Versions() {
   const { platform, profile, session } = useApp();
   const negotiated = useStore(session.negotiated, (s) => s);
@@ -152,7 +182,9 @@ export function Versions() {
         {needsAction && compatibilityNotice}
         <p>{protectionWords(profile.keyProtection ?? info?.keyProtection)}</p>
         <p className="settings-meta">
-          {installerWords(info?.installerPackage, !!platform.appUpdate)}
+          {platform.appUpdateSource === "google-play"
+            ? "Google Play keeps this app up to date."
+            : installerWords(info?.installerPackage, !!platform.appUpdate)}
         </p>
         {/* Protocol numbers are for support; they come forward only when
             the two sides can't work together fully. */}
@@ -177,6 +209,7 @@ export function Versions() {
           </>
         )}
       </div>
+      <StarOphioEntry />
       <Sheet
         open={notices}
         onClose={() => setNotices(false)}

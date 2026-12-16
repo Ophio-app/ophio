@@ -6,8 +6,10 @@
 // their message; every activity is reachable by expanding its group.
 
 import { applyDeliveries, withdrawnByRevocation, withdrawnByStop } from "../../state/timeline";
+import { isVisual, type ResultItem } from "./resultItems";
 import { toolLabel } from "./toolInput";
-import type { AnnotationBundle, DeliveryState, NotRun, ReceiptFact, Run, HumanCheck, HumanResolution, RunState, Shown, TaskMode, TimelineItem } from "../../protocol/types";
+import type { StruggleSummary } from "../RunStruggle";
+import type { AnnotationBundle, DeliveryState, NotRun, ReceiptFact, Run, HumanCheck, HumanResolution, RunState, Shown, TaskMode, TimelineItem, UpdateNeeded } from "../../protocol/types";
 
 export type ActivityItem = TimelineItem & { item: Extract<TimelineItem["item"], { kind: "activity" }> };
 /** A tool call as one row: its start, updated in place by later reports
@@ -27,16 +29,18 @@ export type Row =
   /** `withdrawn`: how many held messages Stop withdrew from this run. */
   /** `mode`: as the run recorded it, absent on runs recorded before it was kept. */
   /** `cutOff`: a chat's reply cut off whose agent and what it started have stopped; the next message carries on from it. */
-  | { kind: "run_ended"; key: string; at: number; runId: string; state: RunState; mode: TaskMode | undefined; withdrawn: number; cutOff?: boolean }
+  | { kind: "run_ended"; key: string; at: number; runId: string; state: RunState; mode: TaskMode | undefined; withdrawn: number; cutOff?: boolean; struggle?: StruggleSummary }
   | { kind: "receipt"; key: string; at: number; summary: string; outcome: ReceiptOutcome; stopOf?: string }
   | { kind: "decision"; key: string; at: number; runId: string; decision: HumanResolution }
   | { kind: "helpers_checked"; key: string; at: number; runId: string; decision: HumanCheck }
-  | { kind: "note"; key: string; at: number; text: string }
+  /** `update`: the note says what was refused until something is updated. */
+  | { kind: "note"; key: string; at: number; text: string; update?: UpdateNeeded }
   /** What the agent showed the person, or asked them to do, through Ophio. */
-  | { kind: "shown"; key: string; at: number; shown: Shown };
+  | { kind: "shown"; key: string; at: number; shown: Shown }
+  | { kind: "results"; key: string; at: number; fromTask: string; items: ResultItem[] };
 
 /** A receipt is confirmed only when every fact is; any failure outranks an open one. */
-export type ReceiptOutcome = "confirmed" | "open" | "failed";
+type ReceiptOutcome = "confirmed" | "open" | "failed";
 
 function outcome(facts: ReceiptFact[]): ReceiptOutcome {
   if (facts.some((f) => f.status === "failed")) return "failed";
@@ -45,7 +49,7 @@ function outcome(facts: ReceiptFact[]): ReceiptOutcome {
 }
 
 /** Keep late receipts with their run even when a newer run has already begun. */
-export function conversationRuns(items: TimelineItem[], runs: Run[]): { items: TimelineItem[]; ids: string[] } {
+function conversationRuns(items: TimelineItem[], runs: Run[]): { items: TimelineItem[]; ids: string[] } {
   const starts = new Map<string, number>();
   for (const item of items) if (item.run_id && !starts.has(item.run_id)) starts.set(item.run_id, item.at);
   for (const run of runs) starts.set(run.run_id, run.admitted_at);
@@ -130,17 +134,23 @@ export function rows(items: TimelineItem[], runs: Run[] = [], conversation = fal
         break;
       case "run_ended":
         for (const r of out) if (r.kind === "steps" && r.steps[0]?.run_id === b.run_id) Object.assign(r, { ended: true }, b.state === "interrupted" && { stopped: true });
-        out.push({ kind: "run_ended", key, at: it.at, runId: b.run_id, state: b.state, mode: runs.find(r => r.run_id === b.run_id)?.mode, withdrawn: withdrawnFrom.get(b.run_id) ?? 0 });
+        out.push({ kind: "run_ended", key, at: it.at, runId: b.run_id, state: b.state, mode: runs.find(r => r.run_id === b.run_id)?.mode, withdrawn: withdrawnFrom.get(b.run_id) ?? 0, ...(b.struggle && { struggle: b.struggle }) });
         break;
       case "receipt":
         out.push({ kind: "receipt", key, at: it.at, summary: b.receipt.summary, outcome: outcome(b.receipt.facts), ...(b.receipt.kind === "stop_task" && it.run_id ? { stopOf: it.run_id } : {}) });
         break;
       case "note":
-        out.push({ kind: "note", key, at: it.at, text: b.text });
+        out.push({ kind: "note", key, at: it.at, text: b.text, ...(b.update && { update: b.update }) });
         break;
-      case "shown":
-        out.push({ kind: "shown", key, at: it.at, shown: b.shown });
+      case "shown": {
+        if (conversation && b.from_task && isVisual(b.shown)) {
+          const last = out.at(-1);
+          const result = { key, at: it.at, shown: b.shown };
+          if (last?.kind === "results" && last.fromTask === b.from_task) last.items.push(result);
+          else out.push({ kind: "results", key, at: it.at, fromTask: b.from_task, items: [result] });
+        } else out.push({ kind: "shown", key, at: it.at, shown: b.shown });
         break;
+      }
     }
   }
   // Run admission can arrive before its first timeline entry.
@@ -213,6 +223,12 @@ export const cutOffRun = (run: Run): boolean =>
 export function keepUnchanged(prev: Row[], next: Row[]): Row[] {
   const earlier = new Map(prev.map((row) => [row.key, row]));
   return next.map((row) => {
+    // Loading an earlier page can extend the first batch at its front. Keep
+    // the mounted group (and a playing video) anchored to its original key.
+    if (row.kind === "results" && !earlier.has(row.key)) {
+      const anchor = row.items.find(item => earlier.has(item.key));
+      if (anchor) return { ...row, key: anchor.key };
+    }
     const before = earlier.get(row.key);
     return before && sameData(before, row) ? before : row;
   });

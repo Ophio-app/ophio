@@ -22,6 +22,9 @@ struct FakeGithub {
     /// The repository GitHub's copy of a commit's files is read from,
     /// where no answer is recorded.
     files_from: Mutex<Option<PathBuf>>,
+    /// A bare repository standing in for GitHub's, for fetching a branch.
+    /// Without one, a branch is fetched from `files_from`'s `origin`.
+    remote: Mutex<Option<PathBuf>>,
 }
 #[derive(Debug)]
 struct Paused {
@@ -116,13 +119,43 @@ impl Github for FakeGithub {
     async fn report_git(
         &self,
         repository: &str,
-        _mirror: &Path,
+        mirror: &Path,
         operation: ports::github::ReportGit,
     ) -> Result<(), GithubError> {
+        use ports::github::ReportGit;
         let call = format!("GIT {repository} {operation:?}");
         self.calls.lock().unwrap().push((call.clone(), Value::Null));
         self.then(&call).await;
-        Ok(())
+        let remote = self.remote.lock().unwrap().clone();
+        let failed = |what: &str| GithubError::Status {
+            code: 500,
+            message: format!("Synthetic: {what} failed"),
+        };
+        let git = |args: &[String]| {
+            let ok = (std::process::Command::new("git").arg("-C").arg(mirror))
+                .args(args)
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .is_ok_and(|s| s.success());
+            ok.then_some(()).ok_or_else(|| failed("git"))
+        };
+        match operation {
+            ReportGit::FetchBranch { branch } => {
+                let (from, source) = match (remote, self.files_from.lock().unwrap().clone()) {
+                    (Some(remote), _) => (remote, format!("refs/heads/{branch}")),
+                    (None, Some(dir)) => (dir, format!("refs/remotes/origin/{branch}")),
+                    (None, None) => return Err(failed("fetch")),
+                };
+                git(&[
+                    "fetch".into(),
+                    "-q".into(),
+                    from.to_string_lossy().into_owned(),
+                    format!("+{source}:refs/remotes/origin/{branch}"),
+                ])
+            }
+            _ => Ok(()),
+        }
     }
     async fn rest(
         &self,
@@ -257,16 +290,17 @@ async fn repo_with(admin: bool, configure: impl FnOnce(HubBuilder) -> HubBuilder
     fetched_base(&dir, &[]);
     f.hub
         .write(|tx| {
-            let mut infos: Vec<HarnessInfo> = tx.read().require("meta", "harnesses")?;
+            let mut infos: Vec<HarnessInfo> = tx.read().require("meta", crate::CATALOG)?;
             infos[0].modes = [TaskMode::Ask, TaskMode::Plan, TaskMode::Work]
                 .into_iter()
                 .map(|mode| ModeSupport {
                     mode,
                     availability: Availability::Available,
                     enforcement: "Synthetic fixture restriction".into(),
+                    update: None,
                 })
                 .collect();
-            tx.put("meta", "harnesses", &infos)
+            tx.put("meta", crate::CATALOG, &infos)
         })
         .unwrap();
     gh.answer("GET /user", json!({ "login": "me" }));
@@ -281,7 +315,10 @@ async fn repo_with(admin: bool, configure: impl FnOnce(HubBuilder) -> HubBuilder
             "permissions": { "admin": admin, "push": true },
         }),
     );
-    gh.answer("GET /repos/octo/app/rules/branches/main", json!([]));
+    gh.answer(
+        "GET /repos/octo/app/rules/branches/main?per_page=100",
+        json!([]),
+    );
     gh.refuse("GET /repos/octo/app/branches/main/protection", 404);
     gh.answer(
         "GET /repos/octo/app/branches/main",
@@ -367,6 +404,7 @@ impl Repo {
             .submit(
                 &Caller::local_owner(),
                 CommandEnvelope::new(Command::CreateTask {
+                    goal: false,
                     origin: None,
                     from_chat: None,
                     github: Some(Box::new(link)),
@@ -392,6 +430,7 @@ impl Repo {
                     place: None,
                     browser: None,
                     conversation: None,
+                    continue_outside: None,
                     access: None,
                     review: None,
                 }),
@@ -478,7 +517,7 @@ async fn a_project_reads_its_repository_and_says_what_through_merge_risks() {
 
     // A ruleset that asks for a pull request protects it.
     (r.gh).answer(
-        "GET /repos/octo/app/rules/branches/main",
+        "GET /repos/octo/app/rules/branches/main?per_page=100",
         json!([{ "type": "pull_request" }]),
     );
     let repo = r.f.hub.github_repo(r.project_id).await.unwrap();
@@ -1295,6 +1334,52 @@ async fn merging_needs_the_head_the_person_saw_and_their_phone() {
 }
 
 #[tokio::test]
+async fn a_merge_whose_answer_is_lost_is_read_back_and_recorded() {
+    let r = repo(true).await;
+    r.set(drafts()).await.unwrap();
+    r.gh.answer("GET /repos/octo/app/pulls/7", pull(7, "octo/app", "me"));
+    let task = r
+        .link(GithubLink::Pr { number: 7 }, "Finish it")
+        .await
+        .unwrap();
+    let merge = |head: &str| GithubAction::MergePr {
+        project_id: r.project_id,
+        repo: "octo/app".into(),
+        number: 7,
+        expected_head: head.into(),
+        method: MergeMethod::Squash,
+        approval_shown: None,
+    };
+    let owner = Caller::local_owner();
+    r.gh.query("pullRequest(number", pr_answer("def", false, "CLEAN"));
+    r.gh.refuse("PUT /repos/octo/app/pulls/7/merge", 502);
+    // GitHub merged it, but its answer never arrived.
+    let mut merged = pr_answer("def", false, "CLEAN");
+    merged["repository"]["pullRequest"]["state"] = json!("MERGED");
+    let gh = r.gh.clone();
+    r.gh.meanwhile("/merge", move || gh.query("pullRequest(number", merged));
+    r.act(&owner, merge("def")).await.unwrap();
+    let task: Task = r.f.hub.read(|x| x.require("task", task.task_id)).unwrap();
+    let github = task.github.unwrap();
+    assert_eq!(github.stage, Some(PrStage::Merged));
+    assert_eq!(github.pr.unwrap().state, PrState::Merged);
+    r.f.close().await;
+
+    // One GitHub refused is refused, without reading it back.
+    let r = repo(true).await;
+    r.set(drafts()).await.unwrap();
+    r.gh.answer("GET /repos/octo/app/pulls/7", pull(7, "octo/app", "me"));
+    (r.link(GithubLink::Pr { number: 7 }, "Finish it").await).unwrap();
+    r.gh.query("pullRequest(number", pr_answer("def", false, "CLEAN"));
+    r.gh.refuse("PUT /repos/octo/app/pulls/7/merge", 405);
+    let read = r.queried("pullRequest(number");
+    assert!(r.act(&owner, merge("def")).await.is_err());
+    // Refused outright, it isn't read back.
+    assert_eq!(r.queried("pullRequest(number"), read);
+    r.f.close().await;
+}
+
+#[tokio::test]
 async fn the_persons_ready_and_merge_act_only_on_the_repository_they_read() {
     let r = repo(true).await;
     r.set(drafts()).await.unwrap();
@@ -1487,6 +1572,12 @@ mod work_tools_tests;
 
 #[path = "github_run_tests.rs"]
 mod github_run_tests;
+
+#[path = "github_schedule_tests.rs"]
+mod github_schedule_tests;
+
+#[path = "github_briefing_tests.rs"]
+mod github_briefing_tests;
 
 #[path = "github_together_tests.rs"]
 mod github_together_tests;

@@ -62,6 +62,7 @@ async fn capture_and_upload_links_survive_restart_and_paginate_without_labels() 
         mark_ids: vec![mark],
     };
     let request = CommandEnvelope::new(Command::CreateTask {
+        goal: false,
         origin: None,
         from_chat: None,
         github: None,
@@ -84,6 +85,7 @@ async fn capture_and_upload_links_survive_restart_and_paginate_without_labels() 
         place: None,
         browser: None,
         conversation: None,
+        continue_outside: None,
         access: None,
         review: None,
     });
@@ -349,6 +351,7 @@ async fn preview_capture_provenance_is_retained_with_the_reviewed_bundle() {
         .submit(
             &owner,
             CommandEnvelope::new(Command::CreateTask {
+                goal: false,
                 origin: None,
                 from_chat: None,
                 github: None,
@@ -371,6 +374,7 @@ async fn preview_capture_provenance_is_retained_with_the_reviewed_bundle() {
                 place: None,
                 browser: None,
                 conversation: None,
+                continue_outside: None,
                 access: None,
                 review: None,
             }),
@@ -393,4 +397,49 @@ async fn preview_capture_provenance_is_retained_with_the_reviewed_bundle() {
         stored.sources[0].captured_at,
         reviewed.sources[0].captured_at
     );
+}
+
+/// A tree with more changed names than one read holds is dirty, not of
+/// unknown state.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_repository_with_many_new_files_is_recorded_dirty() {
+    let dir = tempfile::tempdir().unwrap();
+    let folder = dir.path();
+    let git = |args: &[&str]| {
+        let status = std::process::Command::new("git")
+            .args([
+                "-c",
+                "user.name=Test",
+                "-c",
+                "user.email=test@example.invalid",
+            ])
+            .args(args)
+            .current_dir(folder)
+            .env_remove("GIT_DIR")
+            .env_remove("GIT_WORK_TREE")
+            .status()
+            .unwrap();
+        assert!(status.success(), "{args:?}");
+    };
+    git(&["init", "-q"]);
+    std::fs::write(folder.join("readme.md"), "hello").unwrap();
+    git(&["add", "readme.md"]);
+    git(&["commit", "-q", "-m", "first"]);
+    let path = folder.to_string_lossy();
+    let clean = crate::results::repository_revision(&path, protocol::time::Timestamp(0))
+        .await
+        .unwrap();
+    assert_eq!(clean.dirty, Some(false));
+    for i in 0..300 {
+        std::fs::write(
+            folder.join(format!("a-rather-long-new-file-name-{i:04}.txt")),
+            "",
+        )
+        .unwrap();
+    }
+    let dirty = crate::results::repository_revision(&path, protocol::time::Timestamp(0))
+        .await
+        .unwrap();
+    assert_eq!(dirty.dirty, Some(true));
 }

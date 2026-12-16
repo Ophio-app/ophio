@@ -31,6 +31,8 @@ async fn watched() -> Watched {
     let run = run_started(&f, task).await;
     let target = f.desktop.target.lock().unwrap().target_id;
     let binding = BridgeBinding {
+        proposal_exposure: Default::default(),
+        helper_exposure: Default::default(),
         checks: false,
         run_id: run,
         target_id: Some(target),
@@ -148,6 +150,76 @@ async fn an_agent_whose_screen_lapsed_waits_for_the_person_to_hand_it_back() {
     assert!(matches!(w.types().await.unwrap(), BridgeResponse::Done));
     assert_eq!(w.injected(), 1);
     w.f.close().await;
+}
+
+/// A program on the computer, an agent's own included, can't give the
+/// screen back: only the person's phone hands it back, as only it takes over.
+#[tokio::test]
+async fn only_a_paired_device_hands_the_screen_back() {
+    let w = lapsed().await;
+    let typing = w.types();
+    w.asked().await;
+    let refused = (w.f.hub)
+        .control_command(
+            &Caller::local_owner(),
+            &Command::ReturnToAgent {
+                target_id: w.target,
+                run_id: w.run,
+            },
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.code, ErrorCode::PermissionDenied, "{refused:?}");
+    assert!(refused.message.contains("paired device"), "{refused:?}");
+    // The agent still waits for the person, and nothing was typed.
+    tokio::time::sleep(Duration::from_millis(100)).await;
+    assert!(!typing.is_finished());
+    assert!(w.paused().unwrap().resolved_at.is_none());
+    assert_eq!(w.injected(), 0);
+    let view = (w.f.hub)
+        .read(|r| r.get::<TargetControlView>("control", w.target))
+        .unwrap()
+        .unwrap();
+    // Still paused under its lapsed lease, not granted a new one.
+    assert_eq!(view.input_state, InputState::Paused, "{view:?}");
+    assert_eq!(view.lease.as_ref().unwrap().generation, 1, "{view:?}");
+    typing.abort();
+    w.f.close().await;
+}
+
+/// While an agent's lease is active, what is typed on the computer may be
+/// the agent's; once it lapses, the agent can't type.
+#[tokio::test]
+async fn an_agent_drives_the_screen_only_while_its_lease_is_active() {
+    let w = watched().await;
+    assert!(w.f.hub.agent_holds_input().await);
+    w.f.clock.advance(Duration::from_secs(4));
+    let typing = w.types();
+    w.asked().await;
+    assert!(!w.f.hub.agent_holds_input().await);
+    typing.abort();
+    w.f.close().await;
+    // Taking over or pausing gives the screen to the person at once.
+    for take in [true, false] {
+        let w = watched().await;
+        assert!(w.f.hub.agent_holds_input().await);
+        let command = if take {
+            Command::TakeOver {
+                target_id: w.target,
+                geometry_revision: 1,
+            }
+        } else {
+            Command::PauseInput {
+                target_id: w.target,
+            }
+        };
+        w.f.hub
+            .control_command(&w.phone, &command)
+            .await
+            .unwrap_or_else(|e| panic!("{command:?}: {e:?}"));
+        assert!(!w.f.hub.agent_holds_input().await, "{command:?}");
+        w.f.close().await;
+    }
 }
 
 #[tokio::test]

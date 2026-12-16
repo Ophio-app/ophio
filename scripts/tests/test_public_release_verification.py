@@ -34,12 +34,11 @@ def public_line(certificate: str) -> str:
     return f'const PUBLIC_CERT_SHA256: &str = "{certificate}";'
 
 
-def personal_line(certificate: str = PERSONAL) -> str:
-    return f'const PERSONAL_CERT_SHA256: &str = "{certificate}";'
+PERSONAL_LINE = 'const PERSONAL_CERT_SHA256: &str = ::core::env!("OPHIO_COMPILED_PERSONAL_CERT_SHA256");'
 
 
-def declaration(certificate: str, personal: str = PERSONAL) -> str:
-    return "\n".join((public_line(certificate), personal_line(personal), CHOICE)) + "\n"
+def declaration(certificate: str) -> str:
+    return "\n".join((public_line(certificate), PERSONAL_LINE, CHOICE)) + "\n"
 
 
 def trust(root: Path, certificate: str) -> Path:
@@ -58,17 +57,19 @@ class SourcePinTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         self.source = trust(self.root, "1" * 64)
+        self.enterContext(mock.patch.object(sign_android, "PUBLIC_CERTIFICATE", "1" * 64))
         patch = mock.patch.dict(os.environ)
         patch.start()
         self.addCleanup(patch.stop)
         os.environ.pop("OPHIO_PERSONAL_SIGNING", None)
+        os.environ["OPHIO_PERSONAL_CERT_SHA256"] = PERSONAL
 
-    def test_literal_pins_and_non_declaration_references(self):
+    def test_public_pin_and_non_declaration_references(self):
         self.source.write_text(
             declaration("1" * 64) + '\nfn pin() -> &\'static str { RELEASE_CERT_SHA256 }\n',
             encoding="utf-8",
         )
-        self.assertEqual(release_common.companion_certificates(self.root), ("1" * 64, PERSONAL))
+        self.assertEqual(release_common.companion_certificates(self.root), ("1" * 64, None))
         self.assertEqual(release_common.release_certificate(self.root), "1" * 64)
 
     def test_the_build_setting_chooses_the_pin_as_the_companion_does(self):
@@ -91,11 +92,12 @@ class SourcePinTests(unittest.TestCase):
                 release_common.release_environment("linux", self.root)
         with mock.patch.dict(os.environ, {"OPHIO_PUBLIC_RELEASE": "1", "OPHIO_PERSONAL_SIGNING": "0"}):
             self.assertTrue(sign_android.public_build_check(self.root))
+            self.assertNotIn("OPHIO_PERSONAL_CERT_SHA256", release_common.release_environment("linux", self.root))
 
     def test_fake_declarations_in_comments_and_strings_cannot_override_pin(self):
         fakes = (
             public_line("2" * 64),
-            personal_line("2" * 64),
+            PERSONAL_LINE,
             'pub const RELEASE_CERT_SHA256: &str = "' + "2" * 64 + '";',
             CHOICE.replace("PERSONAL_CERT_SHA256 }", "PUBLIC_CERT_SHA256 }"),
         )
@@ -113,7 +115,7 @@ class SourcePinTests(unittest.TestCase):
             for prefix in prefixes:
                 with self.subTest(prefix=prefix):
                     self.source.write_text(prefix + declaration("1" * 64), encoding="utf-8")
-                    self.assertEqual(release_common.companion_certificates(self.root), ("1" * 64, PERSONAL))
+                    self.assertEqual(release_common.companion_certificates(self.root), ("1" * 64, None))
                     with mock.patch.dict(os.environ, {"OPHIO_PUBLIC_RELEASE": "1"}):
                         self.assertTrue(sign_android.public_build_check(self.root))
 
@@ -133,18 +135,18 @@ class SourcePinTests(unittest.TestCase):
             'const NOTES: &str = r#"' + good + '"#;',
             good + good,
             good + public_line("2" * 64),
-            good + personal_line("2" * 64),
+            good + PERSONAL_LINE,
             good + 'const RELEASE_CERT_SHA256: &str = env!("PIN");',
             "macro_rules! unused { () => { " + good + " } }",
             "mod unrelated { " + good + " }",
             "some_macro!(" + good + ");",
             '#[cfg(feature = "other")]\n' + good + '#[cfg(not(feature = "other"))]\n' + good,
             # Each part missing.
-            personal_line() + "\n" + CHOICE,
+            PERSONAL_LINE + "\n" + CHOICE,
             public_line("1" * 64) + "\n" + CHOICE,
-            public_line("1" * 64) + "\n" + personal_line(),
+            public_line("1" * 64) + "\n" + PERSONAL_LINE,
             # The earlier single pin is no longer how the companion chooses.
-            public_line("1" * 64) + "\n" + personal_line() + "\n"
+            public_line("1" * 64) + "\n" + PERSONAL_LINE + "\n"
             + 'pub const RELEASE_CERT_SHA256: &str = "' + "1" * 64 + '";',
             # The public pin, malformed.
             good.replace(literal, 'concat!(' + literal + ')'),
@@ -153,10 +155,10 @@ class SourcePinTests(unittest.TestCase):
             good.replace("1" * 64, "A" * 64),
             good.replace("1" * 64, "1" * 63),
             good.replace(literal + ";", literal),
-            # The personal pin, malformed or equal to the public one.
-            good.replace(PERSONAL, PERSONAL.upper().replace("3", "B")),
-            good.replace(PERSONAL, "3" * 65),
-            declaration("1" * 64, "1" * 64),
+            # The private input must come only from the build script's exact declaration.
+            good.replace("OPHIO_COMPILED_PERSONAL_CERT_SHA256", "PIN"),
+            good.replace("::core::env!", "env!"),
+            good.replace(PERSONAL_LINE, f'const PERSONAL_CERT_SHA256: &str = "{PERSONAL}";'),
             # The choice, altered.
             good.replace("{ PERSONAL_CERT_SHA256 } else { PUBLIC_CERT_SHA256 }", "{ PUBLIC_CERT_SHA256 } else { PERSONAL_CERT_SHA256 }"),
             good.replace("cfg!(ophio_personal_signing)", "cfg!(not(ophio_personal_signing))"),
@@ -195,7 +197,8 @@ class SourcePinTests(unittest.TestCase):
             release_common.release_certificate(self.root)
 
     def test_executable_must_carry_only_the_selected_ascii_pin(self):
-        self.source.write_text(declaration("a" * 64, "b" * 64), encoding="utf-8")
+        self.source.write_text(declaration("a" * 64), encoding="utf-8")
+        os.environ["OPHIO_PERSONAL_CERT_SHA256"] = "b" * 64
         for mode, chosen, other in (("0", b"a" * 64, b"b" * 64), ("1", b"b" * 64, b"a" * 64)):
             with self.subTest(mode=mode), mock.patch.dict(os.environ, {"OPHIO_PERSONAL_SIGNING": mode}):
                 release_common.require_executable_trust(b"binary\0" + chosen + b"\0rest", self.root)
@@ -203,10 +206,10 @@ class SourcePinTests(unittest.TestCase):
                     with self.subTest(data=data), self.assertRaisesRegex(ReleaseError, "rebuild.*OPHIO_PERSONAL_SIGNING"):
                         release_common.require_executable_trust(data, self.root)
 
-    def test_the_real_companion_source_names_both_pins(self):
-        public, personal = release_common.companion_certificates()
-        self.assertEqual(personal, sign_android.PERSONAL_CERTIFICATE)
-        self.assertEqual(public, sign_android.public_certificate(release_common.ROOT / sign_android.POLICY))
+    def test_public_packaging_rejects_development_binary_without_knowing_its_pin(self):
+        os.environ.pop("OPHIO_PERSONAL_CERT_SHA256")
+        with self.assertRaisesRegex(ReleaseError, "rebuild"):
+            release_common.require_executable_trust(b"1" * 64 + b"app.ophio.dev/app.ophio.MainActivity", self.root)
 
 
 @unittest.skipUnless(os.environ.get("OPHIO_SIGNING_TEST_SDK"), "Set OPHIO_SIGNING_TEST_SDK for disposable real Android tool tests")
@@ -263,6 +266,7 @@ class PublicApkVerificationTests(unittest.TestCase):
         self.addCleanup(temporary.cleanup)
         self.root = Path(temporary.name)
         trust(self.root, self.certificate)
+        self.enterContext(mock.patch.object(sign_android, "PUBLIC_CERTIFICATE", self.certificate))
         self.apk = self.root / "phone.apk"
         self.apk.write_bytes(self.valid)
         patch = mock.patch.dict(os.environ, {
@@ -303,10 +307,6 @@ class PublicApkVerificationTests(unittest.TestCase):
             with self.assertRaises(ReleaseError):
                 release_common.phone_app_bytes(self.root)
 
-    def test_public_mode_cannot_return_a_mutable_source_path(self):
-        with self.assertRaisesRegex(ReleaseError, "verified phone_app_bytes"):
-            release_common.phone_app(self.root)
-
     def test_source_replaced_during_verification_cannot_change_returned_bytes(self):
         original = sign_android.verify
         stages = []
@@ -325,7 +325,6 @@ class PublicApkVerificationTests(unittest.TestCase):
     def test_personal_mode_preserves_certificate_only_flow_without_sdk(self):
         # Existing personal fixtures and callers need no new SDK dependency.
         with mock.patch.dict(os.environ, {"OPHIO_PUBLIC_RELEASE": "0", "OPHIO_ANDROID_BUILD_TOOLS": ""}), mock.patch.object(sign_android, "verify") as verify:
-            self.assertEqual(release_common.phone_app(self.root), self.apk)
             self.assertEqual(release_common.phone_app_bytes(self.root), self.valid)
             verify.assert_not_called()
 
@@ -383,7 +382,7 @@ class PublicApkVerificationTests(unittest.TestCase):
 
     def test_valid_signature_with_wrong_certificate_is_rejected(self):
         trust(self.root, "2" * 64)
-        with self.assertRaises(ReleaseError):
+        with mock.patch.object(sign_android, "PUBLIC_CERTIFICATE", "2" * 64), self.assertRaises(ReleaseError):
             release_common.phone_app_bytes(self.root)
 
 

@@ -671,6 +671,35 @@ fn gc_retains_shared_blobs_referenced_by_recent_manifests() {
 }
 
 #[test]
+fn gc_removes_files_left_by_interrupted_writes() {
+    let (dir, store) = fixture();
+    let project = dir.path().join("project");
+    let data = dir.path().join("data");
+    write(&project, "kept.txt", "kept content");
+    let kept = store.capture(&project, None).unwrap();
+    // What a crash between creating and renaming a temporary file leaves.
+    fs::write(data.join("blobs").join(".tmpAbC123"), b"half a blob").unwrap();
+    fs::write(data.join("manifests").join(".tmpDeF456"), b"{\"half").unwrap();
+    fs::create_dir(data.join("blobs").join(".tmpfolder")).unwrap();
+
+    let report = store.gc_at(14, SystemTime::now()).unwrap();
+
+    assert!(!data.join("blobs").join(".tmpAbC123").exists());
+    assert!(!data.join("manifests").join(".tmpDeF456").exists());
+    assert!(data.join("blobs").join(".tmpfolder").is_dir());
+    assert_eq!(report.blobs_removed, 0);
+    assert_eq!(report.manifests_removed, 0);
+    assert_eq!(report.bytes_removed, 17);
+    assert!(store.load_manifest(&kept.id).is_ok());
+    assert_eq!(
+        store
+            .read_blob(kept.files["kept.txt"].hash.as_ref().unwrap())
+            .unwrap(),
+        b"kept content"
+    );
+}
+
+#[test]
 fn gc_corrupt_retained_manifest_fails_before_deleting_any_blobs() {
     let (dir, store) = fixture();
     let project = dir.path().join("project");

@@ -45,7 +45,7 @@ quick() {
     python3 scripts/check_suppressions.py
     require node
     node client/scripts/request-gate-check.mjs
-    node --test client/scripts/request-gate-check.test.mjs
+    node --test client/scripts/request-gate-check.test.mjs client/scripts/smoke/results.test.mjs
 }
 fmt() { cargo fmt --all --check; }
 clippy() { cargo clippy --locked --workspace --all-targets -- -D warnings; }

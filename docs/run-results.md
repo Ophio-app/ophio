@@ -42,6 +42,42 @@ The timeline still shows each of the agent's tool calls as it made them, and
 a note it left out of the receipt still counts as a change when Ophio decides
 whether the run was checked after its last change.
 
+## Scheduled runs
+
+The initial turn of a scheduled run adds a `scheduled` object to its
+`ophio-outcome`: `headline`, `findings` (what changed), `actions` (what it did),
+and `nothing_new`. Requests for the person still go in `questions`. The
+computer treats the summary as the agent’s account, not verification. It
+only keeps `nothing_new: true` for a successful run with nothing actionable.
+
+Ophio gives the next occurrence a bounded copy of the previous result when
+the launch scope still matches. That context is earlier-run data, never a
+new instruction or grant of access. It is not added to the saved schedule.
+
+
+## Failed steps along the way
+
+A finished Task Receipt or Chat turn can say, for example, “9 steps failed
+along the way.” Open the line to see the groups with the most failures and a
+short piece of their recorded output, when available. The total includes
+failures beyond the four groups shown. This is not an alert or a judgment about
+whether the work is done. It does not guess which failures the agent recovered
+from.
+
+The computer counts recorded failures, once per call, not once per update.
+It shows the line with at least five failed calls or at least three failures of
+one identified command or tool. Shell retries are grouped by the command itself,
+not just by the fact that they used a shell. A missing file counts if the agent
+actually tried to read it and the tool reported an error; an incidental failure
+or two stays quiet. Calls that never ran, calls without a known result, and
+failures reported after Stop are not counted. Commands Ophio recognizes as
+checks stay in Checks instead. The note is limited to what the adapter actually
+reported.
+
+The phone shows the optional summary only when the computer advertises
+`run_struggle_v1`. Older receipts are not rewritten, and older computers that
+do not send the field show no line. No model is asked to write the note.
+
 ## Checks
 
 A check is a shell command the agent ran that runs a project's tests, build,

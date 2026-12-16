@@ -102,6 +102,7 @@ export function LivePicture({
   onRegion,
   picture,
   enabled = false,
+  hasControl = false,
   leaving = null,
   send,
   retry,
@@ -109,10 +110,12 @@ export function LivePicture({
   voice = false,
   full = false,
   tilt = false,
-  touchBehavior = "position-first",
+  touchBehavior = "direct",
   overlay,
 }: {
   compact?: boolean;
+  /** This device holds control, even if touch input on this picture is off. */
+  hasControl?: boolean;
   /** Voice control holds input; the picture only watches. */
   voice?: boolean;
   /** Fills the screen: the picture keeps its shape in the middle, the whole
@@ -120,7 +123,10 @@ export function LivePicture({
   full?: boolean;
   /** Tipping the phone pans a zoomed picture (tilt.ts). */
   tilt?: boolean;
-  /** Opt-in: one tap clicks its position; the default first positions the pointer. */
+  /** Touch: by default a tap clicks where it lands, a double tap double-clicks
+   * and a long press right-clicks, as on common remote-desktop apps (owner
+   * decision, 2026-11-18). "position-first" is the older behaviour: a tap
+   * only moves the pointer and a quick second tap clicks. */
   touchBehavior?: "position-first" | "direct";
   overlay?: (tools: PictureTools) => ReactNode;
   target: ControlTarget;
@@ -335,8 +341,9 @@ export function LivePicture({
         });
     }
   };
-  /** Touch, one finger lifted: a tap moves the pointer, a second tap clicks,
-   * and a slide too quick to have begun dragging drags all at once. */
+  /** Touch, one finger lifted: a tap clicks where it lands (position-first:
+   * moves the pointer, and a quick second tap clicks), and a slide too quick
+   * to have begun dragging drags all at once. */
   const touchUp = (c: Contact, end: Point) => {
     if (c.maxPointers > 1) {
       lastTap.current = null;
@@ -544,7 +551,7 @@ export function LivePicture({
       : "Move picture · input off"
     : voice
       ? "Voice control · touch off"
-      : "Watch · read-only";
+      : hasControl ? "Picture only · touch off" : "Watch · read-only";
   const freshness = age === null
     ? "Waiting for picture"
     : fresh
@@ -751,7 +758,9 @@ export function LivePicture({
               ? "Pinch and move the picture. Lock view to send input."
               : mode === "touchpad"
                 ? "Slide to move the pointer. Tap to click. Two fingers scroll."
-                : "Tap to move the pointer, tap again to click. Drag to drag. Pinch to zoom; two fingers move a zoomed picture, then scroll."}
+                : touchBehavior === "direct"
+                  ? "Tap to click, double-tap to double-click, hold to right-click. Drag to drag. Pinch to zoom; two fingers move a zoomed picture, then scroll."
+                  : "Tap to move the pointer, tap again to click. Drag to drag. Pinch to zoom; two fingers move a zoomed picture, then scroll."}
           </p>
           <div className="control-keys">
             <Button

@@ -42,6 +42,9 @@ class ReviewLink implements ControlLink {
       error: null,
     };
     this.listener?.({ type: "frame", frame: { type: "receipt", ...receipt } });
+    // The computer's record of the admission follows its answer.
+    this.listener?.({ type: "frame", frame: { type: "event", seq: 1, at: 1, source: { kind: "companion" }, provenance: "native",
+      event: { type: "command_progress", command_id: receipt.command_id, stage: "host_accepted", detail: null } } });
   }
 }
 const sessions: HostSession[] = [];

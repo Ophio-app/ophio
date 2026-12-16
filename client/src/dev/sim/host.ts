@@ -7,6 +7,8 @@
 
 import { ProblemReportsSim, SIM_APP_BYTES, SIM_APP_SHA } from "./problemReports";
 import { PRODUCT_NAME } from "../../brand";
+import { MODEL_TOOL_RULES_FEATURE } from "../../app/modelTools";
+import { simModelToolCatalog, SimModelTools } from "./modelTools";
 import { reportReference } from "../../diagnostics/reference";
 import { blockingAttentionCount } from "./attention";
 import { stopFrequency } from "../../screens/control/stops";
@@ -36,6 +38,7 @@ import type {
   InterventionReceipt,
   LibraryRoot,
   LiveEvent,
+  OutsideConversation,
   PreviewEndpoint,
   Project,
   Provenance,
@@ -74,13 +77,15 @@ import { SimLibrary } from "./library";
 import { SimLibraryCompletion } from "./libraryCompletion";
 import { UploadStaging } from "./transfers";
 import { TalkSim } from "./talk";
-import { WorkSim } from "./work";
+import { WorkSim, workIds } from "./work";
 import { ChildrenSim } from "./children";
+import { OutsideSim } from "./outside";
 import { ComputerSim, validateComputerStart } from "./computer";
 import { ControlDrills } from "./control";
 import { captureTarget } from "./annotate";
 import { simCatalog } from "./harnesses";
 import { modelName } from "../../screens/talk/catalog";
+import { cardKind, kindMode, leastAccess, places } from "../../screens/talk/workCards";
 import { AgentUpdatesSim } from "./agentUpdates";
 import { ReleaseCheckSim } from "./releaseCheck";
 import { VoiceSim } from "./voice";
@@ -95,6 +100,10 @@ import { ContributionSim } from "./contribution";
 import { AccountsSim } from "./accounts";
 import { ChecklistSim } from "./checklist";
 import { ChecksSim } from "./checks";
+import { CHAT_REPORTS_FEATURE, SCHEDULE_DIGEST_FEATURE, STAR_PROMPT_FEATURE } from "../../host/requestPolicy";
+import { CHAT_SCHEDULES_FEATURE, CHAT_SCHEDULES_UPDATE, SchedulesSim, SCHEDULES_FEATURE, SCHEDULED_SUMMARY_CHAT_FEATURE } from "./schedules";
+import { approveCleanup, CLEANUP_ACTIONS_FEATURE, readableCleanupRun } from "./cleanup";
+import { ScheduleTemplatesSim, SCHEDULE_TEMPLATES_FEATURE, templateActionAllowed } from "./scheduleTemplates";
 import { AgentLoginsSim } from "./agentLogins";
 import { GithubSim, githubTaskBranch } from "./github";
 import { SystemSim } from "./system";
@@ -136,6 +145,7 @@ const SETTLED_LATER: ReadonlySet<Command["command"]> = new Set<Command["command"
   "create_agent",
   "copy_setup_skill",
   "choose_setup_skill_version",
+  "schedule_template",
   "open_terminal",
   "close_terminal",
   "run_readiness_check",
@@ -154,7 +164,15 @@ const ONLY_CONVERSATIONS = "Only a conversation is held to chosen folders; a tas
 function normalizedAccess(a: ConversationAccess): ConversationAccess {
   const read = [...new Set([...a.read, ...a.write])].sort();
   const write = [...new Set(a.write)].sort();
-  return { ...a, read, write, whole_read: a.whole_read || a.whole_write };
+  return { ...a, read, write, whole_read: a.whole_read || a.whole_write, local_network: a.internet && a.local_network };
+}
+
+function sameAccess(a: ConversationAccess | null | undefined, b: ConversationAccess | null): boolean {
+  if (!a || !b) return !a && !b;
+  const x = normalizedAccess(a), y = normalizedAccess(b);
+  const same = (left: string[], right: string[]) => left.length === right.length && left.every((id, i) => id === right[i]);
+  return x.whole_read === y.whole_read && x.whole_write === y.whole_write && x.internet === y.internet &&
+    x.local_network === y.local_network && same(x.read, y.read) && same(x.write, y.write);
 }
 
 /** As a conversation turned into a task keeps its access, with its own project to change. */
@@ -194,6 +212,7 @@ export interface SimOptions {
   cards?: boolean;
   /** Add a Working task that is checking its work; other checks fixtures are always available. */
   checks?: boolean;
+  scheduleDigest?: boolean;
 }
 
 export class SimHost {
@@ -204,6 +223,8 @@ export class SimHost {
   readonly accounts: AccountsSim;
   readonly checklists: ChecklistSim;
   readonly checks: ChecksSim;
+  readonly schedules: SchedulesSim;
+  readonly scheduleTemplates: ScheduleTemplatesSim;
   readonly agentLogins: AgentLoginsSim;
   readonly github: GithubSim;
   readonly stopSafety = new StopSafetySim(this);
@@ -212,16 +233,22 @@ export class SimHost {
   readonly indicator: boolean;
   readonly cards: boolean;
   readonly checksDemo: boolean;
+  readonly scheduleDigestDemo: boolean;
+  /** Tests can seed enough past use; normal simulator sessions have no such history. */
+  starPromptEligible = false;
+  #starPromptSnoozedUntil = 0;
+  #starPromptDismissed = false;
   readonly uploadTasks = new Map<string, string>();
   readonly windows = new WindowsSim(this);
   readonly system = new SystemSim(Date.now());
-  harnesses: HarnessInfo[] = simCatalog(fx.harnesses);
+  harnesses: HarnessInfo[] = simModelToolCatalog(simCatalog(fx.harnesses));
+  readonly modelTools = new SimModelTools(this);
   /** Whether Jev, which voice control asks, is linked on the computer. */
   jev: { connection: "connected" | "not_connected" | "last_check_failed"; checked_at: number | null } = { connection: "not_connected", checked_at: null };
   readonly reports = new ProblemReportsSim(this);
   readonly agentUpdates = new AgentUpdatesSim();
   readonly releaseCheck = new ReleaseCheckSim();
-  agentPreferences: AgentPreferences = { questions: true, revision: 0 };
+  agentPreferences: AgentPreferences = { questions: true, repeat_offers: true, chat_reports: true, revision: 0 };
   notificationSettings: NotificationSettings = { off: [], bundle: false, projects: [], revision: 0 };
   /** The project the person chose for a report's agent; the simulated
    * computer holds no copy of Ophio's source to find one by itself. */
@@ -252,6 +279,7 @@ export class SimHost {
   readonly library: SimLibrary;
   readonly disabled = new SimDisabled(this);
   readonly #startPaths = new Map<string, string>();
+  readonly #originalTaskPrompts = new Map<string, string>();
   readonly libraryCompletion = new SimLibraryCompletion(this);
   readonly libraryWorkflows: SimLibraryWorkflows;
   readonly uploadStaging = new UploadStaging();
@@ -284,6 +312,7 @@ export class SimHost {
   #queuedStartMessages = new Map<string, number>();
   #switchMessages = new Map<string, { seq: number; text: string; harness: Task["harness"]; model: string | null; effort: string | null }>();
   #handoverMessages = new Map<string, number>();
+  #outside: OutsideSim;
 
   trackStartMessage(taskId: string, seq: number): void { this.#queuedStartMessages.set(taskId, seq); }
   #leaseGen = 10;
@@ -294,15 +323,17 @@ export class SimHost {
     this.indicator = opts.indicator ?? true;
     this.cards = opts.cards ?? false;
     this.checksDemo = opts.checks ?? false;
+    this.scheduleDigestDemo = opts.scheduleDigest ?? false;
     if (this.cards) this.harnesses = this.harnesses.map((h) => h.kind === "codex" ? {
       ...h, models: [...h.models, { id: "gpt-6.1-sol-codex-max-preview", label: "GPT-6.1 Sol Codex Max Preview", suggested_for_computer_use: false, is_default: false }],
     } : h);
     const now = Date.now();
+    this.#outside = new OutsideSim(now);
     this.host = { ...variantHost(fx.hostInfo(now), this.variant, this.indicator), release_check: structuredClone(this.releaseCheck.view) };
     this.host.capabilities.window_actions = this.windows.capabilities();
-    this.host.capabilities.features = [...this.host.capabilities.features, "chat_agent_switch_v1", "checks_v1"];
+    this.host.capabilities.features = [...this.host.capabilities.features, "chat_agent_switch_v1", "checks_v1", SCHEDULES_FEATURE, SCHEDULED_SUMMARY_CHAT_FEATURE, SCHEDULE_TEMPLATES_FEATURE, CLEANUP_ACTIONS_FEATURE, MODEL_TOOL_RULES_FEATURE, SCHEDULE_DIGEST_FEATURE, STAR_PROMPT_FEATURE, "repeat_offers_v1", CHAT_REPORTS_FEATURE];
     // A chat hears back from the work its cards start.
-    if (this.cards) this.host.capabilities.features = [...this.host.capabilities.features, "chat_hears_back_v1", "chat_work_sets_v1", "chat_work_reviewed_v1"];
+    if (this.cards) this.host.capabilities.features = [...this.host.capabilities.features, "chat_hears_back_v1", "chat_work_sets_v1", "chat_work_reviewed_v1", "cross_project_work_cards_v1", CHAT_SCHEDULES_FEATURE];
     this.projects = fx.projects(now);
     this.stages = new StageSim(this);
     this.contribution = new ContributionSim(this);
@@ -329,9 +360,10 @@ export class SimHost {
     this.identities = settings.identities;
     this.links = settings.links;
     this.previews = [...fx.previews(now), ...settings.previews];
+    if (new URLSearchParams(location.search).get("antigravity") === "signed-out") this.accounts.signedOut("antigravity", false);
     this.readiness = this.#readiness(now - 3 * 60_000);
     // Seed timelines as journaled events so item seqs are real journal seqs.
-    const seeds = fx.timelines(this.cards);
+    const seeds = fx.timelines(this.cards, now);
     const all: { taskId: string; at: number; runId: string | null; body: TimelineBody }[] = [];
     for (const [taskId, items] of Object.entries(seeds)) {
       for (const s of items) all.push({ taskId, at: now - s.ago, runId: s.runId, body: s.body });
@@ -339,6 +371,7 @@ export class SimHost {
     all.sort((a, b) => a.at - b.at);
     for (const s of all) this.#append(s.taskId, s.runId, s.body, s.at, true);
     this.work = new WorkSim(this);
+    if (this.cards) this.#seedChatReport(now);
     this.children = new ChildrenSim(this);
     this.talk = new TalkSim(this, (task, prompt) => this.#startRun(task, prompt));
     this.controlSim = new ControlDrills(this);
@@ -358,8 +391,40 @@ export class SimHost {
       }
     } catch { /* Ignore unreadable fixture storage. */ }
     this.checks = new ChecksSim(this, this.checksDemo);
+    this.schedules = new SchedulesSim(this, now);
+    this.scheduleTemplates = new ScheduleTemplatesSim(this, sha256);
     for (const task of this.tasks) task.attention_count = blockingAttentionCount(this.attention, task.task_id);
     this.#startBackground();
+  }
+
+  /** A read-only report turn, with no new message from the person. */
+  #seedChatReport(now: number): void {
+    const chat = this.#task(fx.ids.tCards);
+    const work = this.#task(workIds.receipt);
+    const previous = this.#run(fx.ids.rCards);
+    const admitted = now - 120_000;
+    const acknowledged = admitted + 1_000;
+    const ended = admitted + 2_000;
+    const text = "The checkout task fixed the heading spacing, but the keyboard check found that focus skips the coupon field. The small-screen layout check is still running.";
+    const report: Run = {
+      ...previous,
+      run_id: "0192f7a1-0000-7000-8000-00000000031a",
+      mode: "ask",
+      admitted_at: admitted,
+      dispatched_at: admitted + 300,
+      acknowledged_at: acknowledged,
+      ended_at: ended,
+      reported: [{ task_id: work.task_id, run_id: workIds.run }],
+      chat_report: true,
+      outcome: { summary: text, changed_files: [], checks: [], still_active: [], unknowns: [], usage: null },
+    };
+    Object.assign(work, { from_chat: chat.task_id, instructions_from_person: undefined });
+    Object.assign(chat, { current_run: report.run_id, updated_at: ended, revision: chat.revision + 1 });
+    this.runs.push(report);
+    this.#append(chat.task_id, report.run_id, { kind: "run_started", run_id: report.run_id }, acknowledged, true);
+    this.#append(chat.task_id, report.run_id, { kind: "note", text: "Ophio asked the agent to report back on the work." }, acknowledged, true);
+    this.#append(chat.task_id, report.run_id, { kind: "agent_message", text, partial: false }, admitted + 1_500, true);
+    this.#append(chat.task_id, report.run_id, { kind: "run_ended", run_id: report.run_id, state: "completed" }, ended, true);
   }
 
   setPace(multiplier: number): void {
@@ -377,6 +442,7 @@ export class SimHost {
     this.github.dispose();
     this.checklists.dispose();
     this.checks.dispose();
+    this.schedules.dispose();
     for (const t of this.#timers) clearTimeout(t);
     this.#timers = [];
     this.#listeners.clear();
@@ -411,6 +477,7 @@ export class SimHost {
     this.journal.push(env);
     if (this.journal.length > 4000) this.journal.splice(0, 1000);
     this.#broadcast({ type: "event", ...env });
+    if (event.type === "task_upserted") this.schedules?.taskChanged(event);
     return env.seq;
   }
 
@@ -419,6 +486,9 @@ export class SimHost {
   }
 
   #append(taskId: string, runId: string | null, body: TimelineBody, at = Date.now(), seeding = false): TimelineItem {
+    if (body.kind === "user_message" && !this.#originalTaskPrompts.has(taskId)) {
+      this.#originalTaskPrompts.set(taskId, body.text);
+    }
     const item: TimelineItem = { seq: this.seq + 1, at, run_id: runId, item: body };
     this.emit({ type: "timeline_appended", task_id: taskId, item }, body.kind === "user_message" ? DEVICE : HARNESS_SOURCE, "native", at);
     if (!seeding) this.#touchTask(taskId, {});
@@ -429,10 +499,28 @@ export class SimHost {
     this.#timers.push(setTimeout(fn, ms * this.#pace));
   }
 
+  /** Keep the original prompt even after the simulator trims its event journal. */
+  originalTaskPrompt(taskId: string): string | undefined {
+    return this.#originalTaskPrompts.get(taskId);
+  }
+
   // ---- Queries -----------------------------------------------------------
 
-  async query(q: Query): Promise<QueryData> {
+  async query(q: Query, grants: Grants = allGrants): Promise<QueryData> {
     switch (q.kind) {
+      case "star_prompt":
+        if (!grants.tasks) throw err("permission_denied", "This device wasn’t given Tasks permission.");
+        return { kind: "star_prompt", due: this.starPromptEligible && !this.#starPromptDismissed && Date.now() >= this.#starPromptSnoozedUntil };
+      case "schedules":
+      case "schedule":
+      case "schedule_preview": return this.schedules.query(q);
+      case "schedule_digest":
+        if (!grants.tasks) throw err("permission_denied", "This phone needs Tasks permission to see the schedule digest.");
+        return this.schedules.digestQuery(q);
+      case "schedule_digest_settings":
+        if (!grants.view) throw err("permission_denied", "This phone needs View permission to see these settings.");
+        return this.schedules.digestQuery(q);
+      case "schedule_templates": return { kind: q.kind, view: this.scheduleTemplates.view(grants) };
       case "checks_list":
       case "checks_history":
       case "task_checks":
@@ -457,6 +545,12 @@ export class SimHost {
       case "voice": return { kind: "voice", view: this.voice.view(this, q.session_id) };
       case "windows": return { kind: "windows", catalog: this.windows.catalog(q.search) };
       case "observed_sessions": return { kind: "observed_sessions", view: this.children.query() };
+      case "outside_conversations": return { kind: q.kind, view: this.#outside.list(this.projects, q.project_id) };
+      case "outside_conversation": {
+        const preview = this.#outside.preview(q, this.projects, q.before);
+        if (!preview) throw err("not_found", "That conversation is no longer on this computer");
+        return { kind: q.kind, preview };
+      }
       case "agent_updates": return { kind: "agent_updates", view: structuredClone(this.agentUpdates.view) };
       case "release_check": return { kind: "release_check", view: structuredClone(this.releaseCheck.view) };
       case "agent_preferences": return { kind: "agent_preferences", view: { ...this.agentPreferences } };
@@ -474,6 +568,7 @@ export class SimHost {
         return this.reports.query(q);
       case "report_task_project":
         return { kind: "report_task_project", project_id: this.projects.some((p) => p.project_id === this.reportTaskProject && !p.one_off) ? this.reportTaskProject : null };
+      case "model_tool_rules": return { kind: "model_tool_rules", rules: this.modelTools.query() };
       case "disabled_in_ophio": return { kind: "disabled_in_ophio", items: this.disabled.list() };
       case "catalog":
         if (q.project_id && !this.projects.some((p) => p.project_id === q.project_id)) throw err("not_found", "That project is no longer on this computer");
@@ -485,9 +580,9 @@ export class SimHost {
           host: this.host,
           projects: this.projects,
           tasks: this.tasks,
-          runs: this.runs,
+          runs: grants.admin ? this.runs : this.runs.map(run => readableCleanupRun(run, grants)),
           approvals: this.approvals,
-          attention: q.account_items ? this.attention : this.attention.filter((a) => !a.account_id),
+          attention: this.attention.filter((a) => (q.account_items || !a.account_id) && (!a.schedule_digest || (grants.tasks && q.schedule_digest))),
           targets: this.targets,
           control: this.control,
           library_roots: this.roots,
@@ -507,7 +602,7 @@ export class SimHost {
       case "control_targets":
         return { kind: "control_targets", targets: this.targets };
       case "library_list":
-        return { kind: "library_list", listing: { root_id: q.root_id, dir: q.dir, entries: this.#list(q.root_id, q.dir) } };
+        return { kind: "library_list", listing: { root_id: q.root_id, dir: q.dir, read_only: this.library.isReadOnly(q.root_id, q.dir) || undefined, entries: this.#list(q.root_id, q.dir) } };
       case "library_read": {
         const file = await this.#read(q.root_id, q.path);
         if (!file) throw err("not_found", "That file is no longer there");
@@ -558,6 +653,8 @@ export class SimHost {
       }
       case "readiness":
         return { kind: "readiness", report: this.readiness };
+      case "health_facts":
+        return { kind: "health_facts", refreshing: false, report: { checked_at: Date.now(), health: [], cleanup: [], filesystem_cleanup_supported: false, truncated: false } };
       case "system_stats":
         return { kind: "system_stats", stats: this.system.stats(Date.now()) };
       case "devices":
@@ -595,17 +692,17 @@ export class SimHost {
           .sort((a, b) => b.updated_at - a.updated_at || b.task_id.localeCompare(a.task_id));
         const page = older.slice(0, Math.max(1, q.limit));
         const next = older[page.length];
-        return { kind: "task_history", records: this.#records(page), next: next ? { updated_at: next.updated_at, task_id: next.task_id } : null };
+        return { kind: "task_history", records: this.#records(page, grants), next: next ? { updated_at: next.updated_at, task_id: next.task_id } : null };
       }
       case "task": {
         const task = this.tasks.find((t) => t.task_id === q.task_id);
         if (!task) throw err("not_found", "Record not found");
-        return { kind: "task", records: this.#records([task]) };
+        return { kind: "task", records: this.#records([task], grants) };
       }
       case "run": {
         const run = this.runs.find((r) => r.run_id === q.run_id);
         if (!run) throw err("not_found", "Record not found");
-        return { kind: "run", run, approvals: this.approvals.filter((a) => a.run_id === run.run_id), attention: this.attention.filter((a) => a.run_id === run.run_id) };
+        return { kind: "run", run: readableCleanupRun(run, grants), approvals: this.approvals.filter((a) => a.run_id === run.run_id), attention: this.attention.filter((a) => a.run_id === run.run_id) };
       }
       case "approval": {
         const approval = this.approvals.find((a) => a.approval_id === q.approval_id);
@@ -615,11 +712,11 @@ export class SimHost {
     }
   }
 
-  #records(tasks: Task[]): TaskRecords {
+  #records(tasks: Task[], grants: Grants): TaskRecords {
     const ids = new Set(tasks.map((t) => t.task_id));
     return {
       tasks,
-      runs: this.runs.filter((r) => ids.has(r.task_id)),
+      runs: this.runs.filter((r) => ids.has(r.task_id)).map(run => readableCleanupRun(run, grants)),
       approvals: this.approvals.filter((a) => ids.has(a.task_id)),
       attention: this.attention.filter((a) => a.task_id !== null && ids.has(a.task_id)),
     };
@@ -654,7 +751,9 @@ export class SimHost {
         description,
       });
     }
-    return [...seen.values()].sort((a, b) =>
+    return [...seen.values()].map((entry) => this.library.isReadOnly(rootId, entry.path)
+      ? { ...entry, read_only: true }
+      : entry).sort((a, b) =>
       a.kind === "directory" && b.kind !== "directory" ? -1 : b.kind === "directory" && a.kind !== "directory" ? 1 : a.name.localeCompare(b.name),
     );
   }
@@ -672,6 +771,7 @@ export class SimHost {
       encoding: "utf8",
       newline: text.includes("\r\n") ? (text.replace(/\r\n/g, "").includes("\n") ? "mixed" : "cr_lf") : "lf",
       has_bom: raw.startsWith("\ufeff"),
+      read_only: this.library.isReadOnly(rootId, path) || undefined,
       modified_at: this.library.modified.get(`${rootId}/${path}`) ?? Date.now() - 3600_000,
       size: new TextEncoder().encode(raw).length,
     };
@@ -688,6 +788,9 @@ export class SimHost {
       // As on the computer, a time to live counts from arrival on its clock.
       const deadline = env.expires_in_ms !== undefined ? Date.now() + env.expires_in_ms : env.expires_at;
       if (deadline !== null && deadline <= Date.now()) throw err("expired", "Command expired before admission");
+      if (env.body.command === "schedule_template" && !templateActionAllowed(grants(), env.body.action)) {
+        throw err("permission_denied", "This device or chat wasn’t given permission for that");
+      }
       this.controlSim.before(env.body);
       if (SETTLED_LATER.has(env.body.command)) {
         receipt = { command_id: env.command_id, status: "accepted", seq: this.seq, result: null, error: null };
@@ -749,6 +852,12 @@ export class SimHost {
       if (task.revision !== expectedRevision) throw err("stale_revision", "The task changed. Review it again.");
     }
     switch (c.command) {
+      case "schedule": return this.schedules.act(c.action, expectedRevision, grants());
+      case "set_schedule_digest_settings": return this.schedules.setDigestSettings(c.settings, grants());
+      case "mark_schedule_run_opened": return this.schedules.markDigestRunOpened(c.task_id, c.run_id, grants());
+      case "approve_cleanup": return approveCleanup(this, c, grants());
+      case "reply_to_scheduled_run": return this.#replyToScheduledRun(c, grants());
+      case "schedule_template": return this.scheduleTemplates.act(c.action, grants());
       case "checks_save":
       case "checks_ask":
       case "checks_apply_draft":
@@ -779,6 +888,13 @@ export class SimHost {
         return null;
       }
       case "agent_login": return this.agentLogins.act(c.action);
+      case "answer_star_prompt":
+        if (!grants().tasks) throw err("permission_denied", "This device wasn’t given Tasks permission.");
+        if (!this.#starPromptDismissed) {
+          if (c.answer !== "snooze") this.#starPromptDismissed = true;
+          else if (Date.now() >= this.#starPromptSnoozedUntil) this.#starPromptSnoozedUntil = Date.now() + 21 * 86_400_000;
+        }
+        return null;
       case "github": return this.github.act(c.action);
       case "check_helpers":
       case "stop_child":
@@ -811,6 +927,18 @@ export class SimHost {
       case "set_agent_preferences":
         if (expectedRevision !== this.agentPreferences.revision) throw err("stale_revision", "How agents work with you changed. Refresh before changing it.");
         this.agentPreferences = { ...this.agentPreferences, questions: c.questions, revision: this.agentPreferences.revision + 1 };
+        return null;
+      case "set_repeat_offers":
+        if (!this.host.capabilities.features.includes("repeat_offers_v1")) throw err("unsupported", "This computer doesn’t offer schedules for regular requests.");
+        if (!grants().admin) throw err("permission_denied", "This device needs the Manage access permission to change this.");
+        if (expectedRevision !== this.agentPreferences.revision) throw err("stale_revision", "How agents work with you changed. Refresh before changing it.");
+        this.agentPreferences = { ...this.agentPreferences, repeat_offers: c.on, revision: this.agentPreferences.revision + 1 };
+        return null;
+      case "set_chat_reports":
+        if (!this.host.capabilities.features.includes(CHAT_REPORTS_FEATURE)) throw err("unsupported", "This computer doesn’t support chats reporting back on work they started.");
+        if (!grants().admin) throw err("permission_denied", "This device needs the Manage access permission to change this.");
+        if (expectedRevision !== this.agentPreferences.revision) throw err("stale_revision", "How agents work with you changed. Refresh before changing it.");
+        this.agentPreferences = { ...this.agentPreferences, chat_reports: c.on, revision: this.agentPreferences.revision + 1 };
         return null;
       case "set_launch_defaults":
         if (expectedRevision !== this.agentPreferences.revision) throw err("stale_revision", "How agents work with you changed. Refresh before changing it.");
@@ -855,7 +983,17 @@ export class SimHost {
       case "start_report_task":
         return this.#startReportTask(c, grants());
       case "create_task":
+        if (c.continue_outside && !grants().tasks) throw err("permission_denied", "This device or chat wasn’t given permission for that");
+        if (c.mode === "ask" && c.title?.startsWith("Show me: ") && c.bundle?.sources[0]?.origin.kind === "host_capture") {
+          return this.#createTask(c, { activity: [], text: /\b(clock|time)\b/i.test(c.prompt)
+            ? "The clock is on the top bar, at the far right.\nPOINT(960,20)"
+            : "This is a simulated picture. Ask where the clock is to try a visual hint." });
+        }
         return this.#createTask(c);
+      case "set_model_tool_rule":
+        if (!grants().admin) throw err("permission_denied", "Only the owner can change model and helper rules.");
+        this.modelTools.set(c.rule);
+        return null;
       case "set_disabled_in_ophio":
         await this.disabled.set(c.kind, c.host_path, c.disabled);
         return null;
@@ -955,6 +1093,7 @@ export class SimHost {
         const agent = choice.harness ? { harness: selectedHarness } : {};
         // As on the host, a conversation turned into a task keeps its access, and may change its own project.
         const carried = c.mode && t.conversation && t.access ? { access: carriedAccess(t.access, t.project_id), access_blocked: undefined } : {};
+        if (c.mode && t.conversation) this.#goalTurnedIntoTask(t.task_id);
         const changes = { ...(c.mode ? { mode: c.mode, conversation: false } : {}), ...carried, ...switched, ...agent };
         if (t.conversation && selectedHarness !== t.harness) this.#handoverMessages.set(t.task_id, switchThrough);
 
@@ -998,7 +1137,7 @@ export class SimHost {
         if (queue.items.some((i) => i.task_id === c.task_id && i.state.state !== "started")) {
           const removed = queue.items.filter((i) => i.task_id === c.task_id && i.state.state !== "started").map((i) => i.item_id);
           queue.items = queue.items.filter((i) => i.task_id !== c.task_id || i.state.state === "started");
-          this.talk.withdraw(queue, removed); this.talk.refresh(queue); this.talk.put(queue);
+          this.talk.withdrawAndPut(queue, removed);
         }
         return null;
       }
@@ -1046,6 +1185,10 @@ export class SimHost {
         const a = this.attention.find((x) => x.attention_id === c.attention_id);
         if (!a) throw err("not_found", "That item is gone");
         if (a.resolved_at) throw err("already_resolved", "Already cleared");
+        if (a.schedule_digest) {
+          this.schedules.acknowledgeDigest(a);
+          return null;
+        }
         a.resolved_at = Date.now();
         this.emit({ type: "attention_resolved", attention_id: a.attention_id });
         if (a.task_id) this.#recountAttention(a.task_id);
@@ -1139,7 +1282,7 @@ export class SimHost {
         return null;
       }
       case "library_save": {
-        this.library.assertWrite(c.root_id);
+        this.library.assertWrite(c.root_id, c.path);
         const file = await this.#read(c.root_id, c.path);
         if (!file) return { kind: "saved", outcome: { outcome: "missing" } };
         if (file.revision !== c.base_revision) return { kind: "saved", outcome: { outcome: "conflict", current: file } };
@@ -1152,7 +1295,7 @@ export class SimHost {
         return { kind: "saved", outcome: this.library.consumeUncertain() ? { outcome: "uncertain", recovery_id: this.libraryCompletion.retain(file, text) } : { outcome: "saved", revision } };
       }
       case "library_create": {
-        this.library.assertWrite(c.root_id);
+        this.library.assertWrite(c.root_id, c.path);
         const files = this.files[c.root_id];
         if (!files) throw err("not_found", "No such folder");
         if (files[c.path] !== undefined) throw err("conflict", "A file with that name already exists");
@@ -1162,7 +1305,7 @@ export class SimHost {
         return { kind: "created", path: c.path, revision };
       }
       case "library_rename": {
-        this.library.assertWrite(c.root_id);
+        this.library.assertWrite(c.root_id, c.from, c.to);
         const files = this.files[c.root_id];
         const text = files?.[c.from];
         if (!files || text === undefined) throw err("not_found", "That file is no longer there");
@@ -1175,7 +1318,7 @@ export class SimHost {
         return null;
       }
       case "library_delete": {
-        this.library.assertWrite(c.root_id);
+        this.library.assertWrite(c.root_id, c.path);
         const files = this.files[c.root_id];
         const text = files?.[c.path];
         if (!files || text === undefined) throw err("not_found", "That file is no longer there");
@@ -1354,8 +1497,10 @@ export class SimHost {
         return null;
       }
       case "remove_project":
+        this.talk.forgetProjectQueue(c.project_id);
         this.projects = this.projects.filter((x) => x.project_id !== c.project_id);
         this.emit({ type: "project_removed", project_id: c.project_id });
+        this.talk.advanceAfterRemoval(c.project_id);
         return null;
       case "delete_one_off": {
         // As on the host: refused while anything of its tasks still runs,
@@ -1369,9 +1514,11 @@ export class SimHost {
           return run && (!isTerminalRunState(run.state) || stillFinishing(run));
         });
         if (running) throw err("conflict", "Finish or reconcile active runs, then delete the one-off");
+        this.talk.forgetProjectQueue(p.project_id);
         this.projects = this.projects.filter((x) => x.project_id !== p.project_id);
         this.emit({ type: "project_removed", project_id: p.project_id });
         for (const t of tasks) if (t.state !== "archived") this.#touchTask(t.task_id, { state: "archived" });
+        this.talk.advanceAfterRemoval(p.project_id);
         return null;
       }
     }
@@ -1387,7 +1534,7 @@ export class SimHost {
 
   /** Mirrors proposals::follows: the Next up item a suggestion that follows
    * another waits for, or why it can't start yet. */
-  #follows(origin: TaskOrigin, projectId: string, placement: TaskPlacement): string | null {
+  #follows(origin: TaskOrigin, placement: TaskPlacement): string | { task: Task; run: string } | null {
     const work = this.runs.find((r) => r.run_id === origin.run)?.outcome?.report?.new_work;
     const after = work?.[origin.index]?.after;
     if (after == null) return null;
@@ -1395,9 +1542,13 @@ export class SimHost {
     if (title === undefined) throw err("invalid_request", "What would start differs from the suggestion you saw.");
     const before = [...this.tasks].reverse().find((t) => t.origin?.chat === origin.chat && t.origin.run === origin.run && t.origin.index === after);
     if (!before) throw err("conflict", `This follows “${title}”. Start that first.`);
-    // Moved to another project in Review, it can't wait in that project's Next up.
-    const item = before.project_id !== projectId ? null : [...this.talk.queue(projectId).items].reverse().find((i) => i.task_id === before.task_id)?.item_id ?? null;
-    const going = ["accepted", "dispatching", "working", "awaiting_decision"].includes(before.state);
+    // An ordered set can span projects. The predecessor's item stays in
+    // its own Next up regardless of where the next task will wait.
+    const item = [...this.talk.queue(before.project_id).items].reverse().find((i) => i.task_id === before.task_id)?.item_id ?? null;
+    const run = this.runs.find((r) => r.run_id === before.current_run);
+    const going = ["accepted", "dispatching", "working", "awaiting_decision", "reconciliation_required"].includes(before.state)
+      || !!run && (!isTerminalRunState(run.state) || stillFinishing(run) || !!run.outcome?.unknowns.length
+        || !!run.outcome?.still_active.length || run.children.some((c) => c.state === "active" || c.state === "unknown"));
     // What follows a step that didn't succeed doesn't start after it; started now, it is the person's own choice.
     if (!this.#succeeded(before)) {
       if (placement.mode === "start_now") return null;
@@ -1406,8 +1557,9 @@ export class SimHost {
     if (going && placement.mode === "start_now")
       throw err("conflict", `This follows “${before.title.trim()}”, which hasn't finished. Put it in Next up to start after it.`);
     if (item) return item;
-    if (going) throw err("conflict", `This follows “${before.title.trim()}”, which is still going outside Next up. Start this once it has finished.`);
-    return null;
+    if (!going) return null;
+    if (!before.current_run) throw err("conflict", `This follows “${before.title.trim()}”, which hasn't started yet.`);
+    return { task: before, run: before.current_run };
   }
 
   /** Mirrors proposals::succeeded: failed, stopped short, or put away before it started is not. */
@@ -1429,6 +1581,12 @@ export class SimHost {
 
   /** A command the computer gives itself, as Run all does: past the phone's grants and checks. */
   inside(c: Command, expectedRevision: number | null = null): Promise<CommandResult | null> {
+    if (c.command === "schedule_template") {
+      return Promise.reject(err("permission_denied", "Only a person makes or changes a template."));
+    }
+    if (c.command === "approve_cleanup") {
+      return Promise.reject(err("permission_denied", "Only a person can approve Clean-up removals."));
+    }
     return this.#execute(c, expectedRevision);
   }
 
@@ -1509,7 +1667,29 @@ export class SimHost {
     return this.#touchTask(t.task_id, { state: "interrupted" });
   }
 
-  async #createTask(c: Extract<Command, { command: "create_task" }>): Promise<CommandResult> {
+  #replyToScheduledRun(c: Extract<Command, { command: "reply_to_scheduled_run" }>, g: Grants): Promise<CommandResult> {
+    if (!this.host.capabilities.features.includes(SCHEDULED_SUMMARY_CHAT_FEATURE)) throw err("unsupported", "This computer doesn’t support replying to scheduled runs in Chat.");
+    if (!g.tasks) throw err("permission_denied", "This device or chat wasn’t given permission for that");
+    const text = c.text.trim();
+    if (!text) throw err("invalid_request", "Write a reply first.");
+    const task = this.#task(c.task_id);
+    const report = this.runs.find(run => run.run_id === c.run_id && run.task_id === c.task_id)?.outcome?.report?.scheduled;
+    if (!report || !this.schedules.hasRun(c.task_id, c.run_id)) throw err("not_found", "This scheduled run has no summary to reply to.");
+    return this.#createTask({
+      command: "create_task", project_id: task.project_id, kind: "coding", mode: "ask", conversation: true,
+      title: task.title, prompt: text, harness: task.harness, model: task.model, effort: task.effort, agent_chosen: true,
+      bundle: null, target_id: null, mission: null, placement: { mode: "start_now" },
+      access: { read: [task.project_id], write: [], whole_read: false, whole_write: false, internet: false, local_network: false },
+    }, {
+      activity: [],
+      text: report.nothing_new ? "That check found nothing new. No files were changed." :
+        task.title === "Check project health"
+          ? "The retry test timed out on two consecutive builds. I’d compare the failed logs with the last passing run to see where the test stalls. I haven’t changed any files or opened an issue."
+          : [report.headline, ...report.findings, ...report.actions].join("\n\n"),
+    });
+  }
+
+  async #createTask(c: Extract<Command, { command: "create_task" }>, firstReply?: ScriptedReply): Promise<CommandResult> {
     validateComputerStart(this, c);
     if ((c.start || c.place) && c.kind !== "coding") throw err("unsupported", "An agent, skill or one-off for this kind of task");
     if (c.place && c.placement.mode !== "start_now") throw err("invalid_request", "A task on its own starts now; it has no Next up to wait in");
@@ -1517,7 +1697,20 @@ export class SimHost {
     const placed = c.place ? oneOff(this, this.projects, c.project_id, c.place, now0) : null;
     const project = placed ?? this.projects.find((p) => p.project_id === c.project_id);
     if (!project) throw err("not_found", "That project is no longer on this computer");
-    if (!c.prompt.trim()) throw err("invalid_request", "Say what you want done");
+    const key = c.continue_outside;
+    let outside: OutsideConversation | undefined;
+    if (key) {
+      if (!c.conversation || c.kind !== "coding" || c.placement.mode !== "start_now" || c.place || c.start || c.from_chat || c.origin || c.github)
+        throw err("invalid_request", "Carry this conversation on as a new chat in its own folder");
+      if (key.harness !== c.harness) throw err("invalid_request", "Use the same agent to carry on this conversation");
+      outside = this.#outside.preview(key, this.projects)?.conversation;
+      if (!outside) throw err("not_found", "That conversation is no longer on this computer");
+      if (outside.project_id !== c.project_id)
+        throw err("invalid_request", "Carry this conversation on from its own folder, not from a different copy of the repository");
+    }
+    const hasPrompt = !!c.prompt.trim();
+    if (c.goal && (!c.conversation || !hasPrompt)) throw err("invalid_request", "Start a chat and say what goal to work toward");
+    if (!hasPrompt && !outside) throw err("invalid_request", "Say what you want done");
     if (c.access && !c.conversation && c.mode !== "ask" && !(c.github?.type === "find" && !c.access.write.length && !c.access.whole_write))
       throw err("invalid_request", ONLY_CONVERSATIONS);
     if (c.from_chat) {
@@ -1535,36 +1728,58 @@ export class SimHost {
       const chat = this.tasks.find((t) => t.task_id === c.origin!.chat);
       if (!chat) throw err("invalid_request", "This chat does not exist.");
       const reviewed = !!c.origin.reviewed;
-      if (!chat.conversation || (!reviewed && chat.project_id !== c.project_id))
-        throw err("invalid_request", "This work must come from a chat in the same project.");
+      if (!chat.conversation && !this.schedules.hasRun(chat.task_id, c.origin.run))
+        throw err("invalid_request", "This work must come from a conversation or a scheduled run.");
       if (chat.state === "archived") throw err("invalid_request", "This chat is archived. Bring it back first, or start the work from Tasks.");
       const run = this.runs.find((r) => r.run_id === c.origin!.run);
       if (!run) throw err("invalid_request", "This chat turn does not exist.");
       if (run.task_id !== chat.task_id) throw err("invalid_request", "This turn does not belong to that chat.");
       const suggestion = run.outcome?.report?.new_work[c.origin.index];
       if (!suggestion) throw err("invalid_request", "This suggestion is no longer available.");
+      // A schedule is set up in Schedules, never started as a task.
+      if (suggestion.schedule) throw err("invalid_request", CHAT_SCHEDULES_UPDATE);
       // Fixing every issue starts from Run all, never as a task.
       if (suggestion.all_issues) throw err("invalid_request", "What would start differs from the suggestion you saw.");
       if (!reviewed && suggestion.refused) throw err("invalid_request", suggestion.refused);
+      // Opened in Review, the person saw and could change all of it. A
+      // direct Start must match the suggestion still kept on this computer.
+      if (!reviewed) {
+        const chatProject = this.projects.find((p) => p.project_id === chat.project_id);
+        const resolved = chatProject && places(suggestion, chatProject, Object.fromEntries(this.projects.map((p) => [p.project_id, p])));
+        const kind = cardKind(suggestion), mode = kindMode(kind, suggestion);
+        const reviewer = this.github.settings.get(c.project_id)?.workflow.review_with;
+        const askedReviewer = c.github?.type === "issue" ? c.github.review_with : null;
+        const otherReviewer = askedReviewer && (!reviewer || askedReviewer.harness !== reviewer.harness ||
+          (askedReviewer.model ?? null) !== (reviewer.model ?? null) || (askedReviewer.effort ?? null) !== (reviewer.effort ?? null) ||
+          (askedReviewer.launch_policy ?? null) !== (reviewer.launch_policy ?? null));
+        if (!resolved || resolved.unknown.length || resolved.target?.project_id !== c.project_id || kind === "desktop" ||
+            c.kind !== "coding" || c.conversation || c.bundle || c.branch || c.start || c.mission || c.target_id || c.review ||
+            c.browser != null || c.prompt !== suggestion.brief || c.title !== suggestion.title || (c.mode ?? "work") !== mode ||
+            // An issue's own route, a change's own pull request or none.
+            (suggestion.issue != null ? c.github?.type !== "issue" || c.github.number !== suggestion.issue
+              : !!c.github && !(c.github.type === "new_pr" && mode === "work")) ||
+            (c.github?.type === "issue" && c.github.when_green != null) || otherReviewer ||
+            !sameAccess(c.access, leastAccess(suggestion, resolved)))
+          throw err("invalid_request", "What would start differs from the suggestion you saw.");
+      }
+      // Mirrors CreateTask: neither a card's Start nor Review resumes paused Next up.
+      if (c.placement.mode === "queue" && c.placement.authorization === "auto_start" && this.talk.queue(c.project_id).paused)
+        throw err("conflict", "Next up is paused, so this can't start by itself. Start it again from the card: it waits in Next up until you start it.");
       const existing = [...this.tasks].reverse().find((t) => t.origin?.chat === c.origin!.chat && t.origin.run === c.origin!.run && t.origin.index === c.origin!.index);
       // Put away before it started, the person may start it again by hand.
       const again = existing && existing.state === "archived" && !existing.current_run && !c.origin.auto;
       if (existing && !again) throw { ...err("conflict", "This was already started."), detail: { task_id: existing.task_id } };
-      // Opened in Review, the person saw and could change all of it.
-      if (!reviewed && (c.prompt.trim() !== suggestion.brief.trim() || c.title !== suggestion.title || (c.mode ?? "work") !== suggestion.mode ||
-          // Mirrors the binding: an issue's own route, a change's own pull request or none.
-          (suggestion.issue != null ? c.github?.type !== "issue" || c.github.number !== suggestion.issue
-            : !!c.github && !(c.github.type === "new_pr" && suggestion.mode === "work")) ||
-          (c.github?.type === "issue" && c.github.when_green != null) ||
-          (suggestion.mode === "ask" ? !c.access : !!c.access)))
-        throw err("invalid_request", "What would start differs from the suggestion you saw.");
-      // Mirrors CreateTask: neither a card's Start nor Review resumes paused Next up.
-      if (c.placement.mode === "queue" && c.placement.authorization === "auto_start" && this.talk.queue(c.project_id).paused)
-        throw err("conflict", "Next up is paused, so this can't start by itself. Start it again from the card: it waits in Next up until you start it.");
+      // The simulator doesn't generate computer-approved starts. Like the
+      // server, it never trusts a phone claiming authorization of its own.
+      if (c.origin.auto)
+        throw err("permission_denied", "Only Ophio starts work without asking, and only where the person allowed it.");
     }
-    // Mirrors proposals::follows: one of an ordered set waits for the one before it.
-    const follows = c.origin ? this.#follows(c.origin, c.project_id, c.placement) : null;
+    const prerequisite = c.origin ? this.#follows(c.origin, c.placement) : null;
     const linked = this.github.prepare(c);
+    const githubSettings = this.github.settings.get(c.project_id);
+    if (c.origin && !c.origin.reviewed && linked && !linked.plan
+      && githubSettings?.mode === "through_merge" && !githubSettings.warning_answered)
+      throw err("conflict", "This project merges by itself. Confirm that in Review first.");
     const start = c.start?.type === "same_as" ? sameStart(this.tasks, c.project_id, c.start.task_id, !!c.place)
       : c.start ? await resolveStart(this, c.start, sha256, this.disabled) : undefined;
     const inheritedPath = c.start?.type === "same_as" ? this.#startPaths.get(c.start.task_id) : undefined;
@@ -1585,8 +1800,11 @@ export class SimHost {
     if (support ? support.state !== "available" : mode !== "work")
       throw err("unsupported", support && "reason" in support ? support.reason : "The harness did not declare enforcement for this task mode");
     // Only Work takes the project's writer; Ask and Plan read beside it.
-    if (c.placement.mode === "start_now" && mode === "work" && project.active_writer)
+    if (hasPrompt && c.placement.mode === "start_now" && mode === "work" && project.active_writer)
       throw err("conflict", "Project already has an active or uncertain writer");
+    // Record the prerequisite only once the new task can be admitted.
+    const follows = typeof prerequisite === "object" && prerequisite !== null
+      ? this.talk.retainStarted(prerequisite.task, prerequisite.run) : prerequisite;
     if (placed) {
       this.projects = [...this.projects, placed];
       this.emit({ type: "project_upserted", project: placed });
@@ -1601,9 +1819,11 @@ export class SimHost {
       kind: c.kind,
       ...(c.origin ? { origin: { ...c.origin } } : {}),
       ...(c.from_chat ? { from_chat: c.from_chat } : {}),
+      // Mirrors CreateTask: the person typed these instructions themselves.
+      ...(!c.origin && !c.from_chat && !c.github ? { instructions_from_person: true } : {}),
       mode,
-      title: c.title ?? linked?.title ?? titleFrom(c.prompt),
-      state: "accepted",
+      title: c.title ?? outside?.title ?? linked?.title ?? (hasPrompt ? titleFrom(c.prompt) : "Continued conversation"),
+      state: hasPrompt ? "accepted" : "completed",
       revision: 1,
       harness: c.harness,
       model: c.model ?? (fill ? project.default_model : null) ?? harness.models.find((m) => m.is_default)?.id ?? null,
@@ -1621,6 +1841,8 @@ export class SimHost {
       attention_count: 0,
       status_line: null,
       ...(c.conversation ? { conversation: true } : {}),
+      ...(c.goal ? { goal: { text: c.prompt, state: "working", checks: 0, started_at: now } } : {}),
+      ...(outside ? { continued_from: { harness: outside.harness, native_session: outside.native_session, source: outside.source, title: outside.title, at: now } } : {}),
       ...(c.access ? { access: normalizedAccess(c.access) } : {}),
       // Mirrors CreateTask: its part in a review is saved with it.
       ...(c.review ? { review: { role: c.review } } : {}),
@@ -1628,6 +1850,7 @@ export class SimHost {
     if (chosenPath) this.#startPaths.set(task.task_id, chosenPath);
     this.tasks = [task, ...this.tasks];
     this.emit({ type: "task_upserted", task }, DEVICE);
+    if (!hasPrompt) return { kind: "task_created", task_id: task.task_id, queue_item_id: null };
     const message = this.#append(task.task_id, null, { kind: "user_message", text: c.prompt, bundle: c.bundle, delivery: "host_accepted" });
     this.trackStartMessage(task.task_id, message.seq);
     let queueItem: string | null = null;
@@ -1636,7 +1859,7 @@ export class SimHost {
       queueItem = this.talk.enqueue(this.#task(task.task_id), c.prompt, c.bundle, c.placement, follows ? [follows] : []);
       if (c.placement.authorization === "auto_start") this.talk.advance(task.project_id);
     } else {
-      this.#startRun(task, c.prompt);
+      this.#startRun(task, c.prompt, task.mode, firstReply);
       // Mirrors CreateTask: a finder whose fixes start by themselves resumes a paused Next up.
       const s = this.github.settings.get(task.project_id);
       if (linked?.github.link.type === "find" && s && s.mode !== "off" && s.workflow.fix_findings === "by_itself" && this.queue.project_id === task.project_id && this.queue.paused) {
@@ -1698,7 +1921,7 @@ export class SimHost {
     return before ?? state;
   }
 
-  #startRun(task: Task, prompt: string, mode: TaskMode = task.mode ?? "work"): void {
+  #startRun(task: Task, prompt: string, mode: TaskMode = task.mode ?? "work", firstReply?: ScriptedReply): void {
     const now = Date.now();
     const handoverThrough = this.#handoverMessages.get(task.task_id);
     this.#handoverMessages.delete(task.task_id);
@@ -1766,6 +1989,10 @@ export class SimHost {
       this.#append(task.task_id, run.run_id, { kind: "run_started", run_id: run.run_id });
       this.#touchTask(task.task_id, { state: "working", status_line: this.#kept.has(run.run_id) ? "Changing files" : "Reading the project" });
       if (this.#kept.has(run.run_id)) return;
+      if (this.#task(task.task_id).goal?.state === "working") {
+        this.#scriptGoal(task.task_id, run.run_id);
+        return;
+      }
       // A scripted agent that needs more than it has asks for it once.
       const more = scriptedAsk(this.#task(task.task_id), prompt);
       if (more && wanted(this.#task(task.task_id), mode, more.needs).length) {
@@ -1776,7 +2003,7 @@ export class SimHost {
         this.#later(1200, () => { if (this.#isLive(run.run_id)) this.askForMore(task.task_id, more.needs, more.reason); });
         return;
       }
-      this.#script(task.task_id, run.run_id, this.checks.reply(task.task_id) ?? (mode === "work" ? replyFor(prompt) : mode !== (task.mode ?? "work") ? summaryReply() : readOnlyReply(mode)));
+      this.#script(task.task_id, run.run_id, firstReply ?? this.checks.reply(task.task_id) ?? (mode === "work" ? replyFor(prompt) : mode !== (task.mode ?? "work") ? summaryReply() : readOnlyReply(mode)));
     });
   }
 
@@ -1788,8 +2015,29 @@ export class SimHost {
     }
   }
 
+  #scriptGoal(taskId: string, runId: string): void {
+    const current = () => {
+      const task = this.#task(taskId);
+      return task.current_run === runId ? task.goal : undefined;
+    };
+    this.#script(taskId, runId, { activity: [], text: "I've made a first pass and will verify the result." }, () => {
+      const goal = current();
+      if (goal?.state !== "working") return;
+      this.#touchTask(taskId, { goal: { ...goal, state: "checking", checks: goal.checks + 1 } });
+      this.#append(taskId, runId, { kind: "note", text: "Goal check: Ophio asked the agent whether the goal is done." });
+      const note = "Finished the goal and verified the result.";
+      const reply = { activity: [], text: "I checked the result. The goal is done.", summary: note };
+      this.#script(taskId, runId, reply, () => {
+        const checking = current();
+        if (checking?.state !== "checking") return;
+        this.#touchTask(taskId, { goal: { ...checking, state: "done", note } });
+        this.#finishRun(taskId, runId, reply);
+      });
+    });
+  }
+
   /** Stream a scripted reply: activity, streamed text, then completion. */
-  #script(taskId: string, runId: string, reply: ScriptedReply, done: "complete" | "await" = "complete"): void {
+  #script(taskId: string, runId: string, reply: ScriptedReply, done: "complete" | "await" | (() => void) = "complete"): void {
     // A turn that starts waiting on the person drops the rest of its script.
     const gen = this.#scriptGen.get(runId) ?? 0;
     const live = () => this.#isLive(runId) && (this.#scriptGen.get(runId) ?? 0) === gen;
@@ -1817,8 +2065,8 @@ export class SimHost {
     this.#later(t + 200, () => {
       if (!live()) return;
       this.#append(taskId, runId, { kind: "agent_message", text: reply.text, partial: false });
-      if (done === "await") return;
-      this.#finishRun(taskId, runId, reply);
+      if (typeof done === "function") done();
+      else if (done === "complete") this.#finishRun(taskId, runId, reply);
     });
   }
 
@@ -1844,7 +2092,10 @@ export class SimHost {
       holds_writer: false,
     });
     this.#append(taskId, runId, { kind: "run_ended", run_id: runId, state: "completed" });
-    const task = this.#touchTask(taskId, { state: this.#ended(taskId, "completed"), status_line: null });
+    const task = this.#touchTask(taskId, {
+      state: this.#ended(taskId, "completed"), status_line: null,
+      ...this.schedules.savedBranch(this.#task(taskId), run),
+    });
     this.#releaseWriter(task.project_id, runId);
     const item: AttentionItem = {
       attention_id: uuidv7(Date.now()),
@@ -1896,15 +2147,20 @@ export class SimHost {
     if (!text.trim() && !bundle) throw err("invalid_request", "A message requires text or an annotation");
     const run = task.current_run ? this.runs.find((r) => r.run_id === task.current_run) : undefined;
     if (run && switching && this.#switchMessages.has(run.run_id)) throw err("conflict", "An agent change is already waiting for this turn to finish");
-    // The host only accepts messages for a running turn; ended tasks use resume_task.
-    if (!(task.state === "working" || task.state === "awaiting_decision") || !run || isTerminalRun(run.state))
+    // As on the computer: a chat whose reply ended with helpers still running
+    // holds a message for when they end, as a running turn holds one for its
+    // own end. The computer also starts such a message at once when the
+    // helpers ended a moment before it arrived; nothing here ends by itself,
+    // so that is not simulated and an ended turn otherwise uses resume_task.
+    const afterHelpers = delivery === "next_turn" && !!task.conversation && task.state === "completed" && !!run && stillFinishing(run);
+    if (!run || (!afterHelpers && (!(task.state === "working" || task.state === "awaiting_decision") || isTerminalRun(run.state))))
       throw err("conflict", "Task has no running turn");
-    const active = true;
+    const active = !afterHelpers;
     if (active && run.state === "awaiting_approval" && delivery === "steer")
       throw err("conflict", "Answer the waiting approval first, or stop the task");
-    const harness = fx.harnesses.find((h) => h.kind === task.harness)!;
-    if (active && delivery === "steer" && harness.capabilities.steer_running.state !== "available")
-      throw err("unsupported", "Codex takes new text at its next turn. Choose “After this turn”.");
+    const harness = this.harnesses.find((h) => h.kind === task.harness);
+    if (active && delivery === "steer" && harness?.capabilities.steer_running.state !== "available")
+      throw err("unsupported", `${harness?.display_name ?? "This agent"} takes new text at its next turn. Choose “After this turn”.`);
     const item = this.#append(taskId, run?.run_id ?? null, {
       kind: "user_message",
       text,
@@ -1921,6 +2177,9 @@ export class SimHost {
         effort: choice.effort ?? (choice.model || harness !== task.harness ? null : task.effort) });
       return;
     }
+    // Simulated helpers end only when they are stopped, and Stop withdraws
+    // what is held, so nothing here starts the held message's turn.
+    if (afterHelpers) return;
     const deliver = () => {
       if (!this.#isLive(run.run_id) || !pending.has(item.seq)) return;
       // As on the computer: a waiting approval is part of the turn, so a
@@ -1983,9 +2242,17 @@ export class SimHost {
       this.#append(taskId, null, { kind: "note", text });
       return;
     }
+    if (!ended && force && !run.force_stoppable) throw err("unsupported", `Force stop is only available for runs ${PRODUCT_NAME} started. Stop this session in the agent’s terminal on the computer.`);
+    const goal = task.goal;
+    if (goal && (goal.state === "working" || goal.state === "checking" || goal.state === "unable")) {
+      const note = "You stopped the goal.";
+      if (run) this.#scriptGen.set(run.run_id, (this.#scriptGen.get(run.run_id) ?? 0) + 1);
+      this.#touchTask(taskId, { goal: { ...goal, state: "stopped", note } });
+      this.#append(taskId, ended ? null : run.run_id, { kind: "note", text: note });
+      if (ended) return;
+    }
     // An ended turn stays stoppable while something it started may still run.
     if (ended) throw err("conflict", "This task is not running");
-    if (force && !run.force_stoppable) throw err("unsupported", `Force stop is only available for runs ${PRODUCT_NAME} started. Stop this session in the agent’s terminal on the computer.`);
     const queue = this.talk.queue(task.project_id);
     queue.paused = true;
     queue.pause_reason = `Next up paused when you stopped “${task.title}”, so nothing starts by itself. Resume when you’re ready.`;
@@ -2350,6 +2617,14 @@ export class SimHost {
     return task.task_id;
   }
 
+  /** As goal.rs's turned_into_task: a chat that became a task ends its goal, visibly. */
+  #goalTurnedIntoTask(taskId: string): void {
+    const goal = this.#task(taskId).goal;
+    if (!goal || !(goal.state === "working" || goal.state === "checking" || goal.state === "unable")) return;
+    this.#touchTask(taskId, { goal: { ...goal, state: "stopped", note: "The chat became a task, so the goal ended." } });
+    this.#append(taskId, null, { kind: "note", text: "The chat became a task, so its goal ended. Ophio won't carry the goal on." });
+  }
+
   /**
    * As switch_work.rs: a Plan or Ask task carries on in Work, or a chat
    * becomes a task in Work, in one tap, whether or not its turn has ended.
@@ -2412,7 +2687,8 @@ export class SimHost {
       });
     }
     // The task shows Work at once. A chat becomes a task that keeps its access
-    // and may now change its own project.
+    // and may now change its own project. A task has no goal: the chat's ends.
+    if (conversation) this.#goalTurnedIntoTask(taskId);
     this.#touchTask(taskId, {
       mode: "work",
       wake: undefined,
@@ -2819,6 +3095,7 @@ export class SimHost {
   }
 
   #readiness(at: number): ReadinessReport {
+    const agy = this.harnesses.find(h => h.kind === "antigravity")?.account;
     return {
       checked_at: at,
       checks: [
@@ -2829,6 +3106,7 @@ export class SimHost {
         { area: "accounts", label: "Claude Code steer running", status: "passed", detail: null, remedy: null,
           summary: "You can steer Claude Code while it works" },
         { area: "accounts", label: "Codex sign-in", status: "passed", detail: "Personal · Pro", remedy: null },
+        { area: "accounts", label: "Antigravity sign-in", status: agy?.state === "signed_in" ? "passed" : agy?.state === "signed_out" ? "failed" : "unknown", detail: agy?.state === "signed_in" ? [agy.account_label, agy.plan].filter(Boolean).join(" · ") : null, remedy: agy?.state === "signed_out" ? agy.remedy : null },
         { area: "accounts", label: "Codex computer use", status: "passed", detail: null, remedy: null,
           summary: "Codex can use the computer for you" },
         { area: "accounts", label: "Pi computer use", status: "not_run", remedy: null,
@@ -2983,10 +3261,6 @@ function summarize(kind: InterventionReceipt["kind"], facts: ReceiptFact[]): str
 
 export function isTerminalRun(s: RunState): boolean {
   return s === "completed" || s === "failed" || s === "interrupted" || s === "reconciliation_required";
-}
-
-export function isTerminalTask(s: TaskState): boolean {
-  return s === "completed" || s === "failed" || s === "interrupted" || s === "archived" || s === "reconciliation_required";
 }
 
 function isProtocolError(e: unknown): e is ProtocolError {

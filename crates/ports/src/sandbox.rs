@@ -241,18 +241,84 @@ pub trait Sandboxes: Send + Sync + std::fmt::Debug {
     /// person can do about it.
     fn availability(&self) -> Availability;
     fn create(&self, spec: SandboxSpec) -> Result<Arc<dyn Sandbox>, HarnessError>;
+    /// Managed helpers require an immutable, fresh project-only sandbox.
+    fn helper_availability(&self, _harness: HarnessKind) -> Availability {
+        Availability::Unsupported {
+            reason: "This computer cannot isolate read-only helpers.".into(),
+        }
+    }
+    fn create_helper(&self, _spec: SandboxSpec) -> Result<Arc<dyn Sandbox>, HarnessError> {
+        Err(HarnessError::Unsupported(
+            "This computer cannot isolate read-only helpers.".into(),
+        ))
+    }
+    /// Removes what runs that ended without cleaning up, as when the
+    /// computer's companion stopped mid-run, left in their sandboxes' state
+    /// folders under `states` (each a [`SandboxSpec::state`]) that must not
+    /// outlast a run, such as a copy of a sign-in. Called once as the
+    /// companion starts, before any run.
+    fn sweep(&self, _states: &Path) {}
+    /// Settles what a run left in one state folder, `state` (a
+    /// [`SandboxSpec::state`]), before the folder is removed: a renewed
+    /// sign-in goes back, and copies that must not outlast a run go. An error
+    /// is a renewal that couldn't go back yet: the folder must be kept, so a
+    /// later try finds it.
+    fn settle(&self, _state: &Path) -> std::io::Result<()> {
+        Ok(())
+    }
 }
 
 #[async_trait]
 pub trait Sandbox: Send + Sync + std::fmt::Debug {
+    fn is_managed_helper(&self) -> bool {
+        false
+    }
+    fn managed_helper_writes(&self) -> bool {
+        false
+    }
+    /// Open the one native sign-in file this helper sees so the companion can
+    /// redact its response. Never available for an ordinary sandbox.
+    fn helper_login_file(&self) -> Option<std::fs::File> {
+        None
+    }
+    /// The helper's own copy of its sign-in as the run left it, when it was
+    /// given a copy rather than the person's file, so a renewal saved there
+    /// is redacted too. `Ok(None)` when there is none. An error is a copy
+    /// that couldn't be read safely: the answer must not be sent.
+    fn helper_renewed_login(&self) -> std::io::Result<Option<std::fs::File>> {
+        Ok(None)
+    }
+    /// Every other sign-in the helper's copy held while it ran, as one file
+    /// each, such as one handed to it mid-run when another run renewed the
+    /// person's: its answer is cleared of these too. An error is one that
+    /// couldn't be kept safely: the answer must not be sent.
+    fn helper_held_logins(&self) -> std::io::Result<Vec<std::fs::File>> {
+        Ok(Vec::new())
+    }
     fn relay(&self) -> Option<RelayEndpoint> {
         None
     }
     fn relay_totals(&self) -> Option<RelayTotals> {
         None
     }
+    /// A name only this sandbox's profile lets a program look up, by which
+    /// the system tells, for any process, whether this sandbox holds it, so
+    /// the run's container can end every one, even one that started a
+    /// session of its own. `None` where the sandbox has none, and off a Mac.
+    fn process_marker(&self) -> Option<String> {
+        None
+    }
     /// The command line that starts the agent's program held in.
     fn wrap(&self, request: WrapRequest<'_>) -> Result<Wrapped, HarnessError>;
+    /// Start a fresh sandbox with a private, read-for-copy seed of the outside
+    /// conversation. `request.resume` is unset. The seed must never be written
+    /// back to the original; only the fork ID registered by `session_started`
+    /// may be persisted. A sandbox without this separation must refuse.
+    fn wrap_fork(&self, _request: WrapRequest<'_>, _source: &str) -> Result<Wrapped, HarnessError> {
+        Err(HarnessError::Unsupported(
+            "This sandbox cannot safely copy outside conversations.".into(),
+        ))
+    }
     /// Whether a file the agent reports writing at `path`, as the agent
     /// names it, is only this conversation's own copy of the agent's settings
     /// folder: a file nothing of the person's is, holds or leads to, which is
@@ -271,10 +337,25 @@ pub trait Sandbox: Send + Sync + std::fmt::Debug {
     async fn started(&self) -> Result<(), HarnessError>;
     /// Moves the running agent to `reach`.
     async fn update(&self, reach: Reach) -> Applied;
+    /// Whether the agent may reach the internet right now: what the latest
+    /// [`Sandbox::update`] left, so a harness deciding about something the
+    /// sandbox's network can't see, such as a search an agent runs at its
+    /// own provider, follows a change made during the turn. `None` when the
+    /// sandbox doesn't say; the run's starting setting holds then.
+    fn internet(&self) -> Option<bool> {
+        None
+    }
     /// Record the native identity, so only this conversation's transcript is
     /// persisted after its processes end.
     fn session_started(&self, _id: &str) -> Result<(), HarnessError> {
         Ok(())
+    }
+    /// Whether this run found that the conversation's private history and
+    /// the agent's history on this computer must now be kept separate. A
+    /// split an earlier run already reported is not reported again. Check
+    /// after `wrap` and again after `finished`, which may find it on writeback.
+    fn session_history_diverged(&self) -> bool {
+        false
     }
     /// Called after containment confirms all run processes have ended.
     /// Persists the resumed native history, if any.

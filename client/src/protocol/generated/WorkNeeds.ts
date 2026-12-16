@@ -5,10 +5,11 @@
  */
 export type WorkNeeds = { 
 /**
- * Names of other projects to read.
+ * Names or absolute folder paths of other projects to read.
  */
 read: Array<string>, 
 /**
- * Name of another project to change; none means this chat's project.
+ * Name or absolute folder path of the task's project; none means the chat's project.
+ * Ask and Plan (including planning a fix for an issue) stay read-only.
  */
 changes: string | null, internet: boolean, local_network: boolean, whole_computer: boolean, desktop: boolean, };

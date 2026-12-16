@@ -2,6 +2,7 @@
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../../app/context";
+import { RUN_STRUGGLE_FEATURE } from "../../app/runStruggleFeature";
 import { UiStore, draftKey, type Route } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { tasks as fixtureTasks } from "../../dev/sim/scenario";
@@ -163,6 +164,38 @@ async function reported(r: Partial<RunReport>, talk = false) {
   await tick(600);
   return task;
 }
+
+it("shows a quiet failed-steps line on a finished receipt and opens its recorded details", async () => {
+  await reported({ status: "done" });
+  const line = screen.getByText("9 steps failed along the way", { exact: true });
+  const disclosure = line.closest("details")!;
+  expect(disclosure.open).toBe(false);
+  fireEvent.click(line);
+  expect(disclosure.open).toBe(true);
+  const failures = within(disclosure).getByRole("list", { name: "Failed steps" });
+  expect(within(failures).getAllByRole("listitem")).toHaveLength(3);
+  expect(within(failures).getByText("npm run dev")).toBeTruthy();
+  expect(within(failures).getByText("· 6 failures")).toBeTruthy();
+  expect(within(failures).getByText("Port 5173 is already in use.")).toBeTruthy();
+});
+
+it("stays silent when the companion sends no struggle summary", async () => {
+  const route = { screen: "receipt", taskId: workIds.failed } as const;
+  view(<Receipt route={route} />, route);
+  await tick();
+  expect(screen.getByRole("heading", { name: "Check the staging checkout" })).toBeTruthy();
+  expect(screen.queryByText(/steps? failed along the way/)).toBeNull();
+});
+
+it("does not read the optional field if the companion hasn't advertised it", async () => {
+  app.session.state.set((s) => ({ ...s, capabilities: {
+    ...s.capabilities!, features: s.capabilities!.features.filter(f => f !== RUN_STRUGGLE_FEATURE),
+  } }));
+  await reported({ status: "done" });
+  expect(screen.getByRole("heading", { name: "Refine the checkout page" })).toBeTruthy();
+  expect(app.session.state.get().runs[workIds.run]?.outcome?.struggle?.failed_calls).toBe(9);
+  expect(screen.queryByText(/steps? failed along the way/)).toBeNull();
+});
 
 describe.each([false, true])("Watching card in conversation: %s", (talk) => {
   it.each([

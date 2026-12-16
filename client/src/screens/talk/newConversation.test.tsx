@@ -61,7 +61,7 @@ it("turns the internet off from the middle of the bar, says so in green, and sta
   render(<Toasts />);
   fireEvent.click(control("Internet")); await tick(100);
   expect(control("Internet").getAttribute("aria-pressed")).toBe("false");
-  expect([...document.querySelectorAll(".toast--good")].at(-1)?.textContent).toContain("Internet off");
+  expect([...document.querySelectorAll(".toast--good")].at(-1)?.textContent).toContain("Internet: AI service only");
   expect(document.querySelector(".talk-new__lede")?.textContent).toContain("It can’t reach the internet.");
   fireEvent.click(screen.getByRole("button", { name: "Start from skill" })); await tick();
   fireEvent.click(within(screen.getByRole("dialog", { name: /Start from a skill/ })).getByRole("button", { name: /^setup-phone/ }));
@@ -188,11 +188,11 @@ it("spins the control it changed until the computer says the change is in force,
   expect(net().classList.contains("is-busy")).toBe(true);
   expect((net() as HTMLButtonElement).disabled).toBe(true);
   // The toast waits for it too.
-  expect([...document.querySelectorAll(".toast--good")].map((t) => t.textContent).join()).not.toContain("Internet off");
+  expect([...document.querySelectorAll(".toast--good")].map((t) => t.textContent).join()).not.toContain("Internet: AI service only");
   await tick(1500);
   expect(net().getAttribute("aria-busy")).toBeNull();
   expect(net().getAttribute("aria-pressed")).toBe("false");
-  expect([...document.querySelectorAll(".toast--good")].at(-1)?.textContent).toContain("Internet off");
+  expect([...document.querySelectorAll(".toast--good")].at(-1)?.textContent).toContain("Internet: AI service only");
 
   // A side spins in place of its icon, then shows what it now covers.
   fireEvent.click(control("Change & run: Nothing")); await tick(100);

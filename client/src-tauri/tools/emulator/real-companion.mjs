@@ -1215,11 +1215,15 @@ try {
     );
     await evaluate("e2eApp.ui.reset('control')");
     await pause(800);
+    // Control shows terminals under its Terminals segment.
+    await evaluate(
+      "[...document.querySelectorAll('.control-parts [role=radio]')].find(e=>e.textContent.startsWith('Terminals')).click()",
+    );
     await waitFor(
       "document.body.innerText.includes('This device may not open terminals')",
     );
     await evaluate(
-      "document.querySelector('#control-terminals').scrollIntoView({block:'center'})",
+      "document.querySelector('.tab:not(.is-hidden) .permission-note')?.scrollIntoView({block:'center'})",
     );
     shot("phone-terminal-refused");
     await evaluate("e2eApp.ui.reset('work',[{screen:'connections'}])");

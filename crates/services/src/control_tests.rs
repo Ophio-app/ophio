@@ -29,6 +29,8 @@ async fn in_run_subscription_hides_inbox_attention_in_live_and_paged_history() {
         account_id: None,
         alert: None,
         alert_handled_at: None,
+        schedule_digest: false,
+        schedule_digest_deferred: false,
         agent_update: None,
         new_version: None,
     };
@@ -94,6 +96,7 @@ async fn discovery_publishes_control_before_the_first_command() {
             Query::Snapshot {
                 reads_withheld: None,
                 account_items: false,
+                schedule_digest: false,
             },
         )
         .await
@@ -169,6 +172,7 @@ async fn geometry_handover_publishes_revision_and_refuses_only_old_coordinates()
             Query::Snapshot {
                 reads_withheld: None,
                 account_items: false,
+                schedule_digest: false,
             },
         )
         .await
@@ -216,6 +220,8 @@ async fn private_ready_requires_native_confirmation_and_fences_old_binding() {
         let run_id = run_started(&f, task).await;
         let target_id = f.desktop.target.lock().unwrap().target_id;
         let binding = BridgeBinding {
+            proposal_exposure: Default::default(),
+            helper_exposure: Default::default(),
             checks: false,
             run_id,
             target_id: Some(target_id),
@@ -298,6 +304,148 @@ impl ports::desktop::LocalIndicator for Indicator {
         Ok(())
     }
 }
+#[tokio::test]
+async fn stuck_stop_after_restart_never_lists_historical_owners() {
+    let f = Fixture::new().await;
+    let screen = f.desktop.target.lock().unwrap().clone();
+    let mut surviving = Vec::new();
+    // Rows left on disk by an older version. Some screen IDs return, but none
+    // of these old phones has taken control in the restarted companion.
+    for (state, present) in [
+        (LeaseState::Active, true),
+        (LeaseState::Revoking, true),
+        (LeaseState::Unknown, true),
+        (LeaseState::Revoked, true),
+        (LeaseState::Expired, true),
+        (LeaseState::Unknown, false),
+    ] {
+        let target = ControlTarget {
+            target_id: TargetId::new(),
+            ..screen.clone()
+        };
+        let view = TargetControlView {
+            target_id: target.target_id,
+            input_state: InputState::Unknown,
+            lease: Some(LeaseView {
+                lease_id: LeaseId::new(),
+                target_id: target.target_id,
+                owner: LeaseOwner::Human {
+                    device_id: DeviceId::new(),
+                },
+                generation: 1,
+                boot_epoch: f.hub.boot_epoch(),
+                state,
+                granted_at: f.clock.now(),
+                renewal_window_ms: 3000,
+            }),
+            model_observation: None,
+            private_step: None,
+            desktop_lock: None,
+        };
+        f.hub.save_control(&view).unwrap();
+        if present {
+            surviving.push((target.target_id, state));
+            f.desktop.extra.lock().unwrap().push(target);
+        }
+    }
+    let f = f.reopened(|b| b).await;
+    let indicator = Arc::new(Indicator::default());
+    f.hub.set_local_indicator(Some(indicator.clone())).await;
+    f.hub.stop_all_control().await.unwrap();
+    let caller = f.device().await;
+    let grant = CommandEnvelope::new(Command::RequestHumanLease {
+        target_id: screen.target_id,
+        geometry_revision: screen.geometry.revision,
+    });
+    let id = grant.command_id;
+    f.hub.submit(&caller, grant).await;
+    settle(&f.hub, id).await;
+    f.hub.stop_all_control().await.unwrap();
+    assert_eq!(*indicator.0.lock().unwrap(), ["", "Phone", ""]);
+    let views = f
+        .hub
+        .read(|r| r.list::<TargetControlView>("control"))
+        .unwrap();
+    assert_eq!(
+        views.len(),
+        1 + surviving.len(),
+        "removed screens are not live views"
+    );
+    for (id, before) in surviving {
+        let expected = match before {
+            LeaseState::Active | LeaseState::Revoking => LeaseState::Unknown,
+            state => state,
+        };
+        assert_eq!(
+            views
+                .iter()
+                .find(|v| v.target_id == id)
+                .unwrap()
+                .lease
+                .as_ref()
+                .unwrap()
+                .state,
+            expected
+        );
+    }
+    f.close().await;
+}
+
+/// A private step outlives a restart: opening the display again starts its
+/// input afresh, but keeps the step, so it is still ended only explicitly.
+#[tokio::test]
+async fn reopening_a_display_after_a_restart_keeps_its_private_step() {
+    let f = Fixture::new().await;
+    let target_id = f.desktop.target.lock().unwrap().target_id;
+    let start = CommandEnvelope::new(Command::StartPrivateStep { target_id });
+    let id = start.command_id;
+    f.hub.submit(&Caller::local_owner(), start).await;
+    settle(&f.hub, id).await;
+    let view: TargetControlView = f.hub.read(|r| r.require("control", target_id)).unwrap();
+    assert!(view.private_step.is_some());
+    let f = f.reopened(|b| b).await;
+    let pause = CommandEnvelope::new(Command::PauseInput { target_id });
+    let id = pause.command_id;
+    f.hub.submit(&Caller::local_owner(), pause).await;
+    settle(&f.hub, id).await;
+    let view: TargetControlView = f.hub.read(|r| r.require("control", target_id)).unwrap();
+    let private = view.private_step.expect("the private step is kept");
+    assert!(!private.ready, "{private:?}");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_failed_startup_screen_probe_does_not_erase_the_last_control_view() {
+    let f = Fixture::new().await;
+    let id = f.desktop.target.lock().unwrap().target_id;
+    f.hub
+        .write(|tx| CompanionHub::write_targets(tx, None, true))
+        .unwrap();
+    let view: TargetControlView = f.hub.read(|r| r.require("control", id)).unwrap();
+    assert_eq!(view.input_state, InputState::Unknown);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn stuck_stop_updates_the_indicator_once_and_keeps_unconfirmed_current_input_visible() {
+    let f = Fixture::new().await;
+    let indicator = Arc::new(Indicator::default());
+    f.hub.set_local_indicator(Some(indicator.clone())).await;
+    let (backend, ..) = two_held_screens(&f).await;
+    indicator.0.lock().unwrap().clear();
+    backend.fail_next_release.store(true, Ordering::SeqCst);
+    assert_eq!(
+        f.hub.stop_all_control().await.unwrap_err().code,
+        ErrorCode::OutcomeUnknown
+    );
+    assert_eq!(*indicator.0.lock().unwrap(), ["Phone"]);
+    indicator.0.lock().unwrap().clear();
+    f.hub.stop_all_control().await.unwrap();
+    f.hub.stop_all_control().await.unwrap();
+    assert_eq!(*indicator.0.lock().unwrap(), ["", ""]);
+    f.close().await;
+}
+
 #[tokio::test]
 async fn local_stop_fences_computer_run_and_indicator_is_required_before_input() {
     let f = Fixture::new().await;
@@ -471,6 +619,7 @@ async fn lock_fences_admitted_and_late_input_and_publishes_why() {
                 Query::Snapshot {
                     reads_withheld: None,
                     account_items: false,
+                    schedule_digest: false,
                 },
             )
             .await
@@ -489,6 +638,90 @@ async fn lock_fences_admitted_and_late_input_and_publishes_why() {
         assert_eq!(f.desktop.input.injected.load(Ordering::SeqCst), 0);
         f.close().await;
     }
+}
+
+#[tokio::test]
+async fn definite_refusals_leave_control_usable_but_uncertain_input_revokes_it() {
+    use ports::PlatformError;
+
+    let f = Fixture::new().await;
+    let caller = f.device().await;
+    let target_id = f.desktop.target.lock().unwrap().target_id;
+    let command = CommandEnvelope::new(Command::RequestHumanLease {
+        target_id,
+        geometry_revision: 1,
+    });
+    let id = command.command_id;
+    f.hub.submit(&caller, command).await;
+    settle(&f.hub, id).await;
+    let view = || {
+        f.hub
+            .read(|r| r.require::<TargetControlView>("control", target_id))
+            .unwrap()
+    };
+    let lease = view().lease.unwrap();
+    let envelope = |seq, action| InputEnvelope {
+        lease_id: lease.lease_id,
+        generation: lease.generation,
+        geometry_revision: 1,
+        seq,
+        action,
+    };
+    let releases = || f.desktop.input.releases.load(Ordering::SeqCst);
+    let before = releases();
+    let mut seq = 1;
+    for (error, code) in [
+        (
+            PlatformError::Unsupported("synthetic paste refusal".into()),
+            ErrorCode::Unsupported,
+        ),
+        (
+            PlatformError::PermissionMissing("synthetic permission refusal".into()),
+            ErrorCode::OsPermissionMissing,
+        ),
+        (PlatformError::TargetNotFound, ErrorCode::NotFound),
+        (
+            PlatformError::TemporarilyUnavailable("synthetic transient refusal".into()),
+            ErrorCode::TemporarilyUnavailable,
+        ),
+    ] {
+        *f.desktop.input.next_injection_error.lock().unwrap() = Some(error);
+        let ack = f
+            .hub
+            .input(
+                &caller,
+                envelope(
+                    seq,
+                    InputAction::Paste {
+                        text: "test".into(),
+                    },
+                ),
+            )
+            .await;
+        assert_eq!(ack.outcome, InputOutcome::Failed);
+        assert_eq!(ack.refusal, Some(InputRefusal::NotApplied { code }));
+        assert_eq!(view().lease.as_ref().unwrap().state, LeaseState::Active);
+        assert_eq!(releases(), before);
+        seq += 1;
+    }
+    let held = |pressed| InputAction::KeyPress {
+        key: "Control".into(),
+        pressed,
+    };
+    let ack = f.hub.input(&caller, envelope(seq, held(true))).await;
+    assert_eq!(ack.outcome, InputOutcome::Injected);
+
+    *f.desktop.input.next_injection_error.lock().unwrap() = Some(PlatformError::OutcomeUnknown(
+        "synthetic unconfirmed release".into(),
+    ));
+    let ack = f.hub.input(&caller, envelope(seq + 1, held(false))).await;
+    assert_eq!(ack.outcome, InputOutcome::Unknown);
+    assert_eq!(ack.refusal, None);
+    assert_eq!(view().lease.as_ref().unwrap().state, LeaseState::Revoked);
+    assert_eq!(releases(), before + 1);
+    let late = f.hub.input(&caller, envelope(seq + 2, held(false))).await;
+    assert_eq!(late.outcome, InputOutcome::StaleLease);
+    f.close().await;
 }
 
 /// Times this process's threads named `name` have blocked and woken again so far.

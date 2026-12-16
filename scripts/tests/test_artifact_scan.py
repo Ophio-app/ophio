@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import gzip
+import hashlib
 import io
 from pathlib import Path
 import re
@@ -15,8 +16,10 @@ import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import artifact_scan
+from source_candidate import Fingerprint, PrivatePolicy
 
 TERM = re.compile(r"(?<![^\W_])(?:Quillwort)(?![^\W_])", re.IGNORECASE)
+POLICY = PrivatePolicy(terms=TERM)
 HOME = ("/" + "home/").encode()
 
 
@@ -40,7 +43,7 @@ def tarred(files: dict[str, bytes]) -> bytes:
 
 class ArtifactScan(unittest.TestCase):
     def rules(self, name: str, data: bytes) -> list[tuple[str, str]]:
-        return [(h["rule"], h["path"]) for h in artifact_scan.scan_bytes(name, data, TERM)]
+        return [(h["rule"], h["path"]) for h in artifact_scan.scan_bytes(name, data, POLICY)]
 
     def test_finds_a_term_inside_an_app_inside_a_download(self) -> None:
         app = zipped({"classes.dex": b"\x00\x01built by quillwort\x00", "res/a.xml": b"fine"})
@@ -133,6 +136,12 @@ class ArtifactScan(unittest.TestCase):
         self.assertIn("private-term-in-name", [r for r, _ in hits])
         self.assertIn("private-key-block", [r for r, _ in hits])
         self.assertTrue(all("Quillwort" not in path for _, path in hits))
+
+    def test_artifact_findings_also_mask_fingerprint_matches_in_paths(self) -> None:
+        sentinel = b"kestrelwood"
+        policy = PrivatePolicy(TERM, Fingerprint(len(sentinel), hashlib.sha256(sentinel).digest()))
+        hits = artifact_scan.scan_bytes("prefixKeStReLwOoDsuffix.txt", b"Quillwort", policy)
+        self.assertEqual(hits, [{"path": "prefix[private]suffix.txt", "rule": "private-term"}])
 
     def test_this_test_source_passes_the_public_source_audit(self) -> None:
         from source_candidate import inspect

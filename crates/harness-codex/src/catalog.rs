@@ -5,7 +5,7 @@ use ports::HarnessError;
 use protocol::capability::*;
 use serde::Deserialize;
 use serde_json::{Value, json};
-use std::{path::Path, time::Duration};
+use std::path::Path;
 
 #[derive(Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -135,7 +135,7 @@ async fn inspect(
     let mut stdin = child.stdin.take().ok_or_else(failure)?;
     let stdout = child.stdout.take().ok_or_else(failure)?;
     let mut frames = io::Frames::new(stdout);
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
+    let result = tokio::time::timeout(crate::APP_SERVER_CHECK, async {
         async fn response(frames: &mut io::Frames<tokio::process::ChildStdout>, id: u64) -> Result<Value, HarnessError> {
             for _ in 0..64 {
                 let bytes = frames.next().await?.ok_or_else(failure)?;

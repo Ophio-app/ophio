@@ -85,7 +85,7 @@ export function DisabledSection({ projectId, only }: { projectId?: string | null
   return (
     <Section title="Disabled in Øphio" id="lib-disabled" className="lib-disabled">
       <p className="lib-meta">
-        Kept from every agent Øphio runs. Their files aren’t changed, and Claude Code and Codex used outside Øphio still have them.
+        Kept from every agent Øphio runs. Their files aren’t changed, and agent apps used outside Øphio still have them.
       </p>
       <div className="group lib-disabled__group">
         {items.map((item) => (

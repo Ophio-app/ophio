@@ -30,6 +30,44 @@ async fn settle(f: &Fixture, expected: Option<UsageLimit>) {
 }
 
 #[tokio::test]
+async fn an_older_companion_can_reprobe_without_reading_antigravity() {
+    let f = Fixture::with(|builder| {
+        builder.harness(Arc::new(FakeHarness::of_kind(HarnessKind::Antigravity)))
+    })
+    .await;
+    let recorded = UsageLimit {
+        reached_at: f.clock.now(),
+        resets_at: None,
+    };
+    // Simulate the cache left by 0.3, both on a first upgrade and when
+    // coming forward again after the older version reprobed the machine.
+    for first_upgrade in [true, false] {
+        f.hub
+            .write(|tx| {
+                let mut legacy: Vec<HarnessInfo> = tx.read().require("meta", crate::CATALOG)?;
+                legacy.retain(|h| h.kind == HarnessKind::ClaudeCode);
+                legacy[0].usage_limit = first_upgrade.then(|| recorded.clone());
+                if first_upgrade {
+                    tx.delete("meta", crate::CATALOG)?;
+                }
+                tx.put("meta", "harnesses", &legacy)
+            })
+            .unwrap();
+        f.hub.refresh_catalog().await.unwrap();
+        assert_eq!(limit(&f).await, first_upgrade.then(|| recorded.clone()));
+        f.hub
+            .read(|r| {
+                assert!(r.text("meta", "harnesses")?.is_none());
+                let current: Vec<HarnessInfo> = r.require("meta", crate::CATALOG)?;
+                assert!(current.iter().any(|h| h.kind == HarnessKind::Antigravity));
+                Ok(())
+            })
+            .unwrap();
+    }
+    f.close().await;
+}
+
+#[tokio::test]
 async fn a_usage_limit_lasts_until_a_reply_or_its_reset_time() {
     let f = Fixture::new().await;
     let project = f.project().await;
@@ -61,7 +99,8 @@ async fn a_usage_limit_lasts_until_a_reply_or_its_reset_time() {
     assert!(
         f.hub
             .read(|r| {
-                let harnesses: Vec<HarnessInfo> = r.get("meta", "harnesses")?.unwrap_or_default();
+                let harnesses: Vec<HarnessInfo> =
+                    r.get("meta", crate::CATALOG)?.unwrap_or_default();
                 Ok(harnesses[0].capabilities.start_run.is_available())
             })
             .unwrap()
@@ -194,7 +233,7 @@ async fn repeated_usage_notices_stay_out_of_replies_and_other_warnings_still_rep
     let notes: Vec<_> = items
         .iter()
         .filter_map(|i| match &i.item {
-            TimelineBody::Note { text } => Some(text.as_str()),
+            TimelineBody::Note { text, .. } => Some(text.as_str()),
             _ => None,
         })
         .collect();

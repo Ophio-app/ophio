@@ -1,6 +1,6 @@
 [
   {
-    "name": "U13-1-cross-computer",
+    "name": "cross-computer",
     "path": "/?two-computers",
     "width": 390,
     "height": 844,
@@ -59,7 +59,7 @@
     ]
   },
   {
-    "name": "U13-1-same-computer",
+    "name": "same-computer",
     "path": "/?two-computers",
     "width": 390,
     "height": 844,
@@ -138,7 +138,7 @@
     ]
   },
   {
-    "name": "U13-1-desktop-fallback",
+    "name": "desktop-fallback",
     "path": "/?two-computers",
     "width": 390,
     "height": 844,

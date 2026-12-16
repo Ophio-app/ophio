@@ -25,6 +25,11 @@ pub(crate) async fn probe(binary: &Path) -> Vec<ModeSupport> {
             } else {
                 "This version has not confirmed that files will stay unchanged.".into()
             },
+            update: (mode != TaskMode::Work && !supported).then_some(
+                protocol::UpdateNeeded::Agent {
+                    harness: protocol::capability::HarnessKind::Codex,
+                },
+            ),
         })
         .collect()
 }

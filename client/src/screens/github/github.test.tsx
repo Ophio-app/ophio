@@ -350,6 +350,18 @@ it("switches between pull requests and issues in place, so Back still leaves bot
   expect(app.ui.route()).toEqual({ screen: "work" });
 });
 
+it("keeps an open pull request's sheet up to date when the list is read again", async () => {
+  view(<GithubList route={{ screen: "github_list", projectId: ids.pTide }} />, { screen: "github_list", projectId: ids.pTide }); await tick();
+  fireEvent.click(screen.getByRole("button", { name: /Page the orders export/ })); await tick();
+  const sheet = () => screen.getByRole("dialog", { name: /#217/ });
+  expect(within(sheet()).getByText("Draft; waiting on #221’s decision.")).toBeTruthy();
+  const host = window.__sim!.host;
+  host.github.items.find((i) => i.pr && i.number === 217)!.triage_note = "Ready once #221 is decided.";
+  host.emit({ type: "github_changed", project_id: ids.pTide }, { kind: "companion" }, "observed");
+  await tick(); await tick();
+  expect(within(sheet()).getByText("Ready once #221 is decided.")).toBeTruthy();
+});
+
 it("asks what's new first in Tasks: a task, a find & fix, an issue or a pull request, each on its own screen", async () => {
   app.ui.selectProject(ids.pTide);
   app.ui.selectTab("work");
@@ -723,7 +735,7 @@ function checked(number: number, finding: string, alreadyFixed: boolean) {
 }
 
 it("says what an issue an agent found already fixed needs, and closes it in one tap", async () => {
-  const task = checked(219, "Already fixed by PR #27, merged as `ace69efe`.", true);
+  const task = checked(219, "Already fixed by PR #27, merged as `abcd1234`.", true);
   await tick();
   await hub();
   const section = within(screen.getByRole("heading", { name: "Needs you" }).closest("section")!);
@@ -993,16 +1005,16 @@ it("reviews as a novice user on the one free screen, through an agent that can u
   // The agent new work here goes to, the project's Claude Code, uses the screen until another is chosen.
   expect(screen.getByRole("button", { name: /^Uses it/ }).textContent).toContain("Claude Code");
   fireEvent.click(screen.getByRole("button", { name: /^Uses it/ })); await tick();
-  const agents = within(screen.getByRole("group", { name: "Agent" }));
-  expect(agents.getAllByRole("button").map(b => b.textContent)).toEqual([expect.stringContaining("Claude Code"), expect.stringContaining("Codex")]);
-  fireEvent.click(agents.getByRole("button", { name: /Codex/ })); await tick();
+  const models = within(screen.getByRole("group", { name: "Model" }));
+  expect(models.getByRole("button", { name: "Default model · Claude Code" })).toBeTruthy();
+  fireEvent.click(models.getByRole("button", { name: "Default model · Codex" })); await tick();
   expect(screen.queryByRole("group", { name: "Effort" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Use this agent" })); await tick();
   expect(screen.getByRole("button", { name: /^Uses it/ }).textContent).toContain("Codex");
   fireEvent.change(screen.getByLabelText("How to open it"), { target: { value: "http://localhost:5173" } });
   fireEvent.click(screen.getByRole("button", { name: "Start review" })); await tick();
   expect(created()).toMatchObject({
-    kind: "computer_use", mode: "work", harness: "codex", effort: null, target_id: ids.tgHdmi, placement: { mode: "start_now" },
+    kind: "computer_use", mode: "work", harness: "codex", model: null, effort: null, target_id: ids.tgHdmi, placement: { mode: "start_now" },
     prompt: "Try the app as a novice user\n\nHow to open it: http://localhost:5173",
     github: { type: "find", focus: "novice_user", scope: { scope: "project" }, fix_with: { harness: "codex", model: "gpt-6-astra" } },
   });
@@ -1128,13 +1140,22 @@ it("files an issue only, or adds it to Next up to start by itself", async () => 
 });
 
 it("suggests a reviewer that can read the code without changing it", async () => {
-  // This computer's Codex can't promise a read-only run, so Claude Code
-  // reviews its own work rather than Codex being offered and refused.
+  // This computer's Codex can't promise a read-only run, so Antigravity
+  // reviews rather than Codex being offered and refused.
+  roles({ fix: opus });
+  await newOne("issue");
+  fireEvent.click(screen.getByRole("checkbox", { name: "Have another agent review the code" })); await tick();
+  expect(screen.getByRole("button", { name: /^Reviewed by/ }).textContent).toContain("Antigravity");
+  expect(screen.queryByText(/cannot confirm that Ask and Plan/)).toBeNull();
+});
+
+it("on a computer that won't start Antigravity itself, Claude Code reviews its own work", async () => {
+  const caps = app.session.state.get().capabilities!;
+  app.session.state.set(s => ({ ...s, capabilities: { ...caps, features: caps.features.filter(f => f !== "antigravity_unattended_v1") } }));
   roles({ fix: opus });
   await newOne("issue");
   fireEvent.click(screen.getByRole("checkbox", { name: "Have another agent review the code" })); await tick();
   expect(screen.getByRole("button", { name: /^Reviewed by/ }).textContent).toContain("Claude Code");
-  expect(screen.queryByText(/cannot confirm that Ask and Plan/)).toBeNull();
 });
 
 it("never files an issue twice: if the work doesn't start, trying again only starts it", async () => {

@@ -199,7 +199,9 @@ function UnlockForm({ label = PLAIN, onUnlocked }: UnlockProps) {
           className="control-unlock__form"
           onSubmit={(e) => {
             e.preventDefault();
-            if (password && !busy) void unlock();
+            // Enter must follow the Unlock button: offline, or while an
+            // unlock from anywhere is still checked, the password stays.
+            if (password && online && checking === null) void unlock();
           }}
         >
           <TextField

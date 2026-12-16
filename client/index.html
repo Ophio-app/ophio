@@ -2,7 +2,10 @@
 <html lang="en">
   <head>
     <meta charset="UTF-8" />
-    <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover, interactive-widget=resizes-content" />
+    <!-- The page never zooms: pictures zoom themselves, and a stray pinch on
+         a button or the chat used to leave every screen blown up. Text size
+         follows the system font size instead (see Shell.kt). -->
+    <meta name="viewport" content="width=device-width, initial-scale=1, minimum-scale=1, maximum-scale=1, user-scalable=no, viewport-fit=cover, interactive-widget=resizes-content" />
     <meta name="color-scheme" content="light dark" />
     <meta name="theme-color" media="(prefers-color-scheme: light)" content="#F7F6F2" />
     <meta name="theme-color" media="(prefers-color-scheme: dark)" content="#131416" />

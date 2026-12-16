@@ -36,9 +36,10 @@ pub use desktop::{
     PixelFormat, PlatformError, UnlockOutcome,
 };
 pub use harness::{
-    Containment, Disabled, DisabledEntry, HELPER_STEP, HarnessAdapter, HarnessError, HarnessEvent,
-    ImageInput, MessageRef, NativeApproval, NativeEntry, PromptInput, RunControl, RunEnv, RunExit,
-    RunSpec, RunStart, RunStarted, SCRATCH_ENV, TASK_ENV, TerminalBlock, ToolBridge,
+    ActivityEvidence, Containment, Disabled, DisabledEntry, HELPER_STEP, HarnessAdapter,
+    HarnessError, HarnessEvent, ImageInput, MessageRef, NativeApproval, NativeEntry, NativeHelper,
+    PromptInput, RunControl, RunEnv, RunExit, RunSpec, RunStart, RunStarted, RunStarter,
+    SCRATCH_ENV, TASK_ENV, TerminalBlock, ToolBridge,
 };
 pub use library::{LibraryChange, LibraryError, LibraryFs, RootSpec, SaveRequest, TrashEntry};
 pub use media::{
@@ -78,6 +79,18 @@ pub fn run_cgroup_companion(name: &str) -> Option<u32> {
         .then(|| companion.parse().ok())
         .flatten()
 }
+/// The start of the name of the scope an app opened for an agent runs in,
+/// beside the person's own apps: what runs in one is the agent's doing,
+/// never the person's. The person's own launches are `app-ophio-…`.
+pub fn agent_app_scope_prefix() -> String {
+    format!("app-{PROGRAM_NAME}agent-")
+}
+/// Whether the cgroup named `name` is the scope of an app opened for an
+/// agent: [`agent_app_scope_prefix`], then anything, then `.scope`.
+pub fn agent_app_scope(name: &str) -> bool {
+    name.strip_prefix(&agent_app_scope_prefix())
+        .is_some_and(|rest| rest.len() > ".scope".len() && rest.ends_with(".scope"))
+}
 /// The program's name before the product was named. An earlier install keeps
 /// its settings, data and login startup under it until they move.
 pub const EARLIER_PROGRAM_NAME: &str = "companion";
@@ -85,6 +98,20 @@ pub const EARLIER_PROGRAM_NAME: &str = "companion";
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_agents_app_scope_is_never_the_persons() {
+        assert!(agent_app_scope("app-ophioagent-firefox-0a1b.scope"));
+        for other in [
+            "app-ophio-firefox-0a1b.scope",
+            "app-ophio-agent-firefox-0a1b.scope",
+            "app-ophioagent-.scope",
+            "app-ophioagent-firefox-0a1b.service",
+            "xapp-ophioagent-firefox.scope",
+        ] {
+            assert!(!agent_app_scope(other), "{other}");
+        }
+    }
 
     #[test]
     fn a_run_cgroup_names_the_companion_that_made_it() {

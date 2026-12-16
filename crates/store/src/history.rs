@@ -2,6 +2,7 @@
 //! Additive history indexes and a transactionally maintained, diff-free run
 //! projection. SQL triggers keep it current even when an older host writes.
 use crate::{Read, Result, decode};
+use protocol::time::Timestamp;
 use protocol::{ProjectId, RunId, TaskId, model::*};
 use rusqlite::{Connection, params};
 use serde::de::DeserializeOwned;
@@ -33,6 +34,12 @@ pub(super) fn install(connection: &mut Connection) -> Result<()> {
             "INSERT INTO history_runs SELECT {values} FROM documents AS new WHERE kind='run';"
         ))?;
     }
+    // The briefing looks up cards and report questions without stepping
+    // through the rest of the retained runs.
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS history_runs_briefing ON history_runs(id) WHERE json_array_length(json,'$.outcome.report.new_work')>0 OR json_extract(json,'$.outcome.report.status')='needs_you';")?;
+    // An expression index upgrades existing summaries in place and stays
+    // current through the original projection triggers, even for old writers.
+    tx.execute_batch("CREATE INDEX IF NOT EXISTS history_runs_briefing_window ON history_runs(task_id,coalesce(json_extract(json,'$.ended_at'),json_extract(json,'$.admitted_at')) DESC,id DESC);")?;
     tx.commit()?;
     Ok(())
 }
@@ -58,6 +65,12 @@ const LIVE: &str = "SELECT id FROM documents INDEXED BY task_history_live WHERE 
     UNION SELECT task_id FROM history_runs INDEXED BY history_runs_open WHERE open=1
     UNION SELECT json_extract(json,'$.task_id') FROM documents INDEXED BY approval_history_live WHERE kind='approval' AND json_extract(json,'$.state')='pending'
     UNION SELECT json_extract(json,'$.task_id') FROM documents INDEXED BY attention_history_live WHERE kind='attention' AND json_extract(json,'$.resolved_at') IS NULL AND json_extract(json,'$.kind') NOT IN ('completed','failure')";
+
+// A finished attempt belongs to the window in which it ended, not the
+// one in which it started. For a live attempt, use its admission time.
+const BRIEFING_RUN_WINDOW: &str = "SELECT json FROM history_runs INDEXED BY history_runs_briefing_window WHERE task_id=?1
+    AND coalesce(json_extract(json,'$.ended_at'),json_extract(json,'$.admitted_at')) BETWEEN ?2 AND ?3
+    ORDER BY coalesce(json_extract(json,'$.ended_at'),json_extract(json,'$.admitted_at')) DESC,id DESC LIMIT ?4";
 
 impl Read<'_> {
     /// The next task across all projects, strictly older than `before`.
@@ -117,6 +130,59 @@ impl Read<'_> {
         }
         Ok(tasks)
     }
+    /// A bounded window of task updates, or older tasks that still have live work.
+    pub fn history_briefing_tasks(
+        &self,
+        project: ProjectId,
+        since: Timestamp,
+        now: Timestamp,
+        limit: usize,
+    ) -> Result<Vec<Task>> {
+        self.history_query("SELECT json FROM documents INDEXED BY task_history_page WHERE kind='task' AND json_extract(json,'$.project_id')=?1 AND json_extract(json,'$.updated_at') BETWEEN ?2 AND ?3 ORDER BY json_extract(json,'$.updated_at') DESC,id DESC LIMIT ?4", params![project.to_string(), since.0, now.0, limit as i64])
+    }
+    pub fn history_briefing_older_open(
+        &self,
+        project: ProjectId,
+        since: Timestamp,
+        limit: usize,
+    ) -> Result<Vec<Task>> {
+        self.history_query("SELECT json FROM documents INDEXED BY task_history_briefing_open WHERE kind='task' AND json_extract(json,'$.state') IN ('dispatching','working','awaiting_decision','reconciliation_required') AND json_extract(json,'$.project_id')=?1 AND json_extract(json,'$.updated_at')<?2 ORDER BY json_extract(json,'$.updated_at') DESC,id DESC LIMIT ?3", params![project.to_string(), since.0, limit as i64])
+    }
+    /// Pending approval tasks even when the task's last run already ended,
+    /// each once however many approvals it has waiting.
+    pub fn history_briefing_pending(
+        &self,
+        project: ProjectId,
+        limit: usize,
+    ) -> Result<Vec<TaskId>> {
+        self.history_query("SELECT json_quote(json_extract(json,'$.task_id')) FROM documents INDEXED BY approval_history_briefing WHERE kind='approval' AND json_extract(json,'$.state')='pending' AND json_extract(json,'$.project_id')=?1 GROUP BY json_extract(json,'$.task_id') ORDER BY json_extract(json,'$.task_id') DESC LIMIT ?2", params![project.to_string(), limit as i64])
+    }
+    /// Newest reports with cards or questions, across all source projects.
+    pub fn history_briefing_reports(&self, limit: usize) -> Result<Vec<Run>> {
+        self.history_query("SELECT json FROM history_runs INDEXED BY history_runs_briefing WHERE json_array_length(json,'$.outcome.report.new_work')>0 OR json_extract(json,'$.outcome.report.status')='needs_you' ORDER BY id DESC LIMIT ?1", [limit as i64])
+    }
+    /// Recent attempts for one task, newest reporting time first.
+    pub fn history_briefing_runs(
+        &self,
+        task: TaskId,
+        since: Timestamp,
+        now: Timestamp,
+        limit: usize,
+    ) -> Result<Vec<Run>> {
+        self.history_query(
+            BRIEFING_RUN_WINDOW,
+            params![task.to_string(), since.0, now.0, limit as i64],
+        )
+    }
+    /// The latest admitted run, regardless of which window contains it.
+    pub fn history_briefing_latest_run(&self, task: TaskId) -> Result<Option<Run>> {
+        Ok(self
+            .history_query(
+                "SELECT json FROM history_runs INDEXED BY history_runs_task WHERE task_id=?1 ORDER BY id DESC LIMIT 1",
+                [task.to_string()],
+            )?
+            .pop())
+    }
     /// Task ids with live state or actionable records. Finished history is
     /// absent from these partial indexes, including runs' reported diffs.
     pub fn history_live_ids(&self) -> Result<Vec<TaskId>> {
@@ -136,6 +202,15 @@ impl Read<'_> {
         } else {
             self.history_query("SELECT json FROM history_runs INDEXED BY history_runs_task WHERE task_id=?1 ORDER BY id", [task.task_id.to_string()])
         }
+    }
+    /// The first admitted run of a task, without loading the rest of its history.
+    pub fn history_first_run(&self, task: TaskId) -> Result<Option<Run>> {
+        Ok(self
+            .history_query(
+                "SELECT json FROM history_runs INDEXED BY history_runs_task WHERE task_id=?1 ORDER BY id LIMIT 1",
+                [task.to_string()],
+            )?
+            .pop())
     }
     /// The diff-free summary of the run a task had just before `run`. Run
     /// ids are time-ordered, so the one before is the one admitted before.
@@ -180,6 +255,25 @@ impl Read<'_> {
     /// Unresolved notices with no stored task still travel in snapshots.
     pub fn history_unattached(&self) -> Result<Vec<AttentionItem>> {
         self.history_query("SELECT a.json FROM history_orphan_attention AS o CROSS JOIN documents AS a WHERE a.kind='attention' AND a.id=o.id ORDER BY o.id", [])
+    }
+    /// Aggregate completion dates inside SQLite, without returning any
+    /// receipts or message bodies. Old runs with no known starter
+    /// do not count as human use.
+    pub fn has_person_usage(&self, now: Timestamp, day_ms: i64) -> Result<bool> {
+        Ok(self
+            .connection
+            .prepare_cached(
+                "SELECT count(DISTINCT day)>=3 AND max(day)-min(day)>=7 FROM (
+                SELECT json_extract(run.json,'$.ended_at') / ?1 AS day
+                FROM history_runs AS run
+                JOIN documents AS intent ON intent.kind='run_intent' AND intent.id=run.id
+                WHERE json_extract(run.json,'$.state')='completed'
+                    AND json_extract(run.json,'$.ended_at') BETWEEN 0 AND ?2
+                    AND json_extract(intent.json,'$.started_by')='person'
+             )",
+            )?
+            .query_row(params![day_ms, now.0], |row| row.get::<_, Option<bool>>(0))?
+            .unwrap_or(false))
     }
     fn history_query<T: DeserializeOwned>(
         &self,
@@ -311,6 +405,46 @@ mod tests {
         assert_eq!(count(), 0);
     }
 
+    /// A task with several approvals waiting is one task: listing it once
+    /// per approval pushed other tasks out of the briefing's limit.
+    #[test]
+    fn pending_approvals_list_each_task_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(dir.path().join("history.sqlite"), Retention::default()).unwrap();
+        let project = ProjectId::new();
+        // The busy task sorts first, so its approvals alone would fill the
+        // limit.
+        let (a, b) = (TaskId::new(), TaskId::new());
+        let (busy, quiet) = (a.max(b), a.min(b));
+        for (n, task) in [busy, busy, busy, quiet].into_iter().enumerate() {
+            put(
+                &db.connection,
+                "approval",
+                &n.to_string(),
+                &json!({"project_id": project, "task_id": task, "state": "pending"}),
+            );
+        }
+        let mut listed = db.read(|r| r.history_briefing_pending(project, 2)).unwrap();
+        listed.sort();
+        let mut both = vec![busy, quiet];
+        both.sort();
+        assert_eq!(listed, both);
+        let plan: Vec<String> = db
+            .connection
+            .prepare(
+                "EXPLAIN QUERY PLAN SELECT json_quote(json_extract(json,'$.task_id')) FROM documents INDEXED BY approval_history_briefing WHERE kind='approval' AND json_extract(json,'$.state')='pending' AND json_extract(json,'$.project_id')=?1 GROUP BY json_extract(json,'$.task_id') ORDER BY json_extract(json,'$.task_id') DESC LIMIT ?2",
+            )
+            .unwrap()
+            .query_map(params![project.to_string(), 2], |r| r.get(3))
+            .unwrap()
+            .collect::<rusqlite::Result<_>>()
+            .unwrap();
+        assert!(
+            !plan.iter().any(|step| step.contains("TEMP B-TREE")),
+            "{plan:?}"
+        );
+    }
+
     fn steps(c: &Connection, sql: &str, params: impl rusqlite::Params) -> i32 {
         let mut s = c.prepare(sql).unwrap();
         let _ = s
@@ -320,6 +454,60 @@ mod tests {
             .unwrap();
         s.get_status(StatementStatus::VmStep)
     }
+    #[test]
+    fn briefing_run_window_seeks_past_old_and_future_attempts_after_upgrade() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("history.sqlite");
+        let db = Store::open(&path, Retention::default()).unwrap();
+        let c = &db.connection;
+        // Simulate a database with the original projection, before this index.
+        c.execute_batch("DROP INDEX history_runs_briefing_window; BEGIN")
+            .unwrap();
+        let task = TaskId::new();
+        let put_run = |c: &Connection, id: RunId, admitted_at: i64, ended_at: Option<i64>| {
+            put(
+                c,
+                "run",
+                &id.to_string(),
+                &json!({"run_id": id, "task_id": task, "admitted_at": admitted_at,
+                    "ended_at": ended_at, "state": if ended_at.is_some() { "completed" } else { "working" },
+                    "harness": "claude_code", "children": [], "holds_writer": false}),
+            );
+        };
+        for _ in 0..1000 {
+            put_run(c, RunId::new(), 0, Some(9));
+            put_run(c, RunId::new(), 21, Some(21));
+        }
+        let at_start = RunId::new();
+        let live = RunId::new();
+        let at_end = RunId::new();
+        put_run(c, at_start, 0, Some(10));
+        put_run(c, live, 15, None);
+        put_run(c, at_end, 1, Some(20));
+        c.execute_batch("COMMIT").unwrap();
+        drop(db);
+
+        let mut db = Store::open(&path, Retention::default()).unwrap();
+        let in_window = |db: &mut Store, limit| {
+            db.read(|r| r.history_briefing_runs(task, Timestamp(10), Timestamp(20), limit))
+                .unwrap()
+                .into_iter()
+                .map(|run| run.run_id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(in_window(&mut db, 10), [at_end, live, at_start]);
+        assert_eq!(in_window(&mut db, 2), [at_end, live]);
+        let cost = steps(
+            &db.connection,
+            BRIEFING_RUN_WINDOW,
+            params![task.to_string(), 10, 20, 10],
+        );
+        assert!(cost < 100, "recent run window: {cost} VM steps");
+        // The pre-upgrade document write path moves the indexed end time.
+        put_run(&db.connection, at_start, 0, Some(19));
+        assert_eq!(in_window(&mut db, 10), [at_end, at_start, live]);
+    }
+
     #[test]
     fn older_projects_include_cursor_ties_but_exclude_newer_only_projects() {
         let dir = tempfile::tempdir().unwrap();

@@ -250,48 +250,98 @@ impl CompanionHub {
     /// screens, which then take no input, is still shown locked and offered
     /// for unlocking. It is ready once its input is.
     pub(crate) fn publish_targets(&self, targets: Vec<ControlTarget>) -> Result<(), ProtocolError> {
-        self.write(|tx| {
-            let previous: Vec<ControlTarget> =
-                tx.read().get("meta", "targets")?.unwrap_or_default();
-            if previous != targets {
-                tx.put("meta", "targets", &targets)?;
-                tx.emit(Event::TargetsChanged {
-                    targets: targets.clone(),
-                })?;
-            }
-            for target in &targets {
-                let ready = target.input.is_available();
-                let view = match tx
-                    .read()
-                    .get::<TargetControlView>("control", target.target_id)?
+        self.write(|tx| Self::write_targets(tx, Some(targets), false))
+    }
+
+    pub(crate) fn write_targets(
+        tx: &mut store::Write<'_>,
+        inventory: Option<Vec<ControlTarget>>,
+        new_boot: bool,
+    ) -> store::Result<()> {
+        // A failed probe offers no screens, but isn't evidence that a screen
+        // disappeared. Keep its last view for recovery rather than deleting it.
+        let inventory_known = inventory.is_some();
+        let targets = inventory.unwrap_or_default();
+        let previous: Vec<ControlTarget> = tx.read().get("meta", "targets")?.unwrap_or_default();
+        if previous != targets {
+            tx.put("meta", "targets", &targets)?;
+            tx.emit(Event::TargetsChanged {
+                targets: targets.clone(),
+            })?;
+        }
+        if new_boot {
+            // These are current views, not the journal of past interventions.
+            // No native input worker survives a companion restart.
+            for mut view in tx.read().list::<TargetControlView>("control")? {
+                if inventory_known && !targets.iter().any(|t| t.target_id == view.target_id) {
+                    tx.delete("control", view.target_id)?;
+                    continue;
+                }
+                view.input_state = InputState::Unknown;
+                if let Some(lease) = &mut view.lease
+                    && matches!(lease.state, LeaseState::Active | LeaseState::Revoking)
                 {
-                    None => TargetControlView {
-                        target_id: target.target_id,
-                        input_state: if ready {
-                            InputState::Ready
-                        } else {
-                            InputState::Unavailable
-                        },
-                        lease: None,
-                        model_observation: None,
-                        private_step: None,
-                        desktop_lock: None,
-                    },
-                    // Only this projection is ever unavailable; a screen in use
-                    // keeps its own state.
-                    Some(view) if ready && view.input_state == InputState::Unavailable => {
-                        TargetControlView {
-                            input_state: InputState::Ready,
-                            ..view
-                        }
-                    }
-                    Some(_) => continue,
-                };
-                tx.put("control", target.target_id, &view)?;
+                    lease.state = LeaseState::Unknown;
+                }
+                if let Some(observation) = &mut view.model_observation {
+                    observation.state = ObservationState::Withdrawn;
+                }
+                if let Some(private) = &mut view.private_step {
+                    private.ready = false;
+                    private.input_stopped = CoverageFact::Unknown;
+                }
+                tx.put("control", view.target_id, &view)?;
                 tx.emit(Event::ControlChanged { view })?;
             }
-            Ok(())
-        })
+        }
+        for target in &targets {
+            let ready = target.input.is_available();
+            let view = match tx
+                .read()
+                .get::<TargetControlView>("control", target.target_id)?
+            {
+                None => TargetControlView {
+                    target_id: target.target_id,
+                    input_state: if ready {
+                        InputState::Ready
+                    } else {
+                        InputState::Unavailable
+                    },
+                    lease: None,
+                    model_observation: None,
+                    private_step: None,
+                    desktop_lock: None,
+                },
+                // Only this projection is ever unavailable; a screen in use
+                // keeps its own state.
+                Some(view) if ready && view.input_state == InputState::Unavailable => {
+                    TargetControlView {
+                        input_state: InputState::Ready,
+                        ..view
+                    }
+                }
+                Some(_) => continue,
+            };
+            tx.put("control", target.target_id, &view)?;
+            tx.emit(Event::ControlChanged { view })?;
+        }
+        Ok(())
+    }
+
+    /// Whether an agent's lease on any display is active now, as each
+    /// display last saved it: a lease that lapsed a moment ago still counts
+    /// until it is marked expired. Unreadable counts as held.
+    pub(crate) async fn agent_holds_input(&self) -> bool {
+        let ids: Vec<TargetId> = self.inner.controls.lock().await.keys().copied().collect();
+        ids.into_iter().any(
+            |id| match self.read(|r| r.get::<TargetControlView>("control", id)) {
+                Ok(view) => view.and_then(|view| view.lease).is_some_and(|lease| {
+                    matches!(lease.owner, LeaseOwner::Agent { .. })
+                        && lease.state == LeaseState::Active
+                }),
+                Err(_) => true,
+            },
+        )
     }
 
     pub(crate) async fn target(&self, id: TargetId) -> Result<Arc<Mutex<Target>>, ProtocolError> {
@@ -314,13 +364,18 @@ impl CompanionHub {
             ));
         }
         let sink = backend.input_sink(id).await.map_err(platform)?;
+        // Input starts afresh: nothing held survives a restart or a reopened
+        // capture. A private step and the computer's lock aren't input: they
+        // are kept until ended or observed again, as `write_targets` keeps
+        // them across a restart.
+        let stored: Option<TargetControlView> = self.read(|r| r.get("control", id))?;
         let view = TargetControlView {
             target_id: id,
             input_state: InputState::Ready,
             lease: None,
             model_observation: None,
-            private_step: None,
-            desktop_lock: None,
+            private_step: stored.as_ref().and_then(|v| v.private_step.clone()),
+            desktop_lock: stored.and_then(|v| v.desktop_lock),
         };
         self.save_control(&view)?;
         let live: Arc<LiveLease> = Default::default();
@@ -511,6 +566,18 @@ impl CompanionHub {
         target: &mut Target,
         expired: bool,
     ) -> Result<(), ProtocolError> {
+        let released = self.release_locked(target, expired).await;
+        let indicated = self.refresh_local_indicator().await;
+        released.and(indicated)
+    }
+
+    /// Release one screen without updating the shared Stop indicator. Local
+    /// Stop uses this for each screen and refreshes once after all releases.
+    pub(crate) async fn release_locked(
+        &self,
+        target: &mut Target,
+        expired: bool,
+    ) -> Result<(), ProtocolError> {
         fence(target);
         // A launch still running, even one whose caller went away, may yet
         // open an app: wait for it, and keep what it left. A display marked
@@ -561,7 +628,6 @@ impl CompanionHub {
             };
         }
         let saved = self.save_target(target);
-        let indicated = self.refresh_local_indicator().await;
         // Input that may still be held matters more than what went unrecorded.
         if !acknowledged {
             return Err(match (input_released, target.unresolved_launch) {
@@ -570,7 +636,7 @@ impl CompanionHub {
                 (false, false) => release_unconfirmed(),
             });
         }
-        saved.and(persisted).and(voice_recorded).and(indicated)
+        saved.and(persisted).and(voice_recorded)
     }
     /// The displays whose live lease is `lease`, found without locking any
     /// display; only those still in the table.
@@ -708,6 +774,8 @@ impl CompanionHub {
     }
     pub(crate) async fn revoke_run(&self, run_id: RunId) -> Result<(), ProtocolError> {
         let mut failure = None;
+        // Close running and in-flight helper requests before other cleanup.
+        self.close_model_helpers(run_id);
         // A credential that cannot be withdrawn is no reason to leave the
         // run's screens open to it.
         keep_worse(
@@ -717,6 +785,7 @@ impl CompanionHub {
                 Ok(())
             }),
         );
+        keep_worse(&mut failure, self.stop_model_helpers(run_id).await);
         // What the run was let use in the agent browser goes too, however
         // late its bridge lets go.
         self.end_browsing(run_id).await;
@@ -817,7 +886,13 @@ impl CompanionHub {
                     ErrorCode::OutcomeUnknown => InputOutcome::Unknown,
                     _ => InputOutcome::Failed,
                 },
-                None,
+                matches!(
+                    e.code,
+                    ErrorCode::NotFound
+                        | ErrorCode::OsPermissionMissing
+                        | ErrorCode::TemporarilyUnavailable
+                )
+                .then_some(InputRefusal::NotApplied { code: e.code }),
             )
         });
         InputAck {
@@ -907,19 +982,32 @@ impl CompanionHub {
                     .await?;
                 return Ok((InputOutcome::Failed, Some(InputRefusal::Locked)));
             }
-            if !matches!(injected, Ok(Ok(()))) {
-                let outcome = match injected {
-                    Err(_) | Ok(Err(ports::PlatformError::OutcomeUnknown(_))) => {
-                        InputOutcome::Unknown
-                    }
-                    _ => InputOutcome::Failed,
-                };
-                // Revocation records its own uncertainty. It cannot turn an
-                // uncertain action into a refusal, or a refusal into an action.
-                let _ = self.revoke_locked(&mut target, false).await;
-                return Ok((outcome, None));
-            }
-            return Ok((InputOutcome::Injected, None));
+            return match injected {
+                Ok(Ok(())) => Ok((InputOutcome::Injected, None)),
+                Ok(Err(ports::PlatformError::GeometryChanged))
+                    if !matches!(input.action, InputAction::ReleaseAll) =>
+                {
+                    Ok((InputOutcome::StaleGeometry, None))
+                }
+                // An unsupported or refused action did not inject anything;
+                // it is not a reason to take away a person's control.
+                Ok(Err(error))
+                    if error.is_input_refusal()
+                        && !matches!(input.action, InputAction::ReleaseAll) =>
+                {
+                    Ok((
+                        InputOutcome::Failed,
+                        Some(InputRefusal::NotApplied { code: error.code() }),
+                    ))
+                }
+                // A timeout or unclassified native failure may leave work
+                // pending. A failed release may leave keys or buttons held.
+                // Revoke through the native release barrier and never retry.
+                _ => {
+                    let _ = self.revoke_locked(&mut target, false).await;
+                    Ok((InputOutcome::Unknown, None))
+                }
+            };
         }
         Ok((InputOutcome::StaleLease, None))
     }
@@ -1065,11 +1153,19 @@ impl CompanionHub {
                 recorded?;
             }
             ReturnToAgent { target_id, run_id } => {
+                // Only the person hands the screen back, from the phone that
+                // watches it, as only they take it over. A program on the
+                // computer could otherwise give an agent the screen the person
+                // just took from it.
+                let Principal::Device { device_id } = caller.principal else {
+                    return Err(error(
+                        ErrorCode::PermissionDenied,
+                        "Handing the screen back to an agent requires a paired device",
+                    ));
+                };
                 self.revoke_target(*target_id, false).await?;
                 self.grant_agent(*run_id, *target_id).await?;
-                if let Principal::Device { device_id } = caller.principal {
-                    self.target(*target_id).await?.lock().await.supervisor = Some(device_id);
-                }
+                self.target(*target_id).await?.lock().await.supervisor = Some(device_id);
             }
             StartPrivateStep { target_id } => {
                 self.start_private_step(*target_id).await?;
@@ -1205,7 +1301,7 @@ impl CompanionHub {
             keep_worse(
                 &mut failure,
                 self.write(|tx| {
-                    tx.put("stopped", run_id, &true)?;
+                    crate::run_struggle::mark_stopped(tx, run_id)?;
                     tx.delete("run_token", run_id)?;
                     Ok(())
                 }),

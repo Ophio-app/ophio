@@ -84,17 +84,18 @@ it("keeps sheet edits across parent updates and explains an unsupported effort",
     value={{ harness: "claude_code", model: "claude-opus-5-5", effort: "high" }} onChange={() => {}} /></AppProvider>;
   const mounted = render(sheet());
   await tick();
-  fireEvent.click(screen.getByRole("button", { name: /^Codex/ }));
+  fireEvent.click(screen.getByRole("button", { name: "GPT-6-Astra" }));
   mounted.rerender(sheet());
-  expect(screen.getByRole("button", { name: "GPT-6-Sol" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "GPT-6-Astra" }).getAttribute("aria-pressed")).toBe("true");
   fireEvent.click(screen.getByRole("button", { name: "High" }));
   mounted.rerender(sheet());
   expect(screen.getByRole("button", { name: "High" }).getAttribute("aria-pressed")).toBe("true");
+  if (!screen.queryByRole("button", { name: "GPT-6-Sol" })) fireEvent.click(screen.getByRole("button", { name: "All models" }));
   fireEvent.click(screen.getByRole("button", { name: "GPT-6-Sol" }));
   expect(screen.getByText(/GPT-6-Sol doesn’t offer High effort/)).toBeTruthy();
   mounted.rerender(sheet(false));
   mounted.rerender(sheet());
-  expect(screen.getByRole("button", { name: "Opus 5.5 · fixed" }).getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByRole("button", { name: "Claude Opus 5.5 · fixed" }).getAttribute("aria-pressed")).toBe("true");
 });
 it.each(["completed", "working"] as const)("annotation Review derives delivery for a %s task", async (state) => {
   freeWriter();
@@ -164,7 +165,7 @@ it("a Continue blocked by another task says so, waits in Next up, and opens the 
   const harness = state.harnesses.find((h) => h.kind === task.harness)!;
   app.ui.saveDraft(task.project_id, task.task_id, { text: "Also cover /v1/refunds" });
   view(<Composer project={state.projects[task.project_id]!} task={task} run={null} harness={harness} agent={null} />);
-  expect(screen.getByRole("status").textContent).toBe("Waits in Next up: “Fix the flaky retry test in…” is waiting for your approvalOpen");
+  expect(screen.getByRole("status").textContent).toBe("Waits in Next up: “Fix the flaky retry test in…” is waiting for your approval");
   // It can't continue now; the words go in Next up and continue it after.
   expect(screen.getByRole<HTMLTextAreaElement>("textbox").value).toBe("Also cover /v1/refunds");
   expect(screen.queryByRole("button", { name: /^Continue$/ })).toBeNull();

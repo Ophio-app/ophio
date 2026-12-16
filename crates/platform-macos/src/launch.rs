@@ -404,7 +404,11 @@ fn inspect(path: &Path, driver: &dyn NativeDriver, browser: Option<&str>) -> Opt
     }
     let roles = roles(&info);
     let mut defaults = Vec::new();
-    if browser == Some(info.identifier.as_str()) && roles.contains(&AppRole::Browser) {
+    // The system reports the default browser's bundle ID in lower case, and
+    // bundle IDs are matched without regard to case.
+    if browser.is_some_and(|browser| browser.eq_ignore_ascii_case(&info.identifier))
+        && roles.contains(&AppRole::Browser)
+    {
         defaults.push(AppRole::Browser);
     }
     if info.identifier == "com.apple.finder"

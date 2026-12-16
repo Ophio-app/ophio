@@ -47,7 +47,6 @@ try {
       if (await task.count()) await task.first().click();
       await page.locator(".composer__chip").filter({ hasText: "Claude Code" }).click();
       const sheet = page.getByRole("dialog", { name: "Agent for this task" });
-      await sheet.getByRole("group", { name: "Agent", exact: true }).getByRole("button", { name: /Codex/ }).click();
       await sheet.getByRole("group", { name: "Model", exact: true }).getByRole("button", { name: /GPT-6-Astra/ }).click();
       await sheet.getByRole("group", { name: "Effort", exact: true }).getByRole("button", { name: "High", exact: true }).click();
       await sheet.getByRole("button", { name: "Use this agent", exact: true }).click();

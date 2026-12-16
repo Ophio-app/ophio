@@ -2,60 +2,20 @@
 use protocol::{ErrorCode, ProtocolError, QueueItemId, model::RunState, queue::*};
 use std::collections::{HashMap, HashSet};
 
-pub fn validate_dependencies(
-    queue: &QueueView,
-    item: QueueItemId,
-    deps: &[QueueItemId],
-) -> Result<(), ProtocolError> {
-    let graph: HashMap<_, _> = queue
-        .items
-        .iter()
-        .map(|i| {
-            (
-                i.item_id,
-                if i.item_id == item {
-                    deps
-                } else {
-                    i.depends_on.as_slice()
-                },
-            )
-        })
-        .collect();
-    if !graph.contains_key(&item) || deps.iter().any(|d| !graph.contains_key(d)) {
-        return Err(ProtocolError::new(
-            ErrorCode::NotFound,
-            "Queue dependency not found",
-        ));
-    }
-    let mut seen = HashSet::new();
-    let mut stack = deps.to_vec();
-    while let Some(id) = stack.pop() {
-        if id == item {
-            return Err(ProtocolError::new(
-                ErrorCode::Conflict,
-                "Queue dependencies form a cycle",
-            ));
-        }
-        if seen.insert(id)
-            && let Some(next) = graph.get(&id)
-        {
-            stack.extend_from_slice(next);
-        }
-    }
-    Ok(())
-}
-
+/// Whether the item's prerequisites in any project let it start. `parents`
+/// contains the queue state for every retained item, not only this project's
+/// queue; a started predecessor stays available until its dependents move on.
 pub fn dependency_block(
-    queue: &QueueView,
     item: &QueueItem,
+    parents: &HashMap<QueueItemId, QueueItemState>,
     outcomes: &HashMap<protocol::RunId, RunState>,
 ) -> Option<String> {
     for dep in &item.depends_on {
-        let Some(parent) = queue.items.iter().find(|i| &i.item_id == dep) else {
+        let Some(parent) = parents.get(dep) else {
             return Some("A prerequisite was removed".into());
         };
-        match parent.state {
-            QueueItemState::Started { run_id } => match outcomes.get(&run_id) {
+        match parent {
+            QueueItemState::Started { run_id } => match outcomes.get(run_id) {
                 Some(RunState::Completed) => {}
                 Some(RunState::Failed | RunState::Interrupted) => {
                     return Some("A prerequisite did not succeed".into());

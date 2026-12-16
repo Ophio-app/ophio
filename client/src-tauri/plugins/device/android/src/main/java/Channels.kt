@@ -29,6 +29,8 @@ internal object Channels {
     const val FOLLOW = "follow"
     /** Øphio's own word about its notifications, which never sounds. */
     const val NOTICES = "notices"
+    /** Says, quietly, that a computer can't be reached, so its alerts wait. */
+    const val PAUSED = "paused"
     private const val PREFS = "alert-channels"
     private const val OPHIO = "ophio"
 
@@ -119,6 +121,12 @@ internal object Channels {
         manager.createNotificationChannel(
             NotificationChannel(NOTICES, "Notes from Øphio", NotificationManager.IMPORTANCE_LOW).apply {
                 description = "What changed about Øphio’s notifications, and how many wait."
+                group = OPHIO
+            }
+        )
+        manager.createNotificationChannel(
+            NotificationChannel(PAUSED, "Alerts paused", NotificationManager.IMPORTANCE_LOW).apply {
+                description = "Says when Øphio can’t reach a computer, so its alerts wait. It goes once the computer is back."
                 group = OPHIO
             }
         )

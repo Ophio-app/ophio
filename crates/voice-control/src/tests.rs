@@ -296,7 +296,7 @@ fn receipt_stale_target_confirm_and_one_action_per_utterance() {
         panic!()
     };
     assert!(s.claim(&action, &snapshot()).unwrap());
-    s.complete(&action, Ok(()), None);
+    s.complete(&action, Ok(()), &snapshot(), None);
     assert!(s.claim(&action, &snapshot()).is_err());
     assert_eq!(s.view.steps[0].outcome, VoiceOutcome::Applied);
     assert_eq!(s.view.steps[0].transcript, "click Open");
@@ -322,7 +322,7 @@ fn rate_and_idle_boundaries_and_every_stop_cause() {
         panic!()
     };
     s.claim(&action, &snapshot()).unwrap();
-    s.complete(&action, Ok(()), None);
+    s.complete(&action, Ok(()), &snapshot(), None);
     clock.advance(499);
     s.begin("two", 1, "click Open".into(), snapshot()).unwrap();
     s.assessed(answer(), true);
@@ -539,6 +539,42 @@ async fn cancelled_action_and_cancelled_barrier_keep_native_effect_owned() {
     assert!(native.completed.load(Ordering::SeqCst));
 }
 
+#[derive(Debug)]
+struct PanickingNative;
+#[async_trait::async_trait]
+impl Driver for PanickingNative {
+    async fn snapshot(&self) -> Result<Snapshot, Error> {
+        Ok(snapshot())
+    }
+    async fn act(&self, _: &VoiceAction, _: &Snapshot, _: Arc<dyn Authority>) -> Result<(), Error> {
+        panic!("native driver failed")
+    }
+    async fn picture(&self) -> Result<Option<String>, Error> {
+        Ok(None)
+    }
+    async fn barrier(&self) -> Result<(), Error> {
+        Ok(())
+    }
+    async fn detach(&self) -> Result<(), Error> {
+        Ok(())
+    }
+}
+#[tokio::test]
+async fn a_panicked_native_effect_is_reported_once_and_later_fences_settle() {
+    let driver = FencedDriver::new(Arc::new(PanickingNative));
+    let Decision::Act(action) = eval(&answers()) else {
+        panic!("action")
+    };
+    assert!(matches!(
+        driver.act(&action, &snapshot(), Arc::new(Allowed)).await,
+        Err(Error::OutcomeUnknown)
+    ));
+    assert!(matches!(driver.barrier().await, Err(Error::OutcomeUnknown)));
+    // Retried fences used to poll the finished handle again and panic.
+    driver.barrier().await.unwrap();
+    driver.detach().await.unwrap();
+}
+
 #[test]
 fn repeated_unchanged_observations_stop_and_receipt_limit_is_bounded() {
     let clock = Arc::new(FakeClock::new());
@@ -555,7 +591,7 @@ fn repeated_unchanged_observations_stop_and_receipt_limit_is_bounded() {
             panic!()
         };
         s.claim(&action, &snapshot()).unwrap();
-        s.complete(&action, Ok(()), Some(snapshot()));
+        s.complete(&action, Ok(()), &snapshot(), Some(snapshot()));
         clock.advance(500);
     }
     assert_eq!(s.view.ended, Some(VoiceStopCause::Stall));
@@ -727,6 +763,78 @@ fn app(id: &str, name: &str, role: Option<apps::AppRole>, default: bool) -> apps
         detail: None,
     }
 }
+/// Terminals are known by their categories, or by name where a platform
+/// gives none, and nothing else is taken for one.
+#[test]
+fn terminals_are_known_by_category_or_name() {
+    let terminal = |id: &str, name: &str| apps::terminal(&app(id, name, None, false));
+    assert!(apps::terminal(&app(
+        "x.desktop",
+        "Anything",
+        Some(apps::AppRole::Terminal),
+        false
+    )));
+    for (id, name) in [
+        ("com.apple.Terminal", "Terminal"),
+        ("com.googlecode.iterm2", "iTerm"),
+        ("Microsoft.WindowsTerminal_8wekyb3d8bbwe!App", "Terminal"),
+        ("cmd.exe", "Command Prompt"),
+        ("powershell.lnk", "Windows PowerShell"),
+        ("org.gnome.Ptyxis.desktop", "Ptyxis"),
+        ("org.kde.konsole.desktop", "Konsole"),
+        ("xterm.desktop", "XTerm"),
+        ("org.gnome.Console.desktop", "Console"),
+        ("dev.warp.Warp-Stable", "Warp"),
+        ("hyper.desktop", "Hyper"),
+        // Linux systems Windows runs, and other shells and interpreters.
+        ("a1", "Ubuntu"),
+        ("a2", "Ubuntu 22.04 LTS"),
+        ("a3", "Debian"),
+        ("a4", "Kali Linux"),
+        ("a5", "openSUSE Leap 15.5"),
+        ("a6", "SUSE Linux Enterprise Server 15 SP5"),
+        ("a7", "Anaconda Prompt (miniconda3)"),
+        ("a8", "Anaconda Powershell Prompt"),
+        ("a9", "MSYS2 UCRT64"),
+        ("a10", "MSYS2 MINGW64"),
+        ("a11", "Python 3.12 (64-bit)"),
+        ("a12", "IDLE (Python 3.12 64-bit)"),
+        ("a13", "Node.js"),
+        ("a14", "Git Bash"),
+        ("a15", "Developer Command Prompt for VS 2022"),
+        ("a16", "Nushell"),
+        ("a17", "Cygwin64 Terminal"),
+        ("a18", "Git Shell"),
+        ("com.apple.ScriptEditor2", "Script Editor"),
+        ("com.apple.Automator", "Automator"),
+    ] {
+        assert!(terminal(id, name), "{name}");
+    }
+    for (id, name) in [
+        ("firefox.desktop", "Firefox"),
+        ("org.gnome.TextEditor.desktop", "Text Editor"),
+        ("org.gnome.Nautilus.desktop", "Files"),
+        ("code.desktop", "Visual Studio Code"),
+        ("com.apple.Notes", "Notes"),
+        // Names that share a word with a terminal but are not one.
+        ("com.apple.Console", "Console"),
+        ("b1", "Xbox Console Settings"),
+        ("com.cloudflare.1dot1dot1dot1.macos", "Cloudflare WARP"),
+        ("b2", "Hyper-V Manager"),
+        ("snap-store_ubuntu-software.desktop", "Ubuntu Software"),
+        (
+            "org.fedoraproject.MediaWriter.desktop",
+            "Fedora Media Writer",
+        ),
+        ("org.gnome.Shell.Extensions.desktop", "Extensions"),
+        ("b3", "GNOME Shell Extension Manager"),
+        ("b4", "Python 3.12 Manuals (64-bit)"),
+        ("b5", "Node.js documentation"),
+        ("b6", "Idle Champions of the Forgotten Realms"),
+    ] {
+        assert!(!terminal(id, name), "{name}");
+    }
+}
 fn desktop() -> Snapshot {
     let mut s = Snapshot::unreadable(
         "window:0x1".into(),
@@ -830,7 +938,7 @@ fn a_step_that_opened_an_app_is_saved_without_its_action() {
     };
     assert_eq!(action.kind, VoiceActionKind::Launch);
     assert!(s.claim(&action, &desktop()).unwrap());
-    s.complete(&action, Ok(()), None);
+    s.complete(&action, Ok(()), &snapshot(), None);
     assert_eq!(s.view.steps.last().unwrap().outcome, VoiceOutcome::Applied);
     assert!(s.view.steps.iter().all(|step| step.action.is_none()));
     // Jev's answer names the intent as plain text, which 0.1.1 reads.
@@ -839,6 +947,29 @@ fn a_step_that_opened_an_app_is_saved_without_its_action() {
             .unwrap()
             .contains(r#""kind":"launch""#)
     );
+}
+#[test]
+fn letters_that_lowercase_to_ascii_never_cut_a_command_apart() {
+    // The Kelvin sign U+212A is three bytes and lowercases to a one-byte
+    // "k". Prefixes measured on the lowercased text used to slice inside it.
+    let s = desktop();
+    let typed = policy::evaluate(
+        "o\u{212A} type hello",
+        &s,
+        &intent("type", 0.),
+        true,
+        Duration::ZERO,
+    );
+    assert!(
+        !matches!(&typed, Decision::Act(a) if a.literal.is_some()),
+        "{typed:?}"
+    );
+    assert_eq!(
+        policy::address("o\u{212A} go to youtube.com").as_deref(),
+        Some("https://youtube.com")
+    );
+    assert_eq!(policy::address("go to www.a\u{212A}/y"), None);
+    assert_eq!(policy::address("go to www.a\u{212A}.com/y"), None);
 }
 #[test]
 fn without_readable_controls_typing_goes_to_the_focused_app_and_clicks_explain() {
@@ -983,7 +1114,7 @@ fn opening_apps_and_pressing_keys_never_stall_a_session() {
             panic!()
         };
         assert!(s.claim(&action, &desktop()).unwrap());
-        s.complete(&action, Ok(()), Some(desktop()));
+        s.complete(&action, Ok(()), &snapshot(), Some(desktop()));
     }
     assert_eq!(s.view.ended, None);
 }
@@ -1172,4 +1303,212 @@ impl Authority for Allowed {
     fn check(&self) -> Result<(), Error> {
         Ok(())
     }
+}
+
+fn window(id: &str, app: &str, focused: bool) -> protocol::windows::WindowInfo {
+    protocol::windows::WindowInfo {
+        window_id: id.into(),
+        title: "Private tab or document".into(),
+        app: app.into(),
+        workspace: Some("never send this workspace".into()),
+        monitor: Some("never send this monitor".into()),
+        focused,
+    }
+}
+
+#[test]
+fn desktop_screen_summary_sends_only_bounded_labels_even_without_controls() {
+    let mut s = desktop();
+    let other = (0..36).map(|i| window(&format!("other-{i}"), "Alacritty", false));
+    let mut front = window("opaque-id", "chromium", true);
+    front.title = "界".repeat(180);
+    s.set_windows(other.chain([front]).collect(), None);
+    let state = jev::questions::body(&s.request("go to Google".into())).unwrap();
+    let state = &state["state"];
+    assert_eq!(state["controls"], serde_json::json!([]));
+    assert_eq!(state["open_windows"].as_array().unwrap().len(), 24);
+    assert_eq!(
+        state["focused_window"],
+        serde_json::json!({"app":"chromium","title":"界".repeat(85)})
+    );
+    assert_eq!(state["open_windows"][0], state["focused_window"]);
+    let wire = state.to_string();
+    for private in ["opaque-id", "workspace", "monitor", "other-0", "desktop"] {
+        assert!(!wire.contains(private), "{private} leaked: {wire}");
+    }
+}
+
+#[test]
+fn spoken_websites_and_searches_prefer_the_focused_browser_or_next_open_browser() {
+    let mut s = desktop();
+    s.set_windows(
+        vec![
+            window("other", "firefox", false),
+            window("front", "chromium", true),
+        ],
+        None,
+    );
+    for answer in ["task", "navigate", "launch"] {
+        let Decision::Act(a) = policy::evaluate(
+            "go to Google",
+            &s,
+            &intent(answer, 0.),
+            true,
+            Duration::ZERO,
+        ) else {
+            panic!("{answer}")
+        };
+        assert_eq!(a.kind, VoiceActionKind::Navigate);
+        assert_eq!(a.literal.as_deref(), Some("https://www.google.com"));
+        assert_eq!(a.window_id.as_deref(), Some("front"));
+    }
+    s.set_windows(
+        vec![
+            window("editor", "code", true),
+            window("open", "firefox", false),
+        ],
+        None,
+    );
+    for text in [
+        "search for weather & café",
+        "google weather & café",
+        "look up weather & café",
+    ] {
+        let Decision::Act(a) =
+            policy::evaluate(text, &s, &intent("task", 0.), true, Duration::ZERO)
+        else {
+            panic!("{text}")
+        };
+        assert_eq!(
+            a.literal.as_deref(),
+            Some("https://www.google.com/search?q=weather+%26+caf%C3%A9")
+        );
+        assert_eq!(a.window_id.as_deref(), Some("open"));
+    }
+    let Decision::Act(a) = policy::evaluate(
+        "look up weather",
+        &desktop(),
+        &intent("navigate", 0.),
+        true,
+        Duration::ZERO,
+    ) else {
+        panic!()
+    };
+    assert!(a.window_id.is_none());
+    assert_eq!(
+        a.literal.as_deref(),
+        Some("https://www.google.com/search?q=weather")
+    );
+    for (text, url) in [
+        ("open YouTube", "https://www.youtube.com"),
+        ("go to Gmail", "https://mail.google.com"),
+        ("visit GitHub", "https://github.com"),
+        ("go to Wikipedia", "https://www.wikipedia.org"),
+        ("open Reddit", "https://www.reddit.com"),
+        ("go to Amazon", "https://www.amazon.com"),
+        ("go to Netflix", "https://www.netflix.com"),
+        ("go to Google Maps", "https://maps.google.com"),
+    ] {
+        assert_eq!(policy::address(text).as_deref(), Some(url));
+    }
+    assert_eq!(
+        policy::SEVERAL_STEPS,
+        "This needs several steps. Say one step at a time."
+    );
+}
+
+#[test]
+fn an_installed_app_named_like_a_site_or_search_stays_an_app() {
+    let mut s = desktop();
+    if let Ok(apps) = &mut s.apps {
+        apps.push(app("google-chrome.desktop", "Google Chrome", None, false));
+        apps.push(app("org.gnome.Maps.desktop", "Maps", None, false));
+    }
+    for (text, id) in [
+        ("open Google Chrome", "google-chrome.desktop"),
+        ("open Maps", "org.gnome.Maps.desktop"),
+    ] {
+        let Decision::Act(a) =
+            policy::evaluate(text, &s, &intent("launch", 0.), true, Duration::ZERO)
+        else {
+            panic!("{text}")
+        };
+        assert_eq!(a.kind, VoiceActionKind::Launch, "{text}");
+        assert_eq!(a.app.map(|a| a.id).as_deref(), Some(id), "{text}");
+    }
+    // Without such an app the site is still meant.
+    let Decision::Act(a) = policy::evaluate(
+        "open Maps",
+        &desktop(),
+        &intent("launch", 0.),
+        true,
+        Duration::ZERO,
+    ) else {
+        panic!()
+    };
+    assert_eq!(a.kind, VoiceActionKind::Navigate);
+    assert_eq!(a.literal.as_deref(), Some("https://maps.google.com"));
+}
+
+#[test]
+fn launch_reuses_existing_windows_unless_the_person_asks_for_a_new_one() {
+    let mut s = desktop();
+    s.set_windows(
+        vec![
+            window("web", "chromium", false),
+            window("term", "Alacritty", true),
+        ],
+        None,
+    );
+    for (text, id) in [
+        ("open the browser", "web"),
+        ("open Alacritty", "term"),
+        ("open Chromium", "web"),
+    ] {
+        let Decision::Act(a) =
+            policy::evaluate(text, &s, &intent("launch", 0.), true, Duration::ZERO)
+        else {
+            panic!("{text}")
+        };
+        assert_eq!(a.window_id.as_deref(), Some(id));
+        assert!(a.app.is_none());
+        assert!(!desktop().still_matches(&s, &a));
+    }
+    for text in [
+        "open a new browser window",
+        "open another Chromium window",
+        "open Chromium new window",
+    ] {
+        let Decision::Act(a) =
+            policy::evaluate(text, &s, &intent("launch", 0.), true, Duration::ZERO)
+        else {
+            panic!("{text}")
+        };
+        assert_eq!(a.app.unwrap().id, "chromium.desktop");
+        assert!(a.window_id.is_none());
+    }
+}
+
+#[test]
+fn focused_browser_navigation_does_not_retarget_when_focus_changes() {
+    let mut s = desktop();
+    s.set_windows(vec![window("web", "chromium", true)], None);
+    let Decision::Act(a) = policy::evaluate(
+        "go to Google",
+        &s,
+        &intent("task", 0.),
+        true,
+        Duration::ZERO,
+    ) else {
+        panic!()
+    };
+    let mut later = s.clone();
+    later.set_windows(
+        vec![
+            window("other", "firefox", true),
+            window("web", "chromium", false),
+        ],
+        None,
+    );
+    assert!(!later.still_matches(&s, &a));
 }

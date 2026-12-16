@@ -1,6 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { Command, Query } from "../protocol/types";
 
+export const OUTSIDE_CONVERSATIONS_FEATURE = "outside_conversations_v1";
+export const SCHEDULE_DIGEST_FEATURE = "schedule_digest_v1";
+export const CHAT_REPORTS_FEATURE = "chat_reports_v1";
+export const STAR_PROMPT_FEATURE = "star_prompt";
+
 export type RequestPolicy = { feature: string } | { allow: string };
 
 // These are compatibility exceptions for existing request envelopes, not a
@@ -109,9 +114,15 @@ export const commandPolicy = {
   update_agent: { allow: task },
   set_release_check: { allow: control },
   set_agent_preferences: { allow: administration },
+  set_model_tool_rule: { feature: "model_tool_rules" },
   set_launch_defaults: { allow: administration },
+  set_repeat_offers: { feature: "repeat_offers_v1" },
+  set_chat_reports: { feature: CHAT_REPORTS_FEATURE },
+  answer_star_prompt: { feature: STAR_PROMPT_FEATURE },
   set_task_notify: { allow: task },
   set_notification_settings: { allow: administration },
+  set_schedule_digest_settings: { feature: SCHEDULE_DIGEST_FEATURE },
+  mark_schedule_run_opened: { feature: SCHEDULE_DIGEST_FEATURE },
   checklist_tick: { allow: task },
   checklist_answer: { allow: task },
   checklist_ask: { allow: task },
@@ -133,6 +144,10 @@ export const commandPolicy = {
   library_recovery_discard: { allow: library },
   set_project_stage: { allow: administration },
   account: { allow: accounts },
+  schedule: { feature: "schedules_v1" },
+  reply_to_scheduled_run: { feature: "scheduled_summary_chat_v1" },
+  schedule_template: { feature: "schedule_templates_v1" },
+  approve_cleanup: { feature: "cleanup_actions_v1" },
   agent_login: { allow: accounts },
   github: { allow: github },
 } as const satisfies Record<Command["command"], RequestPolicy>;
@@ -179,8 +194,11 @@ export const queryPolicy = {
   upload_destination: { allow: files },
   task_artifacts: { allow: files },
   project_shown: { allow: files },
+  health_facts: { feature: "health_facts_v1" },
   agent_updates: { allow: administration },
   agent_preferences: { allow: administration },
+  star_prompt: { feature: STAR_PROMPT_FEATURE },
+  model_tool_rules: { feature: "model_tool_rules" },
   notification_settings: { allow: administration },
   release_check: { allow: control },
   reports: { feature: "reports_v1" },
@@ -191,6 +209,8 @@ export const queryPolicy = {
   voice: { allow: control },
   windows: { allow: control },
   observed_sessions: { allow: task },
+  outside_conversations: { feature: "outside_conversations_v1" },
+  outside_conversation: { feature: "outside_conversations_v1" },
   reusable_formats: { allow: library },
   library_recovery_list: { allow: library },
   library_recovery_read: { allow: library },
@@ -200,6 +220,12 @@ export const queryPolicy = {
   run: { allow: task },
   approval: { allow: task },
   accounts: { allow: accounts },
+  schedules: { feature: "schedules_v1" },
+  schedule_digest: { feature: SCHEDULE_DIGEST_FEATURE },
+  schedule_digest_settings: { feature: SCHEDULE_DIGEST_FEATURE },
+  schedule: { feature: "schedules_v1" },
+  schedule_preview: { feature: "schedules_v1" },
+  schedule_templates: { feature: "schedule_templates_v1" },
   agent_logins: { allow: accounts },
   agent_login_password: { allow: accounts },
   github_project: { allow: github },

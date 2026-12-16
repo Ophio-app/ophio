@@ -71,6 +71,7 @@ async fn main() {
     ws.send(text(&ClientFrame::Subscribe(Subscribe {
         after_seq: Some(0),
         account_items: false,
+        schedule_digest: false,
     })))
     .await
     .unwrap();
@@ -93,6 +94,7 @@ async fn main() {
                 ws.send(text(&ClientFrame::Subscribe(Subscribe {
                     after_seq: Some(after_seq.min(applied)),
                     account_items: false,
+                    schedule_digest: false,
                 })))
                 .await
                 .unwrap();

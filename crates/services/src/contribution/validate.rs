@@ -180,8 +180,8 @@ pub(super) fn decode<T: DeserializeOwned>(raw: &str) -> Result<T, Code> {
     if raw.len() > RECORD_BYTES {
         return Err(Code::LimitExceeded);
     }
-    // Parse to Value first: last duplicate key wins consistently with CH-015's
-    // JSON.parse rule. No validator or consumer sees a different interpretation.
+    // Parse to Value first: last duplicate key wins, as with JSON.parse.
+    // No validator or consumer sees a different interpretation.
     let value: serde_json::Value = serde_json::from_str(raw).map_err(|_| Code::InvalidJson)?;
     fn depth(v: &serde_json::Value, d: usize) -> bool {
         d <= 16

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Finding out before it bites: when Claude Code or Codex isn't signed in on
+//! Finding out before it bites: when an agent isn't signed in on
 //! the computer, the person's phones get one Needs-you item, "Claude isn't
 //! signed in on Studio", whose Sign in again starts a sign-in finished in
 //! the phone's own browser. None of it needs a model or a run.
@@ -91,6 +91,9 @@ pub(crate) fn account_of(harness: HarnessKind) -> Option<(&'static str, &'static
     match harness {
         HarnessKind::ClaudeCode => Some(("claude", "Claude")),
         HarnessKind::Codex => Some(("codex", "Codex")),
+        HarnessKind::Antigravity => {
+            Some((::accounts::antigravity::ANTIGRAVITY_ACCOUNT, "Antigravity"))
+        }
         _ => None,
     }
 }
@@ -100,6 +103,7 @@ pub(crate) fn harness_of(account_id: &str) -> Option<HarnessKind> {
     match account_id {
         "claude" => Some(HarnessKind::ClaudeCode),
         "codex" => Some(HarnessKind::Codex),
+        ::accounts::antigravity::ANTIGRAVITY_ACCOUNT => Some(HarnessKind::Antigravity),
         _ => None,
     }
 }
@@ -214,7 +218,7 @@ fn known_agents(tx: &mut store::Write<'_>) -> store::Result<BTreeSet<String>> {
     if let Some(known) = tx.read().get("meta", KNOWN)? {
         return Ok(known);
     }
-    let catalog: Vec<HarnessInfo> = tx.read().get("meta", "harnesses")?.unwrap_or_default();
+    let catalog: Vec<HarnessInfo> = tx.read().get("meta", crate::CATALOG)?.unwrap_or_default();
     let known: BTreeSet<String> = (catalog.iter())
         .filter(|info| matches!(info.account, AccountReadiness::SignedIn { .. }))
         .filter_map(|info| account_of(info.kind).map(|(account, _)| account.to_owned()))
@@ -258,6 +262,8 @@ fn raise(
         account_id: Some(account.to_owned()),
         alert: None,
         alert_handled_at: None,
+        schedule_digest: false,
+        schedule_digest_deferred: false,
         agent_update: None,
         new_version: None,
     };
@@ -319,14 +325,17 @@ fn resolve(tx: &mut store::Write<'_>, id: AttentionId, now: Timestamp) -> store:
     Ok(())
 }
 
-/// A sign-in finished, or the model answered: whatever lapse there was is
-/// over. Nothing is raised, so no name is needed.
+/// The model answered a run that began at `began`: whatever lapse there
+/// was is over. A run begun before the person signed the agent out on
+/// purpose may still answer after it, and says nothing of the sign-in
+/// since. Nothing is raised, so no name is needed.
 pub(crate) fn proven(
     tx: &mut store::Write<'_>,
     harness: HarnessKind,
+    began: Timestamp,
     now: Timestamp,
 ) -> store::Result<()> {
-    seen(tx, harness, Seen::Proven, "", now, now)
+    seen(tx, harness, Seen::Proven, "", began, now)
 }
 
 /// What a fresh catalog, checked from `asked_at`, says of each agent's

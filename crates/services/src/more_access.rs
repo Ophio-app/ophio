@@ -339,6 +339,7 @@ impl CompanionHub {
             kind: ApprovalKind::Other,
             title: title(agent, &missing, &project.name, &reason),
             headline: None,
+            why_asked: None,
             facts,
             detail: None,
             detail_lines: Vec::new(),

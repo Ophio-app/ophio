@@ -282,3 +282,53 @@ fn renaming_the_computer_is_one_plain_command_and_an_optional_flag() {
     assert!(host.contains("renamed?: boolean"), "{host}");
     assert!(host.contains("name: string"), "{host}");
 }
+
+#[test]
+fn receipt_struggle_is_optional_on_old_outcomes_and_plain_json_when_present() {
+    use protocol::model::{RunFailure, RunOutcome, RunStruggle};
+    let old = json!({
+        "summary": null, "changed_files": [], "checks": [],
+        "still_active": [], "unknowns": [], "usage": null,
+    });
+    let mut outcome: RunOutcome = serde_json::from_value(old.clone()).unwrap();
+    assert!(outcome.struggle.is_none());
+    assert_eq!(serde_json::to_value(&outcome).unwrap(), old);
+
+    outcome.struggle = Some(RunStruggle {
+        failed_calls: 2,
+        failures: vec![RunFailure {
+            label: "Read".into(),
+            count: 2,
+            excerpt: None,
+        }],
+    });
+    let encoded = serde_json::to_value(&outcome).unwrap();
+    assert_eq!(
+        encoded["struggle"],
+        json!({
+            "failed_calls": 2, "failures": [{"label": "Read", "count": 2}],
+        })
+    );
+    assert_eq!(
+        serde_json::from_value::<RunOutcome>(encoded).unwrap(),
+        outcome
+    );
+}
+
+#[test]
+fn old_activity_without_a_status_has_no_evidence_of_failure() {
+    use protocol::model::{ActivityStatus, TimelineBody};
+    let row: TimelineBody = serde_json::from_value(serde_json::json!({
+        "kind": "activity", "tool": "Read", "summary": "Read a file", "detail": null
+    }))
+    .unwrap();
+    assert!(matches!(
+        row,
+        TimelineBody::Activity {
+            status: ActivityStatus::Unknown,
+            not_run: None,
+            call: None,
+            ..
+        }
+    ));
+}

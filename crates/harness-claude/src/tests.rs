@@ -5,6 +5,7 @@ mod background;
 mod boundary;
 mod checks;
 mod containment;
+mod fork;
 mod launch;
 mod models;
 mod sandbox;
@@ -37,17 +38,22 @@ fn told(spec: &RunSpec, before: Option<&str>) -> String {
 /// and the one it would pick, past 5,700. Asking for more access with
 /// request_access, and not again once declined, past 6,100. A chat's turn
 /// is also told when to propose work as a card, which only a chat does.
+/// Naming projects in the outcome report adds another 161 bytes to both,
+/// and suggesting schedules when asked another 115 to a chat's, and
+/// offering one when Øphio says they keep asking for it another 36.
+/// Naming the project a suggestion runs in, in any mode, so a plan for
+/// another project doesn’t start in this one, another 125 to both.
 #[test]
 fn what_a_run_is_told_stays_within_its_budget() {
     let (_dir, _adapter, mut spec) = fixture();
     spec.questions = false;
     let told = told(&spec, None);
-    assert!(told.len() <= 6_150, "{} characters", told.len());
+    assert!(told.len() <= 6_436, "{} characters", told.len());
     assert!(!told.contains("ophio_propose"));
     spec.bridge.as_mut().unwrap().chat = true;
     let told = self::told(&spec, None);
     assert!(told.contains("ophio_propose"));
-    assert!(told.len() <= 6_800, "{} characters", told.len());
+    assert!(told.len() <= 7_237, "{} characters", told.len());
 }
 
 /// Every run asks the person the way the Sort writes its notes: plain
@@ -90,6 +96,7 @@ pub(super) fn fixture() -> (tempfile::TempDir, ClaudeAdapter, RunSpec) {
     let binary = dir.path().join("fake-claude");
     test_support::executable(&binary, include_str!("../tests/fake_claude.py")).unwrap();
     let spec = RunSpec {
+        started_by: ports::RunStarter::Ophio,
         mode: protocol::model::TaskMode::Work,
         run_id: RunId::new(),
         task_id: TaskId::new(),
@@ -101,7 +108,9 @@ pub(super) fn fixture() -> (tempfile::TempDir, ClaudeAdapter, RunSpec) {
         model: Some("requested-model".into()),
         effort: Some("high".into()),
         launch_policy: None,
+        helper_policy: None,
         resume_session: Some("old-session".into()),
+        fork_from: None,
         resume_from_mode: None,
         mission: None,
         branch: None,
@@ -116,6 +125,8 @@ pub(super) fn fixture() -> (tempfile::TempDir, ClaudeAdapter, RunSpec) {
             ],
             permission_tool: Some("permission_prompt".into()),
             computer_use: false,
+            helper_exposure: Default::default(),
+            proposal_exposure: ports::bridge::ProposalExposure::Chat,
             browser: false,
             github: false,
             checks: false,
@@ -592,6 +603,7 @@ async fn modes_probe_and_launch_enforce_read_tools_on_start_and_resume() {
                 let allowed: Vec<_> = (ports::bridge::PERSON_TOOLS.iter())
                     .chain([&ports::bridge::ACCESS_TOOL])
                     .chain(ports::bridge::WORK_TOOLS)
+                    .chain([&ports::bridge::SCHEDULES_TOOL])
                     .map(|tool| format!("mcp__computer__{tool}"))
                     .collect();
                 expected.push(allowed.join(","));
@@ -1480,9 +1492,11 @@ fn a_browsing_work_run_may_use_the_browser_tools_without_asking() {
         Some(args[at + 1].clone())
     };
     // A Work run may always show the person things, and plan their work.
+    // A chat's run may also read its project's schedules.
     let person: Vec<_> = (ports::bridge::PERSON_TOOLS.iter())
         .chain([&ports::bridge::ACCESS_TOOL])
         .chain(ports::bridge::WORK_TOOLS)
+        .chain([&ports::bridge::SCHEDULES_TOOL])
         .map(|tool| format!("mcp__computer__{tool}"))
         .collect();
     assert_eq!(allowed(&spec), Some(person.join(",")));
@@ -1497,7 +1511,7 @@ fn a_browsing_work_run_may_use_the_browser_tools_without_asking() {
         ports::bridge::PERSON_TOOLS.len()
             + ports::bridge::WORK_TOOLS.len()
             + ports::bridge::BROWSER_TOOLS.len()
-            + 2
+            + 3
     );
     // The tool answering permission prompts stays out of the model's reach.
     assert!(!tools.contains(&"mcp__computer__permission_prompt"));
@@ -1769,7 +1783,9 @@ fn a_read_only_turn_may_ask_for_more_and_propose_or_is_told_to_ask_to_switch() {
     let args = launch.args.clone();
     assert_eq!(
         values(&args, "--allowedTools"),
-        ["mcp__computer__request_access,mcp__computer__ophio_propose"]
+        [
+            "mcp__computer__request_access,mcp__computer__ophio_propose,mcp__computer__ophio_schedules"
+        ]
     );
     assert_eq!(values(&args, "--permission-mode"), ["manual"]);
     assert_eq!(values(&args, "--permission-prompts"), ["none"]);
@@ -1781,6 +1797,9 @@ fn a_read_only_turn_may_ask_for_more_and_propose_or_is_told_to_ask_to_switch() {
     let told = values(&args, "--append-system-prompt").join("\n");
     assert!(told.contains("call request_access at once"), "{told}");
     assert!(told.contains("to propose with ophio_propose"), "{told}");
+    assert!(told.contains("For project and read, use the project name as shown in Ophio"));
+    assert!(told.contains("a plan or a question about it runs there too"));
+    assert!(told.contains("the absolute path to its folder"));
     assert!(
         !told.contains("wake_me") && !told.contains("can_ask"),
         "{told}"
@@ -1799,6 +1818,62 @@ fn a_read_only_turn_may_ask_for_more_and_propose_or_is_told_to_ask_to_switch() {
         !told.contains("request_access") && !told.contains("ophio_propose"),
         "{told}"
     );
+}
+
+#[test]
+fn scheduled_proposals_do_not_enable_chat_instructions_or_bypass_native_plan() {
+    use ports::bridge::ProposalExposure;
+
+    let (_dir, _adapter, mut spec) = fixture();
+    let proposal = "mcp__computer__ophio_propose";
+    let allowed = |args: &[String], tool| {
+        args.windows(2)
+            .any(|pair| pair[0] == "--allowedTools" && pair[1].split(',').any(|name| name == tool))
+    };
+    spec.mode = TaskMode::Work;
+    spec.bridge.as_mut().unwrap().chat = false;
+    for github in [false, true] {
+        for (exposure, visible) in [
+            (ProposalExposure::Off, false),
+            (ProposalExposure::Chat, !github),
+            (ProposalExposure::Scheduled, true),
+        ] {
+            let bridge = spec.bridge.as_mut().unwrap();
+            bridge.github = github;
+            bridge.proposal_exposure = exposure;
+            let launch = Launch::build(&spec).unwrap();
+            assert_eq!(allowed(&launch.args, proposal), visible);
+            // Only a chat reads and suggests schedules, never a scheduled run.
+            assert_eq!(
+                allowed(&launch.args, "mcp__computer__ophio_schedules"),
+                exposure == ProposalExposure::Chat && !github
+            );
+            assert_eq!(
+                allowed(&launch.args, "mcp__computer__github_start_issue"),
+                !github
+            );
+            assert!(
+                !launch
+                    .args
+                    .iter()
+                    .any(|arg| arg.contains("to propose with ophio_propose"))
+            );
+        }
+    }
+    spec.mode = TaskMode::Ask;
+    spec.bridge.as_mut().unwrap().read_only = true;
+    assert!(allowed(&Launch::build(&spec).unwrap().args, proposal));
+    spec.mode = TaskMode::Plan;
+    let launch = Launch::build(&spec).unwrap();
+    assert!(!allowed(&launch.args, proposal));
+    assert!(
+        launch
+            .args
+            .windows(2)
+            .any(|pair| pair == ["--permission-mode", "plan"])
+    );
+    spec.bridge.as_mut().unwrap().checklist_answers = true;
+    assert!(!allowed(&Launch::build(&spec).unwrap().args, proposal));
 }
 
 #[test]
@@ -1971,4 +2046,43 @@ fn enabled_checks_prompt_is_conditional_and_plan_never_promises_checks_tools() {
     spec.mode = TaskMode::Work;
     spec.bridge.as_mut().unwrap().checks = false;
     assert!(!framing(&spec).contains("checks_read"));
+}
+
+/// A chat working toward a goal reports on it with ophio_goal, and neither
+/// suggests work nor schedules nor is told to; no other run has the tool.
+#[test]
+fn only_a_goal_chat_may_report_on_its_goal_and_it_proposes_nothing() {
+    use ports::bridge::ProposalExposure;
+
+    let (_dir, _adapter, mut spec) = fixture();
+    let allowed = |args: &[String], tool: &str| {
+        args.windows(2).any(|pair| {
+            pair[0] == "--allowedTools"
+                && pair[1]
+                    .split(',')
+                    .any(|name| name == format!("mcp__computer__{tool}"))
+        })
+    };
+    spec.bridge.as_mut().unwrap().chat = true;
+    for mode in [TaskMode::Work, TaskMode::Ask] {
+        spec.mode = mode;
+        spec.bridge.as_mut().unwrap().read_only = mode == TaskMode::Ask;
+        for exposure in [
+            ProposalExposure::Off,
+            ProposalExposure::Chat,
+            ProposalExposure::Scheduled,
+            ProposalExposure::Goal,
+        ] {
+            spec.bridge.as_mut().unwrap().proposal_exposure = exposure;
+            let args = Launch::build(&spec).unwrap().args;
+            let goal = exposure == ProposalExposure::Goal;
+            assert_eq!(allowed(&args, "ophio_goal"), goal, "{mode:?} {exposure:?}");
+            if goal {
+                assert!(!allowed(&args, "ophio_propose"), "{mode:?}");
+                assert!(!allowed(&args, "ophio_schedules"), "{mode:?}");
+                let told = told(&spec, None);
+                assert!(!told.contains("ophio_propose"), "{mode:?}: {told}");
+            }
+        }
+    }
 }

@@ -45,6 +45,10 @@ pub trait Vault: Send + Sync + std::fmt::Debug + 'static {
     fn note(&self) -> Option<String> {
         None
     }
+    /// True only when writes never fall back to an unencrypted file.
+    fn supports_protected_keys(&self) -> bool {
+        false
+    }
     async fn get(&self, account: &str, item: Item)
     -> Result<Option<Zeroizing<String>>, VaultError>;
     async fn set(&self, account: &str, item: Item, value: &str) -> Result<(), VaultError>;
@@ -164,6 +168,9 @@ impl Vault for KeyringAway {
 /// A shared vault, such as one a test also looks into.
 #[async_trait]
 impl<V: Vault + ?Sized> Vault for std::sync::Arc<V> {
+    fn supports_protected_keys(&self) -> bool {
+        (**self).supports_protected_keys()
+    }
     fn name(&self) -> String {
         (**self).name()
     }
@@ -203,6 +210,9 @@ impl MemoryVault {
 }
 #[async_trait]
 impl Vault for MemoryVault {
+    fn supports_protected_keys(&self) -> bool {
+        true
+    }
     fn name(&self) -> String {
         "Memory".into()
     }
@@ -259,6 +269,9 @@ impl FileVault {
 }
 #[async_trait]
 impl Vault for FileVault {
+    fn supports_protected_keys(&self) -> bool {
+        cfg!(windows)
+    }
     fn name(&self) -> String {
         if cfg!(windows) {
             "Windows data protection".into()
@@ -339,6 +352,9 @@ impl<V> WithLeftovers<V> {
 }
 #[async_trait]
 impl<V: Vault> Vault for WithLeftovers<V> {
+    fn supports_protected_keys(&self) -> bool {
+        self.keyring.supports_protected_keys()
+    }
     fn name(&self) -> String {
         self.keyring.name()
     }
@@ -540,6 +556,9 @@ pub mod secret_service {
 
     #[async_trait]
     impl Vault for SecretService {
+        fn supports_protected_keys(&self) -> bool {
+            true
+        }
         fn name(&self) -> String {
             "Secret Service".into()
         }

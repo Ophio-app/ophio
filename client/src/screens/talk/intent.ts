@@ -11,11 +11,12 @@ import type { CheckJob } from "../../protocol/generated/CheckJob";
 import { defaultLaunchPolicy, launchChoices } from "../../app/launchPolicy";
 import { prefs } from "../../app/prefs";
 import { modelEfforts, modelName, ranAsAsked } from "./catalog";
+import { MODEL_ROUTE_HIDDEN, selectableModelRoute } from "./modelRoutes";
 import { branchCommand } from "../../app/taskBranch";
 import type { AgentChoice } from "../../app/ui";
 import { awaitingInputBack } from "../../state/handBack";
 import { accessChanges } from "./access";
-import { helpersFinishing, type HostState } from "../../state/projection";
+import { helpersFinishing, stillFinishing, type HostState } from "../../state/projection";
 import { signedOutWords } from "../../app/signInFeature";
 import type {
   Availability,
@@ -36,6 +37,7 @@ import type {
   TaskPlacement,
   TaskStart,
   TaskOrigin,
+  UpdateNeeded,
 } from "../../protocol/types";
 
 export type Intent =
@@ -54,7 +56,7 @@ export interface IntentOption {
   unavailable: string | null;
 }
 
-export type ComposerMode =
+type ComposerMode =
   | { mode: "new" }
   | { mode: "running"; options: IntentOption[] }
   | { mode: "starting" }
@@ -94,7 +96,7 @@ export interface WriterHold {
   helpers: boolean;
   checkJob?: CheckJob;
 }
-export type WriterWait = "approval" | "input_back" | "answer";
+type WriterWait = "approval" | "input_back" | "answer";
 
 export function writerHold(id: RunId | null | undefined, s: Pick<HostState, "runs" | "tasks" | "control" | "checkJobs">): WriterHold | null {
   if (id == null) return null;
@@ -112,7 +114,7 @@ export function writerHold(id: RunId | null | undefined, s: Pick<HostState, "run
 
 /** How much of the holder's title a sentence names. */
 export const HOLDER_TITLE = 48;
-export const writerHolder = (hold: WriterHold, max = HOLDER_TITLE) => (hold.task ? `“${firstLine(hold.task.title, max)}”` : "Another task");
+const writerHolder = (hold: WriterHold, max = HOLDER_TITLE) => (hold.task ? `“${firstLine(hold.task.title, max)}”` : "Another task");
 /** Short enough that the line beside the composer keeps its ending in two lines. */
 const COMPOSER_HOLDER = 32;
 const WAITS_FOR: Record<WriterWait, string> = { approval: "your approval", input_back: "you to resume it", answer: "your answer" };
@@ -213,14 +215,34 @@ export function cutOff(task: Task | null, run: Run | null): boolean {
 }
 
 /**
+ * The computer keeps a chat's next message while helpers its last reply
+ * started still run, and starts the turn once they end.
+ */
+export const CHAT_REPLY_HELD_FEATURE = "chat_reply_held_v1";
+
+/**
+ * A chat whose reply has ended while something it started still runs. The
+ * computer refuses to carry it on until that ends, so the next message is
+ * sent to be held instead.
+ */
+export function repliesAfterHelpers(task: Task | null, run: Run | null): run is Run {
+  return !!task && !!run
+    && !!task.conversation
+    && task.state === "completed"
+    && task.current_run === run.run_id
+    && stillFinishing(run);
+}
+
+/**
  * @param destination a different agent chosen for the chat's next reply.
  *   Null means that agent is no longer reported by the computer.
+ * @param replyHeld the computer advertises {@link CHAT_REPLY_HELD_FEATURE}.
  * @param carryOn the computer advertises {@link CHAT_CARRY_ON_FEATURE}.
  * @param writer the run holding this project's writer, if any. The computer
  *   refuses to start a Work run here until it is released. Ask and Plan runs
  *   only read, so they start beside it.
  */
-export function composerMode(task: Task | null, run: Run | null, harness: HarnessInfo | null, writer: WriterHold | null = null, project = "this project", carryOn = false, destination?: HarnessInfo | null): ComposerMode {
+export function composerMode(task: Task | null, run: Run | null, harness: HarnessInfo | null, writer: WriterHold | null = null, project = "this project", carryOn = false, destination?: HarnessInfo | null, replyHeld = false): ComposerMode {
   if (!task) return { mode: "new" };
   // A cut-off chat is replied to like an ended one. Writing settles the
   // cut-off reply, and with it the hold that reply kept on the project.
@@ -237,10 +259,17 @@ export function composerMode(task: Task | null, run: Run | null, harness: Harnes
     case "working":
     case "awaiting_decision": {
       const waiting = run?.state === "awaiting_approval" || run?.state === "awaiting_input";
-      const steer = waiting
+      // Ophio's report back only reads and has no tools, so a message
+      // steered into it couldn't be acted on: it waits for the turn after.
+      const report = !!run?.chat_report && task.current_run === run.run_id;
+      const afterReport = "Ophio’s report back only reads, so your message is sent after it";
+      const steer = report
+        ? afterReport
+        : waiting
         ? "Answer the waiting request first, or send after this turn"
         : reason(harness?.capabilities.steer_running, `${name} doesn’t report whether it can take messages mid-turn`);
-      const interrupt = reason(harness?.capabilities.interrupt, `${name} doesn’t report whether it can be interrupted`);
+      // Stop ends the report, and what was sent for after it then starts.
+      const interrupt = report ? afterReport : reason(harness?.capabilities.interrupt, `${name} doesn’t report whether it can be interrupted`);
       const options: IntentOption[] = [
         { intent: { kind: "message", delivery: "steer" }, label: "Steer now", detail: `${name} reads this while it works.`, unavailable: steer },
         { intent: { kind: "message", delivery: "next_turn" }, label: "After this turn", detail: "Held until the current turn ends, then delivered.", unavailable: nextStart },
@@ -262,6 +291,9 @@ export function composerMode(task: Task | null, run: Run | null, harness: Harnes
     case "completed":
     case "failed":
     case "interrupted": {
+      const agentStart = switching ? nextStart
+        : reason(harness?.capabilities.start_run, `${name} isn’t available on this computer`)
+          ?? reason(harness?.capabilities.resume_session, `${name} doesn’t report that it can continue a task`);
       const start = writer && (task.mode ?? "work") === "work"
         ? writer.unresolved
           ? `Can’t continue yet: ${writerHoldText(writer, project)} Check it first, or put your message in Next up.`
@@ -270,11 +302,14 @@ export function composerMode(task: Task | null, run: Run | null, harness: Harnes
             : writer.task?.conversation
               ? `Can’t continue yet: ${writerHoldText(writer, project)} Put your message in Next up to continue then.`
               : `Can’t continue yet: ${writerActivity(writer, project)}. Put your message in Next up to continue when it finishes.`
-        : switching ? nextStart
-        : reason(harness?.capabilities.start_run, `${name} isn’t available on this computer`)
-          ?? reason(harness?.capabilities.resume_session, `${name} doesn’t report that it can continue a task`);
+        : agentStart;
       const fresh = switching || harness?.capabilities.resume_session.state === "available" ? "" : ` ${name} starts a fresh session and won’t remember this conversation.`;
       const replyName = switching ? destination?.display_name ?? "The selected agent" : name;
+      // Sent now and held, as a message written during the reply is: nothing
+      // here waits for the project, which those helpers still hold. The
+      // agent must still be able to start the turn that takes it.
+      if (replyHeld && repliesAfterHelpers(task, run))
+        return { mode: "ended", options: [{ intent: { kind: "message", delivery: "next_turn" }, label: "Reply", detail: `${helpersFinishing(run) ? "Helpers the last reply started are still running" : "Something the last reply started is still running"}. Your message is held until ${helpersFinishing(run) ? "they end" : "it ends"}, then ${replyName} replies.`, unavailable: agentStart }] };
       if (task.conversation)
         return { mode: "ended", ...(cut && { cutOff: true }), options: [{ intent: { kind: "continue" }, label: "Reply", detail: `Goes on with the conversation${cut ? " from where the last reply was cut off" : ""}. ${task.access && accessChanges(task.access) ? `${replyName} may change files where you’ve let it, and run commands there.` : `${replyName} reads but changes nothing.`}${fresh}`, unavailable: start }] };
       // Held only by the project's writer, the message can wait its turn.
@@ -301,7 +336,8 @@ export function composerMode(task: Task | null, run: Run | null, harness: Harnes
 export function defaultIntent(mode: ComposerMode): Intent {
   if (mode.mode === "ended") {
     const later = mode.options.find((o) => o.intent.kind === "continue_later");
-    return mode.options[0]?.unavailable && later ? later.intent : { kind: "continue" };
+    // An ended chat's reply may be one the computer holds for its helpers.
+    return mode.options[0]?.unavailable && later ? later.intent : mode.options[0]?.intent ?? { kind: "continue" };
   }
   if (mode.mode === "running") {
     const first = mode.options.find((o) => o.unavailable === null);
@@ -314,14 +350,13 @@ export const sameIntent = (a: Intent, b: Intent): boolean =>
   a.kind === b.kind && (a.kind !== "message" || (b.kind === "message" && a.delivery === b.delivery));
 
 /**
- * Whether the send must pass through Request review. Anything that
- * creates a task, or carries marked-up material, is reviewed; a plain message
- * to the task on screen is sent from Talk. Markup waiting in Next up is
- * reviewed like markup sent at once.
+ * An ordinary message goes from Chat with or without a picture. Review is
+ * for task choices, including reviewing what a continuation in Next up
+ * will receive when markup is saved there for later.
  */
 export function needsReview(intent: Intent, hasAttachment: boolean): boolean {
-  if (intent.kind === "new_task" || intent.kind === "next_up") return true;
-  return hasAttachment;
+  return intent.kind === "new_task" || intent.kind === "next_up"
+    || (intent.kind === "continue_later" && hasAttachment);
 }
 
 /** The button text for the composer's send action. */
@@ -376,6 +411,7 @@ export function agentChoiceBlocker(h: HarnessInfo | undefined, choice: AgentChoi
   if (h.account.state !== "signed_in") return h.account.state === "signed_out" ? signedOutWords(h, signInOn) : h.account.reason;
   if (choice.model && (h.capabilities.model_selection.state !== "available" || !h.models.some(m => m.id === choice.model)))
     return `The selected model (${choice.model}) is unavailable. Choose a model; it won’t be replaced with the agent’s default.`;
+  if (!selectableModelRoute(h, choice.model)) return MODEL_ROUTE_HIDDEN;
   if (choice.effort && (h.capabilities.effort_selection.state !== "available" || !(h.models.some(m => m.details) ? modelEfforts(h, choice.model).some(e => e.id === choice.effort) : h.efforts.includes(choice.effort))))
     return `The selected effort (${choice.effort}) is unavailable for this model. Choose an effort before starting.`;
   return null;
@@ -392,7 +428,7 @@ export function agentLabel(harnesses: HarnessInfo[], a: AgentChoice): string {
   return parts.join(" · ");
 }
 
-export interface RunAgent {
+interface RunAgent {
   label: string;
   /** Set when the agent reported something other than what was asked. */
   differs: string | null;
@@ -421,7 +457,7 @@ export function runAgent(harnesses: HarnessInfo[], run: Run): RunAgent {
 
 // ---- Commands -------------------------------------------------------------
 
-export interface NewTaskInput {
+interface NewTaskInput {
   projectId: string;
   prompt: string;
   title: string | null;
@@ -452,7 +488,7 @@ export interface NewTaskInput {
   origin?: TaskOrigin | null;
 }
 
-export function createTaskCommand(i: NewTaskInput): Command {
+export function createTaskCommand(i: NewTaskInput): Extract<Command, { command: "create_task" }> {
   return {
     command: "create_task",
     agent_chosen: true,
@@ -508,9 +544,10 @@ export function firstLine(text: string, max = 80): string {
  * What the harness declared for a task mode. A harness that declares no modes
  * is Work-only: nothing it reports restricts the agent to reading.
  */
-export function modeSupport(h: HarnessInfo | undefined, mode: TaskMode): { availability: Availability; enforcement: string | null } {
+/** `update`: the mode is off until the agent's tool is updated. */
+export function modeSupport(h: HarnessInfo | undefined, mode: TaskMode): { availability: Availability; enforcement: string | null; update?: UpdateNeeded } {
   const declared = h?.modes?.find((m) => m.mode === mode);
-  if (declared) return { availability: declared.availability, enforcement: declared.enforcement };
+  if (declared) return { availability: declared.availability, enforcement: declared.enforcement, ...(declared.availability.state !== "available" && declared.update && { update: declared.update }) };
   if (mode === "work") return { availability: { state: "available" }, enforcement: null };
   return {
     availability: { state: "unsupported", reason: `${h?.display_name ?? "This agent"} doesn’t report a way to keep it read-only.` },

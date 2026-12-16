@@ -10,7 +10,7 @@
 //! to Work and allow"; from a chat, "Turn into a task"). The request is
 //! settled as allowed, and the agent is told it may now do it, so it does it
 //! again in Work. Ophio never answers Allow to a run that can't hold it.
-use crate::{CompanionHub, api::Caller, error};
+use crate::{CompanionHub, api::Caller, error, runs::RunTrigger};
 use protocol::{
     auth::Principal,
     command::ApprovalDecision,
@@ -47,7 +47,15 @@ pub(crate) struct Switch {
     /// Execution can happen after the person's admission scope has ended.
     #[serde(default)]
     pub ophio_written: bool,
+    #[serde(default)]
+    pub started_by: ports::RunStarter,
 }
+
+/// Ophio's word to the agent from a switch that failed before its turn
+/// started (the turn it ended hadn't stopped yet), by task: the task's next
+/// Work turn carries it, so the agent still learns why it may now change
+/// the project.
+pub(crate) const CARRY: &str = "switch_carry";
 
 /// The requests a switch (or a late Allow) allowed: asked again by a later
 /// turn of the task (or, after a late Allow, by any turn), the same request
@@ -298,11 +306,15 @@ impl CompanionHub {
         &self,
         tx: &mut store::Write<'_>,
         caller: &Caller,
-        command: CommandId,
+        trigger: RunTrigger,
         task_id: TaskId,
         approval: Option<ApprovalId>,
         text: Option<String>,
     ) -> store::Result<()> {
+        let RunTrigger {
+            command_id: command,
+            started_by,
+        } = trigger;
         let now = self.inner.clock.now();
         let mut task: Task = tx.read().require("task", task_id)?;
         if !task.conversation && task.mode == TaskMode::Work {
@@ -449,6 +461,8 @@ impl CompanionHub {
                 task.access = Some(access.normalized());
             }
             task.access_blocked = None;
+            // A task has no goal: the chat's ends, and says so.
+            crate::goal::turned_into_task(tx, &mut task, now)?;
             task.conversation = false;
         }
         if let Some(run) = &running {
@@ -465,6 +479,7 @@ impl CompanionHub {
                 conversation,
                 by: caller.principal,
                 ophio_written: !self.is_from_person(command),
+                started_by,
             },
         )?;
         task.revision += 1;
@@ -489,7 +504,7 @@ impl CompanionHub {
         let mut run: Run = tx.read().require("run", run_id)?;
         let count = tx.read().get::<u32>("stop_count", run_id)?.unwrap_or(0);
         tx.put("stop_count", run_id, &count.saturating_add(1))?;
-        tx.put("stopped", run_id, &true)?;
+        crate::run_struggle::mark_stopped(tx, run_id)?;
         tx.put("stop_run", command, &run_id)?;
         for mut a in tx.read().list::<Approval>("approval")? {
             if a.run_id == run_id && a.state == ApprovalState::Pending {
@@ -541,6 +556,9 @@ impl CompanionHub {
             })
             .await;
             if ended.is_err() {
+                if let Err(e) = self.write(|tx| keep_for_next_turn(tx, &switch)) {
+                    tracing::warn!(error = %e.message, "could not keep a failed switch's word for the next turn");
+                }
                 return Err(stopped.err().unwrap_or_else(|| {
                     error(
                         ErrorCode::OutcomeUnknown,
@@ -556,18 +574,20 @@ impl CompanionHub {
         let next = self.write(|tx| {
             let mut task: Task = tx.read().require("task", task_id)?;
             if task.mode != TaskMode::Work {
-                return Ok(None);
+                return Ok(Ok(None));
             }
             if let Some(id) = task.current_run {
                 let current: Run = tx.read().require("run", id)?;
                 if !current.state.is_terminal() || crate::runs::still_finishing(&current) {
-                    return Err(error(
+                    keep_for_next_turn(tx, &switch)?;
+                    return Ok(Err(error(
                         ErrorCode::Conflict,
                         "Something this task started earlier hasn’t ended yet. The task is in Work mode now: send it a message once that has ended.",
-                    )
-                    .into());
+                    )));
                 }
             }
+            // This switch tells the agent itself.
+            tx.delete(CARRY, task_id)?;
             let project: Project = tx.read().require("project", task.project_id)?;
             let approval: Option<Approval> = match switch.approval {
                 Some(id) => tx.read().get("approval", id)?,
@@ -587,7 +607,7 @@ impl CompanionHub {
                         seq: 0,
                         at: now,
                         run_id,
-                        item: TimelineBody::Note { text },
+                        item: TimelineBody::Note { text, update: None },
                     },
                 })
             };
@@ -644,9 +664,16 @@ impl CompanionHub {
                         ),
                     },
                 )?;
-                return Ok(None);
+                return Ok(Ok(None));
             }
-            let run_id = self.new_run(tx, &mut task, command, Some(text), None, false)?;
+            let run_id = self.new_run(
+                tx,
+                &mut task,
+                RunTrigger::new(command, switch.started_by),
+                Some(text),
+                None,
+                false,
+            )?;
             task.attention_count = crate::runs::blocking_attention_count(&tx.read(), task_id)?;
             tx.put("task", task_id, &task)?;
             tx.emit(Event::TaskUpserted { task })?;
@@ -663,13 +690,37 @@ impl CompanionHub {
                 crate::turned_from_chat::record_message_origin(tx, task_id, seq, !switch.ophio_written)?;
                 self.track_start_message(tx, task_id, Some(run_id), seq)?;
             }
-            Ok(Some(run_id))
-        })?;
+            Ok(Ok(Some(run_id)))
+        })??;
         match next {
             Some(run) => self.dispatch_task(task_id, run).await,
             None => Ok(()),
         }
     }
+}
+
+/// Keeps Ophio's word from a switch that failed before its turn started, for
+/// the task's next Work turn. The person's words are left out: the failed
+/// switch never showed them, and whoever sent them is told it failed.
+fn keep_for_next_turn(tx: &mut store::Write<'_>, switch: &Switch) -> store::Result<()> {
+    let project = tx
+        .read()
+        .get::<Task>("task", switch.task_id)?
+        .map(|task| task.project_id)
+        .map(|id| tx.read().get::<Project>("project", id))
+        .transpose()?
+        .flatten();
+    let approval: Option<Approval> = match switch.approval {
+        Some(id) => tx.read().get("approval", id)?,
+        None => None,
+    };
+    let without_words = Switch {
+        text: None,
+        ..switch.clone()
+    };
+    let name = project.map_or_else(|| "the project".to_owned(), |p| p.name);
+    let text = agent_text(&without_words, approval.as_ref(), &name);
+    tx.put(CARRY, switch.task_id, &text)
 }
 
 /// The person's own words, in the task's timeline; its sequence number.

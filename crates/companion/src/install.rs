@@ -379,12 +379,12 @@ pub(crate) fn start_in_background(executable: &Path) -> std::io::Result<std::pro
     start(CREATE_BREAKAWAY_FROM_JOB).or_else(|_| start(0))
 }
 
-/// Logon startup on Windows is a per-user Run entry, never a Session-0
-/// service; `run` started by it goes on without a window.
 #[cfg(target_os = "macos")]
 #[path = "install_macos.rs"]
 mod macos;
 
+/// Logon startup on Windows is a per-user Run entry, never a Session-0
+/// service; `run` started by it goes on without a window.
 #[cfg(windows)]
 mod windows {
     use super::*;
@@ -511,7 +511,7 @@ impl Systemctl for UserSystemctl {
         command.arg("--user").args(args);
         match printed(args) {
             // `ophio service status` is systemctl's own report.
-            Printed::Shown => return Ok(command.status().await?.success()),
+            Printed::Shown => return Ok(answered(args, command.status().await?)),
             Printed::Dropped => {
                 command
                     .stdout(std::process::Stdio::null())
@@ -558,6 +558,15 @@ fn printed(args: &[&str]) -> Printed {
         Some("is-active") => Printed::Dropped,
         _ => Printed::Shown,
     }
+}
+
+/// Whether systemctl did what was asked. `status` exits 3 when the unit is
+/// not running, stopped or failed, after printing its report as usual: the
+/// report is the answer, so that is not a failure. Any other exit, such as 4
+/// for a unit it cannot find or 1 when it cannot reach the user manager, is.
+#[cfg(target_os = "linux")]
+fn answered(args: &[&str], status: std::process::ExitStatus) -> bool {
+    status.success() || (args.first() == Some(&"status") && status.code() == Some(3))
 }
 
 #[cfg(target_os = "linux")]
@@ -883,6 +892,30 @@ mod tests {
                 Printed::Shown
             );
             assert_eq!(printed(&["is-active", "ophio.service"]), Printed::Dropped);
+        }
+
+        /// `ophio service status` for a stopped service shows systemctl's
+        /// report of it and succeeds; systemctl's other failures still fail.
+        #[test]
+        fn a_stopped_service_is_a_status_not_an_error() {
+            use std::os::unix::process::ExitStatusExt;
+            let exited = |code: i32| std::process::ExitStatus::from_raw(code << 8);
+            let status = ["status", "--no-pager", "ophio.service"];
+            assert!(answered(&status, exited(0)));
+            assert!(answered(&status, exited(3)));
+            for code in [1, 4, 5] {
+                assert!(!answered(&status, exited(code)), "{code}");
+            }
+            assert!(!answered(&status, std::process::ExitStatus::from_raw(9)));
+            // Only `status` reports with exit 3; elsewhere it means what it says.
+            assert!(!answered(
+                &["is-enabled", "--quiet", "ophio.service"],
+                exited(3)
+            ));
+            assert!(answered(
+                &["is-enabled", "--quiet", "ophio.service"],
+                exited(0)
+            ));
         }
 
         const OLD_UNIT: &str = "# Managed by ophio; remove with the service uninstall command.\n[Unit]\nDescription=Ophio\nAfter=network-online.target\n\n[Service]\nType=simple\nExecStart=\"/opt/ophio\" run\nRestart=on-failure\nRestartSec=3\nUMask=0077\nNoNewPrivileges=yes\n\n[Install]\nWantedBy=default.target\n";

@@ -5,7 +5,7 @@
 // who works in each role, a list's rows, and the warning before the agent
 // merges by itself.
 
-import { useCallback, useState } from "react";
+import { useCallback, useRef, useState } from "react";
 import { useCommandControl, type CommandControl } from "../../app/commandControl";
 import { CircleDot, GitPullRequest, GitPullRequestDraft, ShieldAlert } from "lucide-react";
 import { describeError, useApp, useHost } from "../../app/context";
@@ -30,6 +30,7 @@ import { NotAllowed, useMay } from "../../shell/NotAllowed";
 import { agentChoiceBlocker, modeSupport, resolveAgent } from "../talk/intent";
 import { agentUnavailable, preferredComputerAgent } from "../control/computerReview";
 import "./github.css";
+import { updateAction } from "../../app/updates";
 
 /** What stands between the person and GitHub here, else what's asked. */
 export function Gate({ what, children }: { what: string; children: React.ReactNode }) {
@@ -116,11 +117,16 @@ export const startOrQueue = (waits: boolean): TaskPlacement => (waits ? nextUp()
 export const withDirection = (text: string, direction: string): string =>
   direction.trim() ? `${text}\n\n${direction.trim()}` : text;
 
-/** Sends one action, says how it went, and reports whether it went through. */
+/** Sends one action, says how it went, and reports whether it went through.
+ * While any action is still going, `busy` names the newest one, so one that
+ * finishes first doesn't free the buttons of another still running. */
 export function useGithubRun() {
   const act = useGithubAct();
   const [busy, setBusy] = useState<string | null>(null);
+  const running = useRef<{ label: string }[]>([]);
   const run = useCallback(async (action: GithubAction, label: string, done?: string, before?: () => Promise<void>): Promise<boolean> => {
+    const mine = { label };
+    running.current = [...running.current, mine];
     setBusy(label);
     try {
       if (before) await before();
@@ -130,7 +136,10 @@ export function useGithubRun() {
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), { tone: "stop" });
       return false;
-    } finally { setBusy(null); }
+    } finally {
+      running.current = running.current.filter((r) => r !== mine);
+      setBusy(running.current.at(-1)?.label ?? null);
+    }
   }, [act]);
   return { busy, run };
 }
@@ -199,7 +208,7 @@ export function useStartTask() {
         : {});
       return true;
     } catch (e) {
-      toast(describeError(e, profile.name), { tone: "stop" });
+      toast(describeError(e, profile.name), { tone: "stop", action: updateAction(e, ui) });
       return false;
     } finally { setSending(null); }
   }, [session, profile.name, platform, ui]);
@@ -239,12 +248,10 @@ const MERGE_TONE: Record<MergeState, Tone> = { ready: "ok", blocked: "warn", beh
 /**
  * An issue or pull request in a list: number, title, who, when and how it
  * stands. A pull request also says how its checks went, unless the task on it
- * already does, and whether GitHub would merge it.
- */
-/**
- * An issue or pull request in a list. One that waits for the person says why
- * in a sentence, with its next step as the pill, in place of the Sort's note.
- * While pull requests are being picked, it's ticked or not, and a tap picks it.
+ * already does, and whether GitHub would merge it. One that waits for the
+ * person says why in a sentence, with its next step as the pill, in place of
+ * the Sort's note. While pull requests are being picked, it's ticked or not,
+ * and a tap picks it.
  */
 export function ItemRow({ item, onOpen, picked }: { item: GithubItem; onOpen: () => void; picked?: boolean }) {
   const need = useNeed(item);

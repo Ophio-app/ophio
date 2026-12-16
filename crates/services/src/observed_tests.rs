@@ -165,6 +165,43 @@ async fn outside_refresh_read_cost_is_independent_of_finished_run_diffs() {
 }
 
 #[tokio::test]
+async fn outside_claude_records_match_project_folders_not_path_prefixes() {
+    let f = Fixture::new().await;
+    let project_id = f.project().await;
+    let source = source(&f);
+    let sibling = source.cwd.with_file_name(format!(
+        "{}-sibling",
+        source.cwd.file_name().unwrap().to_string_lossy()
+    ));
+    *source.records.lock().unwrap() = [
+        ("in-project", source.cwd.join("nested")),
+        ("in-sibling", sibling),
+    ]
+    .into_iter()
+    .map(|(id, cwd)| AgentSessionRecord {
+        harness: HarnessKind::ClaudeCode,
+        session_id: id.into(),
+        cwd,
+        started_at: None,
+        last_activity: None,
+    })
+    .collect();
+    f.hub.set_session_observer(source);
+    let _subscription = f.hub.subscribe(&Caller::local_owner(), None).await.unwrap();
+    let view = outside(&f).await;
+    let matched = |id| {
+        view.sessions
+            .iter()
+            .find(|row| row.native_session.as_deref() == Some(id))
+            .unwrap()
+            .project_id
+    };
+    assert_eq!(matched("in-project"), Some(project_id));
+    assert_eq!(matched("in-sibling"), None);
+    f.close().await;
+}
+
+#[tokio::test]
 async fn outside_records_are_bounded_before_reconciliation() {
     let f = Fixture::new().await;
     let source = source(&f);

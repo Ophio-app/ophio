@@ -607,6 +607,8 @@ fn agent(kind: HarnessKind, account: Option<AccountReadiness>) -> HarnessInfo {
             reason: "Not installed".into(),
         }),
         models: Vec::new(),
+        model_identities: Default::default(),
+        helper_support: None,
         efforts: Vec::new(),
         capabilities: HarnessCapabilities {
             start_run: a.clone(),
@@ -1332,6 +1334,49 @@ async fn a_failed_download_fails_the_installer_and_its_words_are_kept() {
     assert!(without.success, "why pipefail is needed");
 }
 
+/// Øphio ends the connection after an owner request it turns down, as it
+/// does while an agent uses the screen: the next request connects again,
+/// rather than failing with a closed connection.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_refused_request_leaves_setup_free_to_ask_again() {
+    use std::os::unix::fs::PermissionsExt;
+    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
+    let root = tempfile::tempdir().unwrap();
+    let paths = paths(root.path(), "run");
+    let socket = paths.socket();
+    std::fs::create_dir_all(socket.parent().unwrap()).unwrap();
+    let listener = tokio::net::UnixListener::bind(&socket).unwrap();
+    std::fs::set_permissions(&socket, std::fs::Permissions::from_mode(0o600)).unwrap();
+    let refusal =
+        serde_json::to_string(&protocol::ServerFrame::Fatal(protocol::ProtocolError::new(
+            protocol::ErrorCode::PermissionDenied,
+            "An agent is using this computer's screen",
+        )))
+        .unwrap();
+    let nothing =
+        serde_json::to_string(&crate::local::OwnerResponse::PairingWaiting(None)).unwrap();
+    // Each reply on a connection of its own, which then ends.
+    let server = tokio::spawn(async move {
+        for reply in [refusal, nothing] {
+            let (stream, _) = listener.accept().await.unwrap();
+            let (read, mut write) = stream.into_split();
+            BufReader::new(read).lines().next_line().await.unwrap();
+            write
+                .write_all(format!("{reply}\n").as_bytes())
+                .await
+                .unwrap();
+        }
+    });
+    let mut real = real::Real::new(paths).unwrap();
+    let Err(crate::Error::Protocol(error)) = real.waiting_pairing().await else {
+        panic!("expected the refusal");
+    };
+    assert_eq!(error.code, protocol::ErrorCode::PermissionDenied);
+    assert!(real.waiting_pairing().await.unwrap().is_none());
+    server.await.unwrap();
+}
+
 #[test]
 fn a_check_s_remedy_is_a_sentence_of_its_own() {
     let joined = flow::with_remedy;
@@ -1792,7 +1837,7 @@ fn setup_update_progress_reads_legacy_booleans_and_round_trips_modes() {
     );
 }
 
-// Faithful storage parser from 755d609d:crates/companion/src/setup/mod.rs.
+// The setup progress parser used by version 0.2.0.
 // In particular, updates was Option<bool>, and unknown fields were ignored.
 #[derive(Debug, Default, PartialEq, serde::Serialize, serde::Deserialize)]
 #[serde(default)]
@@ -3927,6 +3972,7 @@ fn said(text: &str) -> TimelineBody {
 fn did(summary: &str, status: ActivityStatus, key: Option<&str>) -> TimelineBody {
     TimelineBody::Activity {
         tool: "Bash".into(),
+        call: None,
         summary: summary.into(),
         status,
         detail: None,
@@ -3938,6 +3984,7 @@ fn did(summary: &str, status: ActivityStatus, key: Option<&str>) -> TimelineBody
 fn approval(kind: ApprovalKind, lines: Vec<ApprovalDetailLine>) -> Approval {
     Approval {
         headline: None,
+        why_asked: None,
         facts: Vec::new(),
         outcome: None,
         approval_id: ApprovalId::new(),

@@ -124,24 +124,6 @@
   flex: none;
 }
 
-.screen__head {
-  display: flex;
-  align-items: baseline;
-  justify-content: space-between;
-  gap: var(--s3);
-  padding: var(--s2) 0 var(--s3);
-}
-.screen__title {
-  font-size: var(--text-2xl);
-  font-weight: 680;
-  letter-spacing: -0.02em;
-  line-height: var(--leading-tight);
-}
-.screen__meta {
-  color: var(--ink-3);
-  font-size: var(--text-sm);
-}
-
 .screen__loading {
   height: 100%;
   min-height: 12rem;

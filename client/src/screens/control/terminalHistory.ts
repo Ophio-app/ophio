@@ -11,6 +11,10 @@ export interface TerminalEnd {
   closedAt?: number;
 }
 
+/** The most ended terminals remembered, newest first. One the computer still
+ * lists is never forgotten, since only listed terminals are described with them. */
+export const KEPT_ENDS = 100;
+
 export class TerminalHistory extends Store<Record<string, TerminalEnd>> {
   readonly key: string;
   constructor(private readonly session: HostSession) {
@@ -30,7 +34,14 @@ export class TerminalHistory extends Store<Record<string, TerminalEnd>> {
     this.reconcile();
   }
   private record(id: string, value: TerminalEnd) {
-    this.set(s => ({ ...s, [id]: value }));
+    // Every terminal that ever ended would otherwise stay on the phone for
+    // good. One the computer still lists is kept, or it would be noted again.
+    const listed = new Set(this.session.state.get().terminals.map(t => t.terminal_id));
+    this.set(s => {
+      const all = Object.entries({ ...s, [id]: value }).sort(([, a], [, b]) => b.observedAt - a.observedAt);
+      let room = KEPT_ENDS - all.filter(([k]) => listed.has(k)).length;
+      return Object.fromEntries(all.filter(([k]) => listed.has(k) || room-- > 0));
+    });
     try { localStorage.setItem(this.key, JSON.stringify(this.get())); } catch { /* Keep the observation for this session. */ }
   }
   closed(id: string, at: number) {

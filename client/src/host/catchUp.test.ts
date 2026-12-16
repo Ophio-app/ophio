@@ -82,6 +82,72 @@ beforeEach(async () => {
 afterEach(() => {
   session.stop();
   vi.useRealTimers();
+  vi.restoreAllMocks();
+});
+
+it("pings immediately when the phone reports offline and clears the warning on the reply", () => {
+  expect(session.unanswered.get()).toBe(false);
+  expect(link.lastPing()).toBeUndefined();
+  window.dispatchEvent(new Event("offline"));
+  expect(session.unanswered.get()).toBe(true);
+  const nonce = link.lastPing();
+  expect(nonce).toBeDefined();
+  link.frame({ type: "pong", nonce: nonce! });
+  expect(session.unanswered.get()).toBe(false);
+});
+
+it("keeps the offline warning for an older pong even within the same millisecond", () => {
+  vi.useFakeTimers();
+  vi.spyOn(Math, "random").mockReturnValueOnce(0.25).mockReturnValueOnce(0.5);
+  session.foreground();
+  const older = link.lastPing();
+  expect(older).toBeDefined();
+  window.dispatchEvent(new Event("offline"));
+  link.frame({ type: "pong", nonce: older! });
+  expect(session.unanswered.get()).toBe(true);
+  const fresh = link.lastPing();
+  expect(fresh).not.toBe(older);
+  link.frame({ type: "pong", nonce: fresh! });
+  expect(session.unanswered.get()).toBe(false);
+});
+
+it("keeps the offline warning when the ping cannot be sent", () => {
+  const send = vi.spyOn(link, "send").mockReturnValue(false);
+  window.dispatchEvent(new Event("offline"));
+  expect(send).toHaveBeenCalledWith({ type: "ping", nonce: expect.any(Number) });
+  expect(session.unanswered.get()).toBe(true);
+});
+
+it("keeps the offline warning without a reply, but the online event still clears it", () => {
+  vi.useFakeTimers();
+  window.dispatchEvent(new Event("offline"));
+  expect(session.unanswered.get()).toBe(true);
+  vi.advanceTimersByTime(4_000);
+  expect(session.unanswered.get()).toBe(true);
+  window.dispatchEvent(new Event("online"));
+  expect(session.unanswered.get()).toBe(false);
+});
+
+it("clears an offline report from start after a ping gets through", () => {
+  session.stop();
+  vi.spyOn(navigator, "onLine", "get").mockReturnValue(false);
+  session.start();
+  expect(session.unanswered.get()).toBe(true);
+  link.authenticate();
+  session.foreground();
+  const nonce = link.lastPing();
+  expect(nonce).toBeDefined();
+  link.frame({ type: "pong", nonce: nonce! });
+  expect(session.unanswered.get()).toBe(false);
+});
+
+it("clears the offline warning when a query sent after the report is answered", async () => {
+  window.dispatchEvent(new Event("offline"));
+  expect(session.unanswered.get()).toBe(true);
+  const query = session.query({ kind: "snapshot" });
+  link.answer({ kind: "snapshot", ...snapshot() });
+  await query;
+  expect(session.unanswered.get()).toBe(false);
 });
 
 it("what happened while the phone was away is shown in one step once the computer has caught up", async () => {

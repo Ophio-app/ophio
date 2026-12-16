@@ -75,6 +75,8 @@ pub enum AlertType {
     NewVersion,
     /// Agent updates and newly available models on a computer.
     AgentUpdate,
+    /// A group of overnight scheduled runs.
+    ScheduleDigest,
     /// A task finished its work.
     Finished,
     /// A pull request merged.
@@ -137,7 +139,7 @@ pub struct TypeInfo {
 
 impl AlertType {
     /// Every type, in the order Settings lists them.
-    pub const ALL: [AlertType; 20] = [
+    pub const ALL: [AlertType; 21] = [
         AlertType::Question,
         AlertType::Approval,
         AlertType::SignIn,
@@ -154,6 +156,7 @@ impl AlertType {
         AlertType::AppUpdate,
         AlertType::NewVersion,
         AlertType::AgentUpdate,
+        AlertType::ScheduleDigest,
         AlertType::Finished,
         AlertType::Merged,
         AlertType::Issues,
@@ -263,6 +266,12 @@ impl AlertType {
                 WorthALook,
                 Silent,
             ),
+            ScheduleDigest => (
+                "Morning schedule digest",
+                "One summary of the scheduled runs grouped overnight.",
+                WorthALook,
+                Silent,
+            ),
             Finished => (
                 "Finished tasks",
                 "A task finished. Turn on “Tell me when it’s done” on a task to hear about that one.",
@@ -305,7 +314,10 @@ impl AlertType {
     pub fn in_projects(self) -> bool {
         !matches!(
             self,
-            AlertType::AppUpdate | AlertType::NewVersion | AlertType::AgentUpdate
+            AlertType::AppUpdate
+                | AlertType::NewVersion
+                | AlertType::AgentUpdate
+                | AlertType::ScheduleDigest
         )
     }
 
@@ -320,6 +332,9 @@ impl AlertType {
     pub fn of(item: &crate::model::AttentionItem, conversation: bool) -> Option<AlertType> {
         if let Some(t) = item.alert {
             return Some(t);
+        }
+        if item.schedule_digest {
+            return Some(AlertType::ScheduleDigest);
         }
         if item.agent_update.is_some() && item.task_id.is_none() {
             return Some(AlertType::AgentUpdate);
@@ -632,14 +647,14 @@ impl NotificationSettings {
             }
             tiers.sort_by_key(|t| t.alert_type);
             p.tiers = tiers;
-            if p.is_empty() {
-                continue;
-            }
+            // A project listed twice keeps its last entry, even one that
+            // says nothing and so goes below.
             match projects.iter_mut().find(|q| q.project_id == p.project_id) {
                 Some(q) => *q = p,
                 None => projects.push(p),
             }
         }
+        projects.retain(|p| !p.is_empty());
         if projects.len() > MAX_PROJECT_NOTIFICATIONS {
             return None;
         }
@@ -706,6 +721,20 @@ mod tests {
         assert_eq!(settings.projects.len(), 1);
         assert_eq!(settings.projects[0].on, [AlertTopic::Merged]);
         assert_eq!(settings.projects[0].off, [AlertTopic::Finished]);
+        // The last entry for a project is its choice, even an empty one.
+        let unmuted = NotificationSettings {
+            projects: vec![
+                ProjectNotifications {
+                    mute: true,
+                    ..ProjectNotifications::new(a)
+                },
+                ProjectNotifications::new(a),
+            ],
+            ..NotificationSettings::default()
+        }
+        .tidy()
+        .unwrap();
+        assert!(unmuted.projects.is_empty(), "{:?}", unmuted.projects);
         let many = NotificationSettings {
             projects: (0..=MAX_PROJECT_NOTIFICATIONS)
                 .map(|_| ProjectNotifications {
@@ -733,6 +762,8 @@ mod tests {
                 .all(|t| t.info().group == TypeGroup::NeedsYou || *t == AlertType::Reply)
         );
         assert_eq!(AlertType::Finished.default_tier(), Tier::Off);
+        assert_eq!(AlertType::ScheduleDigest.default_tier(), Tier::Silent);
+        assert!(!AlertType::ScheduleDigest.info().project);
         assert_eq!(AlertType::GoAhead.default_tier(), Tier::Silent);
         assert_eq!(AlertType::Reply.default_tier(), Tier::Alert);
         assert_eq!(AlertType::AgentUpdate.default_tier(), Tier::Silent);

@@ -614,6 +614,7 @@ async fn a_site_belongs_to_the_deepest_project_and_a_full_list_takes_no_more() {
                     checked_at: None,
                     automatic: false,
                     start: None,
+                    start_sandboxed: None,
                 };
                 tx.put("preview", p.preview_id, &p)?;
             }

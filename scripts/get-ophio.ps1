@@ -33,6 +33,9 @@
     $warnings = "$guide#windows-warnings-and-how-to-continue"
 
     function Say([string] $text) { Write-Host $text }
+    # A program path as a command to paste. Inside single quotes PowerShell
+    # reads '' as one apostrophe, as in a user folder named O'Brien.
+    function Format-Command([string] $path) { "& '" + $path.Replace("'", "''") + "'" }
     function Stop-Install([string] $text) {
         Write-Host "$product was not installed: $text" -ForegroundColor Red
         throw [System.OperationCanceledException]::new('ophio-get')
@@ -126,7 +129,7 @@
                 $first = -not ($now -and $now.version -and $now.installed_at -gt 0)
                 if (-not $first -and $now.version -eq $found) {
                     Say "$product $found is already installed, so there is nothing to download."
-                    Say "To run setup again, run: & '$installed' setup"
+                    Say "To run setup again, run: $(Format-Command $installed) setup"
                     return
                 }
             }
@@ -197,7 +200,7 @@
             if (-not $first) {
                 Say ''
                 Say "The update to $product $found is queued. $product installs it once nothing has run for a minute, and restarts on it."
-                Say "To see how it is going, run: & '$installed' update"
+                Say "To see how it is going, run: $(Format-Command $installed) update"
                 Say "You can delete $unpacked once that says $product $found is installed."
                 return
             }
@@ -224,14 +227,14 @@
                 }
             }
             if (-not $done) {
-                Say "The install is taking longer than expected. Check it with: & '$program' update"
-                Say "When that says Installed, run: & '$installed' setup"
+                Say "The install is taking longer than expected. Check it with: $(Format-Command $program) update"
+                Say "When that says Installed, run: $(Format-Command $installed) setup"
                 return
             }
             Say "Installed $product $found in $(Split-Path -Parent $installed)."
             Remove-Item -LiteralPath $unpacked -Recurse -Force -ErrorAction SilentlyContinue
 
-            $later = "To run setup again later, open PowerShell and run: & '$installed' setup"
+            $later = "To run setup again later, open PowerShell and run: $(Format-Command $installed) setup"
             if ("$env:OPHIO_NO_SETUP" -eq '1') { Say $later; return }
             Say "Starting setup now. It starts $product, connects your phone and checks what works."
             Say ''

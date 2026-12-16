@@ -197,6 +197,27 @@ describe("in a chat", () => {
     expect(draft()?.files ?? []).toEqual([]);
   });
 
+  it("reuses the same attachment transfer after an uncertain receipt, without declaring another upload", async () => {
+    await pick(file("notes.txt", "hello"));
+    const missingReceipt = new TransferError("Unconfirmed upload", "existing", false, null, true);
+    vi.mocked(upload)
+      .mockImplementationOnce(async (_ctx, options) => {
+        await options.onDeclared?.("existing");
+        throw missingReceipt;
+      })
+      .mockRejectedValueOnce(missingReceipt);
+    fireEvent.click(screen.getByRole("button", { name: "Start conversation" }));
+    await tick(4000);
+    expect(draft()?.files?.[0]?.transferId).toBe("existing");
+    expect(document.body.textContent).toContain("The chat message wasn’t sent. The file may already be on");
+    fireEvent.click(screen.getByRole("button", { name: "Try again" }));
+    await tick(4000);
+    expect(upload).toHaveBeenCalledTimes(2);
+    expect(vi.mocked(upload).mock.calls[1]![1].transferId).toBe("existing");
+    expect(draft()?.files?.[0]?.transferId).toBe("existing");
+    expect(created()).toBeUndefined();
+  });
+
   it("sends files on a later message in the same chat", async () => {
     type("Hello");
     fireEvent.click(screen.getByRole("button", { name: "Start conversation" }));

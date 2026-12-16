@@ -18,7 +18,7 @@ tracing.workspace = true
 tracing-subscriber = { version = "0.3", features = ["json"] }
 axum = "0.8.8"
 rusqlite = { version = "0.41.0", features = ["bundled"] }
-ed25519-dalek = "2.2"
+ed25519-dalek = "3.0"
 sha2 = "0.10.9"
 base64 = "0.22.1"
 subtle = "2.6.1"

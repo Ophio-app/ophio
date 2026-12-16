@@ -12,9 +12,14 @@ use axum::extract::ws::Message;
 use futures_util::StreamExt;
 use protocol::{
     AttentionId, ErrorCode, ProtocolError,
-    alerts::{Alert, AlertClientFrame, AlertServerFrame, MAX_OPEN_ALERTS, MAX_SHOWING},
+    alerts::{
+        Alert, AlertClientFrame, AlertServerFrame, MAX_OPEN_ALERTS, MAX_SHOWING, PUSH_FEATURE,
+        PushStop, RECEIPTS_FEATURE,
+    },
     auth::Principal,
+    capability::HarnessKind,
     event::Event,
+    schedules::DIGEST_FEATURE,
 };
 use services::api::{Caller, Outbound};
 use std::{collections::HashSet, time::Duration};
@@ -37,10 +42,13 @@ struct Listed {
     /// Those of `open` it was told were handled, on whichever device, so
     /// it is told once.
     handled: HashSet<AttentionId>,
+    /// Those of `open` it was sent held for the morning schedule digest: it
+    /// is sent each again once it is let go.
+    held: HashSet<AttentionId>,
 }
 
 /// What the phone's `Watch` said it understands: alerts it may hold
-/// quietly, and those about problem reports, sign-ins and newer versions,
+/// quietly, and those about problem reports, sign-ins, updates and schedule digests,
 /// which older phones can't read and aren't sent. A phone that chooses by type
 /// (`types`) keeps the person's choices itself, and says which of its
 /// notifications were handled.
@@ -51,15 +59,33 @@ struct Takes {
     sign_in: bool,
     new_version: bool,
     agent_updates: bool,
+    antigravity: bool,
+    schedule_digest: bool,
     types: bool,
 }
 impl Takes {
+    fn agent(self, harness: HarnessKind) -> bool {
+        match harness {
+            HarnessKind::Antigravity => self.antigravity,
+            HarnessKind::ClaudeCode
+            | HarnessKind::Codex
+            | HarnessKind::Hermes
+            | HarnessKind::OpenClaw
+            | HarnessKind::Pi => true,
+        }
+    }
+
     /// The phone can read an alert of this kind.
     fn kind(self, alert: &Alert) -> bool {
-        (self.reports || alert.report.is_none())
+        self.agent(alert.harness)
+            && (self.reports || alert.report.is_none())
             && (self.sign_in || alert.sign_in.is_none())
             && (self.new_version || alert.new_version.is_none())
-            && (self.agent_updates || alert.agent_update.is_none())
+            && alert
+                .agent_update
+                .as_ref()
+                .is_none_or(|update| self.agent_updates && self.agent(update.harness))
+            && (self.schedule_digest || alert.schedule_digest.is_none())
     }
     /// The phone is sent this alert.
     fn alert(self, alert: &Alert) -> bool {
@@ -88,6 +114,7 @@ pub(crate) async fn run(
         agent_updates,
         types,
         handled,
+        features,
     } = first
     else {
         return Err(invalid("the alerts connection starts with watch"));
@@ -104,6 +131,10 @@ pub(crate) async fn run(
         sign_in,
         new_version,
         agent_updates,
+        antigravity: features
+            .iter()
+            .any(|feature| feature == protocol::alerts::ANTIGRAVITY_FEATURE),
+        schedule_digest: features.iter().any(|feature| feature == DIGEST_FEATURE),
         types,
     };
     // What the phone handled while it couldn't say so is recorded before
@@ -123,10 +154,29 @@ pub(crate) async fn run(
     let mut poll = tokio::time::interval(deps.limits.revocation_poll);
     let mut answered = true;
     let mut marked_seen = deps.clock.monotonic();
+    // While this lasts, an alert the phone confirmed and that is answered
+    // meanwhile reaches it here, so it isn't pushed as a clear.
+    let _present = (deps.push.as_ref())
+        .zip(device(caller))
+        .map(|(push, device_id)| push.present(*device_id));
+    let mut stops = deps.push.as_ref().map(|push| push.stops());
+    // Whether the phone asked this computer to push to it on this connection.
+    let mut offered = false;
     loop {
         tokio::select! {
             biased;
             _ = shutdown.cancelled() => return Ok(()),
+            // Pushing to this phone stopped working: it shows alerts are
+            // paused while it can't reach this computer, and may offer a
+            // new address.
+            stopped = async { stops.as_mut().expect("guarded").recv().await }, if stops.is_some() => match stopped {
+                Ok((device_id, reason)) if offered && Some(&device_id) == device(caller) => {
+                    let frame = AlertServerFrame::PushStopped { reason };
+                    wire::send_json(&mut wire.writer, &frame, deps.limits.write).await?;
+                }
+                Ok(_) | Err(RecvError::Lagged(_)) => {}
+                Err(RecvError::Closed) => stops = None,
+            },
             _ = poll.tick() => {
                 let current = current_caller(deps, caller).await?;
                 if current.grants != caller.grants {
@@ -165,6 +215,33 @@ pub(crate) async fn run(
                         deps.hub.alerts_handled(caller, &attention_ids).await?;
                     }
                     AlertClientFrame::Handled { .. } => return Err(invalid("handled names too many alerts")),
+                    // What reached the phone, so what it hasn't confirmed
+                    // is pushed.
+                    AlertClientFrame::Received { attention_ids } if attention_ids.len() <= MAX_SHOWING => {
+                        if let (Some(push), Some(device_id)) = (&deps.push, device(caller)) {
+                            push.received(device_id, &attention_ids);
+                        }
+                    }
+                    AlertClientFrame::Received { .. } => return Err(invalid("received names too many alerts")),
+                    // Answered with the signing key, or why this computer
+                    // won't push to that address; malformed keys go
+                    // unanswered.
+                    AlertClientFrame::Push { push: registration } => {
+                        let Some(device_id) = device(caller) else { continue };
+                        offered = true;
+                        let answer = match &deps.push {
+                            Some(push) => push.register(*device_id, registration).await?,
+                            None => Some(AlertServerFrame::PushStopped { reason: PushStop::Off }),
+                        };
+                        if let Some(frame) = answer {
+                            wire::send_json(&mut wire.writer, &frame, deps.limits.write).await?;
+                        }
+                    }
+                    AlertClientFrame::PushOff => {
+                        if let (Some(push), Some(device_id)) = (&deps.push, device(caller)) {
+                            push.unregister(device_id)?;
+                        }
+                    }
                     AlertClientFrame::Watch { .. } => return Err(invalid("the alerts connection takes one watch")),
                 },
                 _ => return Err(invalid("the alerts connection takes no requests after watch")),
@@ -208,26 +285,59 @@ async fn send_open(
     takes: Takes,
     before: &Listed,
 ) -> Result<(Listed, u64)> {
-    let (mut alerts, head) = deps.hub.open_alerts(caller, takes.types).await?;
+    let (mut alerts, head) = deps
+        .hub
+        .open_alerts_with_digest(caller, takes.types, takes.schedule_digest)
+        .await?;
     let full = alerts.len() >= MAX_OPEN_ALERTS;
     alerts.retain(|a| takes.alert(a));
     let open: HashSet<AttentionId> = alerts.iter().map(|a| a.attention_id).collect();
     let listed = Listed {
         handled: before.handled.intersection(&open).copied().collect(),
+        held: (alerts.iter())
+            .filter(|a| a.schedule_digest_held)
+            .map(|a| a.attention_id)
+            .collect(),
         open,
         full,
         refill: false,
     };
     let gone = gone(deps, caller, &listed, showing, takes).await?;
+    let now = deps.clock.now();
+    // Pushes after this are numbered above the list, which the phone takes
+    // as newer than it.
+    if let Some(push) = &deps.push {
+        push.listed(now.millis());
+    }
     let frame = AlertServerFrame::Open {
         alerts,
-        now: deps.clock.now(),
+        now,
         gone,
         // Only a phone that chooses by type says what it handled.
         handled: takes.types,
+        features: features(),
+        push_key: deps
+            .push
+            .as_ref()
+            .map(|push| push.vapid_public().to_string()),
     };
     wire::send_json(&mut wire.writer, &frame, deps.limits.write).await?;
     Ok((listed, head))
+}
+
+/// The phone's device, when a phone is the caller.
+fn device(caller: &Caller) -> Option<&protocol::DeviceId> {
+    match &caller.principal {
+        Principal::Device { device_id } => Some(device_id),
+        _ => None,
+    }
+}
+
+/// The optional features this computer offers the phone. Push is named
+/// even while it is off here, so the phone can say so rather than call the
+/// computer too old; `push_key` says whether it is on.
+fn features() -> Vec<String> {
+    vec![RECEIPTS_FEATURE.to_string(), PUSH_FEATURE.to_string()]
 }
 
 /// Of the alerts the phone shows, those no longer open, which it cannot
@@ -250,7 +360,7 @@ async fn gone(
         if listed.full
             && deps
                 .hub
-                .alert(caller, attention_id, takes.types)
+                .alert_with_digest(caller, attention_id, takes.types, takes.schedule_digest)
                 .await?
                 .is_some_and(|a| takes.kind(&a))
         {
@@ -281,12 +391,29 @@ async fn change(
     };
     if resolved {
         let listed_here = listed.open.remove(&attention_id);
+        listed.held.remove(&attention_id);
         // A full list left older alerts out, and the phone may show one of
         // those from before; one leaving the list makes room for the next.
         listed.refill |= listed_here && listed.full;
         return Ok(
             (listed_here || listed.full).then_some(AlertServerFrame::Resolved { attention_id })
         );
+    }
+    if listed.held.contains(&attention_id) && !handled {
+        // Held for the digest, and let go when the person turned grouping
+        // off: sent again, no longer held, so the phone raises it now.
+        let alert = (deps.hub)
+            .alert_with_digest(caller, attention_id, takes.types, takes.schedule_digest)
+            .await?;
+        match alert {
+            Some(alert) if !alert.schedule_digest_held => {
+                listed.held.remove(&attention_id);
+                return Ok(takes.alert(&alert).then(|| AlertServerFrame::Raised {
+                    alert: Box::new(alert),
+                }));
+            }
+            _ => return Ok(None),
+        }
     }
     if listed.open.contains(&attention_id) {
         // Handled on one of the person's devices, the device that did so
@@ -295,9 +422,15 @@ async fn change(
         let tell = handled && takes.types && listed.handled.insert(attention_id);
         return Ok(tell.then_some(AlertServerFrame::Handled { attention_id }));
     }
-    let alert: Option<Alert> = deps.hub.alert(caller, attention_id, takes.types).await?;
+    let alert: Option<Alert> = deps
+        .hub
+        .alert_with_digest(caller, attention_id, takes.types, takes.schedule_digest)
+        .await?;
     Ok(alert.filter(|a| takes.alert(a)).map(|alert| {
         listed.open.insert(attention_id);
+        if alert.schedule_digest_held {
+            listed.held.insert(attention_id);
+        }
         AlertServerFrame::Raised {
             alert: Box::new(alert),
         }

@@ -65,6 +65,60 @@ pub fn turn(spec: &RunSpec, params: &mut Value) {
     }
 }
 
+/// A fresh Codex permission choice, never one read from the source thread.
+pub enum ForkPermission {
+    Sandbox(&'static str),
+    Profile(String),
+}
+
+impl ForkPermission {
+    pub fn confirms(&self, response: &Value) -> bool {
+        match self {
+            Self::Sandbox(kind) => response["sandbox"]["type"] == *kind,
+            Self::Profile(id) => response["activePermissionProfile"]["id"] == id.as_str(),
+        }
+    }
+}
+
+/// Ordinary forks restore the persisted source profile unless the request
+/// overrides it. Use the computer's current configuration instead. With no
+/// explicit mode or profile, choose read-only rather than restoring a grant.
+pub fn fork_default_sandbox(
+    params: &mut Value,
+    config: &Value,
+) -> Result<ForkPermission, HarnessError> {
+    let config = config["config"].as_object().ok_or_else(|| {
+        HarnessError::Protocol("Codex did not report its current configuration.".into())
+    })?;
+    let mode = config.get("sandbox_mode").filter(|v| !v.is_null());
+    let profile = config.get("default_permissions").filter(|v| !v.is_null());
+    match (mode, profile) {
+        (Some(mode), None) if mode == "workspace-write" => {
+            params["sandbox"] = json!("workspace-write");
+            Ok(ForkPermission::Sandbox("workspaceWrite"))
+        }
+        (mode, None) if mode.is_none_or(|mode| mode == "read-only") => {
+            params["sandbox"] = json!("read-only");
+            Ok(ForkPermission::Sandbox("readOnly"))
+        }
+        (None, Some(profile)) => {
+            let profile = profile
+                .as_str()
+                .filter(|p| !p.is_empty())
+                .ok_or_else(unsupported_fork_sandbox)?;
+            params["permissions"] = json!(profile);
+            Ok(ForkPermission::Profile(profile.into()))
+        }
+        _ => Err(unsupported_fork_sandbox()),
+    }
+}
+
+fn unsupported_fork_sandbox() -> HarnessError {
+    HarnessError::Unsupported(
+        "Codex’s current sandbox setting is not supported for copying a conversation. Choose a launch policy or set Codex to workspace-write or read-only.".into(),
+    )
+}
+
 /// Never send the prompt if native policy was ignored or changed by configuration.
 pub fn confirms(spec: &RunSpec, response: &Value) -> bool {
     policy(spec).is_some_and(|(approval, _, sandbox)| {
@@ -91,6 +145,7 @@ pub fn relay_arguments(spec: &RunSpec, args: &mut Vec<String>) -> Result<(), Har
         if endpoint.provider != ports::sandbox::RelayProvider::OpenAi
             || spec.bridge.is_some()
             || spec.resume_session.is_some()
+            || spec.fork_from.is_some()
         {
             return Err(HarnessError::Unsupported(
                 "Relay runs need the matching provider, fresh state and no host tool bridge."

@@ -20,7 +20,7 @@ import type { Task, TaskState } from "../../protocol/types";
 import { type HostState, isActiveTask } from "../../state/projection";
 import { useCanWork } from "./shared";
 
-export const tasksWord = (n: number) => (n === 1 ? "1 task" : `${n} tasks`);
+const tasksWord = (n: number) => (n === 1 ? "1 task" : `${n} tasks`);
 
 /** The computer can bring an archived task back, so archiving can be undone. */
 export const UNARCHIVE_FEATURE = "unarchive_task_v1";
@@ -73,7 +73,7 @@ async function archiveOne(session: HostSession, task_id: string): Promise<boolea
 }
 
 /** Some of the tasks were not archived: the first refusal, and how many were. */
-export class ArchiveError extends Error {
+class ArchiveError extends Error {
   constructor(readonly cause: unknown, readonly archived: number, readonly refused: number) {
     super("Not archived");
   }
@@ -93,7 +93,7 @@ export type Archiving = { sent: Promise<number>; undo(): Promise<number> };
  * answered, then brings back each the computer archived. It throws an
  * `UnarchiveError` if any stays archived, which shows it archived again.
  */
-export function archiveTasks(session: HostSession, ids: string[]): Archiving {
+function archiveTasks(session: HostSession, ids: string[]): Archiving {
   const was = new Map<string, TaskState>();
   for (const id of ids) {
     const task = session.state.base().tasks[id];
@@ -147,14 +147,14 @@ export function archiveTasks(session: HostSession, ids: string[]): Archiving {
 }
 
 /** Some of the tasks stayed archived after Undo: the first refusal, and how many. */
-export class UnarchiveError extends Error {
+class UnarchiveError extends Error {
   constructor(readonly cause: unknown, readonly refused: number) {
     super("Not brought back");
   }
 }
 
 /** What went wrong, and how many went back where they were. */
-export function describeArchiveError(e: unknown, computer: string): string {
+function describeArchiveError(e: unknown, computer: string): string {
   if (e instanceof UnarchiveError) return `${e.refused === 1 ? "1 task stays" : `${e.refused} tasks stay`} in Archived. ${describeError(e.cause, computer)}`;
   if (!(e instanceof ArchiveError)) return describeError(e, computer);
   const why = describeError(e.cause, computer);

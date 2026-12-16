@@ -26,6 +26,7 @@ fn outcome(summary: &str) -> RunOutcome {
         usage: None,
         report: None,
         verification: None,
+        struggle: None,
     }
 }
 
@@ -541,6 +542,36 @@ fn a_suggestion_says_what_it_needs_and_nothing_else() {
     assert!(report.new_work.iter().all(|w| w.refused.is_none()));
 }
 
+#[test]
+fn a_plan_can_name_its_project() {
+    assert_plan_project(
+        r#"{"title": "Plan the work", "mode": "plan", "needs": {"changes": "Garden"}}"#,
+        "Garden",
+        None,
+    );
+}
+
+#[test]
+fn an_issue_planned_first_can_name_its_project() {
+    assert_plan_project(
+        r#"{"title": "Plan a fix", "mode": "plan", "issue": 12, "needs": {"changes": "/work/Garden"}}"#,
+        "/work/Garden",
+        Some(12),
+    );
+}
+
+fn assert_plan_project(work: &str, project: &str, issue: Option<u64>) {
+    let report = read(&format!(r#"{{"status": "done", "new_work": [{work}]}}"#)).unwrap();
+    let plan = &report.new_work[0];
+    assert_eq!(plan.mode, TaskMode::Plan);
+    assert_eq!(plan.issue, issue);
+    assert_eq!(
+        plan.needs.as_ref().unwrap().changes.as_deref(),
+        Some(project)
+    );
+    assert_eq!(plan.refused, None);
+}
+
 /// Combinations no task can honestly be are refused with the reason, so the
 /// card can say why and offer Review instead.
 #[test]
@@ -552,7 +583,7 @@ fn a_suggestion_no_task_can_be_is_refused_with_its_reason() {
         ),
         (
             r#"{"title": "x", "issue": 12, "needs": {"changes": "Garden"}}"#,
-            Some("An issue is fixed in its own project, on its own branch."),
+            None,
         ),
         (
             r#"{"title": "x", "issue": 12, "needs": {"desktop": true}}"#,
@@ -560,9 +591,15 @@ fn a_suggestion_no_task_can_be_is_refused_with_its_reason() {
         ),
         (
             r#"{"title": "x", "mode": "plan", "needs": {"changes": "Garden"}}"#,
-            Some(
-                "A question or a plan can’t change files, yet this one names a project to change.",
-            ),
+            None,
+        ),
+        (
+            r#"{"title": "x", "mode": "plan", "needs": {"changes": "Garden", "desktop": true}}"#,
+            Some("Work on the desktop is a change, not a question or a plan."),
+        ),
+        (
+            r#"{"title": "x", "mode": "plan", "issue": 12, "needs": {"changes": "Garden", "desktop": true}}"#,
+            Some("An issue is fixed in its own project, on its own branch."),
         ),
         (
             r#"{"title": "x", "mode": "ask", "needs": {"desktop": true}}"#,
@@ -577,6 +614,10 @@ fn a_suggestion_no_task_can_be_is_refused_with_its_reason() {
             Some("Work on the desktop doesn’t change a project."),
         ),
         (r#"{"title": "x", "mode": "plan", "issue": 12}"#, None),
+        (
+            r#"{"title": "x", "mode": "ask", "needs": {"changes": "/work/Garden"}}"#,
+            None,
+        ),
         (r#"{"title": "x", "needs": {"changes": "Garden"}}"#, None),
         (r#"{"title": "x", "needs": {"desktop": true}}"#, None),
         (
@@ -588,4 +629,251 @@ fn a_suggestion_no_task_can_be_is_refused_with_its_reason() {
         let report = read(&format!(r#"{{"status": "done", "new_work": [{work}]}}"#)).unwrap();
         assert_eq!(report.new_work[0].refused.as_deref(), reason, "{work}");
     }
+}
+
+#[test]
+fn scheduled_actions_are_not_questions_and_the_summary_is_bounded_plain_text() {
+    let long = "é".repeat(2_000);
+    let block = serde_json::json!({
+        "status": "needs_you",
+        "questions": ["Is this expected?"],
+        "actions": ["The old alias still means a request to the person."],
+        "scheduled": {
+            "headline": "  One\nnew\u{202e} finding  ",
+            "findings": ["\u{0000}  ", long, "2", "3", "4", "5", "6"],
+            "actions": ["Compared\r\nrevisions"],
+            "nothing_new": true,
+        },
+    });
+    let report = read(&block.to_string()).unwrap();
+    assert_eq!(
+        report.questions,
+        [
+            "Is this expected?",
+            "The old alias still means a request to the person."
+        ]
+    );
+    let summary = report.scheduled.unwrap();
+    assert_eq!(summary.headline, "One new finding");
+    assert_eq!(summary.findings.len(), 4);
+    assert!(summary.findings[0].starts_with('é'));
+    assert!(summary.findings[0].chars().count() < 300);
+    assert_eq!(summary.actions, ["Compared revisions"]);
+    assert!(!summary.nothing_new);
+}
+
+#[test]
+fn only_an_explicit_successful_report_without_actionable_content_can_say_nothing_new() {
+    let valid = serde_json::json!({
+        "status": "done",
+        "scheduled": {"headline": "Nothing new", "nothing_new": true},
+    });
+    assert!(
+        read(&valid.to_string())
+            .unwrap()
+            .scheduled
+            .unwrap()
+            .nothing_new
+    );
+    for (field, value) in [
+        ("status", serde_json::json!("unfinished")),
+        ("status", serde_json::json!("needs_you")),
+        ("questions", serde_json::json!(["Approve this?"])),
+        ("actions", serde_json::json!(["Send the file"])),
+        ("remaining", serde_json::json!(["Fix the test"])),
+        ("new_work", serde_json::json!(["Fix the test"])),
+        (
+            "new_work",
+            serde_json::json!({"title": "Invalid; do not silently ignore"}),
+        ),
+    ] {
+        let mut block = valid.clone();
+        block[field] = value;
+        let summary = read(&block.to_string()).unwrap().scheduled.unwrap();
+        assert!(!summary.nothing_new, "{block}");
+        assert_ne!(summary.headline, "Nothing new", "{block}");
+    }
+    for (field, value) in [
+        ("nothing_new", serde_json::json!("true")),
+        ("findings", serde_json::json!(["A changed fact"])),
+        ("actions", serde_json::json!(["Made a change"])),
+    ] {
+        let mut block = valid.clone();
+        block["scheduled"][field] = value;
+        assert!(
+            !read(&block.to_string())
+                .unwrap()
+                .scheduled
+                .unwrap()
+                .nothing_new,
+            "{block}"
+        );
+    }
+    assert!(
+        read(r#"{"status":"done","scheduled":{"headline":"\u0000"}}"#)
+            .unwrap()
+            .scheduled
+            .is_none()
+    );
+    assert!(read(r#"{"status":"done"}"#).unwrap().scheduled.is_none());
+}
+
+#[tokio::test]
+async fn an_ordinary_task_cannot_publish_a_scheduled_summary() {
+    let f = Fixture::new().await;
+    let said = "All clear.\n\n```ophio-outcome\n{\"status\":\"done\",\"scheduled\":{\"headline\":\"Nothing new\",\"nothing_new\":true}}\n```";
+    let (_, run_id) = ends_saying(&f, said, said).await;
+    let outcome = run(&f, run_id).outcome.unwrap();
+    assert_eq!(outcome.summary.as_deref(), Some("All clear."));
+    assert!(outcome.report.unwrap().scheduled.is_none());
+    f.close().await;
+}
+
+fn registered(name: &str, host_path: &str) -> Project {
+    Project {
+        project_id: ProjectId::new(),
+        name: name.into(),
+        host_path: host_path.into(),
+        default_harness: None,
+        default_model: None,
+        default_effort: None,
+        chat_access: None,
+        auto_start: None,
+        active_writer: None,
+        vcs: None,
+        stage: None,
+        created_at: time::Timestamp::now(),
+        one_off: false,
+        home: false,
+    }
+}
+
+/// A suggestion may name the project it runs in, in any mode. Read from the
+/// turn's report, the name is checked against this computer's projects: one
+/// it doesn't have, or one more than a project answers to, can't start as
+/// written and says why. It never falls back to the chat's own project.
+#[test]
+fn a_suggestion_runs_in_the_project_it_names_and_only_one_this_computer_has() {
+    let own = registered("sample-library", "/work/sample-library");
+    let mut one_off = registered("scratch", "/work/scratch");
+    one_off.one_off = true;
+    let projects = vec![
+        own.clone(),
+        registered("example-viewer", "/work/example-viewer"),
+        registered("Notes", "/work/notes-a"),
+        registered("notes", "/work/notes-b"),
+        one_off,
+    ];
+    const UNKNOWN: &str = "It names a project this computer doesn’t have: ";
+    let cases: [(&str, Option<&str>, Option<String>); 13] = [
+        (r#""mode": "plan""#, None, None),
+        (r#""mode": "plan", "project": "example-viewer""#, Some("example-viewer"), None),
+        (r#""mode": "plan", "project": "Example-Viewer""#, Some("Example-Viewer"), None),
+        (r#""mode": "ask", "project": "/work/example-viewer/""#, Some("/work/example-viewer/"), None),
+        // As agents were once asked to write it.
+        (r#""needs": {"changes": "example-viewer"}"#, Some("example-viewer"), None),
+        (r#""project": "example-viewer", "needs": {"changes": "EXAMPLE-VIEWER"}"#, Some("example-viewer"), None),
+        (
+            r#""project": "example-viewer", "needs": {"changes": "sample-library"}"#,
+            Some("example-viewer"),
+            Some("It names two different projects to run in, example-viewer and sample-library.".into()),
+        ),
+        (r#""mode": "plan", "project": "example-vewer""#, Some("example-vewer"), Some(format!("{UNKNOWN}example-vewer."))),
+        (r#""project": "/work/example-viewer/src""#, Some("/work/example-viewer/src"), Some(format!("{UNKNOWN}/work/example-viewer/src."))),
+        (
+            r#""project": "notes""#,
+            Some("notes"),
+            Some("More than one project on this computer answers to notes, so it can’t tell where this would run.".into()),
+        ),
+        // A one-off folder is never another chat's destination.
+        (r#""project": "scratch""#, Some("scratch"), Some(format!("{UNKNOWN}scratch."))),
+        // Naming its own project is naming none.
+        (r#""project": "Sample-Library""#, None, None),
+        // Nor is it "another project" when it reads the whole computer.
+        (r#""project": "/work/sample-library", "needs": {"whole_computer": true}"#, None, None),
+    ];
+    for (fields, changes, refused) in cases {
+        let block = format!(
+            r#"{{"status": "done", "new_work": [{{"title": "Show progress while a file loads", {fields}}}]}}"#
+        );
+        let mut w = read(&block).unwrap().new_work.remove(0);
+        crate::reported::place(&mut w, own.project_id, &projects);
+        assert_eq!(
+            w.needs.as_ref().and_then(|n| n.changes.as_deref()),
+            changes,
+            "{fields}"
+        );
+        assert_eq!(w.refused, refused, "{fields}");
+    }
+    // Naming its own project and nothing else leaves it needing nothing.
+    let mut own_only =
+        read(r#"{"status": "done", "new_work": [{"title": "x", "project": "sample-library"}]}"#)
+            .unwrap()
+            .new_work
+            .remove(0);
+    crate::reported::place(&mut own_only, own.project_id, &projects);
+    assert_eq!(own_only.needs, None);
+    // A chat in a one-off folder may name its own.
+    let scratch = projects[4].project_id;
+    let mut here =
+        read(r#"{"status": "done", "new_work": [{"title": "x", "project": "/work/scratch"}]}"#)
+            .unwrap()
+            .new_work
+            .remove(0);
+    crate::reported::place(&mut here, scratch, &projects);
+    assert_eq!((here.needs, here.refused), (None, None));
+    // Fixing every issue and schedules are Ophio's own, in the chat's project.
+    for all_issues in [true, false] {
+        let mut w =
+            read(r#"{"status": "done", "new_work": [{"title": "x", "project": "nowhere"}]}"#)
+                .unwrap()
+                .new_work
+                .remove(0);
+        w.all_issues = all_issues;
+        if !all_issues {
+            w.schedule = Some(protocol::schedules::ScheduleSuggestion::Pause {
+                schedule_id: protocol::ScheduleId::new(),
+                name: "Briefing".into(),
+                revision: 1,
+                when: "Mondays".into(),
+            });
+        }
+        crate::reported::place(&mut w, own.project_id, &projects);
+        assert_eq!(w.refused, None);
+    }
+}
+
+/// The report a turn ends with names the project each suggestion runs in
+/// as this computer knows it, before any phone draws its card.
+#[tokio::test]
+async fn a_turns_report_checks_each_suggestions_project_when_it_is_kept() {
+    let f = Fixture::new().await;
+    let folder = format!("{}-example-viewer", f.project_dir().to_string_lossy());
+    std::fs::create_dir_all(&folder).unwrap();
+    let added = f
+        .hub
+        .submit(
+            &Caller::local_owner(),
+            CommandEnvelope::new(Command::AddProject {
+                host_path: folder,
+                name: Some("example-viewer".into()),
+            }),
+        )
+        .await;
+    assert!(added.error.is_none(), "{added:?}");
+    let said = "Planned it.\n\n```ophio-outcome\n{\"status\":\"done\",\"new_work\":[\
+        {\"title\":\"Example viewer: show progress while a file is loading\",\"brief\":\"Plan it.\",\"mode\":\"plan\",\"project\":\"example-viewer\",\"needs\":{\"read\":[\"Test\"]}},\
+        {\"title\":\"Lost\",\"mode\":\"plan\",\"project\":\"example-vewer\"},\
+        {\"title\":\"Here\",\"project\":\"Test\"}]}\n```";
+    let (_, run_id) = ends_saying(&f, said, said).await;
+    let work = run(&f, run_id).outcome.unwrap().report.unwrap().new_work;
+    let changes = |i: usize| work[i].needs.as_ref().and_then(|n| n.changes.clone());
+    assert_eq!(changes(0).as_deref(), Some("example-viewer"));
+    assert_eq!(work[0].refused, None);
+    assert_eq!(
+        work[1].refused.as_deref(),
+        Some("It names a project this computer doesn’t have: example-vewer.")
+    );
+    assert_eq!((changes(2), &work[2].refused), (None, &None));
+    f.close().await;
 }

@@ -188,11 +188,6 @@ export function useChecklists(projectIds: readonly string[]) {
   }));
 }
 
-/** One project's view over the same cache All uses. */
-export function useChecklist(projectId: string) {
-  return useChecklists([projectId]).get(projectId)!;
-}
-
 /** Open things the person owns that are holding an agent up. */
 export function waitingOnPerson(list: Checklist): ChecklistItem[] {
   const items = allItems(list);
@@ -419,4 +414,4 @@ export function luminance(hex: string | undefined): number | null {
   return 0.2126 * r! + 0.7152 * g! + 0.0722 * b!;
 }
 
-export { ACT_WAIT_MS as CHECKLIST_WAIT_MS, DELIVER_WAIT_MS };
+export { DELIVER_WAIT_MS };

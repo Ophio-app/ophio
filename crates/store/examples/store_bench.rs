@@ -19,6 +19,7 @@ fn activity(task_id: protocol::TaskId, i: u64) -> Event {
             run_id: None,
             item: TimelineBody::Activity {
                 tool: "Bash".into(),
+                call: None,
                 summary: format!("Ran step {i} of the build and tests"),
                 status: ActivityStatus::Succeeded,
                 detail: Some("cargo test -p services --lib -- --nocapture ".repeat(4)),

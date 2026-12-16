@@ -383,39 +383,12 @@
   flex-wrap: wrap;
   gap: var(--s2);
 }
-/* Fitted, a picture fills the viewer whole; at full size it scrolls both ways. */
-.cl-viewer__frame {
-  block-size: 100%;
-  overflow: auto;
-}
-.cl-viewer__zoom {
-  display: grid;
-  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
-  place-items: center;
-  inline-size: 100%;
-  block-size: 100%;
-  padding: 0;
-  border: 0;
-  background: none;
-  cursor: zoom-in;
-}
 .cl-viewer__media {
   display: block;
   max-inline-size: 100%;
   max-block-size: 100%;
   object-fit: contain;
   border-radius: var(--r-sm);
-}
-.cl-viewer__frame.is-actual .cl-viewer__zoom {
-  display: block;
-  inline-size: max-content;
-  block-size: max-content;
-  cursor: zoom-out;
-}
-.cl-viewer__frame.is-actual .cl-viewer__media {
-  max-inline-size: none;
-  max-block-size: none;
-  border-radius: 0;
 }
 .cl-viewer__text {
   margin: 0;

@@ -101,6 +101,7 @@ impl CompanionHub {
         caller: &Caller,
         report_id: ReportId,
         project_id: Option<ProjectId>,
+        started_by: ports::RunStarter,
     ) -> Result<TaskId, ProtocolError> {
         person(caller)?;
         if self
@@ -164,6 +165,7 @@ impl CompanionHub {
         let harness = self.planning_agent(project_id)?;
         let picture = self.report_picture(caller, &bundle).await?;
         let envelope = CommandEnvelope::new(Command::CreateTask {
+            goal: false,
             origin: None,
             from_chat: None,
             project_id,
@@ -189,6 +191,7 @@ impl CompanionHub {
             placement: TaskPlacement::StartNow,
             agent_chosen: None,
             conversation: None,
+            continue_outside: None,
             access: None,
             review: None,
         });
@@ -203,7 +206,7 @@ impl CompanionHub {
         self.write(|tx| tx.put(PENDING, command, &pending))?;
         // Making the task is a command of its own, admitted while this one
         // is prepared.
-        let receipt = Box::pin(self.admit(caller, envelope)).await;
+        let receipt = Box::pin(self.admit_as(caller, envelope, started_by)).await;
         self.write(|tx| tx.delete(PENDING, command))?;
         match (receipt.error, receipt.result) {
             (None, Some(CommandResult::TaskCreated { task_id, .. })) => Ok(task_id),
@@ -237,7 +240,7 @@ impl CompanionHub {
     ) -> Result<protocol::capability::HarnessKind, ProtocolError> {
         let (catalog, project) = self.read(|r| {
             Ok((
-                r.get::<Vec<protocol::capability::HarnessInfo>>("meta", "harnesses")?
+                r.get::<Vec<protocol::capability::HarnessInfo>>("meta", crate::CATALOG)?
                     .unwrap_or_default(),
                 r.require::<Project>("project", project_id)?,
             ))

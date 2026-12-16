@@ -5,12 +5,15 @@ mod catalog;
 mod computer;
 mod disabled;
 pub use disabled::{terminal_arguments, terminal_arguments_at};
+mod helpers;
 mod io;
 mod launch;
 mod limits;
+mod managed;
 mod modes;
 mod notifications;
 mod readiness;
+mod remembered;
 mod results;
 mod servers;
 mod wire;
@@ -18,7 +21,7 @@ mod wire;
 use approval::PendingApproval;
 use async_trait::async_trait;
 use base64::Engine;
-use ports::*;
+use ports::{harness::ComputerTurn, *};
 use protocol::{
     capability::*,
     command::{ApprovalDecision, MessageDelivery},
@@ -45,12 +48,85 @@ use wire::{Envelope, Id, Input, ThreadResponse, TurnResponse};
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 /// Bound Stop even when the app-server acknowledges but never completes the turn.
 const STOP_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a check that starts Codex, its app-server or a command such as
+/// `codex --version`, waits for its answers. It usually takes a fraction of a
+/// second, but a busy computer once kept it past five; the last good answer
+/// covers an app-server check that still misses this (see [`remembered`]).
+const APP_SERVER_CHECK: Duration = Duration::from_secs(15);
+/// How long a request to the app-server may go unanswered before the run
+/// treats the app-server as stuck and ends.
+const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 
 #[derive(Debug, Clone, Default)]
 pub struct CodexAdapter {
     binary: Option<PathBuf>,
     copy: Option<PathBuf>,
     readiness_warning: Arc<std::sync::Mutex<Option<String>>>,
+    last_checks: Arc<std::sync::Mutex<LastChecks>>,
+}
+/// The last good answers of the checks that start the app-server, for when
+/// one of them misses its deadline (see [`remembered`]).
+#[derive(Debug, Default)]
+struct LastChecks {
+    capability: Option<remembered::Remembered<readiness::Capability>>,
+    catalog: Option<remembered::Remembered<(Vec<ModelOption>, CatalogObservation)>>,
+    /// Kept against the program file itself rather than a version, since it
+    /// is the version.
+    version: Option<remembered::Remembered<String>>,
+}
+impl LastChecks {
+    /// The version check's answer or, when it fails, the last good one while
+    /// the program file is unchanged and it may still stand in. Without it a
+    /// slow `--version` showed Codex as not installed and threw away the
+    /// other remembered answers with it.
+    fn version(&mut self, program: &Path, checked: Option<String>) -> Option<String> {
+        let file = program_file(program);
+        match checked {
+            Some(version) => {
+                remembered::keep(&mut self.version, program, file.as_deref(), version.clone());
+                Some(version)
+            }
+            None => remembered::recall(&mut self.version, program, file.as_deref()),
+        }
+    }
+    /// Keeps good answers, and puts the last good one in place of a failed
+    /// check while it may still stand in.
+    fn settle(
+        &mut self,
+        program: &Path,
+        version: Option<&str>,
+        catalog: (Vec<ModelOption>, CatalogObservation),
+        capability: Result<readiness::Capability, HarnessError>,
+    ) -> (
+        (Vec<ModelOption>, CatalogObservation),
+        Result<readiness::Capability, HarnessError>,
+    ) {
+        let catalog = if catalog.1.availability.is_available() {
+            remembered::keep(&mut self.catalog, program, version, catalog.clone());
+            catalog
+        } else {
+            remembered::recall(&mut self.catalog, program, version).unwrap_or(catalog)
+        };
+        let capability = match capability {
+            Ok(capability) => {
+                remembered::keep(&mut self.capability, program, version, capability.clone());
+                Ok(capability)
+            }
+            Err(error) => remembered::recall(&mut self.capability, program, version).ok_or(error),
+        };
+        (catalog, capability)
+    }
+}
+/// What tells one program file from another at the same path: its size and
+/// when it was last changed. `None` when the file can't be read.
+fn program_file(program: &Path) -> Option<String> {
+    let meta = std::fs::metadata(program).ok()?;
+    let changed = meta
+        .modified()
+        .ok()?
+        .duration_since(std::time::UNIX_EPOCH)
+        .ok()?;
+    Some(format!("{}:{}", meta.len(), changed.as_nanos()))
 }
 impl CodexAdapter {
     pub fn new() -> Self {
@@ -100,6 +176,14 @@ impl HarnessAdapter for CodexAdapter {
                     readiness::inspect(path),
                     modes::probe(path),
                 );
+                let mut last = self
+                    .last_checks
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner);
+                let version = last.version(path, version);
+                let (catalog, capability) =
+                    last.settle(path, version.as_deref(), catalog, capability);
+                drop(last);
                 (version, account, Some(catalog), Some(capability), modes)
             }
             None => (
@@ -151,6 +235,8 @@ impl HarnessAdapter for CodexAdapter {
             _ => (Vec::new(), None),
         };
         HarnessInfo {
+            helper_support: Some(helpers::support(version.as_deref())),
+            model_identities: Default::default(),
             catalog,
             usage_limit: None,
             kind: self.kind(),
@@ -189,9 +275,13 @@ impl HarnessAdapter for CodexAdapter {
         }
     }
     async fn start_run(&self, mut spec: RunSpec) -> Result<RunStarted, HarnessError> {
+        spec.fork_source()?;
         let binary = self
             .program()
             .ok_or_else(|| HarnessError::NotInstalled("Codex".into()))?;
+        managed::validate(&spec)?;
+        let managed = managed::active(&spec);
+        helpers::validate(&binary, &spec).await?;
         let carrying_plan = leaves_read_only(&spec);
         let native_skill = matches!(spec.start, Some(ports::RunStart::Skill { .. }))
             && ports::harness::native_start(&spec, HarnessKind::Codex).is_some();
@@ -212,10 +302,16 @@ impl HarnessAdapter for CodexAdapter {
                 None => modes::inspect(&binary).await,
             };
             if carrying_plan && !policy.work_resume {
-                return Err(HarnessError::Unsupported("This Codex version cannot confirm a change from a read-only session to Work. Update Codex before continuing this task.".into()));
+                return Err(HarnessError::agent_outdated(
+                    HarnessKind::Codex,
+                    "This Codex version cannot confirm a change from a read-only session to Work. Update Codex before continuing this task.",
+                ));
             }
             if !policy.read_only {
-                return Err(HarnessError::Unsupported(modes::MISSING.into()));
+                return Err(HarnessError::agent_outdated(
+                    HarnessKind::Codex,
+                    modes::MISSING,
+                ));
             }
             policy.developer_instructions
         } else {
@@ -242,7 +338,7 @@ impl HarnessAdapter for CodexAdapter {
             ));
         }
         // Read-only runs and computer use don't reach the person's own servers.
-        let own = if launch::relay(&spec).is_some() {
+        let own = if managed || launch::relay(&spec).is_some() {
             vec![]
         } else if spec.mode != TaskMode::Work || computer_use || spec.sandbox.is_some() {
             servers::listed(&binary, &spec).await?
@@ -256,7 +352,7 @@ impl HarnessAdapter for CodexAdapter {
             None => None,
         };
         // The specialist asks through the bridge's request_human instead.
-        let asks = computer.is_none() && modes::asks(&binary).await;
+        let asks = !managed && computer.is_none() && modes::asks(&binary).await;
         let fallback = if native_instructions {
             None
         } else {
@@ -282,15 +378,24 @@ impl HarnessAdapter for CodexAdapter {
             .chain(spec.attached.clone())
             .collect();
         let wrapped = match &spec.sandbox {
-            Some(sandbox) => sandbox.wrap(ports::sandbox::WrapRequest {
-                program: &binary,
-                visible: &visible,
-                env: &spec.env,
-                resume: spec.resume_session.as_deref(),
-                disabled: &spec.disabled,
-            })?,
+            Some(sandbox) => {
+                let request = ports::sandbox::WrapRequest {
+                    program: &binary,
+                    visible: &visible,
+                    env: &spec.env,
+                    resume: spec.resume_session.as_deref(),
+                    disabled: &spec.disabled,
+                };
+                match spec.fork_from.as_deref() {
+                    Some(source) => sandbox.wrap_fork(request, source)?,
+                    None => sandbox.wrap(request)?,
+                }
+            }
             None => ports::sandbox::unwrapped(&binary),
         };
+        if managed && (!wrapped.clear_env || wrapped.shared_skills) {
+            return Err(managed::unconfirmed());
+        }
         let mut command = io::command(&wrapped.program);
         if wrapped.clear_env {
             command.env_clear();
@@ -333,7 +438,7 @@ impl HarnessAdapter for CodexAdapter {
         if let Some(sandbox) = &spec.sandbox {
             sandbox.prepare(command.as_std_mut())?;
         }
-        let container = Arc::new(containment::Container::new()?);
+        let container = Arc::new(containment::Container::holding(spec.sandbox.as_deref())?);
         let mut child = container.spawn(&mut command).await?;
         if let Some(sandbox) = &spec.sandbox
             && let Err(error) = sandbox.started().await
@@ -357,7 +462,9 @@ impl HarnessAdapter for CodexAdapter {
         let (done_tx, done_rx) = watch::channel(false);
         let closed = Arc::new(AtomicBool::new(false));
         let person_spoke = Arc::new(AtomicBool::new(false));
+        let (computer_turn, turn_rx) = watch::channel(None);
         let control = Arc::new(Control {
+            computer_turn: turn_rx,
             normal: normal_tx,
             urgent: urgent_tx,
             done: done_rx,
@@ -374,6 +481,7 @@ impl HarnessAdapter for CodexAdapter {
             let mut receipt = results::Results::default();
             receipt.kept_in(spec.sandbox.clone());
             let mut actor = Actor {
+                computer_turn,
                 child,
                 stdin: Some(stdin),
                 frames: io::Frames::new(stdout),
@@ -385,6 +493,7 @@ impl HarnessAdapter for CodexAdapter {
                 initial: Some(initial),
                 sequence: 0,
                 pending: HashMap::new(),
+                heard: tokio::time::Instant::now(),
                 approvals: HashMap::new(),
                 declined: HashSet::new(),
                 queue: VecDeque::new(),
@@ -400,6 +509,7 @@ impl HarnessAdapter for CodexAdapter {
                 cancelled_before_start: false,
                 unknown: HashSet::new(),
                 file_changes: HashMap::new(),
+                children: HashSet::new(),
                 readiness_warning,
                 closed,
                 person_spoke,
@@ -413,6 +523,17 @@ impl HarnessAdapter for CodexAdapter {
             // Declared after the agent's handle, so a dropped task kills the
             // container before that handle lets the agent be reaped.
             let guard = guard;
+            let history_already_diverged = actor
+                .spec
+                .sandbox
+                .as_ref()
+                .is_some_and(|sandbox| sandbox.session_history_diverged());
+            if history_already_diverged {
+                let _ = actor
+                    .events
+                    .send(HarnessEvent::session_history_diverged("Codex"))
+                    .await;
+            }
             let exit = match actor.run(normal_rx, urgent_rx).await {
                 Ok(exit) => exit,
                 Err(error) => {
@@ -459,19 +580,25 @@ impl HarnessAdapter for CodexAdapter {
             // naming the run's process group.
             let _ = actor.child.start_kill();
             let _ = actor.child.wait().await;
-            if let Some(sandbox) = &actor.spec.sandbox
-                && let Err(error) = sandbox.finished().await
-            {
-                let _ = actor
-                    .events
-                    .send(HarnessEvent::Warning {
-                        // Said in full by the sandbox; the agent did start.
-                        text: match error {
-                            HarnessError::SpawnFailed(why) => why,
-                            other => other.to_string(),
-                        },
-                    })
-                    .await;
+            if let Some(sandbox) = &actor.spec.sandbox {
+                if let Err(error) = sandbox.finished().await {
+                    let _ = actor
+                        .events
+                        .send(HarnessEvent::Warning {
+                            // Said in full by the sandbox; the agent did start.
+                            text: match error {
+                                HarnessError::SpawnFailed(why) => why,
+                                other => other.to_string(),
+                            },
+                        })
+                        .await;
+                }
+                if !history_already_diverged && sandbox.session_history_diverged() {
+                    let _ = actor
+                        .events
+                        .send(HarnessEvent::session_history_diverged("Codex"))
+                        .await;
+                }
             }
 
             let _ = actor
@@ -553,6 +680,8 @@ fn arguments(
     }
     if let Some(computer) = computer {
         args.extend(computer.arguments());
+    } else if helpers::disabled(spec) {
+        helpers::arguments(&mut args);
     }
     if let Some(off) = servers::off(own) {
         args.extend(["-c".into(), off]);
@@ -588,8 +717,12 @@ fn arguments(
             args.extend(["-c".into(), setting.into()]);
         }
     }
-    launch::arguments(spec, &mut args);
-    disabled::arguments(spec, &mut args);
+    if managed::active(spec) {
+        managed::arguments(spec, &mut args)?;
+    } else {
+        launch::arguments(spec, &mut args);
+        disabled::arguments(spec, &mut args);
+    }
     launch::relay_arguments(spec, &mut args)?;
     Ok(args)
 }
@@ -605,13 +738,20 @@ fn arguments(
 fn bridge_server(
     spec: &RunSpec,
 ) -> Result<Option<(tempfile::NamedTempFile, String)>, HarnessError> {
-    // A read-only turn has one only to answer on the checklist, or to ask
-    // for more with request_access or propose work with ophio_propose.
-    let Some(bridge) = (spec.bridge.as_ref())
-        .filter(|b| spec.mode == TaskMode::Work || b.checklist_answers || b.read_only)
-    else {
+    use ports::bridge::{ASK_TOOL, DELEGATE_HELPER_TOOL, HelperExposure};
+
+    let Some(bridge) = &spec.bridge else {
         return Ok(None);
     };
+    let ordinary = spec.mode == TaskMode::Work || bridge.checklist_answers || bridge.read_only;
+    // The explicitly configured read-only helper can also be exposed in Ask.
+    // It doesn't grant any of the ordinary bridge tools on its own.
+    let delegate = bridge.helper_exposure == HelperExposure::Managed
+        && !bridge.computer_use
+        && !bridge.checklist_answers;
+    if !ordinary && !delegate {
+        return Ok(None);
+    }
     if bridge.server_name.is_empty()
         || !(bridge.server_name.chars()).all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
     {
@@ -641,7 +781,9 @@ fn bridge_server(
         .chain([ports::bridge::BRIDGE_FILE_ARG, &path])
         .map(toml_string)
         .collect();
-    let mut tools = if bridge.checklist_answers {
+    let mut tools = if !ordinary {
+        vec![]
+    } else if bridge.checklist_answers {
         ports::bridge::ANSWER_TOOLS.to_vec()
     } else if bridge.read_only {
         ports::bridge::READ_ONLY_TOOLS.to_vec()
@@ -662,7 +804,16 @@ fn bridge_server(
         }
         tools
     };
-    if bridge.checks && !bridge.computer_use && !bridge.checklist_answers {
+    if ordinary {
+        bridge.scope_proposal_tool(&mut tools);
+    }
+    if bridge.helper_exposure != HelperExposure::Native {
+        tools.retain(|tool| *tool != ASK_TOOL);
+    }
+    if delegate {
+        tools.push(DELEGATE_HELPER_TOOL);
+    }
+    if ordinary && bridge.checks && !bridge.computer_use && !bridge.checklist_answers {
         tools.push(ports::bridge::CHECKS_READ_TOOL);
         if spec.mode == TaskMode::Work && !bridge.read_only {
             tools.push(ports::bridge::CHECKS_PROPOSE_TOOL);
@@ -821,7 +972,8 @@ fn task_instructions(spec: &RunSpec) -> Result<Option<String>, HarnessError> {
             |mission| format!("{mission}\n\n{framing}"),
         ));
     }
-    if let Some(docs) = disabled::document_chain(spec)
+    if !managed::active(spec)
+        && let Some(docs) = disabled::document_chain(spec)
         && !docs.is_empty()
     {
         text = Some(text.map_or(docs.clone(), |other| format!("{docs}\n\n{other}")));
@@ -905,6 +1057,7 @@ enum Normal {
         MessageRef,
         Vec<Input>,
         MessageDelivery,
+        Option<ComputerTurn>,
         Reply<DeliveryState>,
     ),
     Approval(String, ApprovalDecision, Reply<()>),
@@ -916,6 +1069,7 @@ enum Urgent {
     Terminate(Reply<()>),
 }
 struct Control {
+    computer_turn: watch::Receiver<Option<ComputerTurn>>,
     normal: mpsc::Sender<Normal>,
     urgent: mpsc::Sender<Urgent>,
     done: watch::Receiver<bool>,
@@ -929,6 +1083,26 @@ struct Control {
     container: Arc<containment::Container>,
 }
 impl Control {
+    async fn send(
+        &self,
+        message_ref: MessageRef,
+        input: PromptInput,
+        delivery: MessageDelivery,
+        expected: Option<ComputerTurn>,
+    ) -> Result<DeliveryState, HarnessError> {
+        if self.closed.load(Ordering::SeqCst) {
+            return Err(HarnessError::NotActive);
+        }
+        let input = prepare_framed(&input, &self.cwd, self.fallback.as_deref()).await?;
+        let (tx, rx) = oneshot::channel();
+        self.normal
+            .send(Normal::Send(message_ref, input, delivery, expected, tx))
+            .await
+            .map_err(|_| HarnessError::NotActive)?;
+        rx.await.map_err(|_| {
+            HarnessError::Protocol("message delivery acknowledgement lost; outcome unknown".into())
+        })?
+    }
     async fn interrupt_agent(&self) -> Result<(), HarnessError> {
         let (tx, rx) = oneshot::channel();
         self.urgent
@@ -954,24 +1128,29 @@ impl RunControl for Control {
     fn run_group(&self) -> Option<std::path::PathBuf> {
         self.container.group_dir().map(std::path::Path::to_path_buf)
     }
+    fn computer_turn(&self) -> Option<ComputerTurn> {
+        *self.computer_turn.borrow()
+    }
+    async fn steer_computer(
+        &self,
+        message_ref: MessageRef,
+        input: PromptInput,
+        expected: ComputerTurn,
+    ) -> Result<DeliveryState, HarnessError> {
+        if self.computer_turn() != Some(expected) {
+            return Err(HarnessError::NotActive);
+        }
+        self.send(message_ref, input, MessageDelivery::Steer, Some(expected))
+            .await
+    }
     async fn send_message(
         &self,
         message_ref: MessageRef,
         input: PromptInput,
         delivery: MessageDelivery,
     ) -> Result<DeliveryState, HarnessError> {
-        if self.closed.load(Ordering::SeqCst) {
-            return Err(HarnessError::NotActive);
-        }
-        let input = prepare_framed(&input, &self.cwd, self.fallback.as_deref()).await?;
-        let (tx, rx) = oneshot::channel();
-        self.normal
-            .send(Normal::Send(message_ref, input, delivery, tx))
-            .await
-            .map_err(|_| HarnessError::NotActive)?;
-        rx.await.map_err(|_| {
-            HarnessError::Protocol("message delivery acknowledgement lost; outcome unknown".into())
-        })?
+        let expected = self.computer_turn();
+        self.send(message_ref, input, delivery, expected).await
     }
     async fn cancel_message(&self, message_ref: MessageRef) -> Result<(), HarnessError> {
         let (tx, rx) = oneshot::channel();
@@ -1048,12 +1227,20 @@ impl RunControl for Control {
 enum Pending {
     Initialize,
     Account,
-    Thread,
+    ForkConfig,
+    Thread {
+        fork_permission: Option<launch::ForkPermission>,
+    },
+    HelperPolicy(ThreadResponse),
+    ManagedSandbox(ThreadResponse),
     Turn(Option<MessageRef>, Option<Reply<DeliveryState>>),
-    Steer(MessageRef, String, Reply<DeliveryState>),
+    /// The reply is taken once the steer is reported unconfirmed; Codex's
+    /// late answer still settles the message.
+    Steer(MessageRef, String, Option<Reply<DeliveryState>>),
     Interrupt(Option<Reply<()>>),
 }
 struct Actor {
+    computer_turn: watch::Sender<Option<ComputerTurn>>,
     child: Child,
     stdin: Option<ChildStdin>,
     frames: io::Frames<tokio::process::ChildStdout>,
@@ -1067,6 +1254,8 @@ struct Actor {
     initial: Option<Vec<Input>>,
     sequence: u64,
     pending: HashMap<Id, (tokio::time::Instant, Pending)>,
+    /// When the app-server last sent anything at all.
+    heard: tokio::time::Instant,
     approvals: HashMap<String, PendingApproval>,
     /// What the person declined in this turn, by request kind and exact
     /// request: asked again, it is declined at once, without another card.
@@ -1086,6 +1275,9 @@ struct Actor {
     unknown: HashSet<String>,
     /// Planned paths of started fileChange items, shown on their approvals.
     file_changes: HashMap<String, Vec<ports::tool_approval::Preview>>,
+    /// Threads of Codex's own helpers, which ask for approvals under their
+    /// own thread and turn while this run's turn waits on them.
+    children: HashSet<String>,
     readiness_warning: Arc<std::sync::Mutex<Option<String>>>,
     closed: Arc<AtomicBool>,
     /// The next message is the person's own, so what they declined may be
@@ -1099,6 +1291,15 @@ struct Actor {
     signed_out: bool,
 }
 impl Actor {
+    // A start response and notification can arrive in either order. They
+    // describe the same native turn, so publish its identity only once.
+    fn observe_turn(&mut self, id: String) {
+        if self.computer.is_some() && self.turn.as_ref() != Some(&id) {
+            self.computer_turn.send_replace(Some(ComputerTurn::fresh()));
+        }
+        self.turn = Some(id);
+    }
+
     fn emit(&self, event: HarnessEvent) -> Result<(), HarnessError> {
         if let HarnessEvent::SessionStarted { native_session, .. } = &event
             && let Some(sandbox) = &self.spec.sandbox
@@ -1159,8 +1360,17 @@ impl Actor {
             params["sandboxPolicy"] = json!({"type":"readOnly","networkAccess":false});
             params["approvalPolicy"] = json!("on-request");
             params["approvalsReviewer"] = json!("user");
+        } else if self.spec.fork_from.is_some() {
+            // The thread has its freshly set sandbox. Keep the same approval
+            // route on each turn; an explicit Work policy overrides it below.
+            params["approvalPolicy"] = json!("on-request");
+            params["approvalsReviewer"] = json!("user");
         }
-        launch::turn(&self.spec, &mut params);
+        if managed::active(&self.spec) {
+            managed::turn(&self.spec, &mut params);
+        } else {
+            launch::turn(&self.spec, &mut params);
+        }
         let result = self
             .request("turn/start", params, Pending::Turn(message_ref, reply))
             .await;
@@ -1207,6 +1417,76 @@ impl Actor {
         )
         .await
     }
+    async fn admit_thread(&mut self, response: ThreadResponse) -> Result<(), HarnessError> {
+        self.thread = Some(response.thread.id.clone());
+        self.emit(HarnessEvent::SessionStarted {
+            native_session: response.thread.id,
+            actual_model: Some(response.model),
+            actual_effort: response.reasoning_effort,
+            account_label: self.account_label.clone(),
+        })?;
+        let input = self
+            .initial
+            .take()
+            .ok_or_else(|| HarnessError::Protocol("initial input already dispatched".into()))?;
+        if self.cancelled_before_start {
+            self.turn_exit = Some(RunExit::Interrupted);
+            Ok(())
+        } else {
+            self.start_turn(None, input, None).await
+        }
+    }
+
+    async fn open_thread(&mut self, fork_config: Option<&Value>) -> Result<(), HarnessError> {
+        let mut params = json!({"cwd":self.spec.cwd,"model":self.spec.model,"modelProvider":launch::provider(&self.spec),"approvalPolicy":"on-request","approvalsReviewer":"user"});
+        if self.computer.is_some() {
+            // Nothing it is left can act unasked, and nothing asks.
+            params["sandbox"] = json!("read-only");
+            params["approvalPolicy"] = json!("never");
+        } else if self.spec.mode != TaskMode::Work {
+            params["sandbox"] = json!("read-only");
+        } else if leaves_read_only(&self.spec) {
+            params["sandbox"] = json!("workspace-write");
+        }
+        if managed::active(&self.spec) {
+            managed::thread(&self.spec, &mut params);
+        } else {
+            launch::thread(&self.spec, &mut params);
+        }
+        if let Some(effort) = &self.spec.effort {
+            params["config"] = json!({"model_reasoning_effort":effort});
+        }
+        if helpers::disabled(&self.spec) {
+            helpers::thread(&mut params);
+        }
+        if self.native_instructions
+            && let Some(text) = run_instructions(&self.spec, self.asks)?
+        {
+            params["developerInstructions"] = json!(text);
+        }
+        let fork_permission = if let Some(config) = fork_config {
+            Some(launch::fork_default_sandbox(&mut params, config)?)
+        } else {
+            None
+        };
+        let method = if let Some(id) = &self.spec.fork_from {
+            params["threadId"] = json!(id);
+            // Ordinary independent fork. Never use prediction mode (which
+            // inherits the source's effective config) or carry a live goal.
+            params["excludeTurns"] = json!(true);
+            "thread/fork"
+        } else if let Some(id) = &self.spec.resume_session {
+            params["threadId"] = json!(id);
+            // Nothing here reads the earlier turns, and Codex no
+            // longer wants to send a paginated thread's whole history.
+            params["excludeTurns"] = json!(true);
+            "thread/resume"
+        } else {
+            "thread/start"
+        };
+        self.request(method, params, Pending::Thread { fork_permission })
+            .await
+    }
     async fn response(
         &mut self,
         id: Id,
@@ -1221,6 +1501,12 @@ impl Actor {
             return Ok(());
         };
         if let Some(error) = error {
+            if matches!(pending, Pending::HelperPolicy(_)) {
+                return Err(helpers::unconfirmed());
+            }
+            if matches!(pending, Pending::ManagedSandbox(_)) {
+                return Err(managed::preflight_failed());
+            }
             // Keep Codex's own reason; it often says what to do.
             let err = || {
                 HarnessError::Protocol(match error["message"].as_str() {
@@ -1239,9 +1525,34 @@ impl Actor {
                 })?;
             }
             match pending {
-                Pending::Steer(_, _, reply) | Pending::Turn(_, Some(reply)) => {
+                Pending::Turn(_, Some(reply)) => {
                     self.starting = false;
                     let _ = reply.send(Err(err()));
+                    // Stop pressed while it started has no turn to end.
+                    for reply in std::mem::take(&mut self.deferred_interrupts)
+                        .into_iter()
+                        .flatten()
+                    {
+                        let _ = reply.send(Err(HarnessError::NotActive));
+                    }
+                }
+                // A steer goes to a running turn; a turn starting after it
+                // is still starting.
+                Pending::Steer(_, expected, reply) => {
+                    if let Some(reply) = reply {
+                        // A native refusal is definite, unlike a lost reply.
+                        // The event above also settles a timed-out caller.
+                        let refusal = if self.computer.is_none() {
+                            err()
+                        } else if self.turn.as_ref() != Some(&expected) {
+                            HarnessError::NotActive
+                        } else {
+                            HarnessError::Unsupported(
+                                "Codex rejected the correction. Nothing was queued.".into(),
+                            )
+                        };
+                        let _ = reply.send(Err(refusal));
+                    }
                 }
                 Pending::Interrupt(Some(reply)) => {
                     let _ = reply.send(Err(err()));
@@ -1272,39 +1583,37 @@ impl Actor {
                 } else {
                     None
                 };
-                let mut params = json!({"cwd":self.spec.cwd,"model":self.spec.model,"modelProvider":launch::provider(&self.spec),"approvalPolicy":"on-request","approvalsReviewer":"user"});
-                if self.computer.is_some() {
-                    // Nothing it is left can act unasked, and nothing asks.
-                    params["sandbox"] = json!("read-only");
-                    params["approvalPolicy"] = json!("never");
-                } else if self.spec.mode != TaskMode::Work {
-                    params["sandbox"] = json!("read-only");
-                } else if leaves_read_only(&self.spec) {
-                    params["sandbox"] = json!("workspace-write");
-                }
-                launch::thread(&self.spec, &mut params);
-                if let Some(effort) = &self.spec.effort {
-                    params["config"] = json!({"model_reasoning_effort":effort});
-                }
-                if self.native_instructions
-                    && let Some(text) = run_instructions(&self.spec, self.asks)?
+                if self.spec.fork_from.is_some()
+                    && self.spec.mode == TaskMode::Work
+                    && self.computer.is_none()
+                    && launch::policy(&self.spec).is_none()
                 {
-                    params["developerInstructions"] = json!(text);
-                }
-                let method = if let Some(id) = &self.spec.resume_session {
-                    params["threadId"] = json!(id);
-                    // Nothing here reads the earlier turns, and Codex no
-                    // longer wants to send a paginated thread's whole history.
-                    params["excludeTurns"] = json!(true);
-                    "thread/resume"
+                    self.request(
+                        "config/read",
+                        json!({"cwd":self.spec.cwd,"includeLayers":false}),
+                        Pending::ForkConfig,
+                    )
+                    .await?;
                 } else {
-                    "thread/start"
-                };
-                self.request(method, params, Pending::Thread).await?;
+                    self.open_thread(None).await?;
+                }
             }
-            Pending::Thread => {
+            Pending::ForkConfig => self.open_thread(Some(&result)).await?,
+            Pending::Thread { fork_permission } => {
+                if self.spec.fork_from.is_some()
+                    && (result["approvalsReviewer"] != "user"
+                        || fork_permission.is_some_and(|policy| !policy.confirms(&result)))
+                {
+                    return Err(HarnessError::Unsupported(
+                        "Codex didn’t confirm Ophio’s permissions for the copied conversation, so nothing was sent.".into(),
+                    ));
+                }
+                let managed = managed::active(&self.spec);
+                if managed && !managed::confirms(&self.spec, &result) {
+                    return Err(managed::unconfirmed());
+                }
                 let explicit_policy = launch::policy(&self.spec).is_some();
-                if explicit_policy && !launch::confirms(&self.spec, &result) {
+                if !managed && explicit_policy && !launch::confirms(&self.spec, &result) {
                     return Err(HarnessError::Unsupported(
                         "Codex didn’t confirm the selected launch flags, so no task turn was started."
                             .into(),
@@ -1332,7 +1641,8 @@ impl Actor {
                             "Codex chose a model it doesn’t list on this computer, so computer use didn’t start. Choose one of its models.".into(),
                         ));
                     }
-                } else if self.spec.mode == TaskMode::Work
+                } else if !managed
+                    && self.spec.mode == TaskMode::Work
                     && !explicit_policy
                     && !modes::asking_response(&result)
                 {
@@ -1340,7 +1650,10 @@ impl Actor {
                         "Codex didn’t confirm it would ask you before acting outside its sandbox, so nothing was sent. On the computer, set Codex’s sandbox_mode to workspace-write or read-only.".into(),
                     ));
                 }
-                if self.spec.mode != TaskMode::Work && !modes::restricted_response(&result) {
+                if !managed
+                    && self.spec.mode != TaskMode::Work
+                    && !modes::restricted_response(&result)
+                {
                     return Err(HarnessError::Unsupported(
                         "Codex didn’t confirm it would stay read-only, so nothing was sent.".into(),
                     ));
@@ -1352,21 +1665,48 @@ impl Actor {
                         "Codex is set to a model provider other than OpenAI, which this app doesn’t use.".into(),
                     ));
                 }
-                self.thread = Some(response.thread.id.clone());
-                self.emit(HarnessEvent::SessionStarted {
-                    native_session: response.thread.id,
-                    actual_model: Some(response.model),
-                    actual_effort: response.reasoning_effort,
-                    account_label: self.account_label.clone(),
-                })?;
-                let input = self.initial.take().ok_or_else(|| {
-                    HarnessError::Protocol("initial input already dispatched".into())
-                })?;
-                if self.cancelled_before_start {
-                    self.turn_exit = Some(RunExit::Interrupted);
-                } else {
-                    self.start_turn(None, input, None).await?;
+                if let Some(source) = &self.spec.fork_from
+                    && (response.thread.id.trim().is_empty()
+                        || response.thread.id.eq_ignore_ascii_case(source))
+                {
+                    return Err(HarnessError::Protocol(
+                        "Codex did not report a new thread for the copy.".into(),
+                    ));
                 }
+                if helpers::disabled(&self.spec) {
+                    self.request(
+                        "experimentalFeature/list",
+                        json!({"threadId":response.thread.id,"limit":256}),
+                        Pending::HelperPolicy(response),
+                    )
+                    .await?;
+                } else {
+                    self.admit_thread(response).await?;
+                }
+            }
+            Pending::HelperPolicy(response) => {
+                if !helpers::confirms(&result) {
+                    return Err(helpers::unconfirmed());
+                }
+                if managed::writable(&self.spec) {
+                    self.request(
+                        "command/exec",
+                        managed::preflight(&self.spec),
+                        Pending::ManagedSandbox(response),
+                    )
+                    .await?;
+                } else {
+                    self.admit_thread(response).await?;
+                }
+            }
+            Pending::ManagedSandbox(response) => {
+                if result["exitCode"].as_i64() != Some(0)
+                    || result["stdout"] != ""
+                    || result["stderr"] != ""
+                {
+                    return Err(managed::preflight_failed());
+                }
+                self.admit_thread(response).await?;
             }
             Pending::Turn(message_ref, reply) => {
                 let response: TurnResponse = serde_json::from_value(result)
@@ -1375,7 +1715,7 @@ impl Actor {
                 if response.turn.status == "inProgress"
                     && !self.finished_turns.contains(&response.turn.id)
                 {
-                    self.turn = Some(response.turn.id);
+                    self.observe_turn(response.turn.id);
                 }
                 self.flush_interrupts().await?;
                 if let Some(message_ref) = message_ref {
@@ -1390,15 +1730,19 @@ impl Actor {
             }
             Pending::Steer(message_ref, expected, reply) => {
                 if result["turnId"].as_str() != Some(expected.as_str()) {
-                    let _ = reply.send(Err(HarnessError::Protocol(
-                        "invalid steer acknowledgement".into(),
-                    )));
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Err(HarnessError::Protocol(
+                            "invalid steer acknowledgement".into(),
+                        )));
+                    }
                 } else {
                     self.emit(HarnessEvent::MessageDelivery {
                         message_ref,
                         state: DeliveryState::NativeDelivered,
                     })?;
-                    let _ = reply.send(Ok(DeliveryState::NativeDelivered));
+                    if let Some(reply) = reply {
+                        let _ = reply.send(Ok(DeliveryState::NativeDelivered));
+                    }
                 }
             }
             Pending::Interrupt(reply) => {
@@ -1406,6 +1750,44 @@ impl Actor {
                     let _ = reply.send(Ok(()));
                 }
             }
+        }
+        Ok(())
+    }
+    /// Ends the run when a request has gone unanswered too long, as an
+    /// app-server that is stuck leaves it. A steer is the exception while the
+    /// app-server is still heard from: the turn it went to is plainly under
+    /// way, so it is only slow. Its message is reported as not known to have
+    /// arrived, and Codex's answer, when it comes, settles it.
+    fn overdue(&mut self) -> Result<(), HarnessError> {
+        let heard = self.heard.elapsed() <= REQUEST_TIMEOUT;
+        let mut unconfirmed = Vec::new();
+        for (at, pending) in self.pending.values_mut() {
+            if at.elapsed() <= REQUEST_TIMEOUT {
+                continue;
+            }
+            match pending {
+                Pending::Steer(message_ref, _, reply) if heard => {
+                    if let Some(reply) = reply.take() {
+                        let _ = reply.send(Err(HarnessError::Protocol(
+                            "Codex hasn’t confirmed the message yet; outcome unknown".into(),
+                        )));
+                        unconfirmed.push(*message_ref);
+                    }
+                }
+                Pending::HelperPolicy(_) => return Err(helpers::unconfirmed()),
+                Pending::ManagedSandbox(_) => return Err(managed::preflight_failed()),
+                _ => {
+                    return Err(HarnessError::Protocol(
+                        "native request acknowledgement timed out; outcome unknown".into(),
+                    ));
+                }
+            }
+        }
+        for message_ref in unconfirmed {
+            self.emit(HarnessEvent::MessageDelivery {
+                message_ref,
+                state: DeliveryState::Unknown,
+            })?;
         }
         Ok(())
     }
@@ -1436,14 +1818,26 @@ impl Actor {
             })?;
             return Ok(());
         }
-        if self.thread.as_deref() != params["threadId"].as_str() {
-            return Err(HarnessError::Protocol(
-                "approval belongs to a different native thread".into(),
-            ));
+        let thread = params["threadId"].as_str();
+        // A helper's request carries the helper's thread and turn, and is
+        // answered while this run's turn is under way.
+        let child = self.thread.as_deref() != thread
+            && thread.is_some_and(|thread| self.children.contains(thread));
+        if self.thread.as_deref() != thread && !child {
+            tracing::warn!(method, "refused a Codex request from an unknown thread");
+            self.write(&json!({"id":id,"error":{"code":-32602,"message":"approval belongs to a different native thread"}})).await?;
+            self.emit(HarnessEvent::Warning {
+                text: "Codex asked for something from a conversation this task doesn’t know, so it was declined".into(),
+            })?;
+            return Ok(());
         }
-        if let Some(turn) = params["turnId"].as_str()
-            && self.turn.as_deref() != Some(turn)
-        {
+        let stale = match params["turnId"].as_str() {
+            _ if child => self.turn.is_none(),
+            Some(turn) => self.turn.as_deref() != Some(turn),
+            None => false,
+        };
+        if stale {
+            let turn = params["turnId"].as_str().unwrap_or("none");
             // A refusal Codex is told about but nobody sees would look,
             // from outside, like an agent that stopped for no reason.
             tracing::warn!(
@@ -1471,6 +1865,13 @@ impl Actor {
             return Err(HarnessError::Protocol(
                 "duplicate pending approval id".into(),
             ));
+        }
+        if managed::active(&self.spec) {
+            // A managed helper cannot ask for permissions or user input.
+            let result = approval.response(&ApprovalDecision::Deny { reason: None })?;
+            self.write(&json!({"id":approval.id,"result":result}))
+                .await?;
+            return Ok(());
         }
         if self.computer.is_some() {
             // The specialist has the bridge's tools and nothing to approve;
@@ -1562,7 +1963,7 @@ impl Actor {
                 normal.close();
                 while let Some(message) = normal.recv().await {
                     match message {
-                        Normal::Send(_, _, _, reply) => {
+                        Normal::Send(_, _, _, _, reply) => {
                             let _ = reply.send(Err(HarnessError::NotActive));
                         }
                         Normal::Approval(_, _, reply) => {
@@ -1613,11 +2014,12 @@ impl Actor {
                     },
                     Some(Urgent::Shutdown) | None => { shutting=true; self.queue.clear(); self.stdin.take(); deadline.as_mut().reset(tokio::time::Instant::now()+SHUTDOWN_GRACE); },
                 },
-                _=tick.tick(), if !shutting => { if self.pending.values().any(|(at,_)|at.elapsed()>Duration::from_secs(15)) { return Err(HarnessError::Protocol("native request acknowledgement timed out; outcome unknown".into())); } },
+                _=tick.tick(), if !shutting => self.overdue()?,
                 result=leader.exited(&mut self.child),if status.is_none()=> { status=Some(result?); self.stdin.take(); if !shutting && !eof { deadline.as_mut().reset(tokio::time::Instant::now()+SHUTDOWN_GRACE); } },
                 frame=self.frames.next(),if !eof=>match frame? {
                     None=> { eof=true; if !shutting && status.is_none() { deadline.as_mut().reset(tokio::time::Instant::now()+SHUTDOWN_GRACE); } },
                     Some(bytes)=> {
+                        self.heard = tokio::time::Instant::now();
                         let envelope:Envelope=match serde_json::from_slice(&bytes) { Ok(v)=>v,Err(_)=> { self.emit(HarnessEvent::Warning { text:"Codex sent something this app could not read, so it was ignored".into() })?; continue; } };
                         match (envelope.method,envelope.id) {
                             (Some(method),Some(id))=>self.server_request(id,method,envelope.params).await?,
@@ -1652,15 +2054,22 @@ impl Actor {
                         self.write(&json!({"id":native_id,"result":result})).await?;
                         self.approvals.remove(&id); let _=reply.send(Ok(()));
                     },
-                    Normal::Send(message_ref,input,delivery,reply)=> {
-                        // The person may have changed their mind: what they
-                        // declined may be asked for again.
-                        if self.person_spoke.swap(false, Ordering::SeqCst) { self.declined.clear(); }
+                    Normal::Send(message_ref,input,delivery,expected,reply)=> {
+                        let person_spoke = self.person_spoke.swap(false, Ordering::SeqCst);
                         // After Stop nothing new may start a turn.
                         if self.thread.is_none() || stopping || self.closed.load(Ordering::SeqCst) { let _=reply.send(Err(HarnessError::NotActive)); continue; }
+                        // A computer correction only applies to a known running
+                        // turn. Never start one or hold it while one starts.
+                        let correction = self.computer.is_some() && delivery == MessageDelivery::Steer;
+                        if correction && (self.turn.is_none() || expected.is_none() || expected != *self.computer_turn.borrow()) {
+                            let _ = reply.send(Err(HarnessError::NotActive));
+                            continue;
+                        }
+                        // A correction isn't a change of mind about permissions.
+                        if person_spoke && !correction { self.declined.clear(); }
                         if self.turn.is_none() && !self.starting { self.start_turn(Some(message_ref),input,Some(reply)).await?; }
                         else if delivery==MessageDelivery::Steer && self.turn.is_some() {
-                            self.request("turn/steer",json!({"threadId":self.thread,"expectedTurnId":self.turn,"input":input}),Pending::Steer(message_ref,self.turn.clone().ok_or(HarnessError::NotActive)?,reply)).await?;
+                            self.request("turn/steer",json!({"threadId":self.thread,"expectedTurnId":self.turn,"input":input}),Pending::Steer(message_ref,self.turn.clone().ok_or(HarnessError::NotActive)?,Some(reply))).await?;
                         } else {
                             if self.queue.len()>=32 { let _=reply.send(Err(HarnessError::Protocol("follow-up queue is full".into()))); continue; }
                             if delivery==MessageDelivery::InterruptAndSend { self.interrupt(None).await?; self.queue.push_front((message_ref,input)); } else { self.queue.push_back((message_ref,input)); }

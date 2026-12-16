@@ -74,6 +74,45 @@ it("marks disabled instructions not applied while leaving missing sources missin
   expect(query.sources.find((source) => source.state === "missing")?.disabled).toBeUndefined();
 });
 
+it("shows Antigravity settings without giving them a Library edit link", async () => {
+  const task = host.tasks.find((t) => t.project_id === ids.pTide)!;
+  const previous = task.harness;
+  task.harness = "antigravity";
+  host.files[ids.rootInstr]![".agents/hooks/prepare.md"] = "A native hook";
+  try {
+    const query = await host.query({ kind: "instructions", project_id: ids.pTide, task_id: task.task_id }) as Extract<QueryData, { kind: "instructions" }>;
+    for (const label of ["CLI settings", "Antigravity plugin switches", "Antigravity hook", "hooks.json", "mcp_config.json", "plugins.json", "skills.json"])
+      expect(query.sources.find((s) => s.label === label)).toMatchObject({
+        scope: "settings", state: "discovered", root_id: null, path: null,
+      });
+  } finally {
+    task.harness = previous;
+  }
+});
+
+it("marks an explicitly shared hook read only and refuses writes to its folder", async () => {
+  const root_id = ids.rootInstr;
+  const dir = ".agents/hooks";
+  const path = `${dir}/prepare.md`;
+  host.files[root_id]![path] = "A native hook";
+  expect(await host.query({ kind: "library_read", root_id, path })).toMatchObject({ file: { read_only: true } });
+  expect(await host.query({ kind: "library_list", root_id, dir })).toMatchObject({ listing: { read_only: true, entries: [{ path, read_only: true }] } });
+  vi.useFakeTimers();
+  vi.spyOn(crypto.subtle, "digest").mockResolvedValue(new Uint8Array(32).buffer);
+  try {
+    const blocked = await send({ command: "library_create", root_id, path: `${dir}/new.md`, text: "new" });
+    const allowed = await send({ command: "library_create", root_id, path: "docs/hooks/new.md", text: "new" });
+    await vi.advanceTimersByTimeAsync(900);
+    expect(host.journal.map(({ event }) => event)).toEqual(expect.arrayContaining([
+      expect.objectContaining({ type: "command_progress", command_id: blocked.command_id, stage: "failed", error: expect.objectContaining({ code: "permission_denied" }) }),
+      expect.objectContaining({ type: "command_progress", command_id: allowed.command_id, stage: "observed" }),
+    ]));
+    expect(host.files[root_id]![`${dir}/new.md`]).toBeUndefined();
+  } finally {
+    vi.restoreAllMocks();
+  }
+});
+
 it("enforces library read and write grants on the wire", async () => {
   vi.useFakeTimers();
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);

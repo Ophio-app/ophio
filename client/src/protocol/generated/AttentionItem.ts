@@ -68,7 +68,16 @@ alert_handled_at?: Timestamp,
  */
 new_version?: string, 
 /**
- * News about an agent release or its observed models. Older companions
- * ignore this marker and can still read the record after a rollback.
+ * News about an agent release or its observed models. Øphio 0.3 reads
+ * it and refuses an agent it does not know; for such an agent the store
+ * saves it outside this field, so 0.3 sees a plain notice.
  */
-agent_update?: AgentUpdateNotice, };
+agent_update?: AgentUpdateNotice, 
+/**
+ * Opens a morning digest instead of a task.
+ */
+schedule_digest?: boolean, 
+/**
+ * The scheduled completion is grouped for phones with `schedule_digest_v1`.
+ */
+schedule_digest_deferred?: boolean, };

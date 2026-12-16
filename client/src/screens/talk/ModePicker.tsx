@@ -8,8 +8,9 @@
 import { Hammer, ListChecks, MessageCircleQuestion, type LucideIcon } from "lucide-react";
 import { useId } from "react";
 import { availabilityText } from "../../design/Notice";
-import type { HarnessInfo, TaskMode } from "../../protocol/types";
+import type { HarnessInfo, TaskMode, UpdateNeeded } from "../../protocol/types";
 import { modeSupport } from "./intent";
+import { UpdateButton } from "../../app/UpdateButton";
 
 export const MODES: { mode: TaskMode; label: string; icon: LucideIcon; does: string }[] = [
   { mode: "ask", label: "Ask", icon: MessageCircleQuestion, does: "Answers from the project. Changes nothing." },
@@ -24,10 +25,14 @@ export function modeLabel(mode: TaskMode | undefined): string {
 /** `only`: what the task asks for runs in one mode alone, and why. */
 export function ModePicker({ harness, value, onChange, only }: { harness: HarnessInfo | undefined; value: TaskMode; onChange: (m: TaskMode) => void; only?: { mode: TaskMode; why: string } }) {
   const id = useId();
+  // A mode that is off until the agent is updated leads to that update.
+  let update: UpdateNeeded | undefined;
   const offs = MODES.map((m) => {
     if (only && m.mode !== only.mode) return { ok: false, label: "Not for this task", detail: only.why };
-    const { availability } = modeSupport(harness, m.mode);
-    return availability.state === "available" ? null : availabilityText(availability);
+    const support = modeSupport(harness, m.mode);
+    if (support.availability.state === "available") return null;
+    update ??= support.update;
+    return availabilityText(support.availability);
   });
   // Ask and Plan are often off for one reason; it reads once, under the modes.
   const reasons = offs.flatMap((o) => (o?.detail ? [o.detail] : []));
@@ -69,6 +74,7 @@ export function ModePicker({ harness, value, onChange, only }: { harness: Harnes
         );
       })}
       {shared && <p className="modes__why" id={`${id}-why`}>{shared}</p>}
+      {update && <div className="modes__update"><UpdateButton update={update} /></div>}
     </fieldset>
   );
 }

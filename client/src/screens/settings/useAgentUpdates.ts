@@ -5,7 +5,7 @@ import type { HostSession } from "../../host/session";
 import type { AgentUpdatesView } from "../../protocol/types";
 
 /** The computer's word that it can keep its own copies of the agents up to date. */
-export const AGENT_UPDATES_FEATURE = "agent_updates_v1";
+const AGENT_UPDATES_FEATURE = "agent_updates_v1";
 export const AGENT_UPDATE_POLICY_FEATURE = "agent_update_policy_v1";
 /** How soon a check under way is looked at again. */
 export const CHECKING_POLL_MS = 3_000;

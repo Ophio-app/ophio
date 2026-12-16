@@ -3,6 +3,7 @@
 mod background;
 mod catalog;
 mod delegation;
+mod helpers;
 mod io;
 mod model;
 mod private;
@@ -14,7 +15,7 @@ mod windows;
 
 use async_trait::async_trait;
 use base64::Engine;
-use ports::*;
+use ports::{harness::ComputerTurn, *};
 use protocol::{
     capability::*,
     command::{ApprovalDecision, MessageDelivery},
@@ -116,9 +117,6 @@ enum AfterTurn {
 
 const READ_ONLY_ENFORCEMENT: &str = "Claude Code can only read and search files. Additional tools and permission changes are disabled.";
 
-async fn mode_support(binary: &std::path::Path) -> Vec<ModeSupport> {
-    modes_in(io::inspect(binary, &["--help"]).await.as_ref())
-}
 /// The modes `claude --help`, as `help` printed it, shows the CLI can enforce.
 fn modes_in(help: Option<&std::process::Output>) -> Vec<ModeSupport> {
     let help = help
@@ -153,6 +151,8 @@ fn modes_in(help: Option<&std::process::Output>) -> Vec<ModeSupport> {
         enforcement: if mode == TaskMode::Work {
             "Work uses the task’s saved native launch permissions. Review its launch flags before starting.".into()
         } else { READ_ONLY_ENFORCEMENT.into() },
+        update: (mode != TaskMode::Work && !read_only)
+            .then_some(protocol::UpdateNeeded::Agent { harness: HarnessKind::ClaudeCode }),
     }).collect()
 }
 
@@ -243,6 +243,8 @@ impl HarnessAdapter for ClaudeAdapter {
             .map(|d| d.efforts.iter().map(|e| e.id.clone()).collect())
             .unwrap_or_default();
         HarnessInfo {
+            helper_support: Some(helpers::support(version.as_deref(), help.as_ref())),
+            model_identities: Default::default(),
             catalog,
             usage_limit: None,
             kind: self.kind(),
@@ -279,16 +281,50 @@ impl HarnessAdapter for ClaudeAdapter {
         }
     }
     async fn start_run(&self, spec: RunSpec) -> Result<RunStarted, HarnessError> {
+        let fork_from = spec.fork_source()?;
         let binary = self
             .program()
             .ok_or_else(|| HarnessError::NotInstalled("Claude Code".into()))?;
-        if spec.bridge.as_ref().is_some_and(|b| b.computer_use)
-            && let Availability::Unsupported { reason } = delegation::availability(&binary).await
+        let managed = helpers::managed(&spec)?;
+        let disable_helpers = helpers::disable_requested(&spec)?;
+        // Host-side checks run before the sandbox. Do not let the helper’s
+        // project (or the host process’s cwd) supply startup configuration.
+        let check_dir = managed.then(tempfile::tempdir).transpose()?;
+        let check_cwd = check_dir.as_ref().map(tempfile::TempDir::path);
+        if let Some(check_cwd) = check_cwd
+            && check_cwd
+                .canonicalize()?
+                .starts_with(spec.cwd.canonicalize()?)
+        {
+            return Err(HarnessError::Unsupported(
+                "Claude helper checks need a temporary directory outside the project. Nothing was sent.".into(),
+            ));
+        }
+        let computer = spec.bridge.as_ref().is_some_and(|b| b.computer_use);
+        let check_launch_policy = spec.mode == TaskMode::Work
+            && matches!(
+                spec.launch_policy,
+                Some(LaunchPolicy::BypassPermissions | LaunchPolicy::AcceptEdits)
+            );
+        let help =
+            if disable_helpers || computer || spec.mode != TaskMode::Work || check_launch_policy {
+                io::inspect_in(&binary, &["--help"], check_cwd).await
+            } else {
+                None
+            };
+        if managed {
+            helpers::check_managed(help.as_ref())?;
+        }
+        if disable_helpers {
+            helpers::check_disable(help.as_ref())?;
+        }
+        if computer
+            && let Availability::Unsupported { reason } = delegation::availability_in(help.as_ref())
         {
             return Err(HarnessError::Unsupported(reason));
         }
         if spec.mode != TaskMode::Work {
-            let support = mode_support(&binary).await;
+            let support = modes_in(help.as_ref());
             if let Some(ModeSupport {
                 availability: Availability::Unsupported { reason },
                 ..
@@ -308,7 +344,7 @@ impl HarnessAdapter for ClaudeAdapter {
         }
         if relay(&spec).is_none()
             && !matches!(
-                account(&binary, Some(&spec.cwd)).await,
+                account(&binary, check_cwd.or(Some(&spec.cwd))).await,
                 AccountReadiness::SignedIn { .. }
             )
         {
@@ -325,13 +361,7 @@ impl HarnessAdapter for ClaudeAdapter {
                 "Claude Code can’t enforce boundaries; they can only be requested.".into(),
             ));
         }
-        if spec.mode == TaskMode::Work
-            && matches!(
-                spec.launch_policy,
-                Some(LaunchPolicy::BypassPermissions | LaunchPolicy::AcceptEdits)
-            )
-        {
-            let help = io::inspect(&binary, &["--help"]).await;
+        if check_launch_policy {
             let help = help
                 .as_ref()
                 .filter(|h| h.status.success())
@@ -345,8 +375,9 @@ impl HarnessAdapter for ClaudeAdapter {
                 _ => true,
             };
             if !supported {
-                return Err(HarnessError::Unsupported(
-                    "Update Claude Code to use the selected launch flags. Nothing was sent.".into(),
+                return Err(HarnessError::agent_outdated(
+                    HarnessKind::ClaudeCode,
+                    "Update Claude Code to use the selected launch flags. Nothing was sent.",
                 ));
             }
         }
@@ -371,13 +402,19 @@ impl HarnessAdapter for ClaudeAdapter {
             .chain(spec.attached.clone())
             .collect();
         let wrapped = match &spec.sandbox {
-            Some(sandbox) => sandbox.wrap(ports::sandbox::WrapRequest {
-                program: &binary,
-                visible: &visible,
-                env: &spec.env,
-                resume: spec.resume_session.as_deref(),
-                disabled: &spec.disabled,
-            })?,
+            Some(sandbox) => {
+                let request = ports::sandbox::WrapRequest {
+                    program: &binary,
+                    visible: &visible,
+                    env: &spec.env,
+                    resume: spec.resume_session.as_deref(),
+                    disabled: &spec.disabled,
+                };
+                match fork_from {
+                    Some(source) => sandbox.wrap_fork(request, source)?,
+                    None => sandbox.wrap(request)?,
+                }
+            }
             None => ports::sandbox::unwrapped(&binary),
         };
         launch.shared_skills(&spec, wrapped.shared_skills);
@@ -422,6 +459,11 @@ impl HarnessAdapter for ClaudeAdapter {
             .find(|(key, _)| key == "ANTHROPIC_API_KEY")
             .map(|(_, value)| value.clone());
         command.envs(wrapped.env);
+        if disable_helpers {
+            // Set this after account and wrapper environment. Claude Code
+            // checks this startup value for dynamic workflows before settings.
+            command.env("CLAUDE_CODE_DISABLE_WORKFLOWS", "1");
+        }
         if let Some(endpoint) = relay(&spec) {
             command
                 .env("ANTHROPIC_BASE_URL", endpoint.base_url())
@@ -443,7 +485,7 @@ impl HarnessAdapter for ClaudeAdapter {
         if let Some(sandbox) = &spec.sandbox {
             sandbox.prepare(command.as_std_mut())?;
         }
-        let container = Arc::new(containment::Container::new()?);
+        let container = Arc::new(containment::Container::holding(spec.sandbox.as_deref())?);
         let mut child = container.spawn(&mut command).await?;
         if let Some(sandbox) = &spec.sandbox
             && let Err(error) = sandbox.started().await
@@ -467,13 +509,15 @@ impl HarnessAdapter for ClaudeAdapter {
         let (done_tx, done_rx) = watch::channel(false);
         let (background, background_rx) = background::Background::new();
         let admission = Arc::new(private::Admission::default());
+        let (computer_turn, turn_rx) = watch::channel(None);
         let control = Arc::new(Control {
+            computer_turn: turn_rx,
             normal: normal_tx,
             urgent: urgent_tx,
             done: done_rx,
             cwd: spec.cwd.clone(),
             process_id: child.id(),
-            restricted: spec.bridge.as_ref().is_some_and(|b| b.computer_use),
+            restricted: computer,
             background: background_rx,
             admission: admission.clone(),
             container: container.clone(),
@@ -483,6 +527,8 @@ impl HarnessAdapter for ClaudeAdapter {
             let _config = launch.config.take();
             let _settings = launch.settings_file.take();
             let mut actor = Actor {
+                computer_turn,
+                computer,
                 sandbox: spec.sandbox.clone(),
                 child,
                 stdin: Some(stdin),
@@ -493,6 +539,7 @@ impl HarnessAdapter for ClaudeAdapter {
                 busy: true,
                 sequence: 1,
                 state: stream::StreamState::new(spec.mode).kept_in(spec.sandbox.clone()),
+                fork: spec.fork_from.clone().map(stream::ForkSession::new),
                 exact_model: model::exact(spec.model.as_deref()).map(str::to_owned),
                 sent_messages: HashMap::new(),
                 interrupted: false,
@@ -504,6 +551,16 @@ impl HarnessAdapter for ClaudeAdapter {
             // Declared after the agent's handle, so a dropped task kills the
             // container before that handle lets the agent be reaped.
             let guard = guard;
+            let history_already_diverged = spec
+                .sandbox
+                .as_ref()
+                .is_some_and(|sandbox| sandbox.session_history_diverged());
+            if history_already_diverged {
+                let _ = actor
+                    .events
+                    .send(HarnessEvent::session_history_diverged("Claude Code"))
+                    .await;
+            }
             let exit = match actor.run(input, normal_rx, urgent_rx).await {
                 Ok(exit) => exit,
                 Err(error) => {
@@ -541,19 +598,25 @@ impl HarnessAdapter for ClaudeAdapter {
             // naming the run's process group.
             let _ = actor.child.start_kill();
             let _ = actor.child.wait().await;
-            if let Some(sandbox) = &spec.sandbox
-                && let Err(error) = sandbox.finished().await
-            {
-                let _ = actor
-                    .events
-                    .send(HarnessEvent::Warning {
-                        // Said in full by the sandbox; the agent did start.
-                        text: match error {
-                            HarnessError::SpawnFailed(why) => why,
-                            other => other.to_string(),
-                        },
-                    })
-                    .await;
+            if let Some(sandbox) = &spec.sandbox {
+                if let Err(error) = sandbox.finished().await {
+                    let _ = actor
+                        .events
+                        .send(HarnessEvent::Warning {
+                            // Said in full by the sandbox; the agent did start.
+                            text: match error {
+                                HarnessError::SpawnFailed(why) => why,
+                                other => other.to_string(),
+                            },
+                        })
+                        .await;
+                }
+                if !history_already_diverged && sandbox.session_history_diverged() {
+                    let _ = actor
+                        .events
+                        .send(HarnessEvent::session_history_diverged("Claude Code"))
+                        .await;
+                }
             }
 
             let _ = actor
@@ -586,6 +649,7 @@ impl Launch {
         if shared
             && spec.sandbox.is_some()
             && spec.mode == TaskMode::Work
+            && spec.helper_policy.is_none()
             && !spec.bridge.as_ref().is_some_and(|b| b.computer_use)
             && relay(spec).is_none()
             && let Some(index) = self.args.iter().position(|arg| arg == "--tools")
@@ -595,6 +659,9 @@ impl Launch {
     }
 
     fn build(spec: &RunSpec) -> Result<Self, HarnessError> {
+        let managed = helpers::managed(spec)?;
+        let disable_helpers = helpers::disable_requested(spec)?;
+        let fork_from = spec.fork_source()?;
         // Plan mode refuses every MCP tool, request_access too, and a Plan
         // turn keeps Claude Code's own plan mode, whose plan Ophio reads: it
         // gets no server, and asks to work by saying so.
@@ -629,9 +696,8 @@ impl Launch {
         // no prompts anything else is refused.
         let answering = spec.mode != TaskMode::Work
             && spec.bridge.as_ref().is_some_and(|b| b.checklist_answers);
-        // An Ask turn asks for more with request_access, and proposes work
-        // with ophio_propose, the two tools of Ophio's it has, the same way:
-        // plan mode would refuse them.
+        // An Ask turn may ask for more access and, with the capability,
+        // suggest work. Native Plan would refuse both tools.
         let asking = spec.mode == TaskMode::Ask
             && !answering
             && spec.bridge.as_ref().is_some_and(|b| b.read_only);
@@ -664,6 +730,7 @@ impl Launch {
             if endpoint.provider != ports::sandbox::RelayProvider::Anthropic
                 || spec.bridge.is_some()
                 || spec.resume_session.is_some()
+                || fork_from.is_some()
             {
                 return Err(HarnessError::Unsupported(
                     "Relay runs need the matching provider, fresh state and no host tool bridge."
@@ -687,6 +754,14 @@ impl Launch {
                 args.extend([flag.into(), value.clone()]);
             }
         }
+        if let Some(source) = fork_from {
+            args.extend(["--resume".into(), source.into(), "--fork-session".into()]);
+        }
+        if !managed && (fork_from.is_some() || spec.mode != TaskMode::Work) {
+            // The copied conversation may contain another app's saved system
+            // prompt. Use Ophio's framing and settings instead.
+            args.extend(["--system-prompt-snapshot".into(), "off".into()]);
+        }
         let mut config = None;
         let mut env = Vec::new();
         if spec.sandbox.is_some() {
@@ -697,6 +772,7 @@ impl Launch {
             env.push(("CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC", "1"));
         }
         if spec.mode == TaskMode::Work
+            && !managed
             && !spec.bridge.as_ref().is_some_and(|b| b.computer_use)
             && !spec.project_settings
         {
@@ -734,7 +810,34 @@ impl Launch {
             })?;
             args.extend(["--add-dir".into(), attached.into()]);
         }
-        if spec.sandbox.is_some() && spec.mode == TaskMode::Work {
+        if managed {
+            // Safe mode excludes project settings, instructions, skills,
+            // plugins, and hooks. Restricted mode confines native file tools
+            // to the workspace and keeps protected files subject to approval.
+            // No prompts are sent to the parent or the owner.
+            let file = empty_mcp_config()?;
+            args.extend([
+                "--safe-mode".into(),
+                "--restricted".into(),
+                "--no-chrome".into(),
+                "--system-prompt-snapshot".into(),
+                "off".into(),
+                "--strict-mcp-config".into(),
+                "--mcp-config".into(),
+                file.path().to_string_lossy().into_owned(),
+                "--permission-prompts".into(),
+                "none".into(),
+                "--tools".into(),
+                if spec.mode == TaskMode::Work {
+                    "Read,Edit,Write,Grep,Glob".into()
+                } else {
+                    "Read,Glob,Grep".into()
+                },
+            ]);
+            helpers::deny(&mut args, "EnterPlanMode,ExitPlanMode");
+            merge_settings(&mut args, json!({"disableAllHooks":true}))?;
+            config = Some(file);
+        } else if spec.sandbox.is_some() && spec.mode == TaskMode::Work {
             // Cloud connectors and hosted search do not run in our namespace.
             // Network access uses Bash/curl and the live CONNECT policy instead.
             args.extend([
@@ -743,13 +846,7 @@ impl Launch {
                 "Bash,Read,Write,Edit,Glob,Grep,TaskOutput,TaskStop".into(),
             ]);
             if spec.bridge.is_none() {
-                let mut file = tempfile::Builder::new()
-                    .prefix("ophio-mcp-")
-                    .suffix(".json")
-                    .tempfile()?;
-                use std::io::Write;
-                file.write_all(b"{\"mcpServers\":{}}")?;
-                file.flush()?;
+                let file = empty_mcp_config()?;
                 args.extend([
                     "--mcp-config".into(),
                     file.path().to_string_lossy().into_owned(),
@@ -757,7 +854,7 @@ impl Launch {
                 config = Some(file);
             }
         }
-        if spec.mode != TaskMode::Work {
+        if !managed && spec.mode != TaskMode::Work {
             // Plan alone is not an arbitrary-command sandbox. Remove every
             // executable/write/custom tool and disable settings/hooks/plugins.
             // A turn answering on the checklist gets the bridge, which
@@ -767,23 +864,9 @@ impl Launch {
             let bridged = (spec.bridge.as_ref()).filter(|_| answering || asking);
             let file = match bridged {
                 Some(bridge) => bridge_config(bridge)?,
-                None => {
-                    let mut file = tempfile::Builder::new()
-                        .prefix("ophio-mcp-")
-                        .suffix(".json")
-                        .tempfile()?;
-                    use std::io::Write;
-                    file.write_all(b"{\"mcpServers\":{}}")?;
-                    file.flush()?;
-                    file
-                }
+                None => empty_mcp_config()?,
             };
-            args.extend([
-                "--system-prompt-snapshot".into(),
-                "off".into(),
-                "--tools".into(),
-                "Read,Glob,Grep".into(),
-            ]);
+            args.extend(["--tools".into(), "Read,Glob,Grep".into()]);
             match bridged {
                 Some(_) => args.extend(["--setting-sources".into(), String::new()]),
                 None => args.push("--safe-mode".into()),
@@ -807,7 +890,7 @@ impl Launch {
                 if bridge.checks && !bridge.computer_use && !bridge.checklist_answers {
                     tools.push(ports::bridge::CHECKS_READ_TOOL);
                 }
-                args.extend(["--allowedTools".into(), allowed_tools(bridge, &tools)]);
+                bridge_permissions(&mut args, bridge, tools, asking);
             }
             config = Some(file);
         } else if spec.bridge.as_ref().is_some_and(|b| b.computer_use) {
@@ -862,17 +945,23 @@ impl Launch {
                     allowed.push(ports::bridge::CHECKS_PROPOSE_TOOL);
                 }
             }
-            args.extend(["--allowedTools".into(), allowed_tools(bridge, &allowed)]);
+            bridge_permissions(&mut args, bridge, allowed, !bridge.checklist_answers);
             config = Some(file);
         }
         let native = ports::harness::native_start(spec, HarnessKind::ClaudeCode);
-        let loaded = ports::harness::start_loaded(spec, HarnessKind::ClaudeCode);
+        let normally_loaded = ports::harness::start_loaded(spec, HarnessKind::ClaudeCode);
+        let loaded = normally_loaded
+            && !(disable_helpers && matches!(&spec.start, Some(ports::RunStart::Skill { .. })));
+        if disable_helpers {
+            helpers::disable(&mut args);
+        }
         match &spec.start {
             Some(ports::RunStart::Agent { .. }) if let Some(agent) = native => {
                 args.extend(["--agent".into(), agent.name.clone()]);
             }
-            Some(start @ ports::RunStart::Skill { .. }) if !loaded => {
-                // Its instructions are read from its own folder.
+            Some(start @ ports::RunStart::Skill { .. }) if !normally_loaded => {
+                // Its instructions are read from its own folder. Turning off
+                // native invocation does not grant a new additional directory.
                 let folder = start
                     .skill_folder()
                     .and_then(|f| f.to_str())
@@ -962,6 +1051,17 @@ impl Launch {
             settings_file,
         })
     }
+}
+
+fn empty_mcp_config() -> Result<tempfile::NamedTempFile, HarnessError> {
+    use std::io::Write;
+    let mut file = tempfile::Builder::new()
+        .prefix("ophio-mcp-")
+        .suffix(".json")
+        .tempfile()?;
+    file.write_all(br#"{"mcpServers":{}}"#)?;
+    file.flush()?;
+    Ok(file)
 }
 
 /// Produce settings only for installed resources Claude Code can use.
@@ -1128,24 +1228,62 @@ fn bridge_config(bridge: &ports::ToolBridge) -> Result<tempfile::NamedTempFile, 
         .iter()
         .map(|(key, value)| (key.clone(), Value::from(value.as_str())))
         .collect();
-    let value = json!({"mcpServers":{&bridge.server_name:{"type":"stdio","command":bridge.command,"args":bridge.args,"env":env}}});
+    let mut server = json!({"type":"stdio","command":bridge.command,"args":bridge.args,"env":env});
+    if bridge.helper_exposure == ports::bridge::HelperExposure::Managed
+        && !bridge.computer_use
+        && !bridge.checklist_answers
+    {
+        // Claude's per-server timeout is in milliseconds and also floors the
+        // idle timer. Keep user environment settings from cutting off a helper
+        // before its ten minutes and cleanup, without changing other servers.
+        // Give the bridge's own one-hour deadline time to return its error too.
+        server["timeout"] = json!(3_660_000);
+    }
+    let value = json!({"mcpServers":{&bridge.server_name:server}});
     use std::io::Write;
     file.write_all(value.to_string().as_bytes())?;
     file.flush()?;
     Ok(file)
 }
 
-/// `tools` of the bridge as `--allowedTools` names them.
-fn allowed_tools(bridge: &ports::ToolBridge, tools: &[&str]) -> String {
-    (tools.iter())
-        .map(|tool| format!("mcp__{}__{tool}", bridge.server_name))
-        .collect::<Vec<_>>()
-        .join(",")
+/// Approve only the bridge tools appropriate to this task. An explicit
+/// helper setting replaces the old, less restricted cross-agent entry point.
+fn bridge_permissions(
+    args: &mut Vec<String>,
+    bridge: &ports::ToolBridge,
+    mut tools: Vec<&str>,
+    can_delegate: bool,
+) {
+    use ports::bridge::{ASK_TOOL, DELEGATE_HELPER_TOOL, HelperExposure};
+    let name = |tool| format!("mcp__{}__{tool}", bridge.server_name);
+    bridge.scope_proposal_tool(&mut tools);
+    if !matches!(bridge.helper_exposure, HelperExposure::Native) {
+        tools.retain(|&tool| tool != ASK_TOOL);
+        // An allowlist entry is a permission grant, not a visibility filter.
+        // Also refuse the old tool if the bridge ever advertises it in error.
+        helpers::deny(args, &name(ASK_TOOL));
+        if can_delegate
+            && !bridge.computer_use
+            && matches!(bridge.helper_exposure, HelperExposure::Managed)
+        {
+            tools.push(DELEGATE_HELPER_TOOL);
+        } else {
+            helpers::deny(args, &name(DELEGATE_HELPER_TOOL));
+        }
+    }
+    args.extend([
+        "--allowedTools".into(),
+        tools.into_iter().map(name).collect::<Vec<_>>().join(","),
+    ]);
 }
 
 /// A skill Claude Code finds itself, invoked by the first prompt of a new
-/// session. A resumed session is given its instructions instead.
+/// session. A resumed session, or one with native helpers turned off, is
+/// given the skill's instructions instead. A native skill can itself fork.
 fn invoked_skill(spec: &RunSpec) -> Option<&str> {
+    if spec.helper_policy.is_some() {
+        return None;
+    }
     match (&spec.start, &spec.resume_session) {
         (Some(ports::RunStart::Skill { .. }), None) => {
             ports::harness::native_start(spec, HarnessKind::ClaudeCode).map(|n| n.name.as_str())
@@ -1198,7 +1336,13 @@ async fn prompt(
 
 type Reply<T> = oneshot::Sender<Result<T, HarnessError>>;
 enum Normal {
-    Send(MessageRef, Value, MessageDelivery, Reply<DeliveryState>),
+    Send(
+        MessageRef,
+        Value,
+        MessageDelivery,
+        Option<ComputerTurn>,
+        Reply<DeliveryState>,
+    ),
 }
 enum Urgent {
     Interrupt(Reply<()>),
@@ -1208,6 +1352,7 @@ enum Urgent {
     StopChild(String, Reply<()>),
 }
 struct Control {
+    computer_turn: watch::Receiver<Option<ComputerTurn>>,
     normal: mpsc::Sender<Normal>,
     urgent: mpsc::Sender<Urgent>,
     done: watch::Receiver<bool>,
@@ -1219,6 +1364,26 @@ struct Control {
     container: Arc<containment::Container>,
 }
 impl Control {
+    async fn send(
+        &self,
+        message_ref: MessageRef,
+        input: PromptInput,
+        delivery: MessageDelivery,
+        expected: Option<ComputerTurn>,
+    ) -> Result<DeliveryState, HarnessError> {
+        // Resolve and validate image data outside the urgent-control actor.
+        self.admission.check()?;
+        let prepared = prompt(&input, &self.cwd, "pending").await?;
+        self.admission.check()?;
+        let (tx, rx) = oneshot::channel();
+        self.normal
+            .send(Normal::Send(message_ref, prepared, delivery, expected, tx))
+            .await
+            .map_err(|_| HarnessError::NotActive)?;
+        rx.await.map_err(|_| {
+            HarnessError::Protocol("message delivery acknowledgement lost; outcome unknown".into())
+        })?
+    }
     async fn interrupt_agent(&self) -> Result<(), HarnessError> {
         let (tx, rx) = oneshot::channel();
         self.urgent
@@ -1253,24 +1418,29 @@ impl RunControl for Control {
     ) -> Result<ports::harness::ChildStopResult, HarnessError> {
         self.stop_native_child(native_ref).await
     }
+    fn computer_turn(&self) -> Option<ComputerTurn> {
+        *self.computer_turn.borrow()
+    }
+    async fn steer_computer(
+        &self,
+        message_ref: MessageRef,
+        input: PromptInput,
+        expected: ComputerTurn,
+    ) -> Result<DeliveryState, HarnessError> {
+        if self.computer_turn() != Some(expected) {
+            return Err(HarnessError::NotActive);
+        }
+        self.send(message_ref, input, MessageDelivery::Steer, Some(expected))
+            .await
+    }
     async fn send_message(
         &self,
         message_ref: MessageRef,
         input: PromptInput,
         delivery: MessageDelivery,
     ) -> Result<DeliveryState, HarnessError> {
-        // Resolve and validate image data outside the urgent-control actor.
-        self.admission.check()?;
-        let prepared = prompt(&input, &self.cwd, "pending").await?;
-        self.admission.check()?;
-        let (tx, rx) = oneshot::channel();
-        self.normal
-            .send(Normal::Send(message_ref, prepared, delivery, tx))
-            .await
-            .map_err(|_| HarnessError::NotActive)?;
-        rx.await.map_err(|_| {
-            HarnessError::Protocol("message delivery acknowledgement lost; outcome unknown".into())
-        })?
+        let expected = self.computer_turn();
+        self.send(message_ref, input, delivery, expected).await
     }
     async fn cancel_message(&self, message_ref: MessageRef) -> Result<(), HarnessError> {
         let (tx, rx) = oneshot::channel();
@@ -1358,6 +1528,8 @@ impl RunControl for Control {
 }
 
 struct Actor {
+    computer_turn: watch::Sender<Option<ComputerTurn>>,
+    computer: bool,
     sandbox: Option<Arc<dyn ports::sandbox::Sandbox>>,
     exact_model: Option<String>,
     child: Child,
@@ -1369,6 +1541,7 @@ struct Actor {
     busy: bool,
     sequence: u64,
     state: stream::StreamState,
+    fork: Option<stream::ForkSession>,
     sent_messages: HashMap<String, MessageRef>,
     interrupted: bool,
     turn_exit: Option<RunExit>,
@@ -1541,6 +1714,12 @@ impl Actor {
         self.pending.insert(id, reply);
         Ok(())
     }
+    async fn close_messages(normal: &mut mpsc::Receiver<Normal>) {
+        normal.close();
+        while let Some(Normal::Send(_, _, _, _, reply)) = normal.recv().await {
+            let _ = reply.send(Err(HarnessError::NotActive));
+        }
+    }
     async fn run(
         &mut self,
         initial: Value,
@@ -1571,6 +1750,7 @@ impl Actor {
         tokio::pin!(stop_deadline);
         let deadline = tokio::time::sleep(Duration::from_secs(86400));
         tokio::pin!(deadline);
+        let mut computer_steers = HashSet::new();
         // A steer written after the turn's last step is not read in that
         // turn: Claude Code answers it in a turn of its own, started by
         // itself. Until it is read the run stays open for it, ahead of any
@@ -1582,6 +1762,15 @@ impl Actor {
         let mut late: HashMap<String, MessageRef> = HashMap::new();
         let carry_deadline = tokio::time::sleep(Duration::from_secs(86400));
         tokio::pin!(carry_deadline);
+        // After the parent turn ended, Claude Code answers background work
+        // that finishes in a turn it starts by itself. That turn runs to its
+        // result, whether or not background work is left, and even if the
+        // agent's input was closed because the work had run out; only Stop,
+        // shutdown or the process ending cuts it short.
+        let mut own_turn = false;
+        // The input was closed because nothing was left to do, not by Stop
+        // or shutdown: a turn Claude Code starts by itself still runs.
+        let mut let_go = false;
         loop {
             if eof && status.is_some() {
                 break;
@@ -1589,10 +1778,7 @@ impl Actor {
             // Closing admission and rejecting its buffered requests is atomic with
             // the boundary decision: no late message can be acknowledged then lost.
             if shutting || self.parent_ended || status.is_some() || eof {
-                normal.close();
-                while let Some(Normal::Send(_, _, _, reply)) = normal.recv().await {
-                    let _ = reply.send(Err(HarnessError::NotActive));
-                }
+                Self::close_messages(&mut normal).await;
             }
             tokio::select! {
                 biased;
@@ -1604,7 +1790,7 @@ impl Actor {
                     io::kill(&mut self.child);
                     return Ok(self.turn_exit.clone().unwrap_or(RunExit::Interrupted));
                 },
-                _ = &mut deadline, if shutting || status.is_some() || eof => {
+                _ = &mut deadline, if (shutting && !own_turn) || status.is_some() || eof => {
                     self.end_carry(&mut carry_waiting, &mut carried, &mut carried_exit, &mut late)?;
                     io::kill(&mut self.child);
                     return Ok(self.turn_exit.clone().unwrap_or_else(|| if stopping {
@@ -1620,15 +1806,17 @@ impl Actor {
                     self.end_carry(&mut carry_waiting, &mut carried, &mut carried_exit, &mut late)?;
                     match self.after_turn(false, false).await? {
                         AfterTurn::Wrote => stopping = false,
-                        AfterTurn::Closed => { shutting = true; deadline.as_mut().reset(tokio::time::Instant::now() + SHUTDOWN_GRACE); },
+                        AfterTurn::Closed => { shutting = true; let_go = true; deadline.as_mut().reset(tokio::time::Instant::now() + SHUTDOWN_GRACE); },
                         AfterTurn::Nothing => {},
                     }
                 },
-                message = urgent.recv(), if !shutting => match message {
+                // A turn Claude Code started by itself after its input closed
+                // can still be stopped.
+                message = urgent.recv(), if !shutting || own_turn => match message {
                     Some(Urgent::Interrupt(reply)) => {
                         normal.close();
                         self.withdraw_queue()?;
-                        while let Ok(Normal::Send(_, _, _, reply)) = normal.try_recv() {
+                        while let Ok(Normal::Send(_, _, _, _, reply)) = normal.try_recv() {
                             let _ = reply.send(Err(HarnessError::NotActive));
                         }
                         if initial.is_some() {
@@ -1653,14 +1841,34 @@ impl Actor {
                                 Err(error) => { let _ = reply.send(Err(error)); continue; },
                             }
                         }
+                        if status.is_some() {
+                            // The process has already ended, so nothing more runs.
+                            // What it wrote first is still read: a turn it had
+                            // finished keeps its result.
+                            stopping = true;
+                            let _ = reply.send(Ok(()));
+                            continue;
+                        }
                         if !stopping {
                             stopping = true;
                             self.interrupted = true;
                             stop_deadline.as_mut().reset(tokio::time::Instant::now() + STOP_TIMEOUT);
                         }
-                        if self.parent_ended {
+                        if self.parent_ended && !own_turn {
                             let _ = reply.send(Ok(()));
                             stopping = false;
+                        } else if own_turn && self.stdin.is_none() {
+                            // A turn Claude Code started by itself after its input
+                            // closed can't be interrupted there; ending the process
+                            // is what keeps Stop's promise that nothing more runs.
+                            match io::kill_owned(&mut self.child, &mut leader).await {
+                                Ok(()) => {
+                                    self.end_carry(&mut carry_waiting, &mut carried, &mut carried_exit, &mut late)?;
+                                    let _ = reply.send(Ok(()));
+                                    return Ok(self.turn_exit.clone().unwrap_or(RunExit::Interrupted));
+                                },
+                                Err(error) => { let _ = reply.send(Err(error)); continue; },
+                            }
                         } else {
                             self.interrupt(Some(reply)).await?;
                         }
@@ -1682,7 +1890,7 @@ impl Actor {
                     },
                     Some(Urgent::Terminate(reply)) => {
                         normal.close();
-                        while let Ok(Normal::Send(_, _, _, reply)) = normal.try_recv() {
+                        while let Ok(Normal::Send(_, _, _, _, reply)) = normal.try_recv() {
                             let _ = reply.send(Err(HarnessError::NotActive));
                         }
                         self.withdraw_queue()?;
@@ -1702,14 +1910,24 @@ impl Actor {
                         self.sent_messages.retain(|_, id| !held.contains(id));
                         // The finished reply stands, ahead of a turn that has not begun.
                         self.end_carry(&mut carry_waiting, &mut carried, &mut carried_exit, &mut late)?;
+                        // Shutdown waits for no turn, one Claude Code started by itself included.
+                        own_turn = false; let_go = false;
                         shutting=true; self.stdin.take(); deadline.as_mut().reset(tokio::time::Instant::now()+SHUTDOWN_GRACE);
                     }
                 },
-                result = leader.exited(&mut self.child), if status.is_none() => { status=Some(result?); self.stdin.take(); self.end_carry(&mut carry_waiting, &mut carried, &mut carried_exit, &mut late)?; if !shutting && !eof { deadline.as_mut().reset(tokio::time::Instant::now()+SHUTDOWN_GRACE); } },
+                // A turn Claude Code started by itself may have outlasted the grace
+                // its closed input began: what it wrote before ending is read too.
+                result = leader.exited(&mut self.child), if status.is_none() => { status=Some(result?); self.stdin.take(); self.end_carry(&mut carry_waiting, &mut carried, &mut carried_exit, &mut late)?; if (!shutting || own_turn) && !eof { deadline.as_mut().reset(tokio::time::Instant::now()+SHUTDOWN_GRACE); } },
                 frame = self.frames.next(), if !eof => match frame? {
-                    None => { eof=true; self.end_carry(&mut carry_waiting, &mut carried, &mut carried_exit, &mut late)?; if !shutting && status.is_none() { deadline.as_mut().reset(tokio::time::Instant::now()+SHUTDOWN_GRACE); } },
+                    None => { eof=true; self.end_carry(&mut carry_waiting, &mut carried, &mut carried_exit, &mut late)?; if (!shutting || own_turn) && status.is_none() { deadline.as_mut().reset(tokio::time::Instant::now()+SHUTDOWN_GRACE); } },
                     Some(bytes) => {
                         let value:Value = match serde_json::from_slice(&bytes) { Ok(v)=>v, Err(_)=> { self.emit(HarnessEvent::Warning { text:"invalid stream-json line ignored".into() })?; continue; } };
+                        if let Some(fork) = &mut self.fork
+                            && let Err(error) = fork.observe(&value) {
+                            // A prior turn's success cannot excuse losing the fork identity.
+                            self.turn_exit = None;
+                            return Err(error);
+                        }
                         if value["type"] == "control_response" {
                             if initial.is_some() && !stopping && !shutting
                                 && let Some(check) = &mut verification
@@ -1731,6 +1949,10 @@ impl Actor {
                             // Unsupported host callbacks must fail, never silently approve.
                             if !shutting {
                                 self.write(&json!({"type":"control_response","response":{"subtype":"error","request_id":value["request_id"],"error":"unsupported companion control callback"}})).await?;
+                            } else if std::mem::take(&mut own_turn) {
+                                // Its input is closed, so the turn it started by itself
+                                // would wait for an answer forever: it ends instead.
+                                deadline.as_mut().reset(tokio::time::Instant::now() + SHUTDOWN_GRACE);
                             }
                             if !self.state.expected_plan_callback(&value) {
                                 self.emit(HarnessEvent::Warning { text:"The agent asked for something this app can't answer yet · refused".into() })?;
@@ -1742,15 +1964,42 @@ impl Actor {
                             // the reply to the message still in flight.
                             let notice = self.busy && value["type"] == "result" && value["origin"]["kind"] == "task-notification";
                             let completed = !notice && value["type"] == "result" && value["parent_tool_use_id"].as_str().is_none_or(str::is_empty);
+                            // Busy also includes startup and the gap before Claude
+                            // reads a follow-up. Publish the observed main turn before
+                            // emitting its start, delivery or completion events.
+                            if self.computer {
+                                if completed {
+                                    self.computer_turn.send_replace(None);
+                                } else if starts_turn(&value) && self.computer_turn.borrow().is_none() {
+                                    self.computer_turn.send_replace(Some(ComputerTurn::fresh()));
+                                }
+                            }
                             // The uuid is this adapter's own, fresh for each message, so it
                             // alone identifies the echo, whatever shape its content takes.
                             if value["type"] == "user"
                                 && let Some(message_ref) = value["uuid"].as_str().and_then(|id| self.sent_messages.remove(id).or_else(|| late.remove(id))) {
+                                computer_steers.remove(&message_ref);
                                 self.emit(HarnessEvent::MessageDelivery { message_ref, state:DeliveryState::NativeDelivered })?;
                                 carried.retain(|id| self.sent_messages.contains_key(id));
                             }
                             // The carried message's turn has begun; it ends like any other.
                             if carry_waiting && !completed && starts_turn(&value) { carry_waiting = false; }
+                            if self.parent_ended && !own_turn && !completed && status.is_none() && starts_turn(&value) {
+                                if self.admission.check().is_err() {
+                                    // After Stop nothing more runs: a turn Claude Code
+                                    // starts by itself now ends with its process.
+                                    shutting = true; let_go = false;
+                                    self.stdin.take();
+                                    deadline.as_mut().reset(tokio::time::Instant::now());
+                                } else if !shutting || let_go {
+                                    // Its own turn, answering background work that
+                                    // finished: it ends with its own result.
+                                    own_turn = true;
+                                    self.interrupted = false;
+                                    self.turn_exit = None;
+                                    self.emit(HarnessEvent::LateTurnStarted)?;
+                                }
+                            }
                             let background_events = self.background.observe(&value)?;
                             self.background.publish();
                             for event in background_events { self.emit(event)?; }
@@ -1759,8 +2008,9 @@ impl Actor {
                             }
                             self.state.interrupted = self.interrupted;
                             if !notice { for event in self.state.parse(&value) { self.emit(event)?; } }
-                            if self.parent_ended && self.background.live().is_empty() && !shutting {
+                            if self.parent_ended && self.background.live().is_empty() && !shutting && !own_turn {
                                 shutting = true;
+                                let_go = true;
                                 self.stdin.take();
                                 deadline.as_mut().reset(tokio::time::Instant::now() + SHUTDOWN_GRACE);
                             }
@@ -1772,6 +2022,22 @@ impl Actor {
                                 self.turn_exit = Some(stream::result_exit(&value, self.interrupted));
                                 carry_waiting = false;
                                 carried_exit = None;
+                                if std::mem::take(&mut own_turn) && shutting {
+                                    // Its input is already closed: the process is let go now.
+                                    deadline.as_mut().reset(tokio::time::Instant::now() + SHUTDOWN_GRACE);
+                                }
+                                if !computer_steers.is_empty() {
+                                    // Stream input has no turn id or retraction. An unread
+                                    // correction could run next even after EOF, ahead of any
+                                    // held message. End this process without waiting for that
+                                    // turn. We can't know if Claude already read the words.
+                                    self.admission.close();
+                                    io::kill(&mut self.child);
+                                    self.withdraw_queue()?;
+                                    self.unconfirmed(self.unread())?;
+                                    Self::close_messages(&mut normal).await;
+                                    return self.turn_exit.clone().ok_or(HarnessError::NotActive);
+                                }
                                 // A steer that missed this turn's last step: Claude Code
                                 // reads it next, in a turn it starts by itself.
                                 carried = self.unread();
@@ -1781,7 +2047,7 @@ impl Actor {
                                     carried.clear();
                                     match self.after_turn(shutting, status.is_some()).await? {
                                         AfterTurn::Wrote => stopping = false,
-                                        AfterTurn::Closed => { shutting = true; deadline.as_mut().reset(tokio::time::Instant::now() + SHUTDOWN_GRACE); },
+                                        AfterTurn::Closed => { shutting = true; let_go = true; deadline.as_mut().reset(tokio::time::Instant::now() + SHUTDOWN_GRACE); },
                                         AfterTurn::Nothing => {},
                                     }
                                 } else if stopped {
@@ -1805,8 +2071,13 @@ impl Actor {
                         }
                     }
                 },
-                Some(Normal::Send(message_ref, input, delivery, reply)) = normal.recv(), if initial.is_none() && !shutting && !self.parent_ended && status.is_none() => {
+                Some(Normal::Send(message_ref, input, delivery, expected, reply)) = normal.recv(), if initial.is_none() && self.fork.as_ref().is_none_or(stream::ForkSession::confirmed) && !shutting && !self.parent_ended && status.is_none() => {
                     if let Err(error) = self.admission.check() { let _ = reply.send(Err(error)); continue; }
+                    let correction = self.computer && delivery == MessageDelivery::Steer;
+                    if correction && (!self.busy || self.interrupted || expected.is_none() || expected != *self.computer_turn.borrow()) {
+                        let _ = reply.send(Err(HarnessError::NotActive));
+                        continue;
+                    }
                     if self.sent_messages.len() >= 128 { let _ = reply.send(Err(HarnessError::Protocol("too many unacknowledged user messages".into()))); continue; }
                     if self.busy && delivery != MessageDelivery::Steer && self.queue.len() >= 32 { let _ = reply.send(Err(HarnessError::Protocol("follow-up queue is full".into()))); continue; }
                     let mut value = input;
@@ -1819,6 +2090,7 @@ impl Actor {
                     } else {
                         self.turn_exit = None;
                         self.write_message(message_ref, &value).await?; self.busy=true; self.interrupted=false;
+                        if correction { computer_steers.insert(message_ref); }
                         let _ = reply.send(Ok(DeliveryState::HostAccepted));
                     }
                 }

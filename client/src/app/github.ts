@@ -103,8 +103,6 @@ export const readOnlyLink = (link: GithubLink | null | undefined): boolean =>
   link?.type === "find" || link?.type === "triage" || link?.type === "check";
 
 /** A Find that uses the app, which runs as computer use. */
-export const usesItLink = (link: GithubLink | null | undefined): boolean => link?.type === "find" && usesIt(link.focus);
-
 /** Why a read-only link runs only in Plan. */
 export function planOnlyWhy(link: GithubLink): string {
   if (link.type === "find") return "Find only reads, so it runs in Plan. The fixing happens in Work: each finding is filed as an issue and its fix is queued in Next up.";
@@ -282,7 +280,11 @@ function useGithubRead<T>(key: string | null, read: (session: HostSession) => Pr
       map.set(key, v); setValue(v); setError(null);
     }).catch((e: unknown) => { if (!cancelled) setError(describeError(e, profile.name)); })
       .finally(() => { if (!cancelled) setLoading(false); });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      // An unfinished read is dropped: going offline mustn't leave it spinning.
+      setLoading(false);
+    };
     // `read` is rebuilt each render; the key names what it reads.
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session, profile.name, link.state, key, supported, allowed, changed, revision]);
@@ -362,6 +364,38 @@ export function withExpected(read: ReadItems, expected: ExpectedItem[]): GithubI
 export function useGithubProject(projectId: string | null) {
   const r = useGithubRead(projectId, async (s) => (await s.query({ kind: "github_project", project_id: projectId! })).view, projects);
   return { view: r.value, error: r.error, loading: r.loading, supported: r.supported, allowed: r.allowed, reload: r.reload };
+}
+
+type CardGithubReads = Record<string, { view: GithubProjectView } | { error: true }>;
+const NO_CARD_READS: CardGithubReads = {};
+
+/** Read a work card's distinct GitHub projects in parallel. A setting read
+ * for a different project (or before a GitHub change) isn't a starting choice. */
+export function useGithubProjectViews(projectIds: string[]): CardGithubReads {
+  const { session } = useApp();
+  const link = useLink();
+  const supported = useGithubSupported();
+  const permitted = useHost((s) => !!s.grants?.tasks);
+  const revision = useHost((s) => s.githubRevision);
+  const since = link.state === "online" ? link.since : null;
+  const readKey = since !== null && permitted && supported ? [...new Set(projectIds)].sort().join(",") : "";
+  const [read, setRead] = useState<{ session: HostSession; key: string; since: number | null; revision: number; rows: CardGithubReads } | null>(null);
+  useEffect(() => {
+    if (!readKey) return;
+    let cancelled = false;
+    const publish = (id: string, data: CardGithubReads[string]) => {
+      if (cancelled) return;
+      setRead((last) => ({ session, key: readKey, since, revision,
+        rows: { ...(last?.session === session && last.key === readKey && last.since === since && last.revision === revision ? last.rows : {}), [id]: data },
+      }));
+    };
+    for (const id of readKey.split(",")) {
+      void session.query({ kind: "github_project", project_id: id })
+        .then(({ view }) => publish(id, { view }), () => publish(id, { error: true }));
+    }
+    return () => { cancelled = true; };
+  }, [session, readKey, since, revision]);
+  return readKey && read?.session === session && read.key === readKey && read.since === since && read.revision === revision ? read.rows : NO_CARD_READS;
 }
 
 /** A project's open issues or pull requests, with what the person just did to them. */

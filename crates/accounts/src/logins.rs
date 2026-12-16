@@ -461,6 +461,7 @@ impl ComputerAgentLogins {
         state.record(None, AgentLoginEvent::Accepted, by, None);
         if let Err(e) = self.save(&state) {
             state.saved.accepted = before;
+            state.saved.history.pop_back();
             return Err(e);
         }
         Ok(())

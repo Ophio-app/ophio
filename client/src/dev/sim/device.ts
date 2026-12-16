@@ -1,11 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { AlertChannel, AlertsState, Platform, SharedItem, LocalNotification, NotificationPermission } from "../../host/link";
+import type { AlertChannel, AlertsState, Platform, PushStatus, SharedItem, LocalNotification, NotificationPermission } from "../../host/link";
 import type { AlertType, Tier } from "../../protocol/types";
 import { recommendedTiers } from "../../platform/alertTypes";
 import { ANDROID_SAVE_LIMIT } from "../../host/transfer";
 
 /** Deterministic local phone capabilities; no operating-system side effects. */
-export function simulatedDevice() {
+export function simulatedDevice(profileIds: () => string[] = () => []) {
   const shared = new Set<(items: SharedItem[]) => void | Promise<void>>();
   const opens = new Set<(n: { id: string; route?: unknown }) => void>();
   const errors = new Set<(e: { operation: string; message: string }) => void>();
@@ -31,8 +31,24 @@ export function simulatedDevice() {
     settings: { enabled: true, detail: "minimal" },
     statuses: {},
     tiers: recommendedTiers(),
+    pausedNotice: true,
+    push: {
+      on: false,
+      available: true,
+      distributors: [{ id: "io.heckel.ntfy", name: "ntfy" }],
+      distributor: "io.heckel.ntfy",
+      computers: {},
+    },
     android: { running: true, unrestricted: false },
   };
+  const workingComputers = (previous: Record<string, PushStatus> = {}): Record<string, PushStatus> =>
+    Object.fromEntries(profileIds().map((id) => [id, previous[id] ?? "working"]));
+  function pairedChanged() {
+    const push = alerts.push;
+    if (push?.on && push.available && push.distributor) {
+      alerts = { ...alerts, push: { ...push, computers: workingComputers(push.computers) } };
+    }
+  }
   const channels: AlertChannel[] = [];
   let batteryRequests = 0;
   /** What Save to phone put in the simulated Downloads folder. */
@@ -167,6 +183,31 @@ export function simulatedDevice() {
         if (tier === "off") cancelled.push(...notifications.filter((n) => n.alertType === alertType).map((n) => n.id));
         return alerts;
       },
+      async pausedNotice(on) {
+        alerts = { ...alerts, pausedNotice: on };
+        return alerts;
+      },
+      async push(on) {
+        const push = alerts.push;
+        if (!push || push.on === on || (on && !push.available)) return alerts;
+        const distributor = push.distributors.some(({ id }) => id === push.distributor)
+          ? push.distributor : push.distributors.length === 1 ? push.distributors[0]?.id ?? null : null;
+        alerts = { ...alerts, push: { ...push, on, distributor, computers: on && distributor ? workingComputers() : {} } };
+        return alerts;
+      },
+      async pushDistributor(id) {
+        const push = alerts.push;
+        if (!push?.available || push.distributor === id) return alerts;
+        if (!push.distributors.some((app) => app.id === id)) throw new Error("That push app is not installed.");
+        alerts = { ...alerts, push: { ...push, distributor: id, computers: push.on ? workingComputers() : {} } };
+        return alerts;
+      },
+      async pushRetry(profileId) {
+        const push = alerts.push;
+        if (!push?.on || !push.available || !push.distributor || !profileIds().includes(profileId)) return alerts;
+        alerts = { ...alerts, push: { ...push, computers: { ...push.computers, [profileId]: "working" } } };
+        return alerts;
+      },
       async handled(profileId, attentionIds) { handled.push({ profileId, attentionIds }); },
       async battery() { batteryRequests++; },
       async channel(channel) { channels.push(channel); },
@@ -209,5 +250,5 @@ export function simulatedDevice() {
       return { version: "0.1.0", build: "sim", keyProtection: "simulated", deviceName: "Pixel 9" };
     },
   };
-  return { controls, capabilities };
+  return { controls, capabilities, pairedChanged };
 }

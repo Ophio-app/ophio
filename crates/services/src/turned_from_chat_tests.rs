@@ -123,6 +123,7 @@ async fn snapshot_does_not_scan_an_unbounded_number_of_irrelevant_entries() {
                     },
                     _ => TimelineBody::Note {
                         text: "Not conversation text".into(),
+                        update: None,
                     },
                 };
                 tx.emit(Event::TimelineAppended {

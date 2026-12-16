@@ -4,7 +4,7 @@
 // the page as they try it, then, back in Ophio, puts the answers in Next up
 // for the task's next turn or leaves them here, in Needs you, for later.
 
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { describeError, useApp, useHost, useLink } from "../../app/context";
 import { ApprovalQuestions, choices } from "../../design/ApprovalQuestions";
 import { announce } from "../../design/Announcer";
@@ -58,13 +58,22 @@ function AnswerLines({ questions, picked }: { questions: ApprovalQuestion[]; pic
   });
 }
 
-export function PreviewAsked({ asked, taskId, label }: { asked: Asked; taskId: string; label: string }) {
+export function PreviewAsked({ asked, taskId, label, fromChat }: { asked: Asked; taskId: string; label: string; fromChat?: boolean }) {
+  const taskTitle = useHost(s => fromChat ? s.tasks[taskId]?.title : undefined);
   const { session, profile } = useApp();
   const online = useLink().state === "online";
   const { questions, answers, save, reviewing, setReviewing } = asked;
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const route = useHost(s => answerRoute(s.tasks[taskId]));
+  // A Chat delivery can be visible before its task or report is loaded.
+  // Only fetch a missing task when the person actually reviews an answer.
+  const missing = useHost(s => s.grants?.tasks === true && !s.tasks[taskId]);
+  useEffect(() => {
+    if (fromChat && reviewing && online && missing && session.readsHistory) {
+      void session.loadTask(taskId).catch(() => undefined);
+    }
+  }, [fromChat, reviewing, online, missing, session, taskId]);
   const ready = anyAnswered(questions, answers.picked);
   const asks = questions.length === 1 ? "The agent asks a question about this page" : `The agent asks ${questions.length} questions about this page`;
   const sendLabel = route === "next_turn" ? "Send after this turn" : "Put in Next up";
@@ -126,7 +135,7 @@ export function PreviewAsked({ asked, taskId, label }: { asked: Asked; taskId: s
         </Notice>
       ) : (
         <p className="fine talk-shown__asks">
-          {`${asks}. Answer beside it when you open it, or here.`}{" "}
+          {fromChat ? (questions.length === 1 ? "1 question from the task" : `${questions.length} questions from the task`) : `${asks}. Answer beside it when you open it, or here.`}{" "}
           <Button size="sm" onClick={() => setReviewing(true)}>{ready ? "Keep answering" : "Answer here"}</Button>
         </p>
       )}
@@ -134,7 +143,7 @@ export function PreviewAsked({ asked, taskId, label }: { asked: Asked; taskId: s
         open={reviewing}
         onClose={leave}
         title="Your answers"
-        subtitle={label}
+        subtitle={taskTitle ? `${label} · Answers go to “${taskTitle}” in Tasks` : label}
         footer={
           <div className="preview-capture-actions">
             {error && <Notice tone="stop">{error}</Notice>}

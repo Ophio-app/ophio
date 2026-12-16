@@ -48,6 +48,12 @@ it("removing an ended session keeps it off this device's list after a fresh quer
   expect(screen.getByRole("button", { name: "Attach Running shell" })).toBeTruthy();
   expect(Object.values(app.session.commands.get())).toHaveLength(0);
 });
+it("removing an ended session forgets earlier removals the computer no longer lists", async () => {
+  localStorage.setItem(`terminal.removed.${app.profile.profileId}`, JSON.stringify(["gone-1", "gone-2"]));
+  mount(); await tick();
+  fireEvent.click(screen.getByRole("button", { name: "Remove Finished shell" }));
+  expect(JSON.parse(localStorage.getItem(`terminal.removed.${app.profile.profileId}`)!)).toEqual(["ended"]);
+});
 it("a new terminal says it is opening while the computer is slow to answer", async () => {
   HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   HTMLDialogElement.prototype.close = function () { this.open = false; };

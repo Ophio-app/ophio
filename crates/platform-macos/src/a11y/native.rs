@@ -152,6 +152,30 @@ fn bounded(mut s: String, max: usize) -> String {
     s.truncate(end);
     s
 }
+/// Whether the session dictionary shows someone logged in at this Mac's own
+/// screen with it unlocked. The key names are the strings the system headers
+/// define, which differ from the names of the constants that hold them. The lock
+/// marker is absent when unlocked; missing or wrongly typed evidence of a
+/// logged-in session at the screen is refused.
+fn console_session_ready(session: &CFType) -> Result<bool, Error> {
+    let session = session
+        .downcast_ref::<CFDictionary>()
+        .ok_or_else(unavailable)?;
+    let get = |name: &str| -> Result<Option<bool>, Error> {
+        let k = key(name)?;
+        // SAFETY: the dictionary and the key stay retained for the lookup; a
+        // value found is retained and type checked before it is read.
+        let value = unsafe { session.value(k.raw()) };
+        if value.is_null() {
+            Ok(None)
+        } else {
+            boolean(&Owned::retained(value)?).map(Some)
+        }
+    };
+    Ok(get("kCGSSessionOnConsoleKey")? == Some(true)
+        && get("kCGSessionLoginDoneKey")? == Some(true)
+        && !get("CGSSessionScreenIsLocked")?.unwrap_or(false))
+}
 type Entry = Retained<Owned>;
 struct Front {
     pid: i32,
@@ -212,22 +236,7 @@ impl Native {
             }
             let session = Owned::take(CGSessionCopyCurrentDictionary())
                 .map_err(|_| Error::Unavailable(SESSION.into()))?;
-            let session = session.downcast::<CFDictionary>()?;
-            let get = |name: &str| -> Result<Option<bool>, Error> {
-                let k = key(name)?;
-                let value = session.value(k.raw());
-                if value.is_null() {
-                    Ok(None)
-                } else {
-                    boolean(&Owned::retained(value)?).map(Some)
-                }
-            };
-            // The lock marker is absent when unlocked. Missing/ill-typed positive
-            // evidence for an active logged-in console session is refused.
-            if get("kCGSessionOnConsoleKey")? != Some(true)
-                || get("kCGSessionLoginDoneKey")? != Some(true)
-                || get("CGSSessionScreenIsLocked")?.unwrap_or(false)
-            {
+            if !console_session_ready(&session.0)? {
                 return Err(Error::Unavailable(SESSION.into()));
             }
             let mut active = 0;
@@ -613,6 +622,29 @@ mod proof {
         assert!(array(&value, 1).is_err());
         drop(value);
         assert_eq!(string(&cloned).unwrap(), "Fixture metadata λ");
+    }
+    #[test]
+    fn a_session_counts_only_when_logged_in_at_this_screen_and_unlocked() {
+        let console = CFString::from_str("kCGSSessionOnConsoleKey");
+        let login = CFString::from_str("kCGSessionLoginDoneKey");
+        let locked = CFString::from_str("CGSSessionScreenIsLocked");
+        let (yes, no) = (CFBoolean::new(true), CFBoolean::new(false));
+        let ready = |keys: &[&CFString], values: &[&CFBoolean]| {
+            console_session_ready(&CFDictionary::from_slices(keys, values))
+        };
+        assert!(ready(&[&*console, &*login], &[yes, yes]).unwrap());
+        assert!(ready(&[&*console, &*login, &*locked], &[yes, yes, no]).unwrap());
+        assert!(!ready(&[&*console, &*login, &*locked], &[yes, yes, yes]).unwrap());
+        assert!(!ready(&[&*console, &*login], &[no, yes]).unwrap());
+        assert!(!ready(&[&*console, &*login], &[yes, no]).unwrap());
+        assert!(!ready(&[&*login], &[yes]).unwrap());
+        assert!(!ready(&[], &[]).unwrap());
+        // The constant's own name is not the key the system uses.
+        let misnamed = CFString::from_str("kCGSessionOnConsoleKey");
+        assert!(!ready(&[&*misnamed, &*login], &[yes, yes]).unwrap());
+        let wrong_type = CFDictionary::from_slices(&[&*console, &*login], &[&*console, &*login]);
+        assert!(console_session_ready(&wrong_type).is_err());
+        assert!(console_session_ready(&console).is_err());
     }
     fn fixture() -> (std::path::PathBuf, i32) {
         assert_eq!(

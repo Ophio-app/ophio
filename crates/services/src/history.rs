@@ -56,12 +56,17 @@ impl Records {
         tasks: Vec<Task>,
         live_only: bool,
         include_unattached: bool,
+        include_cleanup: bool,
     ) -> store::Result<Self> {
         let mut runs = HashMap::new();
         let mut approvals = HashMap::new();
         let mut attention = HashMap::new();
         for task in &tasks {
-            runs.insert(task.task_id, r.history_runs(task, live_only)?);
+            let mut task_runs = r.history_runs(task, live_only)?;
+            if !include_cleanup {
+                task_runs.iter_mut().for_each(strip_cleanup);
+            }
+            runs.insert(task.task_id, task_runs);
             let pending = r.history_approvals(task.task_id, live_only)?;
             attention.insert(
                 task.task_id,
@@ -85,7 +90,7 @@ impl Records {
             },
         })
     }
-    fn load_live(r: &store::Read<'_>) -> store::Result<Self> {
+    fn load_live(r: &store::Read<'_>, include_cleanup: bool) -> store::Result<Self> {
         let mut ids: HashSet<TaskId> = r.history_live_ids()?.into_iter().collect();
         ids.extend(queued(r)?);
         let mut tasks = Vec::new();
@@ -95,7 +100,7 @@ impl Records {
             }
         }
         tasks.sort_by_key(|t| std::cmp::Reverse(cursor(t)));
-        Self::for_tasks(r, tasks, true, true)
+        Self::for_tasks(r, tasks, true, true, include_cleanup)
     }
     fn runs(&self, task: &Task) -> &[Run] {
         self.runs.get(&task.task_id).map_or(&[], Vec::as_slice)
@@ -210,6 +215,27 @@ fn open(run: &Run) -> bool {
     run.ended_at.is_none() || run.holds_writer || run.cleanup_pending
 }
 
+/// Leave the ordinary scheduled summary intact. Only the actionable cleanup
+/// review is private to a person using a device with Manage access.
+pub(crate) fn strip_cleanup(run: &mut Run) {
+    if let Some(summary) = run
+        .outcome
+        .as_mut()
+        .and_then(|outcome| outcome.report.as_mut())
+        .and_then(|report| report.scheduled.as_mut())
+    {
+        summary.cleanup = None;
+    }
+}
+
+pub(crate) fn has_cleanup(run: &Run) -> bool {
+    run.outcome
+        .as_ref()
+        .and_then(|outcome| outcome.report.as_ref())
+        .and_then(|report| report.scheduled.as_ref())
+        .is_some_and(|summary| summary.cleanup.is_some())
+}
+
 /// A run as lists carry it: without the diffs its agent reported, which
 /// `Query::Run` reads, and with its helpers bounded if it was recorded before
 /// they were.
@@ -305,11 +331,13 @@ pub(crate) fn fill(
     snapshot: &mut Snapshot,
     reads_withheld: bool,
     account_items: bool,
+    schedule_digest: bool,
+    include_cleanup: bool,
 ) -> store::Result<()> {
     if !g.tasks && !g.approvals {
         return Ok(());
     }
-    let live = Records::load_live(r)?;
+    let live = Records::load_live(r, include_cleanup)?;
     let live_ids: HashSet<TaskId> = live.tasks.iter().map(|t| t.task_id).collect();
     let mut carried = empty();
     for task in &live.tasks {
@@ -320,7 +348,8 @@ pub(crate) fn fill(
         // that shows it; an older one would count it without showing it.
         carried.attention.extend(
             (live.unattached.into_iter())
-                .filter(|a| a.account_id.is_none() || (g.accounts && account_items)),
+                .filter(|a| a.account_id.is_none() || (g.accounts && account_items))
+                .filter(|a| schedule_digest || !a.schedule_digest),
         );
     }
     // Every approval carried so far is pending.
@@ -340,6 +369,7 @@ pub(crate) fn fill(
                 ErrorCode::IncompatibleVersion,
                 "Pending approvals are too large for this version of the app to load. Update the app to see them.",
             )
+            .with_update(Some(protocol::UpdateNeeded::App))
             .into());
         }
         carried.approvals = pending;
@@ -348,7 +378,7 @@ pub(crate) fn fill(
     while let Some(task) = r.history_snapshot_task(before)? {
         let from = cursor(&task);
         before = Some(from);
-        let records = Records::for_tasks(r, vec![task], false, false)?;
+        let records = Records::for_tasks(r, vec![task], false, false, include_cleanup)?;
         let task = &records.tasks[0];
         let (rest, bytes) = if live_ids.contains(&task.task_id) {
             let rest = records.split_live(task, g).1;
@@ -463,7 +493,7 @@ fn fits(r: &store::Read<'_>, live: usize) -> store::Result<()> {
 /// of the latest, when a decision on it cannot be delivered, so while none is
 /// open the latest keeps its room until the request settles.
 pub(crate) fn live_weight(r: &store::Read<'_>) -> store::Result<usize> {
-    let records = Records::load_live(r)?;
+    let records = Records::load_live(r, true)?;
     let mut live = empty();
     for task in &records.tasks {
         let mut about = records.records(task, &Grants::owner());
@@ -520,6 +550,7 @@ pub(crate) fn fill_whole(
     if g.tasks {
         snapshot.tasks = r.list("task")?;
         snapshot.runs = r.list("run")?;
+        snapshot.runs.iter_mut().for_each(strip_cleanup);
         // A chat can't show an agent's sign-in notice.
         snapshot.attention = (r.list::<AttentionItem>("attention")?.into_iter())
             .filter(|a| a.account_id.is_none())
@@ -539,6 +570,7 @@ pub(crate) fn page(
     project: ProjectId,
     from: TaskCursor,
     limit: u32,
+    include_cleanup: bool,
 ) -> store::Result<QueryData> {
     let limit = limit.clamp(1, 1000) as usize;
     let tasks = r.history_tasks(project, from, limit + 1)?;
@@ -549,7 +581,7 @@ pub(crate) fn page(
             next = Some(cursor(&task));
             break;
         }
-        let records = Records::for_tasks(r, vec![task], false, false)?;
+        let records = Records::for_tasks(r, vec![task], false, false, include_cleanup)?;
         let task = &records.tasks[0];
         let (whole, bytes) = records.whole(task, g);
         if kept > 0 && used.saturating_add(bytes) > PAGE_BYTES {
@@ -566,9 +598,14 @@ pub(crate) fn page(
 }
 
 /// One task with its records, as a page carries it.
-pub(crate) fn task(r: &store::Read<'_>, g: &Grants, task_id: TaskId) -> store::Result<QueryData> {
+pub(crate) fn task(
+    r: &store::Read<'_>,
+    g: &Grants,
+    task_id: TaskId,
+    include_cleanup: bool,
+) -> store::Result<QueryData> {
     let task = r.require("task", task_id)?;
-    let records = Records::for_tasks(r, vec![task], false, false)?;
+    let records = Records::for_tasks(r, vec![task], false, false, include_cleanup)?;
     let task = &records.tasks[0];
     Ok(QueryData::Task {
         records: records.whole(task, g).0,
@@ -578,8 +615,16 @@ pub(crate) fn task(r: &store::Read<'_>, g: &Grants, task_id: TaskId) -> store::R
 /// One run whole, with the approvals and attention about it. Decided
 /// approvals that would take it past a page are left out, and then pending
 /// ones that do not fit are named instead.
-pub(crate) fn run(r: &store::Read<'_>, g: &Grants, run_id: RunId) -> store::Result<QueryData> {
+pub(crate) fn run(
+    r: &store::Read<'_>,
+    g: &Grants,
+    run_id: RunId,
+    include_cleanup: bool,
+) -> store::Result<QueryData> {
     let mut run: Run = r.require("run", run_id)?;
+    if !include_cleanup {
+        strip_cleanup(&mut run);
+    }
     let _ = crate::children::list_recent(&mut run);
     let mut about = empty();
     if g.approvals {

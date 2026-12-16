@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import { type SourceDraft } from "../../state/annotations";
 import { verifiedSource } from "./derivatives";
 export function useSourceUrl(source: SourceDraft | undefined, supplied?: string): {
@@ -7,41 +7,41 @@ export function useSourceUrl(source: SourceDraft | undefined, supplied?: string)
   error: string | null;
 } {
   const [state, setState] = useState<{
-    key: string | null;
+    bytes: string | null;
     url: string | null;
     error: string | null;
-  }>({ key: null, url: null, error: null });
-  const key = source?.blobKey ?? null;
+  }>({ bytes: null, url: null, error: null });
+  // The bytes this source names. A source is rewritten whenever anything about
+  // it changes (included, an upload's id, an undo); only new bytes need
+  // reading, hashing and a new address, which would reload a playing video.
+  const bytes = source?.blobKey
+    ? JSON.stringify([source.blobKey, source.sha256, source.byteSize ?? null])
+    : null;
+  const latest = useRef(source);
+  latest.current = source;
   useEffect(() => {
     let cancelled = false,
       url: string | null = null;
+    const current = latest.current;
     if (supplied) return;
-    if (!key || !source) {
+    if (!bytes || !current) {
       setState({
-        key,
+        bytes,
         url: null,
         error: "This image isn’t stored on this device.",
       });
       return;
     }
-    void verifiedSource(source)
+    void verifiedSource(current)
       .then((blob) => {
         if (cancelled) return;
-        if (!blob) {
-          setState({
-            key,
-            url: null,
-            error: "This source is missing from this device’s storage.",
-          });
-          return;
-        }
         url = URL.createObjectURL(blob);
-        setState({ key, url, error: null });
+        setState({ bytes, url, error: null });
       })
       .catch((error: unknown) => {
         if (!cancelled)
           setState({
-            key,
+            bytes,
             url: null,
             error:
               error instanceof Error
@@ -53,7 +53,7 @@ export function useSourceUrl(source: SourceDraft | undefined, supplied?: string)
       cancelled = true;
       if (url) URL.revokeObjectURL(url);
     };
-  }, [key, source, supplied]);
+  }, [bytes, supplied]);
   if (supplied) return { url: supplied, error: null };
-  return state.key === key ? state : { url: null, error: null };
+  return state.bytes === bytes ? state : { url: null, error: null };
 }

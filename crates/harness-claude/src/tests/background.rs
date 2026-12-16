@@ -133,3 +133,112 @@ async fn a_resumed_session_answers_after_reporting_lost_background_work() {
     assert_eq!(usage.unwrap().output_tokens, Some(4));
     assert!(matches!(exit, RunExit::Completed), "{exit:?}");
 }
+/// The next event, waiting as long as a turn may take to report.
+async fn slow_event(run: &mut RunStarted) -> HarnessEvent {
+    tokio::time::timeout(Duration::from_secs(20), run.events.recv())
+        .await
+        .unwrap()
+        .unwrap()
+}
+#[tokio::test]
+async fn a_turn_claude_code_starts_itself_after_the_parent_ends_runs_to_its_result() {
+    let (dir, adapter, spec) = background("notified");
+    let mut run = adapter.start_run(spec).await.unwrap();
+    parent_ended(&mut run).await;
+    let (mut late, mut replies) = (false, Vec::new());
+    let mut completed = std::collections::BTreeSet::new();
+    let exit = loop {
+        match slow_event(&mut run).await {
+            HarnessEvent::LateTurnStarted => late = true,
+            HarnessEvent::AgentMessage { text, .. } => replies.push(text),
+            HarnessEvent::Child {
+                native_ref,
+                state: ChildState::Completed,
+                ..
+            } => {
+                completed.insert(native_ref);
+            }
+            HarnessEvent::ParentEnded { .. } => panic!("no background work was left"),
+            HarnessEvent::Exited { exit, .. } => break exit,
+            _ => {}
+        }
+    };
+    assert_eq!(Vec::from_iter(completed), ["job-1", "job-2"]);
+    // Its result came over three seconds after the last task finished; the
+    // turn was not cut off when that task ended.
+    assert_eq!(replies, ["Looking at the build", "Screenshots are ready"]);
+    assert!(matches!(exit, RunExit::Completed), "{exit:?}");
+    // The fixture saw its input close and ended by itself: it was not killed.
+    assert!(dir.path().join("closed").exists());
+    assert!(late, "the agent's own turn was not reported");
+    assert!(run.events.recv().await.is_none());
+}
+#[tokio::test]
+async fn stop_interrupts_a_turn_claude_code_started_itself() {
+    let (dir, adapter, spec) = background("notified-stop");
+    let mut run = adapter.start_run(spec).await.unwrap();
+    parent_ended(&mut run).await;
+    while !matches!(event(&mut run.events).await, HarnessEvent::LateTurnStarted) {}
+    while !matches!(
+        event(&mut run.events).await,
+        HarnessEvent::AgentMessage { .. }
+    ) {}
+    run.control.close_admission();
+    run.control.interrupt().await.unwrap();
+    let exit = loop {
+        match event(&mut run.events).await {
+            HarnessEvent::AgentMessage { text, .. } => panic!("ran on after Stop: {text}"),
+            HarnessEvent::Exited { exit, .. } => break exit,
+            _ => {}
+        }
+    };
+    assert!(matches!(exit, RunExit::Interrupted), "{exit:?}");
+    let requests: Vec<Value> = std::fs::read_to_string(dir.path().join("controls.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|l| serde_json::from_str(l).unwrap())
+        .collect();
+    assert_eq!(requests[0]["subtype"], "interrupt");
+    assert!(run.events.recv().await.is_none());
+}
+#[tokio::test]
+async fn a_turn_claude_code_starts_after_its_input_closed_keeps_its_result() {
+    let (_dir, adapter, spec) = background("closed-late");
+    let mut run = adapter.start_run(spec).await.unwrap();
+    parent_ended(&mut run).await;
+    let (mut late, mut replies) = (false, Vec::new());
+    let exit = loop {
+        match slow_event(&mut run).await {
+            HarnessEvent::LateTurnStarted => late = true,
+            HarnessEvent::AgentMessage { text, .. } => replies.push(text),
+            HarnessEvent::Exited { exit, .. } => break exit,
+            _ => {}
+        }
+    };
+    assert!(late, "the agent's own turn was not reported");
+    // The turn outlasted the three seconds its closed input allowed, and
+    // its process exited before its last lines were read: they still were.
+    assert_eq!(replies, ["Looking at the build", "Screenshots are ready"]);
+    assert!(matches!(exit, RunExit::Completed), "{exit:?}");
+    assert!(run.events.recv().await.is_none());
+}
+#[tokio::test]
+async fn stop_after_the_process_exited_keeps_the_result_it_wrote() {
+    let (_dir, adapter, spec) = background("exited");
+    let mut run = adapter.start_run(spec).await.unwrap();
+    // The process has exited; its last lines are not read yet.
+    tokio::time::sleep(Duration::from_millis(500)).await;
+    run.control.close_admission();
+    run.control.interrupt().await.unwrap();
+    let mut replies = Vec::new();
+    let exit = loop {
+        match slow_event(&mut run).await {
+            HarnessEvent::AgentMessage { text, .. } => replies.push(text),
+            HarnessEvent::Exited { exit, .. } => break exit,
+            _ => {}
+        }
+    };
+    assert_eq!(replies, ["All done"]);
+    assert!(matches!(exit, RunExit::Completed), "{exit:?}");
+    assert!(run.events.recv().await.is_none());
+}

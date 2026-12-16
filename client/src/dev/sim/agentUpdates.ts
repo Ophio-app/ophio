@@ -8,6 +8,7 @@ export class AgentUpdatesSim {
     agents: [
       { harness: "claude_code", version: "2.4.1", installed_version: "2.4.1", latest_version: "2.4.2", update_supported: true, managed: true, released_models: ["claude-fable-5-2"], checked_at: Date.now() - 40 * 60_000, problem: null },
       { harness: "codex", version: "0.212.0", installed_version: "0.212.0", latest_version: null, update_supported: true, managed: true, released_models: [], checked_at: Date.now() - 40 * 60_000, problem: "Couldn’t reach the update site to check for a new version." },
+      { harness: "antigravity", version: "1.5.13", installed_version: "1.5.13", latest_version: "1.5.14", update_supported: true, managed: true, released_models: [], checked_at: Date.now() - 40 * 60_000, problem: null },
     ],
   };
   set(enabled: boolean, revision: number | null) { this.setMode(enabled ? "automatic" : "never", revision); }

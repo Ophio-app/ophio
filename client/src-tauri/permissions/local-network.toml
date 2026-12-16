@@ -1,0 +1,41 @@
+# SPDX-License-Identifier: Apache-2.0
+
+[[permission]]
+identifier = "allow-local-network-needed"
+description = "Enables the local_network_needed command without any pre-configured scope."
+commands.allow = ["local_network_needed"]
+
+[[permission]]
+identifier = "deny-local-network-needed"
+description = "Denies the local_network_needed command without any pre-configured scope."
+commands.deny = ["local_network_needed"]
+
+[[permission]]
+identifier = "allow-local-network-settings"
+description = "Enables the local_network_settings command without any pre-configured scope."
+commands.allow = ["local_network_settings"]
+
+[[permission]]
+identifier = "deny-local-network-settings"
+description = "Denies the local_network_settings command without any pre-configured scope."
+commands.deny = ["local_network_settings"]
+
+[[permission]]
+identifier = "allow-request-local-network"
+description = "Enables the request_local_network command without any pre-configured scope."
+commands.allow = ["request_local_network"]
+
+[[permission]]
+identifier = "deny-request-local-network"
+description = "Denies the request_local_network command without any pre-configured scope."
+commands.deny = ["request_local_network"]
+
+[[permission]]
+identifier = "allow-local-network-prompt-state"
+description = "Enables the local_network_prompt_state command without any pre-configured scope."
+commands.allow = ["local_network_prompt_state"]
+
+[[permission]]
+identifier = "deny-local-network-prompt-state"
+description = "Denies the local_network_prompt_state command without any pre-configured scope."
+commands.deny = ["local_network_prompt_state"]

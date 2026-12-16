@@ -2,9 +2,9 @@
 import { beforeEach, expect, it } from "vitest";
 import { uuidv7, uuidv7Time } from "../../protocol/ids";
 import type { Comment } from "../../protocol/types";
-import { AnnotationStore, toBundle, type AnnotationDraft, type SourceDraft, type WatchAnchor } from "../../state/annotations";
+import { AnnotationStore, MAX_SOURCES, toBundle, type AnnotationDraft, type SourceDraft, type WatchAnchor } from "../../state/annotations";
 import type { AnnotationContext } from "./sources";
-import { attachMoment, existingStill, leaveMomentless, MAX_SOURCES, momentWords, pendingMoments, unplacedMoments, videoAt, videoTime } from "./watch";
+import { attachMoment, existingStill, leaveMomentless, momentWords, pendingMoments, unplacedMoments, videoAt, videoTime } from "./watch";
 
 const CREATED = 1_800_000_000_000;
 

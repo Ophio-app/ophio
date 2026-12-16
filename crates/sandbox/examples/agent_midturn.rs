@@ -116,6 +116,7 @@ done
             ))
         };
         let spec = RunSpec {
+            started_by: ports::RunStarter::Ophio,
             run_id: RunId::new(),
             task_id: TaskId::new(),
             mode: TaskMode::Work,
@@ -138,6 +139,7 @@ done
             effort: None,
             launch_policy: Some(LaunchPolicy::BypassPermissions),
             resume_session: None,
+            fork_from: None,
             resume_from_mode: None,
             mission: None,
             branch: None,
@@ -152,6 +154,7 @@ done
             sandbox: Some(sandbox.clone()),
             web: false,
             disabled: Default::default(),
+            helper_policy: None,
         };
         let mut run = adapter.start_run(spec).await?;
         let pid = run.control.process_id();

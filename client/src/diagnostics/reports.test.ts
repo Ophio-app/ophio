@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import type { CommandReceipt, ReportBundle, ReportSummary } from "../protocol/types";
+import type { CommandReceipt, Grants, ReportBundle, ReportSummary } from "../protocol/types";
 import { HostSession } from "../host/session";
 import type { ControlLink } from "../host/link";
 import { capabilities } from "../dev/sim/scenario";
@@ -171,4 +171,16 @@ it("keeps reports on the phone while sending is off and can withdraw a queued re
   await service.withdraw(draft.id);
   expect(service.get().queued).toHaveLength(0);
   expect(service.get().direct[0]?.history.at(-1)?.status.state).toBe("withdrawn");
+});
+it("asks a computer for a conversation or names only when this phone may read its tasks", async () => {
+  const { service, session, query } = setup();
+  session.state.set(s => ({ ...s, grants: { view: true, tasks: false } as Grants }));
+  const draft = await service.startReport({ type: "settings" }, { screen: "/settings" });
+  await service.toggleExtra(draft, { type: "names" }, true);
+  expect(draft.mayReadTasks).toBe(false); expect(draft.phoneOnly).toBe(false);
+  expect(query).toHaveBeenLastCalledWith({ kind: "report_preview", salt: draft.salt, extras: [] });
+  session.state.set(s => ({ ...s, grants: { view: true, tasks: true } as Grants }));
+  await service.toggleExtra(draft, { type: "names" }, true);
+  expect(draft.mayReadTasks).toBe(true);
+  expect(query).toHaveBeenLastCalledWith({ kind: "report_preview", salt: draft.salt, extras: [{ type: "names" }] });
 });

@@ -110,20 +110,34 @@ callDBus({name}, '/windows', 'app.ophio.WindowReply', 'publish', JSON.stringify(
         ports::PROGRAM_NAME,
         protocol::CommandId::new()
     );
-    let id: i32 = tokio::time::timeout(
+    let loaded = tokio::time::timeout(
         Duration::from_secs(2),
-        scripting.call(
+        scripting.call::<_, _, i32>(
             "loadScript",
             &(file.path().to_string_lossy().as_ref(), &plugin),
         ),
     )
-    .await
-    .map_err(|_| failed())?
-    .map_err(|_| failed())?;
-    if id < 0 {
-        return Err(failed());
-    }
+    .await;
+    let id = match loaded {
+        Ok(Ok(id)) if id >= 0 => id,
+        Ok(Ok(_)) => return Err(failed()),
+        _ => {
+            // KWin may have loaded it without answering: an action's script
+            // left loaded could run later, so it is unloaded, and the
+            // action is reported unknown unless KWin confirms that.
+            let unloaded = tokio::time::timeout(
+                Duration::from_secs(2),
+                scripting.call::<_, _, bool>("unloadScript", &(&plugin,)),
+            )
+            .await;
+            if action != serde_json::Value::Null && !matches!(unloaded, Ok(Ok(_))) {
+                return Err(unconfirmed());
+            }
+            return Err(failed());
+        }
+    };
     let path = format!("/Scripting/Script{id}");
+    let mut sent = false;
     let result = async {
         let script = zbus::Proxy::new(
             &connection,
@@ -136,25 +150,49 @@ callDBus({name}, '/windows', 'app.ophio.WindowReply', 'publish', JSON.stringify(
         if let Some(authority) = authority {
             authority.check()?;
         }
+        sent = true;
         script
             .call::<_, _, ()>("run", &())
             .await
             .map_err(|_| failed())?;
         rx.await.map_err(|_| failed())
     };
-    let result = tokio::time::timeout(Duration::from_secs(2), result).await;
+    let result = tokio::time::timeout(Duration::from_secs(2), result)
+        .await
+        .unwrap_or_else(|_| Err(failed()));
     let unloaded = tokio::time::timeout(
         Duration::from_secs(2),
         scripting.call::<_, _, bool>("unloadScript", &(plugin,)),
     )
     .await;
-    if action != serde_json::Value::Null
-        && (!matches!(unloaded, Ok(Ok(true))) || !matches!(result, Ok(Ok(_))))
-    {
-        return Err(PlatformError::OutcomeUnknown("KWin did not confirm this action or script cleanup. Check the window before trying again.".into()));
+    outcome(
+        action != serde_json::Value::Null,
+        sent,
+        result,
+        matches!(unloaded, Ok(Ok(true))),
+    )
+}
+fn unconfirmed() -> PlatformError {
+    PlatformError::OutcomeUnknown(
+        "KWin did not confirm this action or script cleanup. Check the window before trying again."
+            .into(),
+    )
+}
+/// What a script's run comes to. An action is unknown unless KWin answered
+/// and its script was unloaded, except one stopped before it was asked to
+/// run, whose script is confirmed gone: nothing happened, for the reason it
+/// stopped (control ending, say).
+fn outcome(
+    action: bool,
+    sent: bool,
+    result: Result<String, PlatformError>,
+    unloaded: bool,
+) -> Result<String, PlatformError> {
+    if action && !(unloaded && (result.is_ok() || !sent)) {
+        return Err(unconfirmed());
     }
-    let body = result.map_err(|_| failed())??;
-    if action != serde_json::Value::Null
+    let body = result?;
+    if action
         && serde_json::from_str::<serde_json::Value>(&body)
             .ok()
             .is_none_or(|v| v["requested"] != true)
@@ -162,4 +200,42 @@ callDBus({name}, '/windows', 'app.ophio.WindowReply', 'publish', JSON.stringify(
         return Err(PlatformError::TargetNotFound);
     }
     Ok(body)
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn an_action_stopped_before_it_ran_is_refused_not_unknown() {
+        let stopped = || Err(PlatformError::PermissionMissing("Control ended".into()));
+        assert!(matches!(
+            outcome(true, false, stopped(), true),
+            Err(PlatformError::PermissionMissing(_))
+        ));
+        // Its script not confirmed gone, it might yet run.
+        assert!(matches!(
+            outcome(true, false, stopped(), false),
+            Err(PlatformError::OutcomeUnknown(_))
+        ));
+        // Once asked to run, a missing answer leaves it unknown.
+        assert!(matches!(
+            outcome(true, true, Err(failed()), true),
+            Err(PlatformError::OutcomeUnknown(_))
+        ));
+        let done = || Ok(r#"{"requested":true}"#.to_owned());
+        assert!(outcome(true, true, done(), true).is_ok());
+        assert!(matches!(
+            outcome(true, true, done(), false),
+            Err(PlatformError::OutcomeUnknown(_))
+        ));
+        assert!(matches!(
+            outcome(true, true, Ok(r#"{"error":"missing"}"#.into()), true),
+            Err(PlatformError::TargetNotFound)
+        ));
+        // A listing needs no cleanup confirmation.
+        assert_eq!(outcome(false, true, Ok("[]".into()), false).unwrap(), "[]");
+        assert!(matches!(
+            outcome(false, true, Err(failed()), true),
+            Err(PlatformError::TemporarilyUnavailable(_))
+        ));
+    }
 }

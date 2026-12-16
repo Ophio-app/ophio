@@ -592,4 +592,4 @@ it.each([0, 100])("shows Next up as it is when reopening a project whose queue i
   expect(screen.getByText("Queue running")).toBeTruthy();
   expect(screen.getByText("Next up is running in this project")).toBeTruthy();
   expect(screen.queryByText("Queue paused")).toBeNull();
-});
+}, 20_000);

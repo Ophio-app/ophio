@@ -655,15 +655,57 @@ impl Keys {
             return Ok(());
         }
         let (code, shift) = self.keycode(server, symbol, text)?;
-        self.held.insert(symbol, (code, shift));
+        // Recorded as held unless a press was refused outright (the lock or
+        // a cancel, checked before each one), which put nothing down: the
+        // caller forgets a refused key, so a record of it would make every
+        // later press of it a no-op, and a Shift taken for it would stay
+        // down, making later capitals small.
         if let Some(shift) = shift {
-            let users = self.shifts.entry(shift).or_default();
-            *users += 1;
-            if *users == 1 {
-                server.key(shift, true)?;
+            match self.shifts.entry(shift) {
+                std::collections::btree_map::Entry::Vacant(entry) => {
+                    match server.key(shift, true) {
+                        Err(error) if error.is_input_refusal() => return Err(error),
+                        result => {
+                            entry.insert(1);
+                            if let Err(error) = result {
+                                self.held.insert(symbol, (code, Some(shift)));
+                                return Err(error);
+                            }
+                        }
+                    }
+                }
+                std::collections::btree_map::Entry::Occupied(mut entry) => *entry.get_mut() += 1,
             }
         }
-        server.key(code, true)
+        match server.key(code, true) {
+            Err(error) if error.is_input_refusal() => {
+                // Let go of the Shift taken for it; one that can't be let
+                // go stays held, for the caller's release to retry.
+                if let Some(shift) = shift
+                    && self.unshift(server, shift).is_err()
+                {
+                    self.held.insert(symbol, (code, Some(shift)));
+                    return Err(crate::native::uncertain(error));
+                }
+                Err(error)
+            }
+            result => {
+                self.held.insert(symbol, (code, shift));
+                result
+            }
+        }
+    }
+    /// One user fewer of a Shift this pressed, releasing it with the last.
+    /// Kept until the release is sent, so release_all retries it.
+    fn unshift(&mut self, server: &mut dyn KeyServer, shift: u8) -> Result<(), PlatformError> {
+        if let Some(users) = self.shifts.get_mut(&shift) {
+            *users = users.saturating_sub(1);
+            if *users == 0 {
+                server.key(shift, false)?;
+                self.shifts.remove(&shift);
+            }
+        }
+        Ok(())
     }
     fn release(&mut self, server: &mut dyn KeyServer, symbol: u32) -> Result<(), PlatformError> {
         let Some((code, shift)) = self.held.get(&symbol).copied() else {
@@ -671,17 +713,10 @@ impl Keys {
         };
         server.key(code, false)?;
         self.held.remove(&symbol);
-        if let Some(shift) = shift
-            && let Some(users) = self.shifts.get_mut(&shift)
-        {
-            *users = users.saturating_sub(1);
-            if *users == 0 {
-                // Kept until the release is sent, so release_all retries it.
-                server.key(shift, false)?;
-                self.shifts.remove(&shift);
-            }
+        match shift {
+            Some(shift) => self.unshift(server, shift),
+            None => Ok(()),
         }
-        Ok(())
     }
     fn release_all(&mut self, server: &mut dyn KeyServer) {
         for symbol in self.held.keys().copied().collect::<Vec<_>>() {
@@ -875,6 +910,8 @@ mod tests {
         keys: Vec<(u8, bool)>,
         changes: Vec<(u8, Vec<u32>)>,
         caps_lock: bool,
+        /// A keycode whose presses the lock refuses.
+        refused: Option<u8>,
     }
     impl Server {
         fn new() -> Self {
@@ -910,6 +947,9 @@ mod tests {
             Ok(())
         }
         fn key(&mut self, code: u8, pressed: bool) -> Result<(), PlatformError> {
+            if pressed && self.refused == Some(code) {
+                return Err(PlatformError::Locked);
+            }
             self.keys.push((code, pressed));
             Ok(())
         }
@@ -960,6 +1000,29 @@ mod tests {
         );
         keys.restore_all(&mut server);
         assert_eq!(server.rows[5], row(0, 0));
+    }
+    #[test]
+    fn a_press_the_lock_refuses_leaves_nothing_held() {
+        let mut server = Server::new();
+        let mut keys = Keys::default();
+        // The screen locks between Shift and the a key of "A".
+        server.refused = Some(8);
+        assert!(matches!(
+            keys.press(&mut server, 0x41, true),
+            Err(PlatformError::Locked)
+        ));
+        assert_eq!(server.keys, [(9, true), (9, false)], "Shift is let go");
+        assert!(keys.held.is_empty() && keys.shifts.is_empty());
+        // It locks before Shift: nothing goes down at all.
+        server.keys.clear();
+        server.refused = Some(9);
+        assert!(keys.press(&mut server, 0x41, true).is_err());
+        assert!(server.keys.is_empty() && keys.held.is_empty() && keys.shifts.is_empty());
+        // Unlocked again, "A" types, with its own Shift.
+        server.refused = None;
+        keys.press(&mut server, 0x41, true).unwrap();
+        keys.release(&mut server, 0x41).unwrap();
+        assert_eq!(server.keys, [(9, true), (8, true), (8, false), (9, false)]);
     }
     #[test]
     fn shift_shared_by_two_held_capitals_stays_down_until_both_are_up() {

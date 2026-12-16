@@ -29,6 +29,7 @@ export function InboxShown({ projectId }: { projectId: string }) {
   const [count, setCount] = useState(PAGE);
   const [selected, setSelected] = useState<string | null>(null);
   const picked = shown.media.find((a) => a.artifact_id === selected);
+  const pickedVideo = picked?.media_type.startsWith("video/");
   return (
     <Section title={`From agents in ${project}`} id="inbox-from-agents">
       <div className="work-stack">
@@ -62,14 +63,18 @@ export function InboxShown({ projectId }: { projectId: string }) {
           <div className="work-inbox-part">
             <h3>Pictures and videos</h3>
             <ul className="talk-media__grid" aria-label="Pictures and videos from agents">
-              {shown.media.slice(0, count).map((a) => (
-                <li key={a.artifact_id}>
-                  <button type="button" className="talk-media__tile" onClick={() => setSelected(a.artifact_id)}
-                    aria-label={a.label ?? (a.media_type.startsWith("video/") ? "Video" : "Picture")}>
-                    <Thumbnail artifact={a} />
-                  </button>
-                </li>
-              ))}
+              {shown.media.slice(0, count).map((a) => {
+                const video = a.media_type.startsWith("video/");
+                const name = a.label || (video ? "Video" : "Picture");
+                return (
+                  <li key={a.artifact_id}>
+                    <button type="button" className="talk-media__tile" onClick={() => setSelected(a.artifact_id)}
+                      aria-label={video ? name : `View picture: ${name}`} aria-haspopup={video ? undefined : "dialog"}>
+                      <Thumbnail artifact={a} />
+                    </button>
+                  </li>
+                );
+              })}
             </ul>
             {shown.media.length > count && <Button block onClick={() => setCount((n) => n + PAGE)}>Show more</Button>}
           </div>
@@ -88,9 +93,9 @@ export function InboxShown({ projectId }: { projectId: string }) {
           </div>
         )}
       </div>
-      <Sheet open={!!picked} onClose={() => setSelected(null)} title={picked?.media_type.startsWith("video/") ? "Video" : "Picture"}
+      <Sheet open={!!picked} onClose={() => setSelected(null)} title={pickedVideo ? "Video" : "Picture details"}
         subtitle={picked?.label ?? undefined} size="tall">
-        {picked && <MediaDetail artifact={picked} taskId={shownIn(picked)} projectId={projectId} onBack={() => setSelected(null)} />}
+        {picked && <MediaDetail key={picked.artifact_id} artifact={picked} taskId={shownIn(picked)} projectId={projectId} onBack={() => setSelected(null)} zoomOnOpen={!pickedVideo} />}
       </Sheet>
     </Section>
   );

@@ -1107,6 +1107,7 @@ async fn local(
         .submit(
             &Caller::local_owner(),
             CommandEnvelope::new(Command::CreateTask {
+                goal: false,
                 origin: None,
                 from_chat: None,
                 github: None,
@@ -1129,6 +1130,7 @@ async fn local(
                 place: None,
                 browser: None,
                 conversation: None,
+                continue_outside: None,
                 access: None,
                 review,
             }),
@@ -1471,6 +1473,7 @@ async fn a_review_waiting_for_its_verifier_holds_next_up_however_long_it_waits()
             command: None,
             verifier: None,
             claimed: None,
+            posted: false,
             at: ports::Clock::now(&*r.f.clock),
             batch: crate::review_loop::Batch::Local,
         };
@@ -1896,5 +1899,132 @@ async fn a_clean_verdict_is_not_posted_for_a_head_that_changed_during_the_read()
     r.gh.answer("GET /repos/octo/app/pulls/7", newer);
     tick(&r, 11).await;
     assert!(r.gh.called("PATCH /repos/octo/app/pulls/7").is_none());
+    r.f.close().await;
+}
+
+#[tokio::test]
+async fn a_verifier_end_that_couldnt_be_acted_on_is_tried_again_without_a_restart() {
+    retry_verifier_end(false).await;
+}
+
+#[tokio::test]
+async fn a_verifier_end_is_retried_even_if_forgetting_the_end_also_failed() {
+    retry_verifier_end(true).await;
+}
+
+async fn retry_verifier_end(fail_cleanup: bool) {
+    let r = repo(true).await;
+    r.set(drafts()).await.unwrap();
+    r.open_issues(json!([]));
+    r.gh.answer(
+        "POST /repos/octo/app/issues",
+        json!({ "number": 31, "html_url": "https://github.com/octo/app/issues/31" }),
+    );
+    r.gh.answer("POST /repos/octo/app/labels", json!({}));
+    let (found_by, run) = r.start(finder(), "Find problems").await;
+    let said =
+        "```ophio-findings\n[{\"title\": \"Saving loses data\", \"severity\": \"high\"}]\n```";
+    r.ends(found_by, run, Some(said)).await;
+    // Acting on the verifier's end fails: here, the finder's run can't be
+    // read for a moment.
+    let swap = |to: RunId| {
+        (r.f.hub.write(|tx| {
+            let mut v: Verifying = tx.read().require(VERIFYING, found_by)?;
+            v.run_id = to;
+            tx.put(VERIFYING, found_by, &v)
+        }))
+        .unwrap()
+    };
+    swap(RunId::new());
+    let verifier = r.confirms(found_by, 1).await;
+    assert_eq!(r.times("POST /repos/octo/app/issues"), 0);
+    if fail_cleanup {
+        use crate::github_after::{AFTER, After};
+        let run_id = r.get(verifier).current_run.unwrap();
+        // Retry that same failed end with a read error in the transaction
+        // forgetting it. Its deletion of AFTER will roll back as well.
+        r.f.hub
+            .write(|tx| {
+                let mut v: Verifying = tx.read().require(VERIFYING, found_by)?;
+                v.claimed = Some(r.f.hub.inner.epoch);
+                tx.put(VERIFYING, found_by, &v)?;
+                tx.put(VERIFYING, verifier, &"damaged")?;
+                tx.put(
+                    AFTER,
+                    run_id,
+                    &After {
+                        run_id,
+                        claimed: None,
+                    },
+                )
+            })
+            .unwrap();
+        r.f.hub.github_after_run(run_id).await;
+        r.f.hub.write(|tx| tx.delete(VERIFYING, verifier)).unwrap();
+        let pending = r.f.hub.read(|x| x.get::<After>(AFTER, run_id)).unwrap();
+        assert!(
+            pending.is_none_or(|end| end.claimed.is_none()),
+            "the failed end is still held by this boot"
+        );
+    }
+    swap(run);
+    // The watcher's next sweep acts on it, as a restart would.
+    r.f.hub.github_after_pending().await.unwrap();
+    r.settled().await;
+    assert_eq!(r.times("POST /repos/octo/app/issues"), 1);
+    r.f.close().await;
+}
+
+#[tokio::test]
+async fn a_github_verifier_the_person_marks_failed_holds_the_findings_for_them() {
+    let r = repo(true).await;
+    r.set(drafts()).await.unwrap();
+    let said =
+        "```ophio-findings\n[{\"title\": \"Saving loses data\", \"severity\": \"high\"}]\n```";
+    let (found_by, run) = r.start(finder(), "Find problems").await;
+    r.ends(found_by, run, Some(said)).await;
+    let (verifier, checking) = r.verifier(found_by).await;
+    unresolved(&r, verifier, checking).await;
+    reconciles(&r, verifier, Reconciliation::MarkFailed).await;
+    let held = told(&r, found_by).await;
+    assert_eq!(
+        (held.kind, held.title.as_str()),
+        (
+            AttentionKind::WaitingForYou,
+            "The finder's findings weren't checked"
+        )
+    );
+    r.settled().await;
+    assert!(r.gh.called("POST /repos/octo/app/issues").is_none());
+    r.f.close().await;
+}
+
+#[tokio::test]
+async fn a_verified_review_is_posted_once_however_often_its_end_is_acted_on() {
+    let r = repo(true).await;
+    let (review, run, _fix) = reviewed_and_fixed(&r).await;
+    let v = Verifying {
+        review,
+        run_id: run,
+        command_id: CommandId::new(),
+        command: None,
+        verifier: None,
+        claimed: None,
+        posted: false,
+        at: ports::Clock::now(&*r.f.clock),
+        batch: crate::review_loop::Batch::Local,
+    };
+    (r.f.hub.write(|tx| tx.put(VERIFYING, review, &v))).unwrap();
+    // Check the run before marking anything posted. Otherwise the posted
+    // flag alone makes this assertion pass even for the wrong run.
+    let other = Verifying {
+        run_id: RunId::new(),
+        ..v.clone()
+    };
+    assert!(!r.f.hub.posting_once(&other).unwrap());
+    // A sweep acting on the end again, after saving the round failed,
+    // finds the review already posted.
+    assert!(r.f.hub.posting_once(&v).unwrap());
+    assert!(!r.f.hub.posting_once(&v).unwrap());
     r.f.close().await;
 }

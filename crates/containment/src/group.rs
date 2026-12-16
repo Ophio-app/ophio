@@ -22,6 +22,10 @@
 //! is seen. A remount can still change what that one shows, so a look that
 //! finds none left reads its options again and counts only if they held. On a
 //! Mac the system's process list says the same, and has no such options.
+//!
+//! On a Mac a run held in the system's sandbox is also ended by that: every
+//! process the sandbox holds is killed with the group, whatever session or
+//! group it moved to, and the end is confirmed only once none is left.
 use crate::{END_WITHIN, leader::Leader, unconfirmed};
 use ports::HarnessError;
 use rustix::{
@@ -51,35 +55,77 @@ pub(crate) struct Group {
     /// A user namespace link a test gives in place of the companion's own.
     #[cfg(test)]
     pub(crate) user_namespace: std::sync::OnceLock<std::path::PathBuf>,
+    /// The sandbox the run is held in, whose processes are the run's too.
+    #[cfg(target_os = "macos")]
+    sandboxed: std::sync::OnceLock<crate::sandboxed::Marker>,
 }
 
 impl Group {
+    /// Have the group's end take every process held in the sandbox `marker`
+    /// names with it.
+    #[cfg(target_os = "macos")]
+    pub(crate) fn hold_sandboxed(&self, marker: &str) -> Result<(), HarnessError> {
+        let marker = crate::sandboxed::Marker::new(marker)
+            .ok_or_else(|| HarnessError::SpawnFailed("The sandbox's name isn't valid".into()))?;
+        self.sandboxed
+            .set(marker)
+            .map_err(|_| HarnessError::SpawnFailed("The run already has a sandbox".into()))
+    }
+
+    /// Whether every process the run starts is ended with it, wherever it
+    /// goes, as it is when the run is held in a sandbox that names it.
+    pub(crate) fn holds_sandboxed(&self) -> bool {
+        #[cfg(target_os = "macos")]
+        return self.sandboxed.get().is_some();
+        #[cfg(not(target_os = "macos"))]
+        false
+    }
+
     pub(crate) fn kill(&self, leader: Option<&Leader>) -> Result<(), HarnessError> {
         let ended = self.ended.lock().unwrap_or_else(PoisonError::into_inner);
-        match leader {
-            Some(leader) if !*ended => {
-                if !leader.unreaped() {
-                    return Err(unconfirmed(
-                        "The agent was reaped before its process group was ended",
-                    ));
-                }
-                match rustix::process::kill_process_group(leader.pid, Signal::KILL) {
-                    Ok(()) | Err(Errno::SRCH) => Ok(()),
-                    // A Mac refuses to signal a group of nothing but zombies.
-                    #[cfg(target_os = "macos")]
-                    Err(Errno::PERM)
-                        if matches!(live_members(leader.pid, None, None, None), Ok(false)) =>
-                    {
-                        Ok(())
-                    }
-                    Err(e) => Err(unconfirmed(format!(
-                        "Ending the agent's process group: {}",
-                        std::io::Error::from(e)
-                    ))),
-                }
-            }
-            _ => Ok(()),
+        if *ended {
+            return Ok(());
         }
+        let group = match leader {
+            Some(leader) => Self::kill_group(leader),
+            None => Ok(()),
+        };
+        // Those that left the group are killed even where it couldn't be.
+        let sandboxed = self
+            .kill_sandboxed()
+            .map(|_| ())
+            .map_err(|e| unconfirmed(format!("Ending the programs the run's sandbox holds: {e}")));
+        group.and(sandboxed)
+    }
+
+    fn kill_group(leader: &Leader) -> Result<(), HarnessError> {
+        if !leader.unreaped() {
+            return Err(unconfirmed(
+                "The agent was reaped before its process group was ended",
+            ));
+        }
+        match rustix::process::kill_process_group(leader.pid, Signal::KILL) {
+            Ok(()) | Err(Errno::SRCH) => Ok(()),
+            // A Mac refuses to signal a group of nothing but zombies.
+            #[cfg(target_os = "macos")]
+            Err(Errno::PERM) if matches!(live_members(leader.pid, None, None, None), Ok(false)) => {
+                Ok(())
+            }
+            Err(e) => Err(unconfirmed(format!(
+                "Ending the agent's process group: {}",
+                std::io::Error::from(e)
+            ))),
+        }
+    }
+
+    /// Kills the live processes the run's sandbox holds, and says whether
+    /// there were any: those just killed may not have exited yet.
+    fn kill_sandboxed(&self) -> std::io::Result<bool> {
+        #[cfg(target_os = "macos")]
+        if let Some(marker) = self.sandboxed.get() {
+            return marker.kill();
+        }
+        Ok(false)
     }
 
     pub(crate) async fn end(&self, leader: Option<&Leader>) -> Result<(), HarnessError> {
@@ -100,6 +146,9 @@ impl Group {
                     self.status(),
                     self.user_namespace(),
                 );
+                // Killed again at each look: one may have started another
+                // between the list being read and the kill.
+                let live = live.and_then(|group| Ok(self.kill_sandboxed()? || group));
                 if matches!(live, Ok(false)) {
                     *ended = true;
                     return Ok(());
@@ -109,7 +158,7 @@ impl Group {
             if tokio::time::Instant::now() >= deadline {
                 return Err(killed.take().unwrap_or_else(|| match live {
                     Err(e) => unconfirmed(format!("Looking for the agent's processes: {e}")),
-                    Ok(_) => unconfirmed("The agent's process group still has processes"),
+                    Ok(_) => unconfirmed("The agent still has processes running"),
                 }));
             }
             tokio::time::sleep(Duration::from_millis(20)).await;

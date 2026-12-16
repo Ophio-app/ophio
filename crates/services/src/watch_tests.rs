@@ -19,6 +19,37 @@ pub(super) async fn until(what: &str, mut done: impl FnMut() -> bool) {
     }
 }
 
+/// Waits until the task's conversation shows the step `key`. The guard has
+/// seen the step's event by then: it is told of each one before it is kept.
+async fn step_kept(f: &Fixture, task_id: TaskId, key: &str) {
+    let mut more = waiting();
+    loop {
+        let QueryData::TaskTimeline { items, .. } = f
+            .hub
+            .query(
+                &Caller::local_owner(),
+                Query::TaskTimeline {
+                    task_id,
+                    before_seq: None,
+                    limit: 200,
+                },
+            )
+            .await
+            .unwrap()
+        else {
+            panic!("timeline")
+        };
+        if items
+            .iter()
+            .any(|i| matches!(&i.item, TimelineBody::Activity { key: Some(k), .. } if k == key))
+        {
+            return;
+        }
+        assert!(more(), "the guard saw it");
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+}
+
 pub(super) fn task(f: &Fixture, id: TaskId) -> Task {
     f.hub.read(|r| r.require("task", id)).unwrap()
 }
@@ -54,7 +85,7 @@ pub(super) async fn notes(f: &Fixture, task_id: TaskId) -> Vec<String> {
     items
         .into_iter()
         .filter_map(|i| match i.item {
-            TimelineBody::Note { text } => Some(text),
+            TimelineBody::Note { text, .. } => Some(text),
             _ => None,
         })
         .collect()
@@ -469,6 +500,103 @@ async fn a_person_stop_withdraws_what_the_agent_went_on_without() {
 }
 
 #[tokio::test]
+async fn a_refused_watchdog_reminder_leaves_no_timeline_note() {
+    let f = Fixture::new().await;
+    let project = running_project(&f).await;
+    let (task_id, _) = f
+        .task(
+            project,
+            TaskPlacement::StartNow,
+            &Caller::local_owner(),
+            false,
+        )
+        .await;
+    let run_id = run_started(&f, task_id).await;
+    working(&f, run_id).await;
+    f.harness
+        .controls
+        .refuse_message
+        .store(true, Ordering::SeqCst);
+    f.clock.advance(QUIET_NUDGE);
+    f.hub.guard_liveness().await.unwrap();
+    assert_eq!(texts(&f).len(), 1, "the watchdog attempted a reminder");
+    assert!(
+        !notes(&f, task_id)
+            .await
+            .iter()
+            .any(|n| n.contains("No sign of work"))
+    );
+    // A refused reminder isn't counted as sent: the next pass tries again.
+    f.harness
+        .controls
+        .refuse_message
+        .store(false, Ordering::SeqCst);
+    f.hub.guard_liveness().await.unwrap();
+    assert_eq!(texts(&f).len(), 2, "the watchdog retried the reminder");
+    assert!(
+        notes(&f, task_id)
+            .await
+            .iter()
+            .any(|n| n.contains("No sign of work"))
+    );
+    // Once taken, it is not sent again.
+    f.hub.guard_liveness().await.unwrap();
+    assert_eq!(texts(&f).len(), 2, "a delivered reminder is sent once");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_queued_watchdog_reminder_is_not_reported_as_delivered() {
+    let f = Fixture::new().await;
+    let project = running_project(&f).await;
+    let (task_id, _) = f
+        .task(
+            project,
+            TaskPlacement::StartNow,
+            &Caller::local_owner(),
+            false,
+        )
+        .await;
+    let run_id = run_started(&f, task_id).await;
+    working(&f, run_id).await;
+    *f.harness.controls.delivery.lock().unwrap() = DeliveryState::QueuedForBoundary;
+    f.clock.advance(QUIET_NUDGE);
+    f.hub.guard_liveness().await.unwrap();
+    assert!(
+        notes(&f, task_id)
+            .await
+            .iter()
+            .any(|n| n.contains("was queued, but hasn't reached the agent yet"))
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_native_denial_still_releases_the_wait_if_guidance_is_refused() {
+    let f = Fixture::new().await;
+    let (_, task_id, run_id, approval_id) = asked(&f).await;
+    f.harness
+        .controls
+        .refuse_message
+        .store(true, Ordering::SeqCst);
+    carried_on(&f, run_id, approval_id).await;
+    assert_eq!(f.harness.controls.resolutions.load(Ordering::SeqCst), 1);
+    assert_eq!(texts(&f), vec![GUIDANCE.to_string()]);
+    assert_eq!(approval(&f, approval_id).state, ApprovalState::Pending);
+    let timeline = notes(&f, task_id).await;
+    assert!(timeline.iter().any(|n| n.contains(
+        "declined the request for now but could not confirm that any instructions reached the agent"
+    )));
+    assert!(
+        !timeline
+            .iter()
+            .any(|n| n.contains("told the agent to carry on"))
+    );
+    assert_eq!(f.hub.carry_on_unanswered().await.unwrap(), 0);
+    f.close().await;
+}
+
+#[tokio::test]
 async fn a_quiet_turn_is_reminded_then_stopped_and_next_up_goes_on() {
     let f = Fixture::new().await;
     let owner = Caller::local_owner();
@@ -492,12 +620,12 @@ async fn a_quiet_turn_is_reminded_then_stopped_and_next_up_goes_on() {
     assert_eq!(texts(&f).len(), 1);
 
     // Work it shows puts the clock back.
-    let before = task(&f, task_id).revision;
     f.harness
         .emit(
             run_id,
             ports::HarnessEvent::Activity {
                 key: "read".into(),
+                evidence: None,
                 tool: "Read".into(),
                 summary: "Read".into(),
                 status: ActivityStatus::Succeeded,
@@ -505,7 +633,7 @@ async fn a_quiet_turn_is_reminded_then_stopped_and_next_up_goes_on() {
             },
         )
         .await;
-    until("the guard saw it", || task(&f, task_id).revision > before).await;
+    step_kept(&f, task_id, "read").await;
     f.clock.advance(QUIET_STOP - QUIET_NUDGE);
     f.hub.guard_liveness().await.unwrap();
     assert_eq!(f.harness.controls.interrupts.load(Ordering::SeqCst), 0);
@@ -518,6 +646,9 @@ async fn a_quiet_turn_is_reminded_then_stopped_and_next_up_goes_on() {
     })
     .await;
     assert!(!queue(&f, project).paused);
+    // What marked the stop as Ophio's own was read once, and is gone.
+    let marks = f.hub.read(|r| r.list::<bool>(crate::watchdog::GUARD_STOP));
+    assert!(marks.unwrap().is_empty());
     let headline = f
         .hub
         .read(|r| r.list::<AttentionItem>("attention"))
@@ -557,12 +688,12 @@ async fn a_turn_that_waits_is_told_to_ask_to_be_woken_and_one_waiting_on_a_perso
         .await;
     let run_id = run_started(&f, task_id).await;
     working(&f, run_id).await;
-    let before = task(&f, task_id).revision;
     f.harness
         .emit(
             run_id,
             ports::HarnessEvent::Activity {
                 key: "watch".into(),
+                evidence: None,
                 tool: "Bash".into(),
                 summary: "Bash".into(),
                 status: ActivityStatus::Running,
@@ -570,7 +701,7 @@ async fn a_turn_that_waits_is_told_to_ask_to_be_woken_and_one_waiting_on_a_perso
             },
         )
         .await;
-    until("the guard saw it", || task(&f, task_id).revision > before).await;
+    step_kept(&f, task_id, "watch").await;
     f.clock.advance(WAIT_NUDGE);
     f.hub.guard_liveness().await.unwrap();
     let told = texts(&f);
@@ -663,20 +794,23 @@ async fn an_agent_asked_to_watch_ends_its_turn_and_is_woken_when_it_asked() {
         task(&f, task_id).current_run != Some(run_id)
     })
     .await;
-    run_started(&f, task_id).await;
-    let prompt = f
+    let wake_run = run_started(&f, task_id).await;
+    let spec = f
         .harness
         .specs
         .lock()
         .unwrap()
-        .last()
+        .iter()
+        .find(|s| s.run_id == wake_run)
         .unwrap()
-        .prompt
-        .text
         .clone();
+    assert_eq!(spec.started_by, ports::RunStarter::Ophio);
     assert!(
-        prompt.starts_with("You asked Ophio to wake you: the checks on PR #12\nCheck on it now."),
-        "{prompt}"
+        spec.prompt
+            .text
+            .starts_with("You asked Ophio to wake you: the checks on PR #12\nCheck on it now."),
+        "{}",
+        spec.prompt.text
     );
     assert!(task(&f, task_id).wake.is_none());
     assert!(
@@ -852,6 +986,7 @@ fn time_spent_waiting_on_the_person_is_not_quiet_time() {
     l.saw(
         &ports::HarnessEvent::Activity {
             key: "edit".into(),
+            evidence: None,
             tool: "Edit".into(),
             summary: "Edit".into(),
             status: ActivityStatus::Succeeded,
@@ -920,6 +1055,8 @@ async fn the_agent_checks_whether_it_may_ask_and_a_question_while_they_are_off_g
 
     // Asked through Claude Code's prompt, it is answered at once.
     let binding = BridgeBinding {
+        proposal_exposure: Default::default(),
+        helper_exposure: Default::default(),
         checks: false,
         run_id,
         target_id: None,

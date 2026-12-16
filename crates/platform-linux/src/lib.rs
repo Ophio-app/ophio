@@ -40,7 +40,7 @@ use ports::{
 };
 use protocol::{
     capability::Availability,
-    control::{ControlTarget, TargetGeometry, TargetKind},
+    control::{CONTROL_PASTE_FEATURE, ControlTarget, TargetGeometry, TargetKind},
     ids::TargetId,
 };
 use std::{collections::BTreeMap, sync::Arc};
@@ -151,6 +151,11 @@ impl LinuxDesktop {
                 .ok_or_else(|| PlatformError::Native("geometry revision exhausted".into()))?;
             catalog.outputs = outputs.clone();
         }
+        let features = if self.driver.paste_supported() {
+            vec![CONTROL_PASTE_FEATURE.into()]
+        } else {
+            Vec::new()
+        };
         let mut targets = Vec::new();
         for output in &outputs {
             let id = *catalog.ids.entry(output.name.clone()).or_default();
@@ -162,6 +167,7 @@ impl LinuxDesktop {
                 geometry: geometry(output, catalog.revision),
                 capture: capabilities.capture.clone(),
                 input: capabilities.input.clone(),
+                features: Some(features.clone()),
             });
         }
         if outputs.len() > 1 {
@@ -175,6 +181,7 @@ impl LinuxDesktop {
                 geometry: geometry(&output, catalog.revision),
                 capture: capabilities.capture.clone(),
                 input: capabilities.input.clone(),
+                features: Some(features.clone()),
             });
         }
         Ok((outputs, targets))

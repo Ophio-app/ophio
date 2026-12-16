@@ -239,13 +239,17 @@ export default function SafetyStrip({
   const { tasks, relevant, human, targets, controls, focusedTarget } = useRail(except);
   // Live anywhere, not only in what this screen leaves to the rail, as the
   // header's count shows only while nothing is: one of the two is always up.
-  const live = useRail().live;
-  const leaving = useLeaving(session, human?.lease);
+  const { live, human: activeHuman } = useRail();
+  // A window-close confirmation leaves Stop in the collapsed rail. Keep
+  // Leave control behind its Safety toggle, away from the confirmation.
+  const windowConfirmation = !!dismiss && !!except?.targetId;
+  const leaveView = windowConfirmation ? activeHuman : human;
+  const leaving = useLeaving(session, leaveView?.lease);
   const online = useLink().state === "online";
   const stopped = useStopped(except?.taskId);
   const openTask = useOpenTask();
   const all = expanded;
-  const shown = tasks.length > 0 || relevant.length > 0 || (all && stopped.length > 0);
+  const shown = tasks.length > 0 || relevant.length > 0 || (windowConfirmation && !!leaveView) || (all && stopped.length > 0);
   // Expanded, the rail covers the page, so Back collapses it before anything
   // else. The page stays readable behind it; the rail is not a modal.
   useBackLayer(all && shown, () => setExpanded(false));
@@ -257,7 +261,9 @@ export default function SafetyStrip({
   const lead = tasks[0];
   const holder = lead && relevant.some((v) => holdsDisplay(lead, v)) ? lead
     : tasks.find((t) => relevant.some((v) => holdsDisplay(t, v)));
-  const described = !lead ? relevant : holder ? relevant.filter((v) => holdsDisplay(holder, v)) : [];
+  const described = !lead
+    ? (windowConfirmation && !relevant.length && leaveView ? [leaveView] : relevant)
+    : holder ? relevant.filter((v) => holdsDisplay(holder, v)) : [];
   const describe = (v: TargetControlView) => `${targets.find((t) => t.target_id === v.target_id)?.label ?? "Display"}${holder && holder !== lead ? ` held by ${holder.title}` : ""} · ${inputState(v, profile.deviceId, leaving)}`;
   const caption = !online ? "Input state unknown" : described[0] ? describe(described[0]) : count;
   const paused = described.find((v) => v.desktop_lock === "locked")
@@ -301,8 +307,9 @@ export default function SafetyStrip({
         Stopped · {task.title} · {outcome ?? "Waiting for the computer’s receipt…"}
       </p>)}
     </div>
-    {online && human?.lease && <Button variant="stop-outline" className="intervention" icon={LogOut} disabled={leaving === "pending"} onClick={() => {
-      if (human.lease) releaseHuman(session, human.lease);
+    {online && leaveView?.lease && (!windowConfirmation || all) && <Button variant="stop-outline" className="intervention" icon={LogOut} disabled={leaving === "pending"} onClick={() => {
+      if (leaveView.lease) releaseHuman(session, leaveView.lease);
+      if (windowConfirmation) dismiss?.();
     }}>{leaving === "pending" ? "Leaving control…" : leaving === "unknown" ? "Retry Leave control" : "Leave control"}</Button>}
     {online && all && relevant.map((view) => {
       const target = targets.find((t) => t.target_id === view.target_id);

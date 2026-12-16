@@ -16,15 +16,18 @@ import { toast } from "../../design/Toast";
 import { previewCaptureIn, previewDeliveryFocus, recordPreviewSend } from "../control/previewDelivery";
 import { recordSend } from "../../app/outbox";
 import { draftKey, type Route, type SendAttempt, type UiState, type UiStore } from "../../app/ui";
+import { journalReached } from "../../host/commandResult";
 import { CommandError, NotConnectedError, OutcomeUnknownError, type HostSession } from "../../host/session";
 import { TransferError } from "../../host/transfer";
-import type { AnnotationBundle, Command, CommandReceipt } from "../../protocol/types";
+import type { AnnotationBundle, Command, CommandReceipt, Task, UpdateNeeded } from "../../protocol/types";
+import { updateOf, updateRoute } from "../../app/updates";
 import { observedReplyForTask, refreshFromSnapshot, type HostState } from "../../state/projection";
 import { uuidv7 } from "../../protocol/ids";
 import { taskBadge, taskHeadingFocus } from "./TaskBar";
 import { annotationStore, editedSinceSent, holdLabels, markSent, releaseLabels, toBundle } from "../../state/annotations";
 import { placeMoments } from "../annotate/WatchView";
 import { NEW_CONVERSATION } from "./conversation";
+import { CHAT_GOAL_FEATURE, NEW_GOAL } from "./goal";
 import { unplacedMoments } from "../annotate/watch";
 import { consumeFiles, MissingFile, uploadFiles, withFiles } from "./chatFiles";
 
@@ -105,7 +108,7 @@ function completeOnce(app: App, commandId: string): boolean {
 }
 
 /** Follow a created task while making a change of project explicit. */
-export function selectCreatedTask(app: App, projectId: string, taskId: string): boolean {
+function selectCreatedTask(app: App, projectId: string, taskId: string): boolean {
   const switched = app.ui.get().projectId !== projectId;
   app.ui.selectCreated(projectId, taskId);
   if (switched) toast(`Switched to ${app.session.state.get().projects[projectId]?.name ?? "the task’s project"} for this task`);
@@ -151,7 +154,7 @@ function delivered(app: App, projectId: string, draftTaskId: string | null, body
   const home = body?.command === "create_task" ? body.project_id : projectId;
   const where = state.projects[home]?.name;
   const said = receipt.status === "duplicate" ? `${profile.name} already had it`
-    : body?.command === "create_task" ? `${body.conversation ? "Conversation started" : body.placement.mode === "queue" ? "Added to Next up" : "Task started"}${where ? ` in ${where}` : ""}`
+    : body?.command === "create_task" ? `${body.goal ? "Goal started" : body.conversation ? "Conversation started" : body.placement.mode === "queue" ? "Added to Next up" : "Task started"}${where ? ` in ${where}` : ""}`
     // Talk asks read-only only for a summary.
     : body?.command === "resume_task" && body.read_only ? (title ? `Asked “${title}” for a summary` : "Asked for a summary")
     : body?.command === "resume_task" && body.mode === "work" && task?.conversation ? "Moved to Tasks"
@@ -160,6 +163,16 @@ function delivered(app: App, projectId: string, draftTaskId: string | null, body
     : body?.command === "queue_continuation" ? (title ? `Put “${title}” in Next up` : "Put in Next up")
     : title ? `Sent to “${title}”` : "Sent";
   const created = receipt.result?.kind === "task_created" ? receipt.result.task_id : null;
+  if (body?.command === "reply_to_scheduled_run" && created) {
+    const front = before.stacks[before.tab].at(-1);
+    if (spent && front?.screen === "receipt" && front.taskId === body.task_id && (!front.runId || front.runId === body.run_id)) {
+      ui.openTask(home, created, true);
+      announce("Reply sent in Chat");
+    } else {
+      confirmed(app, home, created, "Reply sent in Chat");
+    }
+    return;
+  }
   // Reviewing one ordered step approves only that step. Return to its card
   // after the computer confirms the task, so the rest remain actionable.
   const chat = ordered && body?.command === "create_task" && body.origin?.reviewed ? state.tasks[body.origin.chat] : undefined;
@@ -170,7 +183,7 @@ function delivered(app: App, projectId: string, draftTaskId: string | null, body
     else {
       const capture = side.get().tab === "control" ? previewCaptureIn(body, profile.hostId) : null;
       if (capture) previewDeliveryFocus(side).set({ captureId: capture, at: Date.now() });
-      if (created && (draftTaskId === null || draftTaskId === NEW_CONVERSATION)) {
+      if (created && (draftTaskId === null || draftTaskId === NEW_CONVERSATION || draftTaskId === NEW_GOAL)) {
         if (side.get().tab === "talk") taskHeadingFocus(side).set(created);
         side.selectCreated(home, created);
       }
@@ -184,8 +197,18 @@ function delivered(app: App, projectId: string, draftTaskId: string | null, body
   // Markup from a preview, sent from Control: Control shows where it went.
   const picture = watching && ui.get().tab === "control" ? previewCaptureIn(body, profile.hostId) : null;
   if (picture) previewDeliveryFocus(ui).set({ captureId: picture, at: Date.now() });
-  const fresh = draftTaskId === null || draftTaskId === NEW_CONVERSATION;
-  if (created && fresh && (watching || showsNewTask(state, ui.get(), projectId, draftTaskId === NEW_CONVERSATION))) {
+  // The preview already shows the first message optimistically. Replace it
+  // with the actual chat once its ID arrives, unless the person left the view.
+  const outside = body?.command === "create_task" ? body.continue_outside : undefined;
+  const front = before.stacks[before.tab].at(-1);
+  if (created && outside && front?.screen === "carry_on" && front.harness === outside.harness && front.nativeSession === outside.native_session) {
+    taskHeadingFocus(ui).set(created);
+    ui.selectCreated(home, created);
+    announce(said);
+    return;
+  }
+  const fresh = draftTaskId === null || draftTaskId === NEW_CONVERSATION || draftTaskId === NEW_GOAL;
+  if (created && fresh && (watching || showsNewTask(state, ui.get(), projectId, draftTaskId))) {
     if (ui.get().tab === "talk") {
       taskHeadingFocus(ui).set(created);
       if (!selectCreatedTask(app, home, created)) announce(said);
@@ -197,8 +220,11 @@ function delivered(app: App, projectId: string, draftTaskId: string | null, body
 }
 
 /** Whether Talk, on its own root, shows the project's new-task draft, or its
- * new-conversation draft for a `conversation`. */
-function showsNewTask(state: HostState, local: UiState, projectId: string, conversation = false): boolean {
+ * new-chat draft. A late reply must not replace a different kind of draft. */
+function showsNewTask(state: HostState, local: UiState, projectId: string, draftTaskId: string | null): boolean {
+  const conversation = draftTaskId !== null;
+  const goal = draftTaskId === NEW_GOAL;
+  if (goal !== (local.goalProjectId === projectId) || (goal && !state.capabilities?.features.includes(CHAT_GOAL_FEATURE))) return false;
   const selected = local.taskByProject[projectId];
   // A chosen task the computer no longer has leaves its draft showing, as
   // does a new conversation begun with nothing chosen.
@@ -216,6 +242,8 @@ export interface SendRequest {
   annotationId: string | null;
   label: string;
   expectedRevision?: number | null;
+  /** The chat a reply was written to, as the person saw it: `expectedRevision` is its revision. */
+  seen?: Task;
   /** A read-only question asked in the task's session, not the draft's words. */
   readOnly?: boolean;
   /** A conversation carried on as a task, in words written for that. */
@@ -227,6 +255,39 @@ export type SendOutcome = ({ ok: true; receipt: CommandReceipt } | { ok: false; 
   /** Another pane owns the UI follow-up. */
   joined?: boolean;
 };
+
+/** How often a chat reply goes again when only the chat's version number had moved. */
+const STALE_RETRIES = 2;
+
+/**
+ * What moves on in a chat without changing what a reply to it means: its
+ * version and time, the line and counts shown beside it, its name, and what
+ * it watches or works towards. Anything else, including a field added
+ * later, sends the reply back to the person.
+ */
+const MOVES_ON: ReadonlySet<string> = new Set<keyof Task>(["revision", "updated_at", "status_line", "attention_count", "title", "notify_done", "repeat_offer", "goal", "wake"]);
+
+function sameValue(a: unknown, b: unknown): boolean {
+  if (a === b) return true;
+  if (typeof a !== "object" || typeof b !== "object" || a === null || b === null || Array.isArray(a) !== Array.isArray(b)) return false;
+  const x = a as Record<string, unknown>, y = b as Record<string, unknown>;
+  const keys = new Set([...Object.keys(x), ...Object.keys(y)]);
+  for (const k of keys) if (!sameValue(x[k], y[k])) return false;
+  return true;
+}
+
+/**
+ * Whether the chat `now` is still the one the person replied to: the same
+ * turn ended the same way, with the same agent, model and access. The
+ * computer counts versions the phone may not have seen yet, so a reply it
+ * refuses as out of date is sent again when this holds.
+ */
+export function sameChat(seen: Task, now: Task): boolean {
+  const x = seen as unknown as Record<string, unknown>, y = now as unknown as Record<string, unknown>;
+  const keys = new Set([...Object.keys(x), ...Object.keys(y)]);
+  for (const k of keys) if (!MOVES_ON.has(k) && !sameValue(x[k], y[k])) return false;
+  return true;
+}
 
 export function send(app: App, req: SendRequest, progress: (detail: string | null) => void): Promise<SendOutcome> {
   return onceSending(app, req.projectId, req.draftTaskId, req.label, (sharedProgress) =>
@@ -256,6 +317,7 @@ async function prepareAndSend(app: App, req: SendRequest, progress: (detail: str
     // The markup goes as it is at the tap. Each comment made over a video
     // goes with its moment, or as general; edits made meanwhile wait for
     // the next message.
+    store.savePendingComment(req.annotationId);
     const taken = store.take(req.annotationId);
     try {
       progress("Preparing the markup");
@@ -293,44 +355,58 @@ async function prepareAndSend(app: App, req: SendRequest, progress: (detail: str
   const body: Command = built.command === "resume_task" && observed_reply ? { ...built, observed_reply } : built;
   const delivery = body.command === "send_message" ? body.delivery : undefined;
   progress(null);
-  // Record the request before it leaves the phone: if the app stops before
-  // the answer, the next start asks about this id instead of sending anew.
-  const commandId = uuidv7();
-  outgoingId = commandId;
-  const previousId = ui.draft(req.projectId, req.draftTaskId)?.attempt?.commandId;
-  if (previousId) sendState(ui).origins.delete(previousId);
-  rememberOrigin(app, commandId);
-  const historyId = session.commandHistory;
-  const expectedRevision = req.expectedRevision ?? null;
   const markup = req.annotationId ? (store.prepared.get(req.annotationId) ?? null) : null;
-  const attempt: SendAttempt = {
-    phase: "sending",
-    historyId,
-    at: Date.now(),
-    commandId,
-    delivery,
-    detail: `Waiting for ${profile.name} to answer.`,
-    text: req.text,
-    annotationId: req.annotationId,
-    ...(req.readOnly ? { readOnly: true } : {}),
-    ...(req.asTask ? { asTask: true } : {}),
-    body,
-    expectedRevision,
-    markup,
-    ...sentFiles,
+  // An ordinary chat reply, with the chat exactly as the person saw it.
+  const seen = body.command === "resume_task" && !body.read_only && body.mode === undefined && !req.readOnly && !req.asTask
+    && req.seen?.conversation && req.seen.task_id === body.task_id && req.seen.revision === req.expectedRevision ? req.seen : undefined;
+  const attemptAt = async (expectedRevision: number | null, retries: number): Promise<SendOutcome> => {
+    // Record the request before it leaves the phone: if the app stops before
+    // the answer, the next start asks about this id instead of sending anew.
+    const commandId = uuidv7();
+    outgoingId = commandId;
+    const previousId = ui.draft(req.projectId, req.draftTaskId)?.attempt?.commandId;
+    if (previousId) sendState(ui).origins.delete(previousId);
+    rememberOrigin(app, commandId);
+    const historyId = session.commandHistory;
+    const attempt: SendAttempt = {
+      phase: "sending",
+      historyId,
+      at: Date.now(),
+      commandId,
+      delivery,
+      detail: `Waiting for ${profile.name} to answer.`,
+      text: req.text,
+      annotationId: req.annotationId,
+      ...(req.readOnly ? { readOnly: true } : {}),
+      ...(req.asTask ? { asTask: true } : {}),
+      body,
+      expectedRevision,
+      markup,
+      ...sentFiles,
+    };
+    // The markup now holds its letters under this send until its outcome is
+    // known, whatever later sends on this message do to its attempt.
+    if (req.annotationId && markup) {
+      holdLabels(store, req.annotationId, commandId, markup.labels);
+      holder = commandId;
+    }
+    ui.saveDraft(req.projectId, req.draftTaskId, { attempt });
+    if (req.annotationId) store.preparing.delete(req.annotationId);
+    const saved = recorded(app, req.projectId, req.draftTaskId, attempt);
+    if (!(typeof saved === "boolean" ? saved : await saved)) return fail({ ...unrecorded(profile.name), delivery });
+    const sent = { text: req.text, annotationId: req.annotationId, markup, commandId, ...sentFiles };
+    // The computer refused this id as out of date. If only the chat's version
+    // number had moved, the same words go again under a new id.
+    const again = seen && retries > 0 ? (now: Task): Promise<SendOutcome> | null => {
+      if (!sameChat(seen, now)) return null;
+      letGo(app, req.annotationId, holder);
+      holder = null;
+      sendState(ui).origins.delete(commandId);
+      return attemptAt(now.revision, retries - 1);
+    } : undefined;
+    return deliver(app, req.projectId, req.draftTaskId, { body, commandId, expectedRevision, label: req.label, sent, seen, again }, (a) => fail({ ...a, historyId, delivery }));
   };
-  // The markup now holds its letters under this send until its outcome is
-  // known, whatever later sends on this message do to its attempt.
-  if (req.annotationId && markup) {
-    holdLabels(store, req.annotationId, commandId, markup.labels);
-    holder = commandId;
-  }
-  ui.saveDraft(req.projectId, req.draftTaskId, { attempt });
-  if (req.annotationId) store.preparing.delete(req.annotationId);
-  const saved = recorded(app, req.projectId, req.draftTaskId, attempt);
-  if (!(typeof saved === "boolean" ? saved : await saved)) return fail({ ...unrecorded(profile.name), delivery });
-  const sent = { text: req.text, annotationId: req.annotationId, markup, commandId, ...sentFiles };
-  return deliver(app, req.projectId, req.draftTaskId, { body, commandId, expectedRevision, label: req.label, sent }, (a) => fail({ ...a, historyId, delivery }));
+  return attemptAt(req.expectedRevision ?? null, STALE_RETRIES);
 }
 
 /**
@@ -355,14 +431,20 @@ function recorded(app: App, projectId: string, draftTaskId: string | null, attem
  * before anything left is said as it is.
  */
 function unprepared(e: unknown, computer: string, what = "the markup"): Omit<SendAttempt, "at" | "text"> {
+  if (e instanceof TransferError && e.unconfirmed) {
+    return { phase: "failed", commandId: null, detail: `The chat message wasn’t sent. The file may already be on ${computer}. Check Transfers before trying again.` };
+  }
   const stage = `Couldn’t upload ${what}. Nothing was sent to ${computer}.`;
   if (e instanceof MissingFile) return { phase: "failed", commandId: null, detail: `${e.message} Nothing was sent to ${computer}.` };
   const lost = e instanceof NotConnectedError || e instanceof OutcomeUnknownError || (e instanceof TransferError && e.resumable)
     || (e instanceof CommandError && e.error.code === "outcome_unknown");
   if (lost) return { phase: "not_delivered", commandId: null, detail: stage };
   const why = e instanceof CommandError ? describeProtocolError(e.error) : e instanceof TransferError ? e.message : null;
-  return { phase: "failed", commandId: null, detail: why ? `${stage} ${why}` : (e as Error).message };
+  return { phase: "failed", commandId: null, detail: why ? `${stage} ${why}` : (e as Error).message, ...withUpdate(updateOf(e)) };
 }
+
+/** Keeps an update the computer named, and only one this app can open. */
+const withUpdate = (update: UpdateNeeded | null | undefined): { update?: UpdateNeeded } => update && updateRoute(update) ? { update } : {};
 
 const unrecorded = (computer: string): Omit<SendAttempt, "at" | "text"> => ({
   phase: "failed",
@@ -393,7 +475,8 @@ async function repeatSend(app: App, projectId: string, draftTaskId: string | nul
   rememberOrigin(app, commandId);
   const expectedRevision = attempt.expectedRevision ?? null;
   const fail = (a: Omit<SendAttempt, "at" | "text">): SendOutcome => {
-    const next: SendAttempt = { ...attempt, ...a, at: Date.now() };
+    const { update: _, ...earlier } = attempt;
+    const next: SendAttempt = { ...earlier, ...a, at: Date.now() };
     if (next.phase !== "unknown") {
       letGo(app, attempt.annotationId, commandId);
       sendState(app.ui).origins.delete(commandId);
@@ -429,12 +512,19 @@ async function deliver(
   app: App,
   projectId: string,
   draftTaskId: string | null,
-  out: { body: Command; commandId: string; expectedRevision: number | null; label: string; sent: Sent },
+  out: { body: Command; commandId: string; expectedRevision: number | null; label: string; sent: Sent;
+    /** The chat as the person saw it, when a refusal should say what changed since then. */
+    seen?: Task;
+    /** Sends a refused chat reply again when `now` is still the chat it was written to; null when it isn't. */
+    again?: (now: Task) => Promise<SendOutcome> | null },
   fail: (a: Omit<SendAttempt, "at" | "text">) => SendOutcome,
 ): Promise<SendOutcome> {
   const { session, platform, profile } = app;
   const { body, commandId } = out;
-  const accepted = (receipt: CommandReceipt): SendOutcome => {
+  const accepted = async (receipt: CommandReceipt): Promise<SendOutcome> => {
+    // The answer comes ahead of the message's own record. Keep the words in
+    // the composer, still sending, until the conversation shows them.
+    await journalReached(session, receipt.seq);
     if (!completeOnce(app, commandId)) return { ok: true, receipt };
     const origin = sendState(app.ui).origins.get(commandId) ?? app;
     sendState(app.ui).origins.delete(commandId);
@@ -451,33 +541,45 @@ async function deliver(
     return receipt ? accepted(receipt) : fail({ phase: "unknown", commandId, detail, body, expectedRevision: out.expectedRevision, markup: out.sent.markup });
   };
   try {
-    return accepted(await session.command(body, { label: out.label, expectedRevision: out.expectedRevision, commandId }));
+    return await accepted(await session.command(body, { label: out.label, expectedRevision: out.expectedRevision, commandId }));
   } catch (e) {
     if (e instanceof CommandError) {
       if (e.error.code === "outcome_unknown") return unknown(`${e.error.message} Look at the conversation before sending again.`);
       if (e.error.code === "stale_revision" && body.command === "resume_task") {
-        const before = session.state.get().tasks[body.task_id];
-        let detail = "The task changed. Your message was not sent.";
+        // What the person saw, not what has arrived since: the phone may have
+        // caught up between the send and its refusal.
+        const before = out.seen ?? session.state.get().tasks[body.task_id];
+        const chat = !!before?.conversation;
+        let detail = chat ? "This chat changed before your message arrived, so it was not sent." : "The task changed. Your message was not sent.";
+        let loaded = false;
         try {
           const snapshot = await session.query({ kind: "snapshot" });
           session.state.set((state) => refreshFromSnapshot(state, snapshot, Date.now()));
+          loaded = true;
+        } catch {
+          detail += chat ? " The chat could not be loaded. Reconnect, then send it again." : " The current task could not be loaded. Reconnect and review it before continuing.";
+        }
+        if (loaded) {
           const current = session.state.get();
           const after = current.tasks[body.task_id];
+          const retried = after && out.again?.(after);
+          if (retried) return retried;
           if (after) {
             const changes = [
-              before?.title !== after.title ? `Title: ${after.title}.` : "",
+              before?.title !== after.title ? `${chat ? "Its name is now" : "Title:"} ${after.title}.` : "",
               before?.state !== after.state ? `Now ${taskBadge(after, after.current_run ? current.runs[after.current_run] : undefined, current.queues[after.project_id]).label}.` : "",
-              before?.current_run !== after.current_run ? "The computer reported a different run." : "",
+              before?.current_run !== after.current_run ? chat ? "A new reply started in the meantime." : "The computer reported a different run." : "",
               before?.status_line !== after.status_line ? after.status_line : "",
             ].filter(Boolean).join(" ");
-            detail += ` ${changes || "The computer reported a newer version of this task."} Review the task before choosing Continue again.`;
-          } else detail += " The task is no longer on this computer.";
-        } catch {
-          detail += " The current task could not be loaded. Reconnect and review it before continuing.";
+            detail += chat
+              ? `${changes && ` ${changes}`} Check the chat, then send it again.`
+              : ` ${changes || "The computer reported a newer version of this task."} Review the task before choosing Continue again.`;
+          } else detail += chat ? " The chat is no longer on this computer." : " The task is no longer on this computer.";
         }
         return fail({ phase: "rejected", commandId: null, detail });
       }
-      return fail({ phase: "rejected", commandId: null, detail: describeProtocolError(e.error) });
+      const outside = body.command === "create_task" && body.continue_outside;
+      return fail({ phase: "rejected", commandId: null, detail: (outside && e.error.message) || describeProtocolError(e.error), ...withUpdate(e.error.update) });
     }
     if (e instanceof OutcomeUnknownError) return unknown(`The connection dropped before ${profile.name} answered. It may have arrived.`);
     if (e instanceof NotConnectedError)
@@ -568,6 +670,7 @@ export function settle(app: App, projectId: string, draftTaskId: string | null, 
         body: null,
         at: Date.now(),
         detail: receipt.error ? describeProtocolError(receipt.error) : "Refused.",
+        ...withUpdate(receipt.error?.update),
       },
     });
     return;
@@ -609,7 +712,7 @@ function queryStatus(app: App, projectId: string, draftTaskId: string | null, at
  */
 function journaled(session: HostSession, commandId: string, body: Command | null | undefined): CommandReceipt | null {
   const progress = session.state.get().commandStages[commandId];
-  if (!progress || (body?.command === "create_task" && progress.result?.kind !== "task_created")) return null;
+  if (!progress || ((body?.command === "create_task" || body?.command === "reply_to_scheduled_run") && progress.result?.kind !== "task_created")) return null;
   return { command_id: commandId, status: "accepted", seq: null, result: progress.result ?? null, error: null };
 }
 

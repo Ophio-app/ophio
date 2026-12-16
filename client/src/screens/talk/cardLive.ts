@@ -12,7 +12,7 @@ import { latestRun } from "../work/logic";
 import { taskAttentionReason } from "../work/taskActivity";
 import { taskRowBadge } from "./TaskBar";
 
-export interface CardLive {
+interface CardLive {
   label: string;
   tone: Tone;
   /** What it waits on the person for, when it does. */

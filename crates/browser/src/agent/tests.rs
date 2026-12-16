@@ -293,6 +293,13 @@ new WebSocket("wss://auth.site.test:{https}/socket-" + location.hash.slice(1));
 <\/script>`], {{type: "text/html"}}));
 </script>"#
         )),
+        // A page that uploads more than the browser's pipe takes in one
+        // message.
+        (_, "/uploads") => ok(r#"<title>Uploading</title><script>
+fetch("/upload-sink", {method: "POST", body: "x".repeat(10 * 1024 * 1024)})
+  .then(() => document.title = "Uploaded", () => document.title = "Upload failed");
+</script>"#
+            .into()),
         // A link to whatever address follows the `?`.
         (_, "/link") => ok(format!(
             r#"<title>Link</title><a href="{0}">Go</a> <a href="{0}" target=_blank>New</a> <button onclick="window.open('{0}')">Pop</button>"#,
@@ -1809,4 +1816,62 @@ async fn a_page_stays_when_a_frame_its_task_is_kept_from_is_refused() {
     browser.press(task, "Tab").await.unwrap();
     assert_eq!(browser.page(task).await.unwrap().title, "Framed");
     browser.shut_down().await;
+}
+
+/// A message from the browser too large to read whole is passed over, and
+/// the browser stays usable: one used to end the pipe, leaving every task's
+/// browser unusable until it closed while idle.
+#[tokio::test]
+async fn a_page_cannot_end_the_browser_with_an_oversized_message() {
+    let fixture = Fixture::start().await;
+    let browser = fixture.browser();
+    let (task, _) = fixture.register(&browser, &[]);
+    let (other, _) = fixture.register(&browser, &[]);
+    browser
+        .open(other, &fixture.url("other.test", "/red"), false)
+        .await
+        .unwrap();
+    let running = browser.shared.current().unwrap();
+    // The paused upload is too large to read, so it is refused rather than
+    // left waiting.
+    browser
+        .open(task, &fixture.url("site.test", "/uploads"), false)
+        .await
+        .unwrap();
+    // Making and passing over the large message takes a while on a busy
+    // computer.
+    let mut title = String::new();
+    for _ in 0..300 {
+        title = browser.page(task).await.unwrap().title;
+        if title != "Uploading" {
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    }
+    // A call whose answer is too large learns so at once, rather than
+    // waiting out its time.
+    let session = {
+        let state = running.lock();
+        state.tabs[&state.current[&task]].session.clone()
+    };
+    let replied = running
+        .pipe
+        .call(
+            Some(&session),
+            "Runtime.evaluate",
+            json!({"expression": "'z'.repeat(9 * 1024 * 1024)", "returnByValue": true}),
+        )
+        .await;
+    // Every task's pages keep working in the same browser.
+    let page = browser.page(other).await;
+    let same = browser
+        .shared
+        .current()
+        .is_some_and(|now| Arc::ptr_eq(&now, &running));
+    browser.shut_down().await;
+    assert_eq!(title, "Upload failed");
+    assert!(!fixture.seen().iter().any(|s| s.path == "/upload-sink"));
+    assert!(matches!(replied, Err(voice_control::Error::Unavailable(_))));
+    assert_eq!(page.unwrap().title, "Red");
+    assert!(same, "the browser was started again");
 }

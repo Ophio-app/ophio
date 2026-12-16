@@ -16,6 +16,7 @@ const TOGETHER_MS = 6_000;
 /** `crates/services/src/github_run.rs`. */
 const CARRY_ON = "Carry on where you stopped.";
 const PAUSED = "Run all is paused. Resume it to carry on.";
+const QUEUE_PAUSED = "Next up is paused. Resume it to let tasks start.";
 /** `NOT_A_REPO` and its wording in `github_project`. */
 const NOT_A_REPO = "This project's folder isn't a Git repository, so GitHub can't be used with it. GitHub works in a project whose folder is one, with its `origin` on github.com.";
 const notARepo = (folders: ProjectFolder[]): string => {
@@ -56,6 +57,8 @@ export interface PreparedLink { github: TaskGithub; title: string | null; branch
  */
 export class GithubSim {
   readonly settings = new Map<string, GithubSettings>();
+  /** Extra projects can opt into the GitHub fixture without changing the default. */
+  readonly connectedProjects = new Set<string>([ids.pTide]);
   login = "samrivera";
   repo: GithubRepo = {
     owner: "samrivera", name: "tidewater-api", url: "https://github.com/samrivera/tidewater-api", default_branch: "main",
@@ -151,7 +154,7 @@ export class GithubSim {
     return structuredClone(this.settings.get(projectId) ?? defaultSettings());
   }
   #onGithub(projectId: string): boolean {
-    return projectId === ids.pTide;
+    return this.connectedProjects.has(projectId);
   }
   #changed(projectId: string): void {
     this.host.emit({ type: "github_changed", project_id: projectId }, { kind: "companion" }, "observed");
@@ -245,6 +248,11 @@ export class GithubSim {
   }
 
   act(action: GithubAction): CommandResult | null | Promise<CommandResult | null> {
+    if (action.action === "star_ophio") {
+      const github = this.host.accounts.view.accounts.find((account) => account.account_id === "github");
+      if (github?.state.state !== "active") throw fail("account_not_ready", "Sign in to GitHub under Accounts first.");
+      return null;
+    }
     if (action.action === "set_when_green") return this.#setWhenGreen(action);
     const id = action.project_id;
     switch (action.action) {
@@ -436,6 +444,12 @@ export class GithubSim {
         delete run.view.sorting;
         run.pausedTasks = [];
         const queue = this.host.talk.queue(projectId);
+        // Run all's own pause no longer points at its Resume, which is gone.
+        if (queue.pause_reason === PAUSED) {
+          queue.pause_reason = QUEUE_PAUSED;
+          this.host.talk.bump(queue);
+          this.host.talk.put(queue);
+        }
         const out = run.view.fixes.map((f) => this.#task(f.task_id))
           .filter((t): t is Task => t?.state === "accepted" && !t.current_run && queue.items.some((i) => i.task_id === t.task_id && i.state.state !== "started"));
         if (out.length) {
@@ -470,6 +484,8 @@ export class GithubSim {
     if (s.mode === "off") throw fail("invalid_request", "Turn GitHub on for this project first");
     const fixWith = s.workflow.fix_with;
     if (!fixWith) throw fail("invalid_request", "Choose who fixes the issues first");
+    // Start on a paused run resumes it first, so the fixes Pause stopped carry on.
+    if (this.#active(projectId)?.view.paused) await this.#run(projectId, "resume");
     let run = this.#active(projectId);
     if (!run) {
       run = { view: { started_at: Date.now(), fixes: [], paused: false, stopped: false }, pausedTasks: [] };

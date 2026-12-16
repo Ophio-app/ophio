@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useRef, useState } from "react";
 import { FileJson, KeyRound, Monitor, Pause, Play, Plus, ShieldCheck } from "lucide-react";
+import { ANTIGRAVITY_UNATTENDED_FEATURE } from "../../app/antigravityUnattended";
 import { useApp, useHost, useLink } from "../../app/context";
 import { PRODUCT_NAME, PROGRAM_NAME } from "../../brand";
 import { Age } from "../../design/Age";
@@ -13,7 +14,7 @@ import { Notice } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
 import { toast } from "../../design/Toast";
 import type { Account, AccountAction, AccountsView, PasswordManager, SignIn } from "../../protocol/types";
-import { NotAllowed } from "../../shell/NotAllowed";
+import { NotAllowed, useMay } from "../../shell/NotAllowed";
 import { Screen } from "../../shell/Screen";
 import type { RouteProps } from "../types";
 import { useWarning } from "../../app/warnings";
@@ -24,6 +25,13 @@ import "./accounts.css";
 
 const TONE: Record<Account["state"]["state"], Tone> = { active: "ok", paused: "neutral", signed_out: "neutral", needs_attention: "warn" };
 const PAUSE_WORDS = `Pause stops this account being given to ${PRODUCT_NAME}’s new tasks. Tasks already running keep what they were given. Programs you run yourself aren’t affected.`;
+// Antigravity reports which of its two sign-ins is in use.
+const METHOD_WORDS: Record<NonNullable<Account["sign_in_method"]>, string> = {
+  google: "It is signed in with a Google account.",
+  gemini_api_key: "It is using a Gemini API key.",
+};
+/** Said only by a computer from before Google’s December 2026 terms (see ANTIGRAVITY_UNATTENDED_FEATURE). */
+const GOOGLE_TERMS = `With a Google sign-in, ${PRODUCT_NAME} on this computer runs only turns you start yourself, so it won’t use it for scheduled or automatic work. Update ${PRODUCT_NAME} on the computer, or use a Gemini API key, to allow those.`;
 const PAUSE_ALL_WORDS = `Pause all stops any account being given to ${PRODUCT_NAME}’s new tasks. Tasks already running keep what they were given. Programs you run yourself aren’t affected.`;
 
 type Act = (action: AccountAction, label: string, confirm?: string) => Promise<boolean>;
@@ -37,6 +45,8 @@ export default function Accounts(_: RouteProps<"accounts">) {
   const target = useHost((s) => s.targets[0]?.target_id ?? null);
   const [open, setOpen] = useState<string | null>(null);
   const [adding, setAdding] = useState(false);
+  // A service's variable reaches every task, and a CLI login runs commands.
+  const mayAdd = useMay("terminal");
   const [busy, setBusy] = useState<string | null>(null);
   const view = accounts.view;
   const act: Act = async (action, label, confirm) => {
@@ -96,9 +106,10 @@ export default function Accounts(_: RouteProps<"accounts">) {
                     </span>} />
                 ))}
               </div>
-              <Button icon={Plus} disabled={!online} onClick={() => setAdding(true)}>Add a service</Button>
+              <Button icon={Plus} disabled={!online || !mayAdd} onClick={() => setAdding(true)}>Add a service</Button>
+              {!mayAdd && <p className="settings-meta">Adding a service also needs the Terminals permission, because what it gives tasks can change what they run.</p>}
             </Section>
-            {!view.password_manager_done && <PasswordManagerCard view={view} computer={profile.name} online={online} act={act} />}
+            {!view.password_manager_done && <PasswordManagerCard view={view} computer={profile.name} online={online} busy={busy} act={act} />}
             <History view={view} />
             <p className="settings-meta">Keys and tokens stay on {profile.name}, in {view.store}. This phone sees who each account is signed in as, never a key.</p>
           </>}
@@ -138,6 +149,7 @@ function AccountSheet({ account: a, view, online, busy, act, onSignIn, onClose }
 }) {
   const { profile } = useApp();
   const tasks = useHost((s) => s.tasks);
+  const personOnly = useHost((s) => !s.capabilities?.features.includes(ANTIGRAVITY_UNATTENDED_FEATURE));
   // Where the computer can, Sign in finishes in this phone's browser, here in the sheet.
   const flow = useSignInFlow(a.account_id);
   const flowShown = flow.phase.phase !== "idle" && flow.phase.phase !== "other" && flow.phase.phase !== "on_computer";
@@ -168,6 +180,9 @@ function AccountSheet({ account: a, view, online, busy, act, onSignIn, onClose }
     if (await act({ action: "set_key", account_id: a.account_id, key: sent }, `Saving the key for ${a.service}`, `Save the key for ${a.service}`)) {
       setKeying(false);
       toast(`Key saved for ${a.service}`);
+    } else {
+      // A refusal, a declined unlock or a dropped connection keeps what was pasted.
+      setKey((now) => now || sent);
     }
   };
   const footer = flowShown ? undefined : deleting ? <>
@@ -195,9 +210,10 @@ function AccountSheet({ account: a, view, online, busy, act, onSignIn, onClose }
         </p>
         <p className="settings-meta">
           {a.kind === "agent"
-            ? `${a.service} uses its own sign-in on ${profile.name}.`
+            ? `${a.service} uses its own sign-in on ${profile.name}.${a.sign_in_method ? ` ${METHOD_WORDS[a.sign_in_method]}` : ""}`
             : a.variables.length ? `Tasks receive ${a.variables.join(", ")} while it is active.` : null}
         </p>
+        {a.sign_in_method === "google" && personOnly && <p className="settings-meta">{GOOGLE_TERMS}</p>}
         {flowShown ? (
           <SignInFlow flow={flow} onClose={onClose} onLeave={onClose} />
         ) : deleting ? <>
@@ -209,10 +225,10 @@ function AccountSheet({ account: a, view, online, busy, act, onSignIn, onClose }
           </Notice>
           {warn.check}
         </> : keying ? (
-          <form className="settings-stack" onSubmit={(e) => { e.preventDefault(); if (key.trim()) void saveKey(); }}>
-            <TextField label={`${a.service} key`} type="password" value={key} onChange={setKey} autoFocus
+          <form className="settings-stack" onSubmit={(e) => { e.preventDefault(); if (key.trim() && !disabled) void saveKey(); }}>
+            <TextField label={a.api_key_sign_in ? "Gemini API key" : `${a.service} key`} type="password" value={key} onChange={setKey} autoFocus
               autoComplete="current-password" spellCheck={false} autoCapitalize="off" name={`${a.account_id}-key`}
-              hint={`Sent once to ${profile.name} over the paired connection and kept in ${view.store}. It is never shown again.`} />
+              hint={`Sent once to ${profile.name} over the paired connection and kept in ${view.store}. It is never shown again.${a.api_key_sign_in ? " Antigravity passes the key on to every command it runs, so those commands can read it too, and so it can’t run with a key in a chat with folder and internet limits; sign in with Google for those." : ""}`} />
           </form>
         ) : <>
           {a.needs === "client" ? (
@@ -234,6 +250,11 @@ function AccountSheet({ account: a, view, online, busy, act, onSignIn, onClose }
             <Button block variant={signedIn && !a.note ? "secondary" : "primary"} icon={ShieldCheck} disabled={disabled || signingIn}
               pending={busy === `Signing in to ${a.service}`} onClick={flow.onPhone ? () => void flow.start() : onSignIn}>
               {signedIn ? "Sign in again" : "Sign in"}
+            </Button>
+          )}
+          {a.api_key_sign_in && a.needs !== "key" && a.kind !== "api_key" && (
+            <Button block variant="quiet" icon={KeyRound} disabled={disabled || signingIn} onClick={() => setKeying(true)}>
+              {a.sign_in_method === "gemini_api_key" ? "Replace the Gemini API key" : "Use a Gemini API key"}
             </Button>
           )}
           {a.kind === "oauth" && a.needs !== "client" && (
@@ -273,8 +294,9 @@ function AccountSheet({ account: a, view, online, busy, act, onSignIn, onClose }
   );
 }
 
-function PasswordManagerCard({ view, computer, online, act }: { view: AccountsView; computer: string; online: boolean; act: Act }) {
+function PasswordManagerCard({ view, computer, online, busy, act }: { view: AccountsView; computer: string; online: boolean; busy: string | null; act: Act }) {
   const [manager, setManager] = useState<PasswordManager | null>(null);
+  const disabled = !online || !!busy;
   return (
     <article className="settings-card" aria-labelledby="password-manager-title">
       <h3 id="password-manager-title">Password manager on this computer</h3>
@@ -284,14 +306,14 @@ function PasswordManagerCard({ view, computer, online, act }: { view: AccountsVi
       </p>
       <div className="account-managers" role="group" aria-label="Password manager">
         {MANAGERS.map(([id, name]) => (
-          <Button key={id} size="sm" variant={manager === id ? "primary" : "secondary"} disabled={!online}
+          <Button key={id} size="sm" variant={manager === id ? "primary" : "secondary"} disabled={disabled}
             onClick={() => { setManager(id); void act({ action: "set_up_password_manager", manager: id }, `Opening ${name}’s extension page`).then((ok) => ok && toast(`Opened on ${computer}`)); }}>
             {name}
           </Button>
         ))}
       </div>
       <p className="settings-meta">Each opens its extension page in that browser, on {computer}’s screen.</p>
-      <Button disabled={!online} onClick={() => void act({ action: "password_manager_done" }, "Saving")}>It’s set up</Button>
+      <Button disabled={disabled} onClick={() => void act({ action: "password_manager_done" }, "Saving")}>It’s set up</Button>
     </article>
   );
 }

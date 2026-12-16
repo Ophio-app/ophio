@@ -15,21 +15,6 @@ const NAMES: Record<string, string> = {
   "→": "ArrowRight",
   "↓": "ArrowDown",
 };
-export const COMMON_KEYS = [
-  "Esc",
-  "Tab",
-  "Ctrl",
-  "Alt",
-  "Super",
-  "Shift",
-  "←",
-  "↑",
-  "↓",
-  "→",
-  "Enter",
-  "Backspace",
-];
-export const FUNCTION_KEYS = Array.from({ length: 12 }, (_, i) => `F${i + 1}`);
 export const CHORDS = ["Ctrl+C", "Ctrl+V", "Ctrl+Z", "Alt+Tab", "Super+Enter"];
 export function keyChord(label: string): InputAction {
   return {

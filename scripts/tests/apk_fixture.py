@@ -41,21 +41,18 @@ def certificate_digest(certificate: bytes) -> str:
     return hashlib.sha256(certificate).hexdigest()
 
 
-def companion_pins(public: str, personal: str) -> str:
-    """The companion source's two pins and its choice between them."""
+def companion_pins(public: str) -> str:
+    """The companion source's public pin and build-time choice."""
     return (
         f'const PUBLIC_CERT_SHA256: &str =\n    "{public}";\n'
-        f'const PERSONAL_CERT_SHA256: &str =\n    "{personal}";\n'
+        'const PERSONAL_CERT_SHA256: &str = ::core::env!("OPHIO_COMPILED_PERSONAL_CERT_SHA256");\n'
         "pub const RELEASE_CERT_SHA256: &str = if ::core::cfg!(ophio_personal_signing) {\n"
         "    PERSONAL_CERT_SHA256\n} else {\n    PUBLIC_CERT_SHA256\n};\n"
     )
 
 
-def name_release_certificate(root: Path, certificate: bytes, personal: bytes = b"personal development") -> None:
-    """Give a fixture repository the companion source naming `certificate` as
-    the public release key and `personal` as the development one."""
+def name_release_certificate(root: Path, certificate: bytes) -> None:
+    """Give a fixture repository `certificate` as the public release key."""
     source = root / "crates/companion/src/phone/mod.rs"
     source.parent.mkdir(parents=True, exist_ok=True)
-    source.write_text(
-        companion_pins(certificate_digest(certificate), certificate_digest(personal)), encoding="utf-8"
-    )
+    source.write_text(companion_pins(certificate_digest(certificate)), encoding="utf-8")

@@ -28,13 +28,9 @@ Run from `client/`:
 npm run typecheck
 npm test
 npx vite build
-node src/screens/library/lint.mjs "$ESLINT" "$TS_ESTREE" "$VISITOR_KEYS"
-node "$PRETTIER" --check 'src/screens/library/**/*.{ts,tsx,css,mjs,md}' 'src/screens/transfers/**/*.{ts,tsx,css}' src/dev/sim/library.ts src/dev/sim/transfers.ts scripts/plans/library-and-transfers.json
 node scripts/shots.mjs http://127.0.0.1:5801 /tmp/library-shots scripts/plans/library-and-transfers.json
 git diff --check
 ```
-
-The lint/format commands take the paths of already installed tools (ESLint, `@typescript-eslint/typescript-estree` and `@typescript-eslint/visitor-keys` entry points, and Prettier's `bin/prettier.cjs`); they install nothing. The local lint runner applies six correctness rules, supplemented by strict TypeScript and the repository's unused-symbol checks.
 
 When `node_modules` is a symlink, Vite rejects the font files it resolves to. This runtime-only server invocation allows the resolved dependency directory without changing configuration:
 

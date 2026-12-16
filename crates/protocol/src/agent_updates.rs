@@ -26,8 +26,9 @@ pub enum AgentUpdateMode {
     Never,
 }
 
-/// Structured news about one agent. Kept outside the legacy alert enum so
-/// older companions can still read the attention record after a rollback.
+/// Structured news about one agent, kept outside the legacy alert enum.
+/// Øphio 0.3 still reads it, and refuses an agent it does not know, so the
+/// store saves news of such an agent outside the field 0.3 reads.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
 #[ts(export)]
 pub struct AgentUpdateNotice {

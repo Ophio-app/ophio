@@ -1,0 +1,31 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.screen-guide, .guide-still, .guide-details {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: var(--s3);
+  overflow-wrap: anywhere;
+}
+.guide-sheet .sheet__body { container: guide / inline-size; }
+@container guide (min-width: 480px) {
+  .screen-guide--review { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+  .screen-guide--review .guide-still { grid-column: 1; grid-row: 1 / span 2; }
+  .screen-guide--review :is(.guide-answer, .guide-details) { grid-column: 2; }
+}
+.guide-field, .guide-actions {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+}
+.guide-actions { flex-wrap: wrap; }
+.guide-field { align-items: end; }
+.guide-field .field { min-inline-size: 0; flex: 1; }
+.guide-preview {
+  position: relative;
+  inline-size: 100%;
+  border-radius: var(--r-sm);
+}
+/* Clip the image corners, not a circle pointing to an edge control. */
+.guide-preview img { display: block; inline-size: 100%; block-size: auto; border-radius: inherit; }
+.guide-answer { white-space: pre-wrap; }

@@ -6,26 +6,33 @@ import { afterEach, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../../app/context";
 import { UiStore } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
-import type { AppUpdater } from "../../host/link";
+import type { AppUpdater, Platform } from "../../host/link";
+import { createNativePlatform } from "../../host/native";
 import { HostSession } from "../../host/session";
 import type { AppOffer } from "../../protocol/types";
 import { RouteProvider } from "../../shell/Screen";
 import Settings from "./Settings";
 import { Versions } from "./Versions";
 
+vi.mock("@tauri-apps/api/core", () => ({
+  Channel: class { onmessage?: (event: unknown) => void; },
+  invoke: vi.fn(async () => undefined),
+  isTauri: () => false,
+}));
+
 const offer: AppOffer = { sha256: "a".repeat(64), size: 3 * 1024 * 1024, signers: ["b".repeat(64)], version: "0.2.0" };
 let app: App;
 const advance = async (ms = 600) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
-async function open(newer: AppOffer | null, page: "settings" | "versions" = "settings", setup?: (platform: ReturnType<typeof createSimPlatform>) => void) {
+async function open(newer: AppOffer | null, page: "settings" | "versions" = "settings", setup?: (platform: Platform) => Platform | void) {
   vi.useFakeTimers(); localStorage.clear();
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
-  const platform = createSimPlatform();
+  const simulated = createSimPlatform();
   // The computer's own newer-version card, which used to lead Versions.
   if (page === "versions") window.__sim!.host.host.capabilities.features.push("release_check_v1");
   const check = vi.fn<AppUpdater["check"]>().mockResolvedValue({ offer: newer, version: "0.1.0", allowed: true, asks: false });
-  platform.appUpdate = { check, install: vi.fn(), onResult: () => () => undefined };
+  simulated.appUpdate = { check, install: vi.fn(), onResult: () => () => undefined };
   window.__sim!.host.host.capabilities.app_updates = [offer];
-  setup?.(platform);
+  const platform = setup?.(simulated) ?? simulated;
   const profile = (await platform.profiles())[0]!;
   const session = new HostSession(profile.profileId, platform.control(profile.profileId));
   app = { platform, profile, profiles: [profile], session, ui: new UiStore(profile.profileId), switchTo: vi.fn(), pairAnother: vi.fn(), rename: vi.fn(), forget: async () => {} };
@@ -36,8 +43,36 @@ async function open(newer: AppOffer | null, page: "settings" | "versions" = "set
   return check;
 }
 afterEach(() => {
-  cleanup(); app.session.stop(); window.__sim?.host.dispose();
-  vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks();
+  cleanup(); app?.session.stop(); window.__sim?.host.dispose();
+  vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllEnvs();
+});
+
+it.each(["settings", "versions"] as const)("does not show a computer's app update on Play Android in %s", async (page) => {
+  vi.stubEnv("VITE_OPHIO_ANDROID_CHANNEL", "play");
+  vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Linux; Android 15)");
+  const check = await open(offer, page, (platform) => {
+    const native = createNativePlatform();
+    expect(native).not.toHaveProperty("appUpdate");
+    expect(native.alerts).toBeDefined();
+    return { ...platform, appUpdate: native.appUpdate, appUpdateSource: native.appUpdateSource };
+  });
+  expect(app.session.state.get().capabilities?.app_updates).toEqual([offer]);
+  expect(check).not.toHaveBeenCalled();
+  expect(screen.queryByRole("region", { name: "Update available" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Update now" })).toBeNull();
+  if (page === "versions") {
+    expect(screen.getByText("Google Play keeps this app up to date.")).toBeTruthy();
+    expect(screen.queryByText(/Installed outside an app store/)).toBeNull();
+  }
+});
+
+it.each([undefined, "direct"])("keeps the native updater for the default or direct Android channel (%s)", (channel) => {
+  vi.stubEnv("VITE_OPHIO_ANDROID_CHANNEL", channel);
+  vi.spyOn(navigator, "userAgent", "get").mockReturnValue("Mozilla/5.0 (Linux; Android 15)");
+  const native = createNativePlatform();
+  expect(native.appUpdate?.check).toBeTypeOf("function");
+  expect(native.appUpdate?.install).toBeTypeOf("function");
+  expect(native).not.toHaveProperty("appUpdateSource");
 });
 
 it("puts a newer app at the top of Settings, with Update now", async () => {

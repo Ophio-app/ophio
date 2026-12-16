@@ -140,7 +140,7 @@ pub(crate) async fn inspect_in(
         cmd.current_dir(cwd);
     }
     cmd.args(args).stdin(Stdio::null()).stderr(Stdio::piped());
-    let check = ports::claude_checks::run(check_home(binary), async move {
+    let check = ports::claude_checks::run_within(check_home(binary), CHECK_LIMIT, async move {
         let mut child = containment::inherit::tokio_spawn(&mut cmd).ok()?;
         let mut stdout = tokio::spawn(check_output(child.stdout.take()?));
         let mut stderr = tokio::spawn(check_output(child.stderr.take()?));
@@ -165,13 +165,13 @@ pub(crate) async fn inspect_in(
         output
     });
     // Keep startup and readiness responsive. Timing out this caller does not
-    // cancel an admitted check's EOF cleanup or release its lock.
-    tokio::time::timeout(Duration::from_secs(5), check)
-        .await
-        .ok()?
-        .ok()
-        .flatten()
+    // cancel an admitted check's EOF cleanup or release its lock. The limit
+    // starts once the check holds the lock, so a long sign-in check doesn't
+    // make Claude Code look missing.
+    check.await.flatten()
 }
+/// How long a status or help check may take once it starts.
+const CHECK_LIMIT: Duration = Duration::from_secs(5);
 
 pub(crate) fn check_home(binary: &Path) -> Option<PathBuf> {
     // Synthetic executables and their homes share a fixture folder. Downstream

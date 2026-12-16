@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Release compatibility fixtures, generated with the serializer at cacab2d.
+//! Compatibility fixtures from before device grants carried an expected revision.
 //!
 //! Refresh at a release point (keep older fixture directories):
 //! 1. `git worktree add --detach /tmp/companion-release-fixtures <release>`.
@@ -14,12 +14,12 @@
 //!    types and the journal events which embed them the same way. Run the examples
 //!    with an isolated CARGO_TARGET_DIR. Never hand-edit an old wire shape to make
 //!    it resemble today's serializer. Existing fixtures can seed unchanged variants.
-//! 4. Commit only the generated synthetic JSON under fixtures/<release>/; add the
+//! 4. Commit only the generated synthetic JSON under a descriptive fixture directory; add the
 //!    release's exact variant count and document/event types to the test below.
 //!    Remove the temporary checkout. Never regenerate historical fixtures using
 //!    current types: the old serializer is the compatibility oracle.
 //!
-//! Changes since cacab2d: SetDeviceGrants.expected was the required-field break;
+//! The newer SetDeviceGrants.expected field must be optional for old commands;
 //! Approval.delivery defaults to None (also embedded in ApprovalUpserted journal
 //! entries). ChangeDeviceGrants, ErrorCode::{DeviceGrantsChanged, LastManager},
 //! and ApprovalDelivery are new variants/types, so cannot invalidate old data.
@@ -29,8 +29,8 @@ use std::{collections::BTreeSet, path::Path};
 use store::StoredCommand;
 
 #[test]
-fn cacab2d_stored_commands_documents_and_journal_still_decode() {
-    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/cacab2d");
+fn pre_grant_revision_commands_documents_and_journal_still_decode() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/pre-grant-revisions");
     let mut variants = BTreeSet::new();
     for entry in std::fs::read_dir(&dir).unwrap() {
         let path = entry.unwrap().path();
@@ -51,18 +51,20 @@ fn cacab2d_stored_commands_documents_and_journal_still_decode() {
             assert!(value["envelope"]["body"].get("expected").is_none());
         }
     }
-    // Of cacab2d's 62 variants, two have since been retired. A stored one
+    // Of the original 62 variants, two have since been retired. A stored one
     // no longer decodes and is quarantined like any unreadable command.
     assert_eq!(
         variants.len(),
         60,
-        "every cacab2d Command variant still accepted is covered"
+        "every historical Command variant still accepted is covered"
     );
     let approval: Approval =
-        serde_json::from_str(include_str!("fixtures/cacab2d/approval.json")).unwrap();
+        serde_json::from_str(include_str!("fixtures/pre-grant-revisions/approval.json")).unwrap();
     assert!(approval.delivery.is_none());
-    let event: EventEnvelope =
-        serde_json::from_str(include_str!("fixtures/cacab2d/journal-approval.json")).unwrap();
+    let event: EventEnvelope = serde_json::from_str(include_str!(
+        "fixtures/pre-grant-revisions/journal-approval.json"
+    ))
+    .unwrap();
     let Event::ApprovalUpserted {
         approval: journal_approval,
     } = event.event
@@ -148,7 +150,7 @@ fn quarantine_is_atomic_and_reserves_the_original_row() {
     let path = dir.path().join("companion.sqlite");
     let mut db = store::Store::open(&path, store::Retention::default()).unwrap();
     let old: StoredCommand = serde_json::from_str(include_str!(
-        "fixtures/cacab2d/command-set_device_grants.json"
+        "fixtures/pre-grant-revisions/command-set_device_grants.json"
     ))
     .unwrap();
     let id = old.envelope.command_id;

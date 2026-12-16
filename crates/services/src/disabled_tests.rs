@@ -292,6 +292,10 @@ fn place(cwd: &Path) -> RunPlace<'_> {
     }
 }
 
+fn for_run(stored: &[Stored], at: &RunPlace<'_>, dirs: &LauncherDirs) -> ports::Disabled {
+    super::for_run(stored, at, dirs, None)
+}
+
 #[test]
 fn a_run_excludes_the_relevant_native_entries_only() {
     let tmp = tempfile::tempdir().unwrap();
@@ -617,4 +621,71 @@ fn a_recovery_copy_is_matched_by_the_file_it_is_of() {
     );
     assert_eq!(recovered(items.clone(), root, "c"), None);
     assert_eq!(recovered(items, protocol::LibraryRootId::new(), "b"), None);
+}
+
+#[test]
+fn antigravity_gets_its_own_and_shared_items_but_not_another_projects() {
+    let tmp = tempfile::tempdir().unwrap();
+    let root = real(tmp.path());
+    let home = root.join("gemini");
+    let project = root.join("p");
+    let cwd = project.join("nested");
+    std::fs::create_dir_all(project.join(".git")).unwrap();
+    std::fs::create_dir_all(&cwd).unwrap();
+    let entries = [
+        (Block::AntigravityFile, home.join("config/mcp_config.json")),
+        (Block::CodexDoc, project.join("AGENTS.md")),
+        (
+            Block::CodexSkill {
+                name: "shared".into(),
+            },
+            project.join(".agents/skills/shared/SKILL.md"),
+        ),
+        (
+            Block::AntigravityAgent {
+                name: "reviewer".into(),
+            },
+            project.join("_agent/agents/reviewer.md"),
+        ),
+    ];
+    let mut items: Vec<_> = entries
+        .into_iter()
+        .map(|(block, path)| {
+            file(&path, "customization");
+            stored(block, &path)
+        })
+        .collect();
+    let other_skill = root.join("other/.agents/skills/other/SKILL.md");
+    file(&other_skill, "other customization");
+    let mut unrelated = stored(
+        Block::AntigravitySkill {
+            name: "other".into(),
+        },
+        &other_skill,
+    );
+    unrelated.item.project_id = Some(protocol::ProjectId::new());
+    items.push(unrelated);
+    let disabled = super::for_run(&items, &place(&cwd), &LauncherDirs::default(), Some(&home));
+    assert!(
+        disabled
+            .files
+            .contains(&home.join("config/mcp_config.json"))
+    );
+    assert!(disabled.files.contains(&project.join("AGENTS.md")));
+    assert!(
+        disabled
+            .skills
+            .iter()
+            .any(|e| e.harness == Some(HarnessKind::Antigravity) && e.name == "shared")
+    );
+    assert!(!disabled.skills.iter().any(|e| e.name == "other"));
+    assert!(
+        disabled
+            .agents
+            .iter()
+            .any(|e| e.harness == Some(HarnessKind::Antigravity) && e.name == "reviewer")
+    );
+    let error =
+        harness_acp::antigravity::terminal_arguments_at(&cwd, &disabled, Some(&home)).unwrap_err();
+    assert!(error.to_string().contains("shared"), "{error}");
 }

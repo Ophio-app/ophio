@@ -210,13 +210,27 @@ fn fingerprint(bytes: &[u8]) -> String {
         .map(|b| format!("{b:02x}"))
         .collect()
 }
+/// The sender's address. A listener on `[::]` sees IPv4 senders, including a
+/// trusted proxy, as IPv4-mapped IPv6 addresses, so those count as IPv4.
 fn client_ip(peer: IpAddr, headers: &HeaderMap, config: &Config) -> Result<IpAddr> {
-    if config.trusted_proxy == Some(peer) {
+    let peer = peer.to_canonical();
+    if config.trusted_proxy.map(|proxy| proxy.to_canonical()) == Some(peer) {
         let forwarded = header_text(headers, "x-forwarded-for").map_err(|_| Error::Invalid)?;
-        forwarded.trim().parse().map_err(|_| Error::Invalid)
+        let forwarded: IpAddr = forwarded.trim().parse().map_err(|_| Error::Invalid)?;
+        Ok(forwarded.to_canonical())
     } else {
         Ok(peer)
     }
+}
+
+/// The per-address limits' key. One IPv6 subscriber usually holds a whole
+/// /64 and can send from any address in it, so the limit covers the /64.
+fn address_limit_key(ip: IpAddr) -> String {
+    let ip = match ip.to_canonical() {
+        IpAddr::V6(v6) => IpAddr::V6((u128::from(v6) & !u128::from(u64::MAX)).into()),
+        v4 => v4,
+    };
+    fingerprint(ip.to_string().as_bytes())
 }
 
 async fn reporter(
@@ -247,7 +261,7 @@ async fn reporter(
             Err(error) => return intake.rejection(error, "authentication").await,
         };
     let ip = match client_ip(peer.ip(), &parts.headers, &intake.config) {
-        Ok(ip) => fingerprint(ip.to_string().as_bytes()),
+        Ok(ip) => address_limit_key(ip),
         Err(error) => return intake.rejection(error, "proxy_header").await,
     };
     let auth_key = key.clone();
@@ -262,7 +276,8 @@ async fn reporter(
         let reason = match &error {
             Error::Limited(_) => "request_rate",
             Error::Refused => "banned",
-            _ => "replay",
+            Error::Unauthorized => "replay",
+            _ => "server_error",
         };
         return intake.rejection(error, reason).await;
     }
@@ -311,6 +326,7 @@ async fn reporter(
                 Error::Limited(_) => "submit_rate",
                 Error::Closed => "intake_closed",
                 Error::Refused | Error::NotFound => "ownership_or_state",
+                Error::Sql(_) | Error::Io(_) | Error::Worker => "server_error",
                 _ => "validation",
             };
             intake.rejection(error, reason).await
@@ -400,5 +416,56 @@ impl WithStatus for Response {
     fn with_status(mut self, status: StatusCode) -> Self {
         *self.status_mut() = status;
         self
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn ip(text: &str) -> IpAddr {
+        text.parse().unwrap()
+    }
+
+    #[test]
+    fn addresses_in_one_ipv6_slash_64_share_a_limit() {
+        let key = address_limit_key(ip("2001:db8:1:2::1"));
+        assert_eq!(
+            key,
+            address_limit_key(ip("2001:db8:1:2:ffff:ffff:ffff:ffff"))
+        );
+        assert_ne!(key, address_limit_key(ip("2001:db8:1:3::1")));
+        // IPv4 senders keep one limit each, however they reach the listener.
+        assert_eq!(
+            address_limit_key(ip("192.0.2.1")),
+            address_limit_key(ip("::ffff:192.0.2.1"))
+        );
+        assert_ne!(
+            address_limit_key(ip("::ffff:192.0.2.1")),
+            address_limit_key(ip("::ffff:192.0.2.2"))
+        );
+        // Unchanged for IPv4, so limits already stored keep applying.
+        assert_eq!(
+            address_limit_key(ip("192.0.2.1")),
+            fingerprint(b"192.0.2.1")
+        );
+    }
+
+    #[test]
+    fn a_trusted_proxy_is_recognised_through_an_ipv4_mapped_address() {
+        let config = Config {
+            trusted_proxy: Some(ip("127.0.0.1")),
+            ..Config::default()
+        };
+        let mut headers = HeaderMap::new();
+        headers.insert("x-forwarded-for", "::ffff:192.0.2.9".parse().unwrap());
+        assert_eq!(
+            client_ip(ip("::ffff:127.0.0.1"), &headers, &config).unwrap(),
+            ip("192.0.2.9")
+        );
+        assert_eq!(
+            client_ip(ip("::ffff:198.51.100.4"), &headers, &config).unwrap(),
+            ip("198.51.100.4")
+        );
     }
 }

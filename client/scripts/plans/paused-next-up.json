@@ -1,6 +1,6 @@
 [
   {
-    "name": "U15-1-next-up-after-stop",
+    "name": "next-up-after-stop",
     "width": 1280,
     "height": 800,
     "settle": 900,
@@ -28,7 +28,7 @@
     ]
   },
   {
-    "name": "U15-2-human-decision",
+    "name": "human-decision",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -69,7 +69,7 @@
     ]
   },
   {
-    "name": "U15-7-terminal-keyboard-landscape",
+    "name": "terminal-keyboard-landscape",
     "width": 844,
     "height": 390,
     "scale": 1,
@@ -119,7 +119,7 @@
     ]
   },
   {
-    "name": "U15-8-sheet-safety",
+    "name": "sheet-safety",
     "width": 1280,
     "height": 800,
     "scale": 1,

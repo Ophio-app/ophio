@@ -2,6 +2,7 @@
 import {
   useCallback,
   useEffect,
+  useLayoutEffect,
   useRef,
   useState,
   type RefObject,
@@ -22,7 +23,8 @@ import type {
 import { useLeaving } from "./leaving";
 import { useLocalText } from "./local";
 import { usePane } from "../../shell/pane";
-import { useRoute } from "../../shell/Screen";
+import { useRoute, type RouteInfo } from "../../shell/Screen";
+import type { Route, UiStore } from "../../app/ui";
 import {
   frameFresh,
   FRAME_STALE_MS,
@@ -36,12 +38,25 @@ import { useVoiceHold, voiceHoldsLease } from "./voiceHold";
 const textActions = new WeakMap<HostSession, Map<string, InputAction>>();
 // Remember the revision of recent input, so a late refusal for an old frame
 // cannot pause a screen that has already recovered to a newer one.
-const inputRevisions = new WeakMap<HostSession, Map<string, number>>();
+const inputDetails = new WeakMap<HostSession, Map<string, { revision: number; paste: boolean }>>();
+// Older computers omitted the target feature list. They still get an explicit attempt.
+const supportsPaste = (features: string[] | undefined) => features?.includes("paste") ?? true;
 const senders = new WeakMap<HostSession, InputSender>();
 const releasedTargets = new WeakMap<HostSession, Map<string, string>>();
 // Views that asked to control each display. A lease this phone holds is left
 // only when no view still wants it, so a hidden view never drops another's.
 const armedTargets = new WeakMap<HostSession, Map<string, Set<object>>>();
+// Only a Back to the exact Desktop route under an armed Windows view can
+// inherit control. Do not match unrelated routes or panes by display alone.
+const windowReturns = new WeakMap<UiStore, {
+  desktop: Route;
+  tab: RouteInfo["tab"];
+  session: HostSession;
+  leaseId: string;
+  generation: number;
+  source: object;
+  continued: () => void;
+}>();
 function armed(session: HostSession, id: string): Set<object> {
   let targets = armedTargets.get(session);
   if (!targets) {
@@ -61,18 +76,18 @@ export function releaseTarget(
 ): string | undefined {
   return releasedTargets.get(session)?.get(id);
 }
-export function inputSender(session: HostSession): InputSender {
+function inputSender(session: HostSession): InputSender {
   let sender = senders.get(session);
   if (!sender) {
     const actions = new Map<string, InputAction>();
     textActions.set(session, actions);
-    const revisions = new Map<string, number>();
-    inputRevisions.set(session, revisions);
+    const details = new Map<string, { revision: number; paste: boolean }>();
+    inputDetails.set(session, details);
     sender = new InputSender((env, live = false) => {
       const key = `${env.lease_id}/${env.seq}`;
-      revisions.set(key, env.geometry_revision);
+      details.set(key, { revision: env.geometry_revision, paste: env.action.action === "paste" });
       // Bound memory even when acknowledgements are lost or no view is mounted.
-      if (revisions.size > 512) revisions.delete(revisions.keys().next().value!);
+      if (details.size > 512) details.delete(details.keys().next().value!);
       // Live input may include passwords: it must not enter the composer draft
       // or recovery store, even when delivery is refused.
       if (!live && (env.action.action === "text" || env.action.action === "paste")) actions.set(key, env.action);
@@ -127,7 +142,7 @@ export async function grantedLease(
   }
 }
 
-export function pauseSupervised(session: HostSession, targetId: string): void {
+function pauseSupervised(session: HostSession, targetId: string): void {
   if (session.link.get().state !== "online") return;
   const state = session.state.get(),
     view = state.control[targetId];
@@ -181,7 +196,7 @@ export function useVisible(): boolean {
     if (!visible || (pane && !pane.active)) return;
     const frame = requestAnimationFrame(() => {
       const heading = (pane?.root ?? document).querySelector<HTMLElement>(
-        ".tab:not(.is-hidden) .route:not(.is-hidden) :is(.bar__title, .screen__title, .ctx__title)",
+        ".tab:not(.is-hidden) .route:not(.is-hidden) :is(.bar__title, .ctx__title)",
       );
       // Focus already on this screen was put there on purpose: the shell
       // restoring the last control, or a finished send pointing at its result.
@@ -201,8 +216,9 @@ export function useControl(
   targetId: string | undefined,
   picture: RefObject<Picture>,
   visible: boolean,
+  navigation?: RouteInfo,
 ) {
-  const { session, profile, platform } = useApp();
+  const { session, profile, platform, ui } = useApp();
   const online = useLink().state === "online";
   const now = useNow();
   const view = useHost((s) => (targetId ? s.control[targetId] : undefined));
@@ -212,14 +228,15 @@ export function useControl(
   const caps = useHost((s) => s.capabilities);
   const grants = useHost((s) => s.grants);
   const inputReason = inputBlocker(caps, target, view, grants);
+  const pasteSupported = supportsPaste(target?.features);
   const boot = useHost((s) => s.bootEpoch);
   const [intent, setIntent] = useState(false);
   const intentRef = useRef(false);
+  const continuedLease = useRef<{ id: string; generation: number } | null>(null);
   const self = useRef({}).current;
   const [reconciled, setReconciled] = useState(false);
   const [savedText, setSavedText] = useLocalText(`control.pending.${profile.profileId}.${targetId ?? "none"}`);
   const [pasteOffered, setPasteOffered] = useState(false);
-  const [confirmedText, setConfirmedText] = useState<{ text: string; at: number } | null>(null);
   const [textPending, setTextPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [geometryPause, setGeometryPause] = useState<{ revision: number; at: number; leaseId: string; error?: string } | null>(null);
@@ -263,6 +280,43 @@ export function useControl(
     view?.input_state === "human" &&
     !inputReason && !!grants?.control_input && !!grants.view;
   const lifecycle = useRef(new Map<string, number>());
+  const route = navigation?.route;
+  const tab = navigation?.tab;
+  const depth = navigation?.depth;
+  const active = navigation?.active;
+  const leaseId = lease?.lease_id;
+  const generation = lease?.generation;
+
+  // The outgoing route still owns its lease until passive cleanup. Register
+  // the returning live picture before that cleanup and the late-grant check.
+  useLayoutEffect(() => {
+    if (!active || !visible || !online || !mine || leaving || !route || !tab || depth === undefined ||
+      !targetId || !leaseId || generation === undefined || document.visibilityState === "hidden" ||
+      releaseTarget(session, leaseId)) return;
+    const nav = ui.get();
+    const stack = nav.stacks[tab];
+    if (nav.tab !== tab || stack.length !== depth + 1 || stack[depth] !== route) return;
+    const views = armed(session, targetId);
+    if (route.screen === "windows" && intent && views.has(self)) {
+      const desktop = stack[depth - 1];
+      if (desktop?.screen !== "desktop" || desktop.targetId !== targetId) return;
+      const entry = { desktop, tab, session, leaseId, generation, source: self,
+        continued: () => { continuedLease.current = { id: leaseId, generation }; } };
+      windowReturns.set(ui, entry);
+      return () => queueMicrotask(() => {
+        if (windowReturns.get(ui) === entry) windowReturns.delete(ui);
+      });
+    }
+    const entry = windowReturns.get(ui);
+    if (route.screen === "desktop" && entry?.desktop === route && entry.tab === tab && entry.session === session &&
+      entry.leaseId === leaseId && entry.generation === generation && views.has(entry.source)) {
+      windowReturns.delete(ui);
+      entry.continued();
+      views.add(self);
+      intentRef.current = true;
+      setIntent(true);
+    }
+  }, [active, visible, online, mine, leaving, route, tab, depth, targetId, leaseId, generation, session, ui, self, intent]);
 
   const leave = useCallback((preserveOtherViews = false) => {
     intentRef.current = false;
@@ -284,6 +338,9 @@ export function useControl(
       releaseHuman(session, current);
     }
   }, [session, targetId, profile.deviceId, self]);
+  // Screens pass Leave straight to a button's onClick. Keeping the flag
+  // internal stops the click event from reading as "keep other views".
+  const leaveControl = useCallback(() => leave(), [leave]);
 
   useEffect(() => {
     let disposed = false;
@@ -436,10 +493,10 @@ export function useControl(
         if (ack.lease_id !== lease?.lease_id) return;
         const key = `${ack.lease_id}/${ack.seq}`;
         const action = textActions.get(session)?.get(key);
+        const details = inputDetails.get(session)?.get(key);
         if (action?.action === "text" || action?.action === "paste") {
           setTextPending(false);
           if (ack.outcome === "injected") {
-            setConfirmedText({ text: action.text, at: Date.now() });
             setError(null);
             setSavedText("");
             setPasteOffered(false);
@@ -451,7 +508,7 @@ export function useControl(
         }
         if (ack.outcome === "injected") return;
         if (ack.outcome === "stale_geometry") {
-          const revision = inputRevisions.get(session)?.get(key);
+          const revision = details?.revision;
           const latest = targetId ? session.state.get().targets.find(t => t.target_id === targetId) : undefined;
           // A newer picture already resolved an old refusal. Never replay it.
           if (revision !== undefined && latest && latest.geometry.revision > revision &&
@@ -491,13 +548,29 @@ export function useControl(
           // including this action; the person looks before acting.
           unknown:
             "The computer couldn’t confirm whether that input happened. Check the picture before continuing.",
-          failed: "The computer couldn’t apply that input.",
+          failed: details?.paste ? "The computer couldn’t paste that text." : "The computer couldn’t apply that input.",
         };
-        const message = ack.refusal?.kind === "locked"
-          ? "Computer is locked. Unlock on the computer before enabling control."
-          : ack.refusal?.kind === "text_unavailable"
-            ? `Nothing was typed. The computer’s keyboard cannot type: ${ack.refusal.characters}. ${ack.refusal.paste_available ? "Paste is available with your permission." : "Paste is not available in this desktop session."}`
-            : messages[ack.outcome];
+        let message: string = messages[ack.outcome];
+        if (ack.refusal?.kind === "locked") {
+          message = "Computer is locked. Unlock on the computer before enabling control.";
+        } else if (ack.refusal?.kind === "text_unavailable") {
+          const paste = ack.refusal.paste_available && supportsPaste(session.state.get().targets.find(t => t.target_id === targetId)?.features);
+          message = `Nothing was typed. The computer’s keyboard cannot type: ${ack.refusal.characters}. ${paste ? "Paste is available with your permission." : "Paste is not available in this desktop session."}`;
+        } else if (ack.refusal?.kind === "not_applied") {
+          switch (ack.refusal.code) {
+            case "unsupported":
+              message = details?.paste ? "Paste isn’t available here." : "The computer doesn’t support that input.";
+              break;
+            case "os_permission_missing":
+              message = details?.paste ? "The computer didn’t allow paste." : "The computer didn’t allow that input.";
+              break;
+            case "not_found":
+              message = "The screen or window is no longer available.";
+              break;
+            case "temporarily_unavailable":
+              message = details?.paste ? "The computer couldn’t paste right now." : "The computer couldn’t apply that input right now.";
+          }
+        }
         setError(message);
         announce(message);
         if (
@@ -512,18 +585,20 @@ export function useControl(
   const liveInputLease = (action: InputAction): LeaseView | null => {
     const state = session.state.get(),
       current = targetId ? state.control[targetId] : undefined,
-      liveLease = current?.lease;
+      liveLease = current?.lease,
+      liveTarget = state.targets.find(t => t.target_id === targetId);
     if (
       !enabled ||
+      (action.action === "paste" && !supportsPaste(liveTarget?.features)) ||
       (geometryPauseNow.current && geometryPauseNow.current.leaseId === liveLease?.lease_id &&
-        (state.targets.find(t => t.target_id === targetId)?.geometry.revision ?? 0) <= geometryPauseNow.current.revision) ||
+        (liveTarget?.geometry.revision ?? 0) <= geometryPauseNow.current.revision) ||
       !liveLease ||
       liveLease.lease_id !== lease?.lease_id ||
       liveLease.state !== "active" ||
       current?.input_state !== "human" ||
-      inputBlocker(state.capabilities, state.targets.find((t) => t.target_id === targetId), current, state.grants) ||
+      inputBlocker(state.capabilities, liveTarget, current, state.grants) ||
       !state.grants?.control_input || !state.grants.view ||
-      picture.current.revision !== state.targets.find((t) => t.target_id === targetId)?.geometry.revision ||
+      picture.current.revision !== liveTarget?.geometry.revision ||
       !picture.current.connected || !intentRef.current ||
       document.visibilityState === "hidden" ||
       !frameFresh(picture.current.at, Date.now()) ||
@@ -545,12 +620,11 @@ export function useControl(
       ? geometryPause.error ?? (now - geometryPause.at >= 1_000 ? "Screen changed. Waiting for the new picture…" : null)
       : null),
     savedText,
-    pasteOffered,
+    pasteSupported,
+    pasteOffered: pasteSupported && pasteOffered,
     textPending,
-    confirmedText,
-    editText: () => { setPasteOffered(false); setError(null); setConfirmedText(null); },
     discardText: () => { setSavedText(""); setPasteOffered(false); },
-    leave,
+    leave: leaveControl,
     arm: () => {
       intentRef.current = true;
       setIntent(true);
@@ -558,12 +632,16 @@ export function useControl(
       setError(null);
     },
     settled: (lease: LeaseView | null) => {
-      if (lease && !intentRef.current && !voiceHoldsLease(session, lease)) releaseHuman(session, lease);
+      // A receipt can arrive after the active lease already moved to Desktop.
+      const continued = continuedLease.current;
+      if (lease && !intentRef.current && !voiceHoldsLease(session, lease) &&
+        !(continued && continued.id === lease.lease_id && continued.generation === lease.generation)) {
+        releaseHuman(session, lease);
+      }
     },
     send: (action: InputAction): boolean => {
       const liveLease = liveInputLease(action);
       if (!liveLease) return false;
-      setConfirmedText(null);
       if (action.action === "text" || action.action === "paste") {
         setSavedText(action.text);
         setTextPending(true);

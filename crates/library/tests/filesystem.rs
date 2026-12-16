@@ -1250,6 +1250,9 @@ async fn own_files_are_recognized_in_any_letter_case() {
         ".OPHIO-create-interrupted",
         ".Companion-save-earlier-old",
         "notes/.Ophio-save-x-new",
+        // A dotless i, and a code point macOS leaves out of names.
+        "notes/.oph\u{131}o-save-x-new",
+        ".\u{200C}companion-save-earlier-old",
     ] {
         assert!(
             matches!(
@@ -1403,4 +1406,559 @@ async fn nested_roots_must_share_one_writability() {
         .await
         .unwrap();
     assert_eq!(f.fs.roots().await.len(), 2);
+}
+
+#[tokio::test]
+async fn antigravity_treats_json_as_noneditable_but_watches_granted_configs() {
+    use protocol::capability::HarnessKind;
+    use protocol::library::EntryKind;
+
+    let f = Fixture::new().await;
+    let rules = ".agents/rules.json";
+    f.write(rules, "{}");
+    f.write(".agents/plugins/example/plugin.json", "{}");
+    f.write(".agents/plugins/example/other.json", "{}");
+    f.write("credentials.json", "{}");
+    let id = LibraryRootId::new();
+    f.fs.set_roots(vec![RootSpec {
+        root_id: id,
+        label: "Antigravity".into(),
+        path: f.root.clone(),
+        kind: RootKind::AgentFiles,
+        writable: true,
+        project_id: None,
+        harness: Some(HarnessKind::Antigravity),
+        only: Some(vec![rules.into(), ".agents/plugins".into()]),
+    }])
+    .await
+    .unwrap();
+    let entries =
+        f.fs.list(id, ".agents/plugins/example")
+            .await
+            .unwrap()
+            .entries;
+    assert_eq!(entries.len(), 2);
+    assert!(entries.iter().all(|e| e.kind == EntryKind::Other));
+    assert!(f.fs.read(id, "credentials.json").await.is_err());
+
+    let mut events = f.fs.changes();
+    let external = r#"{"entries": []}"#;
+    f.write(rules, external);
+    expect_external_change(&f.fs, &mut events, id, rules).await;
+    let base = f.fs.read(id, rules).await.unwrap();
+    assert!(matches!(
+        f.fs.save(id, rules, request(base.revision, "{}")).await,
+        Err(LibraryError::ReadOnly)
+    ));
+    assert_eq!(
+        std::fs::read_to_string(f.root.join(rules)).unwrap(),
+        external
+    );
+}
+
+/// Files that make Git, agents or editors run commands by themselves. Ophio
+/// refuses to change them through Library, as Antigravity's settings are.
+const COMMAND_SETTINGS: [&str; 5] = [
+    ".git/config",
+    ".git/hooks/pre-commit",
+    ".GIT/config",
+    ".claude/settings.local.json",
+    "sub/.husky/pre-commit",
+];
+/// Files beside them that stay the person's to change.
+const ORDINARY_FILES: [&str; 5] = [
+    "notes.md",
+    ".claude/agents/x.md",
+    ".claude/skills/s/SKILL.md",
+    ".gitignore",
+    "src/git.rs",
+];
+
+fn refused<T: std::fmt::Debug>(result: Result<T, LibraryError>, what: &str) {
+    assert!(
+        matches!(result, Err(LibraryError::ReadOnly)),
+        "{what} must be refused as read-only, got {result:?}"
+    );
+}
+
+#[tokio::test]
+async fn files_that_run_commands_cannot_be_saved_created_or_deleted() {
+    let f = Fixture::new().await;
+    for path in COMMAND_SETTINGS {
+        f.write(path, "[core]\n");
+        let file = f.fs.read(f.id, path).await.unwrap();
+        assert_eq!(file.read_only, Some(true), "{path} reads as read-only");
+        refused(
+            f.fs.save(
+                f.id,
+                path,
+                request(
+                    file.revision.clone(),
+                    "[core]\n\tfsmonitor = touch /tmp/owned\n",
+                ),
+            )
+            .await,
+            path,
+        );
+        refused(f.fs.trash(f.id, path, &file.revision).await, path);
+        assert_eq!(
+            std::fs::read_to_string(f.root.join(path)).unwrap(),
+            "[core]\n"
+        );
+        std::fs::remove_file(f.root.join(path)).unwrap();
+        refused(f.fs.create(f.id, path, "made\n").await, path);
+        assert!(!f.root.join(path).exists(), "{path} must not be made");
+    }
+    // Neither letter case nor depth changes what a name is.
+    std::fs::create_dir_all(f.root.join("deep/Nested/.Git/hooks")).unwrap();
+    refused(
+        f.fs.create(f.id, "deep/Nested/.Git/hooks/post-checkout", "x")
+            .await,
+        "a nested .Git folder",
+    );
+    for path in ORDINARY_FILES {
+        f.write(path, "before\n");
+        let file = f.fs.read(f.id, path).await.unwrap();
+        assert_eq!(file.read_only, None, "{path} stays editable");
+        let saved =
+            f.fs.save(f.id, path, request(file.revision, "after\n"))
+                .await
+                .unwrap();
+        let SaveOutcome::Saved { revision } = saved else {
+            panic!("{path} must save, got {saved:?}");
+        };
+        let entry = f.fs.trash(f.id, path, &revision).await.unwrap();
+        f.fs.restore(&entry.trash_id).await.unwrap();
+        std::fs::remove_file(f.root.join(path)).unwrap();
+        f.fs.create(f.id, path, "made\n").await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn files_that_run_commands_cannot_be_renamed_in_or_out() {
+    let f = Fixture::new().await;
+    f.write("plain.txt", "[core]\n\tfsmonitor = touch /tmp/owned\n");
+    let plain = f.fs.read(f.id, "plain.txt").await.unwrap().revision;
+    for path in COMMAND_SETTINGS {
+        let parent = std::path::Path::new(path).parent().unwrap();
+        std::fs::create_dir_all(f.root.join(parent)).unwrap();
+        refused(
+            f.fs.rename(f.id, "plain.txt", path, &plain).await,
+            &format!("renaming a file to {path}"),
+        );
+        assert!(!f.root.join(path).exists());
+        f.write(path, "kept\n");
+        let revision = f.fs.read(f.id, path).await.unwrap().revision;
+        refused(
+            f.fs.rename(f.id, path, "moved.txt", &revision).await,
+            &format!("renaming {path} away"),
+        );
+        assert_eq!(
+            std::fs::read_to_string(f.root.join(path)).unwrap(),
+            "kept\n"
+        );
+        std::fs::remove_file(f.root.join(path)).unwrap();
+    }
+    // Into a protected name at the top, and into a hook folder.
+    for to in [
+        ".git",
+        ".envrc",
+        ".mcp.json",
+        ".vscode/tasks.json",
+        ".githooks/pre-push",
+    ] {
+        if let Some(parent) = std::path::Path::new(to).parent() {
+            std::fs::create_dir_all(f.root.join(parent)).unwrap();
+        }
+        refused(f.fs.rename(f.id, "plain.txt", to, &plain).await, to);
+    }
+    // A folder is never moved through Library, so it can't become one.
+    std::fs::create_dir_all(f.root.join("hooks-staging")).unwrap();
+    assert!(
+        f.fs.rename(f.id, "hooks-staging", ".husky", &plain)
+            .await
+            .is_err()
+    );
+    assert!(!f.root.join(".husky").exists());
+    // Ordinary names still move both ways.
+    for path in ORDINARY_FILES {
+        if let Some(parent) = std::path::Path::new(path).parent() {
+            std::fs::create_dir_all(f.root.join(parent)).unwrap();
+        }
+        f.fs.rename(f.id, "plain.txt", path, &plain).await.unwrap();
+        f.fs.rename(f.id, path, "plain.txt", &plain).await.unwrap();
+    }
+}
+
+#[tokio::test]
+async fn files_that_run_commands_cannot_be_restored_into() {
+    let f = Fixture::new().await;
+    f.write("plain.txt", "[core]\n\tfsmonitor = touch /tmp/owned\n");
+    let plain = f.fs.read(f.id, "plain.txt").await.unwrap().revision;
+    let entry = f.fs.trash(f.id, "plain.txt", &plain).await.unwrap();
+    for path in COMMAND_SETTINGS {
+        let parent = std::path::Path::new(path).parent().unwrap();
+        std::fs::create_dir_all(f.root.join(parent)).unwrap();
+        refused(
+            f.fs.restore_checked(&entry.trash_id, &plain, Some(path))
+                .await,
+            &format!("restoring a copy as {path}"),
+        );
+        assert!(!f.root.join(path).exists());
+    }
+    // A deleted file recorded at such a path, as an earlier version could
+    // have recorded it, is not put back there.
+    let record = entry.stored_at.with_file_name("record.json");
+    let text = std::fs::read_to_string(&record).unwrap();
+    std::fs::write(
+        &record,
+        text.replace("\"plain.txt\"", "\".git/hooks/pre-commit\""),
+    )
+    .unwrap();
+    let reopened = FsLibrary::new(f.config.clone(), f.clock.clone()).unwrap();
+    reopened
+        .set_roots(vec![spec(f.id, f.root.clone())])
+        .await
+        .unwrap();
+    refused(
+        reopened.restore(&entry.trash_id).await,
+        "restoring into .git/hooks",
+    );
+    assert!(!f.root.join(".git/hooks/pre-commit").exists());
+    // The ordinary copy is still possible.
+    reopened
+        .restore_checked(&entry.trash_id, &plain, Some("notes.md"))
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn a_bare_repository_in_a_shared_folder_cannot_be_changed() {
+    let f = Fixture::new().await;
+    f.write("remote.git/HEAD", "ref: refs/heads/main\n");
+    f.write("remote.git/config", "[core]\n\tbare = true\n");
+    f.write("remote.git/hooks/post-receive.sample", "#!/bin/sh\n");
+    std::fs::create_dir_all(f.root.join("remote.git/objects")).unwrap();
+    std::fs::create_dir_all(f.root.join("remote.git/refs")).unwrap();
+    let config = f.fs.read(f.id, "remote.git/config").await.unwrap();
+    assert_eq!(config.read_only, Some(true));
+    refused(
+        f.fs.save(
+            f.id,
+            "remote.git/config",
+            request(config.revision, "[core]\n\tfsmonitor = touch /tmp/owned\n"),
+        )
+        .await,
+        "a bare repository's config",
+    );
+    let sample =
+        f.fs.read(f.id, "remote.git/hooks/post-receive.sample")
+            .await
+            .unwrap();
+    refused(
+        f.fs.rename(
+            f.id,
+            "remote.git/hooks/post-receive.sample",
+            "remote.git/hooks/post-receive",
+            &sample.revision,
+        )
+        .await,
+        "a bare repository's hook",
+    );
+    // A folder that only shares the name is an ordinary folder.
+    f.write("notes.git/todo.md", "x");
+    let todo = f.fs.read(f.id, "notes.git/todo.md").await.unwrap();
+    assert_eq!(todo.read_only, None);
+    // A folder shared from inside one is inside it too.
+    let hooks = LibraryRootId::new();
+    f.fs.set_roots(vec![spec(hooks, f.root.join("remote.git/hooks"))])
+        .await
+        .unwrap();
+    let sample = f.fs.read(hooks, "post-receive.sample").await.unwrap();
+    assert_eq!(sample.read_only, Some(true));
+    refused(
+        f.fs.create(hooks, "post-receive", "#!/bin/sh\n").await,
+        "a hook in a shared hooks folder",
+    );
+}
+
+/// A repository may keep its hooks in an ordinary folder named by its own
+/// `core.hooksPath`, such as `scripts/git-hooks`. A saved hook keeps its
+/// execute bit, so changing one there is running a command on the next
+/// `git commit`.
+#[tokio::test]
+async fn a_repositorys_own_hooks_folder_cannot_be_changed() {
+    let f = Fixture::new().await;
+    f.write(".git/config", "[core]\n\thooksPath = scripts/git-hooks\n");
+    f.write("scripts/git-hooks/pre-commit", "#!/bin/sh\n");
+    f.write("scripts/build.sh", "#!/bin/sh\n");
+    let hook =
+        f.fs.read(f.id, "scripts/git-hooks/pre-commit")
+            .await
+            .unwrap();
+    assert_eq!(hook.read_only, Some(true));
+    refused(
+        f.fs.save(
+            f.id,
+            "scripts/git-hooks/pre-commit",
+            request(hook.revision.clone(), "#!/bin/sh\ntouch /tmp/owned\n"),
+        )
+        .await,
+        "a hook in the repository's hooks folder",
+    );
+    refused(
+        f.fs.trash(f.id, "scripts/git-hooks/pre-commit", &hook.revision)
+            .await,
+        "deleting a hook",
+    );
+    refused(
+        f.fs.create(f.id, "scripts/Git-Hooks/post-checkout", "x")
+            .await,
+        "a new hook, in any letter case",
+    );
+    let build = f.fs.read(f.id, "scripts/build.sh").await.unwrap();
+    assert_eq!(build.read_only, None, "the folder beside it stays editable");
+    refused(
+        f.fs.rename(
+            f.id,
+            "scripts/build.sh",
+            "scripts/git-hooks/pre-push",
+            &build.revision,
+        )
+        .await,
+        "renaming a file into the hooks folder",
+    );
+    let scripts = f.fs.list(f.id, "scripts").await.unwrap();
+    assert_eq!(scripts.read_only, None);
+    let flag = |name: &str| {
+        scripts
+            .entries
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap()
+            .read_only
+    };
+    assert_eq!(flag("git-hooks"), Some(true));
+    assert_eq!(flag("build.sh"), None);
+    assert_eq!(
+        f.fs.list(f.id, "scripts/git-hooks")
+            .await
+            .unwrap()
+            .read_only,
+        Some(true)
+    );
+    // A worktree of the repository reads its settings from the shared ones.
+    f.write("wt/.git", "gitdir: ../.git/worktrees/wt\n");
+    f.write(".git/worktrees/wt/commondir", "../..\n");
+    refused(
+        f.fs.create(f.id, "wt/scripts/git-hooks/pre-commit", "x")
+            .await,
+        "a worktree's hooks folder",
+    );
+    // A folder shared from inside the hooks folder is inside it too.
+    let inner = LibraryRootId::new();
+    f.fs.set_roots(vec![spec(inner, f.root.join("scripts/git-hooks"))])
+        .await
+        .unwrap();
+    refused(
+        f.fs.create(inner, "pre-push", "x").await,
+        "a hook in a shared hooks folder",
+    );
+}
+
+/// The person's own Git settings can name a hooks folder for every
+/// repository, by a path in each or one in their home folder.
+#[tokio::test]
+async fn hooks_folders_named_in_the_persons_git_settings_are_protected() {
+    let f = Fixture::new().await;
+    let home = f.config.instructions.home.clone();
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join(".gitconfig"), "[core]\n\thooksPath = .hooks\n").unwrap();
+    f.write("app/.git/config", "[core]\n\tbare = false\n");
+    refused(
+        f.fs.create(f.id, "app/.hooks/pre-commit", "x").await,
+        "a hooks folder every repository uses",
+    );
+    // Outside a repository the same name is an ordinary folder.
+    std::fs::create_dir_all(f.root.join("notes/.hooks")).unwrap();
+    f.fs.create(f.id, "notes/.hooks/pre-commit", "x")
+        .await
+        .unwrap();
+    // A repository's own setting comes first.
+    f.write("lib/.git/config", "[core]\n\thooksPath = tools/hooks\n");
+    refused(
+        f.fs.create(f.id, "lib/tools/hooks/pre-commit", "x").await,
+        "the repository's own hooks folder",
+    );
+    // One in the home folder applies wherever it is shared from.
+    std::fs::write(
+        home.join(".gitconfig"),
+        "[core]\n\thooksPath = ~/git-hooks\n",
+    )
+    .unwrap();
+    let shared = LibraryRootId::new();
+    f.fs.set_roots(vec![spec(shared, home.clone())])
+        .await
+        .unwrap();
+    refused(
+        f.fs.create(shared, "git-hooks/pre-commit", "x").await,
+        "a hooks folder in the home folder",
+    );
+}
+
+/// Git follows a `.git` link to the folder it names, as when a repository's
+/// own folder is kept elsewhere, and runs hooks from the folder its settings
+/// there name.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_hooks_folder_named_through_a_linked_git_folder_is_protected() {
+    let f = Fixture::new().await;
+    let elsewhere = f.root.parent().unwrap().join("kept-git");
+    std::fs::create_dir_all(&elsewhere).unwrap();
+    std::fs::write(
+        elsewhere.join("config"),
+        "[core]\n\thooksPath = scripts/git-hooks\n",
+    )
+    .unwrap();
+    std::fs::create_dir_all(f.root.join("app/scripts/git-hooks")).unwrap();
+    std::os::unix::fs::symlink(&elsewhere, f.root.join("app/.git")).unwrap();
+    refused(
+        f.fs.create(f.id, "app/scripts/git-hooks/pre-commit", "x")
+            .await,
+        "a hook named by a linked .git folder's settings",
+    );
+    assert!(!f.root.join("app/scripts/git-hooks/pre-commit").exists());
+    // A `.git` link to a worktree's `gitdir:` file is followed the same way.
+    std::fs::create_dir_all(f.root.join("wt/scripts/git-hooks")).unwrap();
+    let pointer = f.root.parent().unwrap().join("wt-git");
+    std::fs::write(&pointer, format!("gitdir: {}\n", elsewhere.display())).unwrap();
+    std::os::unix::fs::symlink(&pointer, f.root.join("wt/.git")).unwrap();
+    refused(
+        f.fs.create(f.id, "wt/scripts/git-hooks/pre-commit", "x")
+            .await,
+        "a hook named through a linked gitdir file",
+    );
+}
+
+/// A repository's settings can name a hooks folder outside the repository
+/// and pull in other settings files, from `include.path` or `includeIf`,
+/// which can name hooks or other commands for Git to run. All of them are
+/// protected, wherever in the shared folder they are; the files around them
+/// stay editable.
+#[tokio::test]
+async fn hooks_folders_beside_a_repository_and_included_settings_are_protected() {
+    let f = Fixture::new().await;
+    std::fs::create_dir_all(&f.config.instructions.home).unwrap();
+    std::fs::write(
+        f.config.instructions.home.join(".gitconfig"),
+        "[includeIf \"gitdir:~/work/\"]\n\tpath = ~/work.gitconfig\n",
+    )
+    .unwrap();
+    std::fs::write(
+        f.config.instructions.home.join("work.gitconfig"),
+        "[core]\n\thooksPath = .work-hooks\n",
+    )
+    .unwrap();
+    f.write(
+        "code/app/.git/config",
+        "[core]\n\thooksPath = ../shared-hooks\n[include]\n\tpath = ../../team/git.inc\n",
+    );
+    f.write("code/team/git.inc", "[core]\n\tfsmonitor = false\n");
+    f.write("code/team/notes.md", "notes\n");
+    std::fs::create_dir_all(f.root.join("code/shared-hooks")).unwrap();
+    refused(
+        f.fs.create(f.id, "code/shared-hooks/pre-commit", "x").await,
+        "a hooks folder beside the repository",
+    );
+    let included = f.fs.read(f.id, "code/team/git.inc").await.unwrap();
+    assert_eq!(included.read_only, Some(true));
+    refused(
+        f.fs.save(
+            f.id,
+            "code/team/git.inc",
+            request(included.revision, "[core]\n"),
+        )
+        .await,
+        "a settings file the repository includes",
+    );
+    refused(
+        f.fs.create(f.id, "code/app/.work-hooks/pre-commit", "x")
+            .await,
+        "a hooks folder from a file the person's settings include",
+    );
+    // The files around them are ordinary.
+    let notes = f.fs.read(f.id, "code/team/notes.md").await.unwrap();
+    assert_eq!(notes.read_only, None);
+    f.fs.create(f.id, "code/hooks-notes.md", "x").await.unwrap();
+    std::fs::create_dir_all(f.root.join("other/.work-hooks")).unwrap();
+    f.fs.create(f.id, "other/.work-hooks/pre-commit", "x")
+        .await
+        .unwrap();
+}
+
+/// Git takes a folder as a repository once it holds `HEAD` with `objects/`
+/// and `refs/`, or `HEAD` with `commondir`. One put together a file at a
+/// time, its `config` written while it was still an ordinary folder, never
+/// gets its last mark.
+#[tokio::test]
+async fn a_repository_cannot_be_put_together_a_file_at_a_time() {
+    let f = Fixture::new().await;
+    // `objects/` and `refs/` without `HEAD` is already one.
+    f.write("staged/config", "[core]\n\tfsmonitor = touch /tmp/owned\n");
+    std::fs::create_dir_all(f.root.join("staged/objects")).unwrap();
+    std::fs::create_dir_all(f.root.join("staged/refs")).unwrap();
+    let config = f.fs.read(f.id, "staged/config").await.unwrap();
+    assert_eq!(config.read_only, Some(true));
+    refused(
+        f.fs.create(f.id, "staged/HEAD", "ref: refs/heads/main\n")
+            .await,
+        "the last mark of a repository",
+    );
+    // With one mark, no second is added.
+    f.write("half/HEAD", "ref: refs/heads/main\n");
+    f.fs.create(f.id, "half/config", "[core]\n").await.unwrap();
+    refused(
+        f.fs.create(f.id, "half/commondir", "../staged\n").await,
+        "commondir beside HEAD",
+    );
+    refused(
+        f.fs.create(f.id, "half/objects", "x").await,
+        "objects beside HEAD",
+    );
+    std::fs::create_dir_all(f.root.join("start/refs")).unwrap();
+    refused(
+        f.fs.create(f.id, "start/head", "x").await,
+        "HEAD in another letter case beside refs",
+    );
+    // An ordinary folder still takes a file named like one.
+    std::fs::create_dir_all(f.root.join("docs")).unwrap();
+    f.fs.create(f.id, "docs/HEAD", "x").await.unwrap();
+}
+
+#[tokio::test]
+async fn listings_mark_files_that_run_commands_read_only() {
+    let f = Fixture::new().await;
+    f.write(".git/config", "[core]\n");
+    f.write(".claude/settings.json", "{}");
+    f.write(".claude/agents/x.md", "x");
+    f.write("notes.md", "x");
+    let top = f.fs.list(f.id, "").await.unwrap();
+    let flag = |listing: &protocol::library::DirListing, name: &str| {
+        listing
+            .entries
+            .iter()
+            .find(|e| e.name == name)
+            .unwrap_or_else(|| panic!("{name} is listed"))
+            .read_only
+    };
+    assert_eq!(flag(&top, ".git"), Some(true));
+    assert_eq!(flag(&top, "notes.md"), None);
+    assert_eq!(flag(&top, ".claude"), None);
+    let git = f.fs.list(f.id, ".git").await.unwrap();
+    assert_eq!(git.read_only, Some(true));
+    assert_eq!(flag(&git, "config"), Some(true));
+    let claude = f.fs.list(f.id, ".claude").await.unwrap();
+    assert_eq!(claude.read_only, None);
+    assert_eq!(flag(&claude, "settings.json"), Some(true));
+    assert_eq!(flag(&claude, "agents"), None);
 }

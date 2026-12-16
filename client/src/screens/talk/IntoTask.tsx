@@ -13,12 +13,12 @@ import { Hammer } from "lucide-react";
 import { useEffect, useRef, useState } from "react";
 import { Button } from "../../design/Button";
 import { TextArea } from "../../design/Field";
-import { Notice } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
 import { useApp, useHost } from "../../app/context";
 import type { AgentChoice } from "../../app/ui";
 import { usualAgent } from "../../app/launchMemory";
 import { AgentChip } from "./AgentChip";
+import { ComposerNotice } from "./ComposerReason";
 import { AgentSheet } from "./AgentSheet";
 import { agentLabel } from "./intent";
 import type { ConversationAccess, Project } from "../../protocol/types";
@@ -110,9 +110,9 @@ export function IntoTaskSheet({
         </p>}
         <TextArea label="What should it do?" value={text} onChange={setText} maxRows={8} autoCapitalize="sentences" spellCheck />
         {blocked && (
-          <Notice tone="warn" action={onOpenBlocker && <Button size="sm" variant="secondary" aria-label="Open the blocking task" onClick={onOpenBlocker}>Open</Button>}>
+          <ComposerNotice tone="warn" action={onOpenBlocker && <Button size="sm" variant="secondary" aria-label="Open the blocking task" onClick={onOpenBlocker}>Open</Button>}>
             {blocked}
-          </Notice>
+          </ComposerNotice>
         )}
       </div>
     </Sheet>

@@ -11,6 +11,8 @@ import android.os.PowerManager
 import android.provider.Settings
 import android.webkit.WebView
 import androidx.activity.result.ActivityResult
+import androidx.activity.result.ActivityResultLauncher
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.appcompat.app.AppCompatActivity
 import androidx.core.app.ActivityCompat
 import androidx.lifecycle.Lifecycle
@@ -25,6 +27,7 @@ import app.tauri.plugin.Channel
 import app.tauri.plugin.Invoke
 import app.tauri.plugin.JSObject
 import app.tauri.plugin.Plugin
+import java.util.UUID
 import java.util.concurrent.Executors
 
 @InvokeArg
@@ -46,7 +49,7 @@ class DevicePlugin(first: Activity) : Plugin(first) {
     // as the first moments after the phone starts, or when the app reopens
     // while the alert service kept the process. Window work follows the newest
     // screen, and nothing the process needs closes with an old one.
-    private var activity: Activity = first
+    @Volatile private var activity: Activity = first
     private var handled: Intent? = null
     private val io = Executors.newFixedThreadPool(2)
     private val microphone = Microphone()
@@ -57,7 +60,7 @@ class DevicePlugin(first: Activity) : Plugin(first) {
     private val reports: Reports = Reports({ activity }, { foreground && !appLock.state().optBoolean("locked") }, io)
     private val notifications = Notifications(activity)
     private val links = AppLinks()
-    private val update = AppUpdate(activity.applicationContext)
+    private val update = if (BuildConfig.PLAY_CHANNEL) null else AppUpdate(activity.applicationContext)
     private var updateOpened: String? = null
     private val appLock: AppLock =
         AppLock(
@@ -85,19 +88,27 @@ class DevicePlugin(first: Activity) : Plugin(first) {
     private var events: Channel? = null
     private val windowLayout = WindowLayout { event -> events?.send(event) }
     @Volatile private var foreground = true
+    // Both fields belong to the current activity and are only used on the UI thread.
+    private data class LocalNetworkRequest(val invoke: Invoke, val hadRationale: Boolean)
+    private var localNetworkPrompt: LocalNetworkRequest? = null
+    private var localNetworkLauncher: ActivityResultLauncher<Array<String>>? = null
     private var notificationPrompt = false
     private var notificationHadRationale = false
     private val preferences =
         activity.getSharedPreferences("device-preferences", Activity.MODE_PRIVATE)
-    private var scannerOpen = false
-    private val microphoneWaiting = mutableMapOf<Long, Invoke>()
-    private val microphoneRequests = java.util.concurrent.ConcurrentHashMap<Long, Long>()
+    // The scan waiting for the scanner's result, and whether this screen has
+    // left the front since the scanner was launched.
+    private var scanning: Invoke? = null
+    private var scannerShown = false
+    private var microphonePermissionRequest: Invoke? = null
+    private var microphonePermissionReady = false
 
     override fun load(webView: WebView) {
         loaded = this
-        AppUpdate.listener = { event -> activity.runOnUiThread { events?.send(JSObject(event.toString())) } }
+        if (!BuildConfig.PLAY_CHANNEL) {
+            AppUpdate.listener = { event -> activity.runOnUiThread { events?.send(JSObject(event.toString())) } }
+        }
         bind(activity, webView)
-        AlertWatcher.attach(activity)
         // The plugin may load after the screen's first onResume.
         AlertWatcher.screen =
             (activity as? AppCompatActivity)?.lifecycle?.currentState?.isAtLeast(Lifecycle.State.RESUMED) == true &&
@@ -111,7 +122,10 @@ class DevicePlugin(first: Activity) : Plugin(first) {
     }
 
     private fun bind(screen: Activity, webView: WebView) {
+        if (activity !== screen) releaseLocalNetworkRequest()
+        AlertWatcher.attach(screen)
         reports.pause()
+        if (activity !== screen) cancelMicRequest()
         activity = screen
         web = webView
         shell = Shell(screen, webView)
@@ -131,9 +145,11 @@ class DevicePlugin(first: Activity) : Plugin(first) {
         handled = intent
         links.accept(intent)
         notifications.accept(intent)
-        intent.getStringExtra(AppUpdate.OPEN)?.let {
-            intent.removeExtra(AppUpdate.OPEN)
-            updateOpened = it
+        if (!BuildConfig.PLAY_CHANNEL) {
+            intent.getStringExtra(AppUpdate.OPEN)?.let {
+                intent.removeExtra(AppUpdate.OPEN)
+                updateOpened = it
+            }
         }
         io.execute {
             shares.accept(intent)
@@ -162,17 +178,24 @@ class DevicePlugin(first: Activity) : Plugin(first) {
 
     override fun onPause(activity: AppCompatActivity) {
         if (activity !== this.activity) return
+        if (scanning != null) scannerShown = true
         foreground = false
         reports.pause()
         appLock.pause()
         AlertWatcher.screen = false
-        microphone.interrupt("Recording stopped when the app left the foreground.")
         shell?.awake(false)
         events?.send(JSObject().put("type", "background") as JSObject)
     }
 
     override fun onResume(activity: AppCompatActivity) {
         if (activity !== this.activity) return
+        // The scanner's result reaches this screen before it resumes. Back in
+        // front after the scanner showed, with no result, the scanner is gone:
+        // it isn't left marked open, and the scan doesn't wait for ever.
+        scanning?.takeIf { scannerShown }?.let {
+            scanning = null
+            it.reject("The scanner closed without reading a code. Scan again.")
+        }
         appLock.resume()
         foreground = true
         reports.resume()
@@ -181,17 +204,22 @@ class DevicePlugin(first: Activity) : Plugin(first) {
         // after the app leaves the screen; it runs again while the app is open.
         if (AlertService.wanted(activity) && !AlertWatcher.running()) AlertService.start(activity)
         if (!AlertWatcher.running()) AlertWatcher.startHere(activity)
+        // Also retry after the person grants Local Network in Android Settings.
+        if (AlertWatcher.localNetworkAllowed()) clearLocalNetworkPromptBlock()
         AlertWatcher.retry()
         shell?.apply()
         windowLayout.refresh()
         events?.send(JSObject().put("type", "foreground") as JSObject)
-        val waiting = microphoneWaiting.values.toList()
-        microphoneWaiting.clear()
-        waiting.forEach { beginMic(it) }
+        if (microphonePermissionReady) finishMicRequest(Microphone.hasPermission(activity))
     }
 
     override fun onStop(activity: AppCompatActivity) {
+        if (activity !== this.activity) return
+        // A permission or system dialog can pause an activity without stopping it.
+        // A stopped activity is no longer watching the computer or recording.
+        microphone.interrupt("Recording stopped when the app left the foreground.")
         microphone.cancelPending()
+        events?.send(JSObject().put("type", "stopped") as JSObject)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
@@ -203,11 +231,13 @@ class DevicePlugin(first: Activity) : Plugin(first) {
         // A screen that was already replaced takes nothing of its successor's with it.
         if (activity !== this.activity) return
         foreground = false
+        releaseLocalNetworkRequest()
         reports.pause()
         previews.close()
         io.execute { clips.close() }
         appLock.destroy()
         microphone.shutdown()
+        cancelMicRequest()
         AlertWatcher.screenAlive = false
         // The next screen's app registers its own listener.
         windowLayout.detach()
@@ -268,37 +298,70 @@ class DevicePlugin(first: Activity) : Plugin(first) {
         }
 
     @Command
+    fun micRequest(invoke: Invoke) {
+        activity.runOnUiThread {
+            when {
+                !foreground -> invoke.reject("Open the app before requesting microphone access.")
+                microphonePermissionRequest != null ->
+                    invoke.reject("Finish the current microphone permission request first.")
+                Microphone.hasPermission(activity) -> invoke.resolveObject(mapOf("granted" to true))
+                else -> {
+                    microphonePermissionRequest = invoke
+                    try {
+                        requestPermissionForAlias("microphone", invoke, "micPermission")
+                    } catch (_: Exception) {
+                        cancelMicRequest()
+                    }
+                }
+            }
+        }
+    }
+
+    @PermissionCallback
+    fun micPermission(invoke: Invoke) {
+        if (microphonePermissionRequest !== invoke) return
+        val granted = Microphone.hasPermission(activity)
+        // Android may deliver the permission result before onResume. Don't let the app begin
+        // a control session while the permission prompt still has it paused.
+        if (!foreground) microphonePermissionReady = true
+        else finishMicRequest(granted)
+    }
+
+    private fun finishMicRequest(granted: Boolean) {
+        val request = microphonePermissionRequest
+        microphonePermissionRequest = null
+        microphonePermissionReady = false
+        request?.resolveObject(mapOf("granted" to granted))
+    }
+
+    private fun cancelMicRequest() {
+        val request = microphonePermissionRequest
+        microphonePermissionRequest = null
+        microphonePermissionReady = false
+        request?.reject("The phone could not finish requesting microphone access.")
+    }
+
+    @Command
     fun micStart(invoke: Invoke) {
         if (!foreground) {
             invoke.reject("Open the app before recording.")
             return
         }
-        microphoneRequests[invoke.id] = microphone.prepare()
-        if (getPermissionState("microphone") != PermissionState.GRANTED)
-            requestPermissionForAlias("microphone", invoke, "micPermission")
-        else beginMic(invoke)
-    }
-
-    @PermissionCallback
-    fun micPermission(invoke: Invoke) {
-        if (getPermissionState("microphone") == PermissionState.GRANTED) {
-            if (foreground) beginMic(invoke) else microphoneWaiting[invoke.id] = invoke
-        } else {
-            microphoneRequests.remove(invoke.id)
+        val context = activity.applicationContext
+        if (!Microphone.hasPermission(context)) {
             invoke.reject("Microphone permission was denied. Typing is still available.")
+            return
         }
-    }
-
-    private fun beginMic(invoke: Invoke) =
+        val expected = microphone.prepare()
         work(
             invoke,
             "The microphone could not start. Check its permission and whether another app is recording.",
         ) {
-            val expected = microphoneRequests.remove(invoke.id) ?: error("Recording cancelled.")
             check(foreground)
-            microphone.start(invoke.getArgs().getLong("linkId"), expected)
+            microphone.start(context, invoke.getArgs().getLong("linkId"), expected)
             null
         }
+    }
 
     @Command
     fun micRead(invoke: Invoke) =
@@ -406,6 +469,10 @@ class DevicePlugin(first: Activity) : Plugin(first) {
      */
     @Command
     fun appUpdateCheck(invoke: Invoke) {
+        if (BuildConfig.PLAY_CHANNEL) {
+            invoke.reject("Google Play updates this app.")
+            return
+        }
         val args = invoke.getArgs()
         if (args.optBoolean("openSettings", false) && !AppUpdate.allowed(activity)) {
             if (!foreground) {
@@ -438,28 +505,33 @@ class DevicePlugin(first: Activity) : Plugin(first) {
         }
     }
 
-    private fun updateWork(invoke: Invoke, action: () -> Any?) {
+    private fun updateWork(invoke: Invoke, action: (AppUpdate) -> Any?) {
+        val updater = update
+        if (updater == null) {
+            invoke.reject("Google Play updates this app.")
+            return
+        }
         io.execute {
-            try { val result = action(); if (result == null) invoke.resolve() else invoke.resolveObject(result) }
+            try { val result = action(updater); if (result == null) invoke.resolve() else invoke.resolveObject(result) }
             catch (error: UpdateFailure) { invoke.reject(error.message) }
             catch (_: Exception) { invoke.reject("The phone couldn’t take the update. Check its free storage and try again.") }
         }
     }
-    @Command fun appUpdateBegin(invoke: Invoke) = updateWork(invoke) {
+    @Command fun appUpdateBegin(invoke: Invoke) = updateWork(invoke) { update ->
         val args = invoke.getArgs()
         update.begin(args.getLong("size"), args.getString("sha256"))
         AppUpdate.from(activity, args.getString("profileId"))
         null
     }
-    @Command fun appUpdateChunk(invoke: Invoke) = updateWork(invoke) {
+    @Command fun appUpdateChunk(invoke: Invoke) = updateWork(invoke) { update ->
         update.write(Keys.decode(invoke.getArgs().getString("bytes")))
         null
     }
-    @Command fun appUpdateCommit(invoke: Invoke) = updateWork(invoke) {
+    @Command fun appUpdateCommit(invoke: Invoke) = updateWork(invoke) { update ->
         update.commit()
         null
     }
-    @Command fun appUpdateCancel(invoke: Invoke) = updateWork(invoke) {
+    @Command fun appUpdateCancel(invoke: Invoke) = updateWork(invoke) { update ->
         update.cancel()
         null
     }
@@ -497,6 +569,133 @@ class DevicePlugin(first: Activity) : Plugin(first) {
             }
         }
         return if (notifications.enabled()) "granted" else "blocked"
+    }
+
+    private fun localNetworkRationale(screen: Activity): Boolean =
+        ActivityCompat.shouldShowRequestPermissionRationale(screen, Manifest.permission.ACCESS_LOCAL_NETWORK)
+
+    private fun clearLocalNetworkPromptBlock() {
+        if (preferences.contains(LOCAL_NETWORK_PROMPT_BLOCKED)) {
+            preferences.edit().remove(LOCAL_NETWORK_PROMPT_BLOCKED).apply()
+        }
+    }
+
+    private fun localNetworkBlocked(screen: Activity, rationale: Boolean): Boolean {
+        // Android reports no rationale both before the first request and after
+        // the last refusal. Only remember blocking after a confirmed refusal.
+        if (rationale) clearLocalNetworkPromptBlock()
+        return screen.packageManager.isPermissionRevokedByPolicy(
+            Manifest.permission.ACCESS_LOCAL_NETWORK, screen.packageName,
+        ) || (!rationale && preferences.getBoolean(LOCAL_NETWORK_PROMPT_BLOCKED, false))
+    }
+
+    @Command
+    fun localNetworkPromptState(invoke: Invoke) {
+        activity.runOnUiThread {
+            val screen = activity
+            val state = when {
+                AlertWatcher.localNetworkAllowed() -> {
+                    clearLocalNetworkPromptBlock()
+                    "granted"
+                }
+                localNetworkBlocked(screen, localNetworkRationale(screen)) -> "blocked"
+                else -> "promptable"
+            }
+            invoke.resolveObject(state)
+        }
+    }
+
+    @Command
+    fun requestLocalNetwork(invoke: Invoke) {
+        val screen = activity as? AppCompatActivity
+        if (screen == null) {
+            invoke.resolveObject(if (AlertWatcher.localNetworkAllowed()) "granted" else "not_shown")
+            return
+        }
+        screen.runOnUiThread {
+            if (localNetworkPrompt != null || !foreground || screen !== activity ||
+                !screen.lifecycle.currentState.isAtLeast(Lifecycle.State.RESUMED) || screen.isFinishing || screen.isDestroyed
+            ) {
+                invoke.resolveObject("not_shown")
+                return@runOnUiThread
+            }
+            if (AlertWatcher.localNetworkAllowed()) {
+                clearLocalNetworkPromptBlock()
+                invoke.resolveObject("granted")
+                return@runOnUiThread
+            }
+            try {
+                val hadRationale = localNetworkRationale(screen)
+                if (localNetworkBlocked(screen, hadRationale)) {
+                    invoke.resolveObject("not_shown")
+                    return@runOnUiThread
+                }
+                // Tauri's permission callback drops the raw result and is shared
+                // with other permissions. Keep our own launcher and key, scoped
+                // to this Activity; a result for a destroyed screen is not ours.
+                val launcher = localNetworkLauncher ?: screen.activityResultRegistry.register(
+                    "ophio.local-network.${UUID.randomUUID()}",
+                    ActivityResultContracts.RequestMultiplePermissions(),
+                ) { result ->
+                    finishLocalNetworkRequest(screen, result[Manifest.permission.ACCESS_LOCAL_NETWORK])
+                }.also { localNetworkLauncher = it }
+                localNetworkPrompt = LocalNetworkRequest(invoke, hadRationale)
+                launcher.launch(arrayOf(Manifest.permission.ACCESS_LOCAL_NETWORK))
+            } catch (_: Exception) {
+                localNetworkPrompt = null
+                invoke.resolveObject("not_shown")
+            }
+        }
+    }
+
+    private fun finishLocalNetworkRequest(screen: Activity, raw: Boolean?) {
+        if (screen !== activity) return
+        val request = localNetworkPrompt ?: return
+        localNetworkPrompt = null
+        if (screen.isFinishing || screen.isDestroyed) {
+            request.invoke.resolveObject("not_shown")
+            return
+        }
+        val granted = AlertWatcher.localNetworkAllowed()
+        val rationale = !granted && localNetworkRationale(screen)
+        val result = localNetworkRequestResult(granted, raw, request.hadRationale, rationale)
+        when (result) {
+            "granted" -> {
+                clearLocalNetworkPromptBlock()
+                AlertWatcher.retry()
+            }
+            "denied" -> if (!rationale) {
+                preferences.edit().putBoolean(LOCAL_NETWORK_PROMPT_BLOCKED, true).apply()
+            }
+        }
+        request.invoke.resolveObject(result)
+    }
+
+    private fun releaseLocalNetworkRequest() {
+        localNetworkLauncher?.unregister()
+        localNetworkLauncher = null
+        val request = localNetworkPrompt
+        localNetworkPrompt = null
+        request?.invoke?.resolveObject("not_shown")
+    }
+
+    @Command
+    fun localNetworkSettings(invoke: Invoke) {
+        val screen = activity
+        screen.runOnUiThread {
+            if (!foreground || screen !== activity || screen.isFinishing || screen.isDestroyed) {
+                invoke.reject("Open the app before changing local network access.")
+                return@runOnUiThread
+            }
+            try {
+                screen.startActivity(
+                    Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS, Uri.fromParts("package", screen.packageName, null))
+                )
+                invoke.resolve()
+            } catch (_: Exception) {
+                invoke.reject("Android’s app settings could not be opened.")
+            }
+        }
     }
 
     @Command
@@ -613,13 +812,31 @@ class DevicePlugin(first: Activity) : Plugin(first) {
 
     @Command
     fun alertsInfo(invoke: Invoke) {
-        val power = activity.getSystemService(PowerManager::class.java)
-        invoke.resolve(
-            JSObject()
-                .put("running", AlertWatcher.running())
-                .put("unrestricted", power.isIgnoringBatteryOptimizations(activity.packageName))
-                .put("tiers", Channels.tiers(activity)) as JSObject
-        )
+        val app = activity
+        io.execute {
+            val power = app.getSystemService(PowerManager::class.java)
+            val push = runCatching { PushAlerts.info(app) }.getOrElse { PushAlerts.noDistributors() }
+            invoke.resolve(
+                JSObject()
+                    .put("running", AlertWatcher.running())
+                    .put("unrestricted", power.isIgnoringBatteryOptimizations(app.packageName))
+                    .put("tiers", Channels.tiers(app))
+                    .put("push", push) as JSObject
+            )
+        }
+    }
+
+    @Command
+    fun pushDistributor(invoke: Invoke) {
+        val app = activity.applicationContext
+        val id = invoke.getArgs().optString("id")
+        PushAlerts.select(app, id) { result ->
+            when (result.getOrNull()) {
+                true -> invoke.resolve()
+                false -> invoke.reject("That push app is not installed or does not support UnifiedPush.")
+                null -> invoke.reject("The phone could not choose that push app.")
+            }
+        }
     }
 
     /** Sets this phone's choice for one notification type, at once. */
@@ -682,6 +899,7 @@ class DevicePlugin(first: Activity) : Plugin(first) {
         val asked = invoke.getArgs().optString("channel")
         val channel = when {
             asked == Channels.FOLLOW -> Channels.FOLLOW
+            asked == Channels.PAUSED -> Channels.PAUSED
             Channels.types().any { it.id == asked } -> Channels.id(activity, asked)
             else -> {
                 invoke.reject("Unknown notification category.")
@@ -747,7 +965,7 @@ class DevicePlugin(first: Activity) : Plugin(first) {
 
     @Command
     fun scan(invoke: Invoke) {
-        if (scannerOpen) {
+        if (scanning != null) {
             invoke.reject("The camera scanner is already open.")
             return
         }
@@ -763,13 +981,20 @@ class DevicePlugin(first: Activity) : Plugin(first) {
     }
 
     private fun startScanner(invoke: Invoke) {
-        scannerOpen = true
-        startActivityForResult(invoke, Intent(activity, ScannerActivity::class.java), "scanned")
+        scanning = invoke
+        scannerShown = false
+        try {
+            startActivityForResult(invoke, Intent(activity, ScannerActivity::class.java), "scanned")
+        } catch (_: Exception) {
+            // Nothing opened, so nothing will close it.
+            scanning = null
+            invoke.reject("The camera scanner could not open. Try again.")
+        }
     }
 
     @ActivityCallback
     fun scanned(invoke: Invoke, result: ActivityResult) {
-        scannerOpen = false
+        if (scanning === invoke) scanning = null
         val error = result.data?.getStringExtra("error")
         if (error != null) invoke.reject(error)
         else {
@@ -875,6 +1100,7 @@ class DevicePlugin(first: Activity) : Plugin(first) {
     @Command fun captureOwnView(invoke: Invoke) = reports.capture(invoke)
 
     companion object {
+        private const val LOCAL_NETWORK_PROMPT_BLOCKED = "localNetworkPromptBlocked"
         @Volatile private var loaded: DevicePlugin? = null
 
         /** A new screen made its WebView. The first one arrives through [load]. */

@@ -241,13 +241,14 @@ async fn ask_wake_also_waits_for_another_work_writer() {
     f.hub
         .write(|tx| {
             let mut infos: Vec<protocol::capability::HarnessInfo> =
-                tx.read().require("meta", "harnesses")?;
+                tx.read().require("meta", crate::CATALOG)?;
             infos[0].modes.push(protocol::capability::ModeSupport {
                 mode: TaskMode::Ask,
                 availability: protocol::capability::Availability::Available,
                 enforcement: "Synthetic read-only fixture".into(),
+                update: None,
             });
-            tx.put("meta", "harnesses", &infos)
+            tx.put("meta", crate::CATALOG, &infos)
         })
         .unwrap();
     let previous = super::watch_tests::task(&f, task_id).current_run;
@@ -606,7 +607,7 @@ async fn temporarily_unavailable_harness_keeps_wake_past_a_day_without_attempts(
         let followup = wake(&f, task_id, "available later");
         f.hub
             .write(|tx| {
-                let mut infos: Vec<HarnessInfo> = tx.read().require("meta", "harnesses")?;
+                let mut infos: Vec<HarnessInfo> = tx.read().require("meta", crate::CATALOG)?;
                 let capability = if start_run {
                     &mut infos[0].capabilities.start_run
                 } else {
@@ -615,7 +616,7 @@ async fn temporarily_unavailable_harness_keeps_wake_past_a_day_without_attempts(
                 *capability = Availability::TemporarilyUnavailable {
                     reason: "synthetic outage".into(),
                 };
-                tx.put("meta", "harnesses", &infos)
+                tx.put("meta", crate::CATALOG, &infos)
             })
             .unwrap();
         f.clock.advance(Duration::from_secs(2 * 24 * 60 * 60));
@@ -625,13 +626,13 @@ async fn temporarily_unavailable_harness_keeps_wake_past_a_day_without_attempts(
         }
         f.hub
             .write(|tx| {
-                let mut infos: Vec<HarnessInfo> = tx.read().require("meta", "harnesses")?;
+                let mut infos: Vec<HarnessInfo> = tx.read().require("meta", crate::CATALOG)?;
                 if start_run {
                     infos[0].capabilities.start_run = Availability::Available;
                 } else {
                     infos[0].capabilities.resume_session = Availability::Available;
                 }
-                tx.put("meta", "harnesses", &infos)
+                tx.put("meta", crate::CATALOG, &infos)
             })
             .unwrap();
         f.hub.pass_on_followups().await.unwrap();

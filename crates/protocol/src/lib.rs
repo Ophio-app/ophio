@@ -38,20 +38,26 @@ pub mod disabled;
 pub mod error;
 pub mod event;
 pub mod github;
+pub mod health_facts;
 pub mod ids;
 pub mod integer;
 pub mod launchers;
 pub mod library;
 pub mod media;
 pub mod model;
+pub mod model_tools;
 pub mod notifications;
 pub mod observed;
+pub mod outside;
 pub mod preview;
 pub mod project_folders;
 pub mod queue;
 pub mod releases;
 pub mod reports;
 pub mod review;
+pub mod schedule_templates;
+pub mod schedules;
+pub mod star_prompt;
 pub mod system;
 pub mod terminal;
 pub mod time;
@@ -61,7 +67,7 @@ pub mod windows;
 pub mod work_cards;
 
 pub use command::{Command, CommandEnvelope, CommandReceipt, ReceiptStatus};
-pub use error::{ErrorCode, ProtocolError};
+pub use error::{ErrorCode, ProtocolError, UpdateNeeded};
 pub use event::{Event, EventEnvelope};
 pub use ids::*;
 pub use version::{PROTOCOL_MAJOR, PROTOCOL_MINOR, ProtocolVersion};
@@ -163,6 +169,10 @@ pub struct Subscribe {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub account_items: bool,
+    /// The client can open a morning schedule digest.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub schedule_digest: bool,
 }
 
 #[derive(
@@ -226,6 +236,10 @@ pub enum Query {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
         account_items: bool,
+        /// The client can open a morning schedule digest.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        schedule_digest: bool,
     },
     /// Look up what happened to a command the client may have sent.
     CommandStatus {
@@ -304,6 +318,8 @@ pub enum Query {
     /// How busy the computer is now, with the recent history. Advertised
     /// as `system_stats_v1`.
     SystemStats,
+    /// Latest Health check and Clean-up observations; `health_facts_v1`.
+    HealthFacts,
     /// Paired devices and channel identities with their grants.
     Devices,
     /// Who asked for a pending chat link code, and from which chat, before the
@@ -358,9 +374,21 @@ pub enum Query {
     /// How the person likes agents to work with them. Advertised as
     /// `agent_preferences_v1`.
     AgentPreferences,
+    /// Whether to offer the person the optional star prompt. Advertised as `star_prompt`.
+    StarPrompt,
+    ModelToolRules,
     /// Which alerts reach the person's phones. Advertised as
     /// `notification_settings_v1`.
     NotificationSettings,
+    /// Morning digest preferences on the computer (`schedule_digest_v1`).
+    ScheduleDigestSettings,
+    /// The morning digest that opened this screen (`schedule_digest_v1`).
+    ScheduleDigest {
+        attention_id: AttentionId,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        offset: Option<u32>,
+    },
     /// Whether a newer Øphio is out for this computer, and whether it
     /// checks. Advertised as `release_check_v1`.
     ReleaseCheck,
@@ -395,6 +423,24 @@ pub enum Query {
         search: String,
     },
     ObservedSessions,
+    /// Recent Claude Code and Codex conversations held outside Øphio on the
+    /// computer, in `project_id`'s folder or its repository's other working
+    /// copies, or everywhere. Advertised as `outside_conversations_v1`.
+    OutsideConversations {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        project_id: Option<ProjectId>,
+    },
+    /// The last messages of one outside conversation, before `before` when
+    /// given (a chat that carried it on shows only what it was copied with).
+    /// Advertised as `outside_conversations_v1`.
+    OutsideConversation {
+        harness: capability::HarnessKind,
+        native_session: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        before: Option<time::Timestamp>,
+    },
     ReusableFormats {
         task_id: TaskId,
         harness: capability::HarnessKind,
@@ -444,6 +490,20 @@ pub enum Query {
     /// The computer's agent logins and their history, without secrets.
     /// Advertised as `agent_logins_v1`.
     AgentLogins,
+    /// Every scheduled task on the computer. Advertised as `schedules_v1`.
+    Schedules,
+    /// One schedule and its past runs.
+    Schedule {
+        schedule_id: ScheduleId,
+    },
+    /// A cron line read the way the computer will read it: in words, and
+    /// the next few times it comes due in the computer's own time zone.
+    SchedulePreview {
+        cron: String,
+    },
+    /// Every scheduled-task template: Ophio's and the person's own.
+    /// Advertised as `schedule_templates_v1`.
+    ScheduleTemplates,
     /// One login's password, for the owner to read after unlocking the
     /// phone. Each answer is recorded in the history.
     AgentLoginPassword {
@@ -588,6 +648,10 @@ pub enum QueryData {
     SystemStats {
         stats: Box<system::SystemStats>,
     },
+    HealthFacts {
+        report: Option<Box<health_facts::HealthFactsReport>>,
+        refreshing: bool,
+    },
     Devices {
         devices: Vec<auth::DeviceRecord>,
         identities: Vec<auth::ChannelIdentity>,
@@ -636,8 +700,26 @@ pub enum QueryData {
     AgentPreferences {
         view: agent_preferences::AgentPreferences,
     },
+    StarPrompt {
+        due: bool,
+    },
+    ModelToolRules {
+        rules: model_tools::ModelToolRules,
+    },
     NotificationSettings {
         view: notifications::NotificationSettings,
+    },
+    ScheduleDigestSettings {
+        settings: schedules::ScheduleDigestSettings,
+    },
+    ScheduleDigest {
+        digest: Option<schedules::ScheduleDigest>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        next_offset: Option<u32>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        total_runs: Option<u32>,
     },
     ReleaseCheck {
         view: releases::ReleaseCheckView,
@@ -667,6 +749,12 @@ pub enum QueryData {
     },
     ObservedSessions {
         view: observed::ObservedSessions,
+    },
+    OutsideConversations {
+        view: outside::OutsideConversations,
+    },
+    OutsideConversation {
+        preview: Box<outside::OutsidePreview>,
     },
     ReusableFormats {
         native_version: Option<String>,
@@ -707,6 +795,19 @@ pub enum QueryData {
     },
     AgentLogins {
         view: Box<agent_logins::AgentLoginsView>,
+    },
+    Schedules {
+        view: Box<schedules::SchedulesView>,
+    },
+    /// None when there is no such schedule.
+    Schedule {
+        detail: Option<Box<schedules::ScheduleDetail>>,
+    },
+    SchedulePreview {
+        preview: schedules::CronPreview,
+    },
+    ScheduleTemplates {
+        view: Box<schedule_templates::ScheduleTemplatesView>,
     },
     AgentLoginPassword {
         password: accounts::Secret,

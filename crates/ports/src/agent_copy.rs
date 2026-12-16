@@ -126,6 +126,7 @@ pub fn normalized_version(kind: HarnessKind, raw: &str) -> Option<String> {
     let version = match kind {
         HarnessKind::ClaudeCode => raw.strip_suffix(" (Claude Code)").unwrap_or(raw),
         HarnessKind::Codex => raw.strip_prefix("codex-cli ").unwrap_or(raw),
+        HarnessKind::Antigravity => raw,
         _ => return None,
     };
     let pieces: Vec<_> = version.split('.').collect();
@@ -153,6 +154,7 @@ mod tests {
             ),
             (HarnessKind::Codex, "codex-cli 0.161.0\n", "0.161.0"),
             (HarnessKind::ClaudeCode, "2.1.321", "2.1.321"),
+            (HarnessKind::Antigravity, "1.5.13\r\n", "1.5.13"),
         ] {
             assert_eq!(normalized_version(kind, raw).as_deref(), Some(want));
         }
@@ -174,6 +176,10 @@ mod tests {
         }
         assert_eq!(
             normalized_version(HarnessKind::Codex, "2.1.321 (Claude Code)"),
+            None
+        );
+        assert_eq!(
+            normalized_version(HarnessKind::Antigravity, "agy 1.5.13"),
             None
         );
     }

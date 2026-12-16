@@ -43,6 +43,7 @@ async fn closed_permission_bridge_records_failed_delivery_and_keeps_attention_ac
     let approval_id = ApprovalId::new();
     let approval = Approval {
         headline: None,
+        why_asked: None,
         facts: Vec::new(),
         approval_id,
         task_id,
@@ -183,6 +184,7 @@ async fn attention_dismissed_before_a_failed_hand_off_is_raised_again_as_new() {
     let approval_id = ApprovalId::new();
     let approval = Approval {
         headline: None,
+        why_asked: None,
         facts: Vec::new(),
         approval_id,
         task_id,
@@ -449,6 +451,8 @@ async fn a_denied_or_stopped_tool_call_is_recorded_as_not_run() {
         };
         tokio::spawn(async move {
             let binding = BridgeBinding {
+                proposal_exposure: Default::default(),
+                helper_exposure: Default::default(),
                 checks: false,
                 run_id: run,
                 target_id: None,
@@ -481,6 +485,7 @@ async fn a_denied_or_stopped_tool_call_is_recorded_as_not_run() {
     };
     let failed = |call: &str| ports::HarnessEvent::Activity {
         key: call.into(),
+        evidence: None,
         tool: "Bash".into(),
         summary: "Bash finished".into(),
         status: ActivityStatus::Failed,
@@ -670,6 +675,7 @@ async fn a_step_whose_allow_may_have_reached_the_agent_is_not_called_stopped() {
         );
         let failed = ports::HarnessEvent::Activity {
             key: "item_allowed".into(),
+            evidence: None,
             tool: "Bash".into(),
             summary: "Bash finished".into(),
             status: ActivityStatus::Failed,
@@ -728,6 +734,8 @@ async fn denied_native_and_bridge_permissions_resume_then_end_with_review_attent
             Some(tokio::spawn(async move {
                 hub.handle(
                     &BridgeBinding {
+                        proposal_exposure: Default::default(),
+                        helper_exposure: Default::default(),
                         checks: false,
                         run_id: run,
                         target_id: None,
@@ -908,6 +916,8 @@ async fn bridge_tool_approval_facts_match_fixtures_and_bound_oversized_input() {
         .await;
     let run = run_started(&f, task).await;
     let binding = BridgeBinding {
+        proposal_exposure: Default::default(),
+        helper_exposure: Default::default(),
         checks: false,
         run_id: run,
         target_id: None,
@@ -1147,10 +1157,9 @@ async fn a_bridged_permission_has_one_record_whichever_copy_arrives_first() {
                     loop {
                         let items: Vec<TimelineItem> =
                             f.hub.read(|r| r.list(&format!("timeline:{task}"))).unwrap();
-                        if items
-                            .iter()
-                            .any(|i| matches!(&i.item, TimelineBody::Note { text } if text == note))
-                        {
+                        if items.iter().any(
+                            |i| matches!(&i.item, TimelineBody::Note { text, .. } if text == note),
+                        ) {
                             break;
                         }
                         tokio::task::yield_now().await;
@@ -1325,6 +1334,7 @@ async fn secret_answer_is_not_retained_after_failed_delivery() {
     let approval_id = ApprovalId::new();
     let approval = Approval {
         headline: None,
+        why_asked: None,
         facts: Vec::new(),
         approval_id,
         task_id,
@@ -1441,6 +1451,7 @@ async fn secret_answers_deliver_natively_but_never_replay_to_another_device() {
         let approval_id = ApprovalId::new();
         let approval = Approval {
             headline: None,
+            why_asked: None,
             facts: Vec::new(),
             approval_id,
             task_id,
@@ -1666,6 +1677,7 @@ async fn legacy_rejected_private_followup_commands_are_scrubbed_on_reopen() {
     let approval_id = ApprovalId::new();
     let approval = Approval {
         headline: None,
+        why_asked: None,
         facts: Vec::new(),
         approval_id,
         task_id,
@@ -1909,6 +1921,8 @@ async fn an_approval_says_what_the_request_does() {
     let hub = f.hub.clone();
     let asked = tokio::spawn(async move {
         let binding = BridgeBinding {
+            proposal_exposure: Default::default(),
+            helper_exposure: Default::default(),
             checks: false,
             run_id: run,
             target_id: None,
@@ -2018,5 +2032,138 @@ async fn an_approval_says_what_the_request_does() {
         "{:?}",
         native.facts
     );
+    f.close().await;
+}
+
+// Started with its prompts off, Claude Code still asks about a few requests
+// itself, mostly deletions. The card says first that Claude Code is asking,
+// so the person doesn't read Øphio's own notes as the reason; a run started
+// as usual asks as usual and gets no such line.
+#[tokio::test]
+async fn claude_codes_own_asks_say_first_that_claude_code_is_asking() {
+    use ports::bridge::{BridgeBinding, BridgeHandler, BridgeRequest};
+    let f = Fixture::new().await;
+    let owner = Caller::local_owner();
+    let project = f.project().await;
+    let (task, _) = f
+        .task(project, TaskPlacement::StartNow, &owner, false)
+        .await;
+    let run = run_started(&f, task).await;
+    let ask = |call: &str, command: &str| {
+        let hub = f.hub.clone();
+        let request = BridgeRequest::PermissionPrompt {
+            tool_name: "Bash".into(),
+            input: serde_json::json!({ "command": command }),
+            tool_use_id: Some(call.into()),
+            native_request_id: Some(call.into()),
+        };
+        tokio::spawn(async move {
+            let binding = BridgeBinding {
+                proposal_exposure: Default::default(),
+                helper_exposure: Default::default(),
+                checks: false,
+                run_id: run,
+                target_id: None,
+                computer_use: false,
+                browser: false,
+                github: false,
+                checklist_answers: false,
+                read_only: false,
+            };
+            hub.handle(&binding, request).await
+        })
+    };
+    let pending = || async {
+        tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Some(a) = f
+                    .hub
+                    .read(|r| r.list::<Approval>("approval"))
+                    .unwrap()
+                    .into_iter()
+                    .find(|a| a.state == ApprovalState::Pending)
+                {
+                    break a;
+                }
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap()
+    };
+    let deny = |approval: Approval| {
+        let hub = f.hub.clone();
+        let owner = owner.clone();
+        async move {
+            hub.resolve_approval(
+                &owner,
+                approval.approval_id,
+                &ApprovalDecision::Deny { reason: None },
+            )
+            .await
+            .unwrap();
+        }
+    };
+
+    // Asked as usual: nothing to explain.
+    let usual = ask("toolu_usual", "rm -r build");
+    let approval = pending().await;
+    assert_eq!(approval.why_asked, None);
+    deny(approval).await;
+    usual.await.unwrap();
+
+    let mut skipping: Task = f.hub.read(|r| r.require("task", task)).unwrap();
+    skipping.launch_policy = Some(protocol::model::LaunchPolicy::BypassPermissions);
+    f.hub.write(|tx| tx.put("task", task, &skipping)).unwrap();
+    // The owner's card: a folder deleted while the shell may be inside it,
+    // after Python code Øphio can't check.
+    let deletes = ask(
+        "toolu_skipping",
+        "cd /home/sam/game && python3 - <<'EOF'\nprint(1)\nEOF\nrm -rf /home/sam/scratch/headgame",
+    );
+    let approval = pending().await;
+    assert_eq!(
+        approval.why_asked.as_deref(),
+        Some(
+            "Claude Code itself asks before some deletions, such as deleting the folder it is working in, even when Øphio tells it not to ask. Øphio's access settings can't change that."
+        )
+    );
+    // Øphio's own notes stay, below it.
+    assert!(
+        approval
+            .facts
+            .iter()
+            .any(|fact| fact.text == "Ophio can't check the Python code written into it"),
+        "{:?}",
+        approval.facts
+    );
+    deny(approval).await;
+    deletes.await.unwrap();
+
+    // A chat given access to the whole computer starts its agent with its
+    // prompts off too, inside the sandbox that holds it.
+    let mut held: Task = f.hub.read(|r| r.require("task", task)).unwrap();
+    held.launch_policy = None;
+    held.access = Some(protocol::access::ConversationAccess {
+        whole_read: true,
+        whole_write: true,
+        ..Default::default()
+    });
+    f.hub
+        .write(|tx| {
+            tx.put("task", task, &held)?;
+            tx.put(crate::runs::LAUNCHED, run, &TaskMode::Work)
+        })
+        .unwrap();
+    let built = ask("toolu_held", "rm -f $OPHIO_SCRATCH/*.orig");
+    let approval = pending().await;
+    assert_eq!(
+        approval.why_asked.as_deref(),
+        Some(
+            "Claude Code itself asks before deleting a path built from a variable, in case the variable is empty, even when Øphio tells it not to ask. Øphio's access settings can't change that."
+        )
+    );
+    deny(approval).await;
+    built.await.unwrap();
     f.close().await;
 }

@@ -1,12 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { AttentionItem, Account, AccountAction, AccountEvent, AccountsView, ProtocolError, ServiceProfile, SignInStage } from "../../protocol/types";
 import type { SimHost } from "./host";
+import { antigravityPlan, antigravitySignIn } from "./scenario";
 
 const fail = (code: ProtocolError["code"], message: string): ProtocolError => ({ code, message } as ProtocolError);
 
 const BUILTINS: Account[] = [
   { account_id: "claude", service: "Claude Code", kind: "agent", builtin: true, identity: "sam@example.com", state: { state: "active" }, checked_at: null, variables: [], manage_url: "https://claude.ai/settings/account", needs: null, browser_sign_in: true, phone_sign_in: true, used_by: [] },
   { account_id: "codex", service: "Codex", kind: "agent", builtin: true, identity: "sam@example.org", state: { state: "active" }, checked_at: null, variables: [], manage_url: "https://chatgpt.com/#settings/Security", needs: null, browser_sign_in: true, phone_sign_in: true, used_by: [] },
+  { account_id: "antigravity", service: "Antigravity", kind: "agent", builtin: true, identity: null, state: { state: "active" }, checked_at: null, variables: [], manage_url: null, needs: null, browser_sign_in: true, phone_sign_in: true, api_key_sign_in: true, sign_in_method: "google", used_by: [] },
   { account_id: "github", service: "GitHub", kind: "cli", builtin: true, identity: "sam-builds", state: { state: "active" }, checked_at: null, variables: ["GH_CONFIG_DIR"], manage_url: "https://github.com/settings/applications", needs: null, browser_sign_in: true, used_by: [] },
   { account_id: "openrouter", service: "OpenRouter", kind: "api_key", builtin: true, identity: null, state: { state: "signed_out" }, checked_at: null, variables: ["OPENROUTER_API_KEY"], manage_url: "https://openrouter.ai/settings/keys", needs: "key", browser_sign_in: false, used_by: [] },
   { account_id: "google", service: "Google (Gmail)", kind: "oauth", builtin: true, identity: null, state: { state: "signed_out" }, checked_at: null, variables: ["GOOGLE_OAUTH_ACCESS_TOKEN"], manage_url: "https://myaccount.google.com/permissions", needs: "client", browser_sign_in: true, used_by: [] },
@@ -14,7 +16,7 @@ const BUILTINS: Account[] = [
 
 type PhoneRun = { id: string; by: string; timers: ReturnType<typeof setTimeout>[]; waitingForCode: boolean };
 
-const HOSTS: Record<string, string> = { claude: "claude.ai", codex: "auth.openai.com", github: "github.com", google: "accounts.google.com" };
+const HOSTS: Record<string, string> = { claude: "claude.ai", codex: "auth.openai.com", antigravity: "antigravity.example", github: "github.com", google: "accounts.google.com" };
 
 /** The computer's accounts (`crates/accounts`), as the phone sees them. */
 export class AccountsSim {
@@ -28,10 +30,13 @@ export class AccountsSim {
   #timers: ReturnType<typeof setTimeout>[] = [];
   #phone: PhoneRun | null = null;
   #lapses = 0;
+  #antigravityCatalog: SimHost["harnesses"][number] | undefined;
   constructor(private readonly host: SimHost) {
     const now = Date.now();
+    this.#antigravityCatalog = structuredClone(host.harnesses.find(h => h.kind === "antigravity"));
+    const agy = this.#antigravityCatalog?.account;
     this.view = {
-      accounts: BUILTINS.map(a => ({ ...a, checked_at: a.state.state === "active" ? now - 6 * 60_000 : null })),
+      accounts: BUILTINS.map(a => ({ ...a, ...(a.account_id === "antigravity" && agy?.state === "signed_in" ? { identity: agy.account_label, sign_in_method: agy.account_label === "Gemini API key" ? "gemini_api_key" : "google" } : {}), checked_at: a.state.state === "active" ? now - 6 * 60_000 : null })),
       sign_in: null,
       history: [
         { at: now - 2 * 86400_000, account_id: "github", service: "GitHub", event: "signed_in", by: "Pixel 9", detail: "sam-builds" },
@@ -83,6 +88,7 @@ export class AccountsSim {
       case "sign_out":
       case "delete": {
         const a = this.#account(action.account_id);
+        if (a.account_id === "antigravity") this.signedOut("antigravity", false);
         a.state = { state: "signed_out" };
         a.identity = null;
         a.checked_at = Date.now();
@@ -102,12 +108,14 @@ export class AccountsSim {
           this.#record(a, "key_set", by, "OAuth client");
           return null;
         }
-        if (a.kind !== "api_key") throw fail("invalid_request", `${a.service} has no key to set. Sign in instead.`);
+        if (a.kind !== "api_key" && !a.api_key_sign_in) throw fail("invalid_request", `${a.service} has no key to set. Sign in instead.`);
         if (action.key.trim().length < 8 || /\s/.test(action.key.trim())) throw fail("invalid_request", "That does not look like a key.");
+        if (a.api_key_sign_in) a.sign_in_method = "gemini_api_key";
         a.state = { state: "active" };
         a.needs = null;
         a.checked_at = Date.now();
         this.#record(a, "key_set", by);
+        if (a.account_id === "antigravity") this.#recovered(a.account_id);
         return null;
       }
       case "add_service": return this.#add(action.service, by);
@@ -143,16 +151,23 @@ export class AccountsSim {
     this.#conclude(run);
   }
   /** The computer reports the agent signed out, and tells this phone once per lapse. */
-  signedOut(id: "claude" | "codex", mayManage: boolean): void {
+  signedOut(id: "claude" | "codex" | "antigravity", mayManage: boolean): void {
     const a = this.#account(id);
-    const name = id === "claude" ? "Claude" : "Codex";
+    const name = id === "claude" ? "Claude" : a.service;
     a.state = { state: "signed_out" };
     a.identity = null;
     a.checked_at = Date.now();
     this.#changed();
-    const harness = this.host.harnesses.find(h => h.kind === (id === "claude" ? "claude_code" : "codex"));
+    const harness = this.host.harnesses.find(h => h.kind === (id === "claude" ? "claude_code" : id));
     if (harness) {
-      harness.account = { state: "signed_out", remedy: `Run ${id} ${id === "claude" ? "auth login" : "login"} on the computer.` };
+      const remedy = id === "antigravity" ? antigravitySignIn : `Run ${id} ${id === "claude" ? "auth login" : "login"} on the computer.`;
+      harness.account = { state: "signed_out", remedy };
+      if (id === "antigravity") {
+        harness.capabilities.start_run = { state: "permission_missing", remedy };
+        harness.models = [];
+        harness.efforts = [];
+        if (harness.catalog) harness.catalog = { ...harness.catalog, availability: { state: "permission_missing", remedy }, default_model: null, default_effort: null };
+      }
       this.host.emit({ type: "harnesses_changed", harnesses: this.host.harnesses });
     }
     if (!mayManage || this.host.attention.some(x => x.account_id === id && x.resolved_at === null)) return;
@@ -166,10 +181,11 @@ export class AccountsSim {
     this.host.emit({ type: "attention_upserted", item });
   }
   #recovered(id: string): void {
-    const kind = id === "claude" ? "claude_code" : id === "codex" ? "codex" : null;
+    const kind = id === "claude" ? "claude_code" : id === "codex" || id === "antigravity" ? id : null;
     const harness = kind && this.host.harnesses.find(h => h.kind === kind);
     if (harness && harness.account.state === "signed_out") {
-      harness.account = { state: "signed_in", account_label: "Personal", plan: id === "claude" ? "Max" : "Pro" };
+      if (id === "antigravity" && this.#antigravityCatalog) Object.assign(harness, structuredClone(this.#antigravityCatalog));
+      harness.account = { state: "signed_in", account_label: "Personal", plan: id === "claude" ? "Max" : id === "antigravity" ? antigravityPlan : "Pro" };
       this.host.emit({ type: "harnesses_changed", harnesses: this.host.harnesses });
     }
     this.#resolveNotice(id);
@@ -201,6 +217,11 @@ export class AccountsSim {
     this.view.sign_in = { account_id: id, service: a.service, started_at: Date.now(), stage: { stage: "starting" } };
     this.#changed();
     this.#after(run, 400, () => {
+      if (id === "antigravity") {
+        run.waitingForCode = true;
+        this.#stage({ stage: "on_phone", link: "https://antigravity.example/authorize", url_host: "antigravity.example", paste_code: true });
+        return;
+      }
       if (id === "claude") {
         run.waitingForCode = true;
         this.#stage({ stage: "on_phone", link: "https://claude.com/cai/oauth/authorize?code=true&state=sim", url_host: "claude.com", paste_code: true });
@@ -243,6 +264,7 @@ export class AccountsSim {
     }
     a.state = { state: "active" };
     a.identity = "sam@example.com";
+    if (run.id === "antigravity") a.sign_in_method = "google";
     a.checked_at = Date.now();
     this.#stage({ stage: "done", identity: a.identity });
     this.#record(a, "signed_in", run.by, a.identity);
@@ -271,6 +293,7 @@ export class AccountsSim {
       }
       a.state = { state: "active" };
       a.identity = id === "github" ? "sam-builds" : "sam@example.com";
+      if (id === "antigravity") a.sign_in_method = "google";
       a.checked_at = Date.now();
       this.#stage({ stage: "done", identity: a.identity });
       this.#record(a, "signed_in", by, a.identity);
@@ -285,6 +308,8 @@ export class AccountsSim {
     if (this.view.accounts.some(a => a.account_id === id)) throw fail("conflict", `${name} is already in Accounts.`);
     const s = service.service;
     const variable = s.kind === "cli" ? s.config_variable : s.variable;
+    const refused = variableRefusal(variable, s.kind !== "cli");
+    if (refused) throw fail("invalid_request", refused);
     if (this.view.accounts.some(a => a.variables.includes(variable))) throw fail("invalid_request", `${this.view.accounts.find(a => a.variables.includes(variable))!.service} already gives tasks ${variable}.`);
     const account: Account = {
       account_id: id, service: name, kind: s.kind, builtin: false, identity: null, state: { state: "signed_out" }, checked_at: null,
@@ -311,6 +336,20 @@ export class AccountsSim {
   #changed(): void {
     this.host.emit({ type: "accounts_changed" }, { kind: "companion" }, "observed");
   }
+}
+
+// The computer's rule for a service's variable (`accounts::profiles`).
+const RESERVED = ["PATH", "HOME", "USER", "LOGNAME", "SHELL", "TERM", "LANG", "PWD", "TMPDIR", "TEMP", "TMP", "BROWSER", "EDITOR", "VISUAL", "PAGER", "DISPLAY", "WAYLAND_DISPLAY", "SSH_AUTH_SOCK", "NODE_OPTIONS", "PYTHONPATH", "PYTHONSTARTUP", "RUSTC_WRAPPER", "GIT_SSH_COMMAND", "GIT_ASKPASS", "SSH_ASKPASS", "CODEX_HOME", "CLAUDE_CONFIG_DIR", "GH_CONFIG_DIR", "GH_TOKEN", "GITHUB_TOKEN", "COMSPEC", "SYSTEMROOT", "APPDATA", "LOCALAPPDATA", "USERPROFILE", "GOOGLE_APPLICATION_CREDENTIALS"];
+const RESERVED_PREFIXES = ["LD_", "DYLD_", "XDG_", "OPHIO_", "GIT_CONFIG", "BASH_", "PS"];
+const STEERING_PREFIXES = ["ANTHROPIC_", "CLAUDE", "CODEX_", "OPENAI_", "AZURE_OPENAI_", "GEMINI_", "GOOGLE_", "VERTEX", "ANTIGRAVITY", "GIT_", "GH_", "GITHUB_", "SSH_", "GPG_", "GNUPG", "NODE_", "NPM_", "YARN_", "PNPM_", "BUN_", "DENO_", "PERL", "RUBY", "GEM_", "BUNDLE_", "PYTHON", "PIP_", "UV_", "JAVA_", "_JAVA_", "JDK_", "CARGO_", "RUSTUP_", "SSL_", "TLS_", "CURL_", "REQUESTS_", "HTTP", "ALL_PROXY", "NO_PROXY"];
+const KEY_ENDINGS = ["_API_KEY", "_KEY", "_TOKEN", "_SECRET"];
+
+function variableRefusal(name: string, key: boolean): string | null {
+  if (!/^[A-Z_][A-Z0-9_]{0,63}$/.test(name)) return `“${name}” is not a variable name. Use capital letters, digits and _, such as MY_SERVICE_KEY.`;
+  if (RESERVED.includes(name) || RESERVED_PREFIXES.some(p => name.startsWith(p))) return `${name} is needed by the computer or by Ophio, so a service cannot set it.`;
+  if (name.includes("PROXY") || STEERING_PREFIXES.some(p => name.startsWith(p))) return `${name} changes how agents or tools run or connect, so a service cannot set it.`;
+  if (key && !KEY_ENDINGS.some(e => name.endsWith(e))) return `${name} doesn't look like a key's name. Use a name ending in _API_KEY, _KEY, _TOKEN or _SECRET, such as MY_SERVICE_KEY.`;
+  return null;
 }
 
 function finished(stage: SignInStage): boolean {

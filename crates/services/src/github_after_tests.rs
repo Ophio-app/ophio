@@ -32,6 +32,7 @@ impl Repo {
             .submit(
                 &Caller::local_owner(),
                 CommandEnvelope::new(Command::CreateTask {
+                    goal: false,
                     origin: None,
                     from_chat: None,
                     github: Some(Box::new(link)),
@@ -54,6 +55,7 @@ impl Repo {
                     place: None,
                     browser: None,
                     conversation: None,
+                    continue_outside: None,
                     access: None,
                     review: None,
                 }),
@@ -775,6 +777,43 @@ async fn a_triage_reads_whats_open_and_is_kept_for_the_list() {
 }
 
 #[tokio::test]
+async fn a_sort_keeps_the_earlier_sort_of_what_it_wasnt_given() {
+    let r = repo(true).await;
+    r.set(drafts()).await.unwrap();
+    r.gh.answer(
+        "GET /repos/octo/app/issues?state=open&sort=updated&per_page=100&page=1",
+        json!([]),
+    );
+    let sort = async |sorted: Value| {
+        let (task, run) = r.start(GithubLink::Triage, "Sort them").await;
+        r.ends(task, run, Some(&format!("```ophio-triage\n{sorted}\n```")))
+            .await;
+        let kept: Vec<Triaged> = (r.f.hub).read(|x| x.require(TRIAGE, r.project_id)).unwrap();
+        (kept.iter())
+            .map(|t| (t.number, t.group, t.note.clone()))
+            .collect::<Vec<_>>()
+    };
+    sort(json!([
+        { "kind": "issue", "number": 1, "group": "agent_can_take", "note": "Old." },
+        { "kind": "issue", "number": 2, "group": "needs_you", "note": "Which?" },
+    ]))
+    .await;
+    // The next listing held only #2: #1's sort stands, #2's is the new one.
+    let kept = sort(json!([
+        { "kind": "issue", "number": 2, "group": "agent_can_take", "note": "Clear now." },
+    ]))
+    .await;
+    assert_eq!(
+        kept,
+        vec![
+            (2, TriageGroup::AgentCanTake, "Clear now.".to_owned()),
+            (1, TriageGroup::AgentCanTake, "Old.".to_owned()),
+        ]
+    );
+    r.f.close().await;
+}
+
+#[tokio::test]
 async fn a_sort_closes_what_an_agent_filed_twice_unless_its_fix_has_started() {
     let r = repo(true).await;
     r.set(drafts()).await.unwrap();
@@ -1088,15 +1127,17 @@ async fn the_watcher_hands_news_back_checks_once_and_hands_a_green_pr_over() {
         given.contains("- The check before merging found:\n> - Rename isn't fsynced"),
         "{given}"
     );
-    // The fixer is told to change only what fixes it, prove it, and argue
-    // a wrong finding rather than change the code for it.
+    // Even trusted news doesn't restore tools after the earlier hold.
+    // The fixer still proves fixes and explains disputed findings locally.
     for rule in [
         "the smallest change that fixes it, adding nothing else",
         "add one test that fails without the fix",
-        "Where a finding is wrong, leave the code and answer it with github_comment",
+        "Where a finding is wrong, leave the code and explain why",
+        "Keep changes local",
     ] {
         assert!(given.contains(rule), "{rule}: {given}");
     }
+    assert!(!given.contains("github_comment"), "{given}");
     let review: Option<String> = r.f.hub.read(|x| x.get(REVIEW, task)).unwrap();
     assert!(review.is_none());
     r.ends(task, run, None).await;
@@ -1311,11 +1352,11 @@ async fn a_round_that_doesnt_start_is_given_back() {
     // The agent can't work in the project any more.
     let work = |availability: Availability| {
         (r.f.hub.write(|tx| {
-            let mut infos: Vec<HarnessInfo> = tx.read().require("meta", "harnesses")?;
+            let mut infos: Vec<HarnessInfo> = tx.read().require("meta", crate::CATALOG)?;
             for m in (infos[0].modes.iter_mut()).filter(|m| m.mode == TaskMode::Work) {
                 m.availability = availability.clone();
             }
-            tx.put("meta", "harnesses", &infos)
+            tx.put("meta", crate::CATALOG, &infos)
         }))
         .unwrap();
     };
@@ -1367,13 +1408,13 @@ async fn a_pull_request_held_for_the_person_stops_waiting_once_merged_or_closed(
         r.ends(task, run, None).await;
         // Held for the person: the agent can't work in the project any more.
         (r.f.hub.write(|tx| {
-            let mut infos: Vec<HarnessInfo> = tx.read().require("meta", "harnesses")?;
+            let mut infos: Vec<HarnessInfo> = tx.read().require("meta", crate::CATALOG)?;
             for m in (infos[0].modes.iter_mut()).filter(|m| m.mode == TaskMode::Work) {
                 m.availability = Availability::Unsupported {
                     reason: "Synthetic".into(),
                 };
             }
-            tx.put("meta", "harnesses", &infos)
+            tx.put("meta", crate::CATALOG, &infos)
         }))
         .unwrap();
         let failing = watched_pr("aaa", test_check("FAILURE"), json!([]), "BLOCKED");
@@ -1691,7 +1732,9 @@ async fn a_round_charged_before_the_workflow_was_turned_off_waits_for_it() {
     let next = r.next_run(task, run).await;
     let given = r.spec(next).prompt.text;
     assert!(
-        given.contains("The check before merging found:\n> > - Rename isn't fsynced"),
+        given.contains("The check before merging found:\n> > - Rename isn't fsynced")
+            && given.contains("answer it with github_comment")
+            && !given.contains("Keep changes local"),
         "{given}"
     );
     r.f.close().await;
@@ -3385,7 +3428,7 @@ async fn a_link_made_on_another_repository_isnt_resumed() {
     assert!(
         notes
             .iter()
-            .any(|n| matches!(&n.item, TimelineBody::Note { text }
+            .any(|n| matches!(&n.item, TimelineBody::Note { text, .. }
             if text.contains("linked on octo/app") && text.contains("octo/other now"))),
         "{notes:?}"
     );
@@ -3460,6 +3503,7 @@ async fn a_reviewer_that_uses_the_app_works_on_a_screen_and_is_told_who_to_be() 
         (r.f.hub).submit(
             &owner,
             CommandEnvelope::new(Command::CreateTask {
+                goal: false,
                 origin: None,
                 from_chat: None,
                 github: Some(Box::new(link)),
@@ -3482,6 +3526,7 @@ async fn a_reviewer_that_uses_the_app_works_on_a_screen_and_is_told_who_to_be() 
                 place: None,
                 browser: None,
                 conversation: None,
+                continue_outside: None,
                 access: None,
                 review: None,
             }),
@@ -3581,7 +3626,7 @@ fn every_review_brief_fits_a_command_line() {
     // As long as Ophio's word that it started the app gets, with the
     // longest command it runs.
     let started = format!(
-        "Ophio has started the app for this review: it ran `{}` in the project's folder, in a terminal of its own that isn't on the screen, and the app answers at http://localhost:5173/. Open http://localhost:5173/ in the browser on the screen, and don't start another copy. When no browser is open there, start one from the app menu or launcher, or run `xdg-open http://localhost:5173/` in a terminal. If it stops answering, bring it up yourself as below.",
+        "Ophio has started the app for this review: it ran `{}` in the project's folder, in a terminal of its own that isn't on the screen, and the app answers at http://localhost:5173/. Open http://localhost:5173/ in the browser on the screen, and don't start another copy. When no browser is open there, start one from the app menu or launcher, or run `xdg-open http://localhost:5173/` in a terminal already on the screen. If it stops answering, bring it up yourself as below.",
         "x".repeat(1000)
     );
     for link in &links {
@@ -3661,8 +3706,9 @@ fn codex_uses_the_app_itself_where_claude_code_briefs_its_specialist() {
         for said in [
             "### Bringing the app up",
             "Bring the app up yourself before you try anything. Don't ask the person to open it or to tell you how",
-            "Go to the project's folder, `/home/you/app`",
+            "how to run it from the project's folder, `/home/you/app`",
             "leave that terminal open while you test",
+            "You can't open a terminal yourself",
             "only for what only the person can give",
         ] {
             assert!(told.contains(said), "{said}: {told}");

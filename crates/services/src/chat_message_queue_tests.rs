@@ -14,7 +14,20 @@ struct Fixture {
 
 impl Fixture {
     async fn build(path: &Path, claude: Arc<FakeHarness>, codex: Arc<FakeHarness>) -> CompanionHub {
-        let hub = CompanionHub::builder()
+        Self::build_with_home(path, claude, codex, None).await
+    }
+
+    async fn build_with_home(
+        path: &Path,
+        claude: Arc<FakeHarness>,
+        codex: Arc<FakeHarness>,
+        home: Option<&Path>,
+    ) -> CompanionHub {
+        let mut builder = CompanionHub::builder();
+        if let Some(home) = home {
+            builder = builder.home_dir(home);
+        }
+        let hub = builder
             .data_dir(path)
             .harness(claude)
             .harness(codex)
@@ -26,7 +39,7 @@ impl Fixture {
             .await
             .unwrap();
         hub.write(|tx| {
-            let mut infos: Vec<HarnessInfo> = tx.read().require("meta", "harnesses")?;
+            let mut infos: Vec<HarnessInfo> = tx.read().require("meta", crate::CATALOG)?;
             for info in &mut infos {
                 info.modes = [TaskMode::Ask, TaskMode::Plan, TaskMode::Work]
                     .into_iter()
@@ -34,10 +47,11 @@ impl Fixture {
                         mode,
                         availability: Availability::Available,
                         enforcement: "Synthetic policy".into(),
+                        update: None,
                     })
                     .collect();
             }
-            tx.put("meta", "harnesses", &infos)
+            tx.put("meta", crate::CATALOG, &infos)
         })
         .unwrap();
         hub
@@ -48,32 +62,49 @@ impl Fixture {
     }
 
     async fn with_writing(writing: bool) -> Self {
+        Self::in_project(writing, false).await
+    }
+
+    async fn in_project(writing: bool, home: bool) -> Self {
         let path =
             std::env::temp_dir().join(format!("ophio-queued-choice-{}", uuid::Uuid::new_v4()));
         let claude = Arc::new(FakeHarness::default());
         let codex = Arc::new(FakeHarness::of_kind(HarnessKind::Codex));
-        let hub = Self::build(&path, claude.clone(), codex.clone()).await;
         let project = path.with_extension("project");
         std::fs::create_dir_all(&project).unwrap();
-        let receipt = hub
-            .submit(
-                &Caller::local_owner(),
-                CommandEnvelope::new(Command::AddProject {
-                    host_path: project.to_string_lossy().into_owned(),
-                    name: Some("Synthetic queue".into()),
-                }),
-            )
-            .await;
-        let Some(CommandResult::ProjectAdded { project_id }) = receipt.result else {
-            panic!("{receipt:?}")
+        let hub = Self::build_with_home(
+            &path,
+            claude.clone(),
+            codex.clone(),
+            home.then_some(&project),
+        )
+        .await;
+        let project_id = if home {
+            hub.read(|r| {
+                Ok(r.list::<Project>("project")?
+                    .into_iter()
+                    .find(|p| p.home)
+                    .unwrap()
+                    .project_id)
+            })
+            .unwrap()
+        } else {
+            let receipt = hub
+                .submit(
+                    &Caller::local_owner(),
+                    CommandEnvelope::new(Command::AddProject {
+                        host_path: project.to_string_lossy().into_owned(),
+                        name: Some("Synthetic queue".into()),
+                    }),
+                )
+                .await;
+            let Some(CommandResult::ProjectAdded { project_id }) = receipt.result else {
+                panic!("{receipt:?}")
+            };
+            project_id
         };
-        let command = serde_json::from_value(serde_json::json!({
-            "command":"create_task", "project_id":project_id, "kind":"coding", "mode":"ask",
-            "title":"Chat", "prompt":"original", "harness":"claude_code", "model":"old-model",
-            "effort":"old-effort", "placement":{"mode":"start_now"}, "conversation":true,
-            "access": writing.then_some(protocol::access::ConversationAccess { whole_read: true, whole_write: true, internet: true, ..Default::default() })
-        }))
-        .unwrap();
+        let command =
+            Self::create_chat(project_id, writing, serde_json::json!({"mode":"start_now"}));
         let receipt = hub
             .submit(&Caller::local_owner(), CommandEnvelope::new(command))
             .await;
@@ -89,6 +120,15 @@ impl Fixture {
         };
         f.started().await;
         f
+    }
+
+    fn create_chat(project_id: ProjectId, writing: bool, placement: serde_json::Value) -> Command {
+        serde_json::from_value(serde_json::json!({
+            "command":"create_task", "project_id":project_id, "kind":"coding", "mode":"ask",
+            "title":"Chat", "prompt":"original", "harness":"claude_code", "model":"old-model",
+            "effort":"old-effort", "placement":placement, "conversation":true,
+            "access": writing.then_some(protocol::access::ConversationAccess { whole_read: true, whole_write: true, internet: true, ..Default::default() })
+        })).unwrap()
     }
 
     fn task(&self) -> Task {
@@ -153,6 +193,14 @@ impl Fixture {
         text: &str,
         harness: Option<HarnessKind>,
     ) -> (CommandEnvelope, CommandReceipt) {
+        self.send_from(text, harness, RunStarter::Person).await
+    }
+    async fn send_from(
+        &self,
+        text: &str,
+        harness: Option<HarnessKind>,
+        starter: RunStarter,
+    ) -> (CommandEnvelope, CommandReceipt) {
         let envelope = CommandEnvelope::new(Command::SendMessage {
             task_id: self.task_id,
             text: text.into(),
@@ -162,10 +210,11 @@ impl Fixture {
             model: None,
             effort: None,
         });
-        let receipt = self
-            .hub
-            .submit(&Caller::local_owner(), envelope.clone())
-            .await;
+        let caller = Caller::local_owner();
+        let receipt = match starter {
+            RunStarter::Person => self.hub.submit(&caller, envelope.clone()).await,
+            _ => self.hub.admit_as(&caller, envelope.clone(), starter).await,
+        };
         if receipt.status == ReceiptStatus::Accepted {
             tokio::time::timeout(Duration::from_secs(10), async {
                 loop {
@@ -213,10 +262,120 @@ impl Fixture {
     }
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cleanup_claim_keeps_a_queued_chat_turn_until_release() {
+    let f = Fixture::new().await;
+    let (message, receipt) = f.send("Please continue", None).await;
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    let previous = f.run().run_id;
+    let project = f.spec().await.cwd;
+    // Install a synthetic claim before ending the turn so its automatic
+    // queue wake cannot start the message before the claim is in place.
+    f.hub
+        .write(|tx| crate::health_facts::actions::test_claim_location(tx, &project))
+        .unwrap();
+    f.finish();
+    f.hub.advance_queues().await.unwrap();
+    assert_eq!(f.run().run_id, previous);
+    let queued = f.queued();
+    assert_eq!(queued.len(), 1);
+    assert_eq!(queued[0].command_id, message.command_id);
+
+    f.hub
+        .write(|tx| crate::health_facts::actions::test_release_location(tx, &project))
+        .unwrap();
+    f.hub.advance_queues().await.unwrap();
+    let spec = f.spec().await;
+    assert_ne!(spec.run_id, previous);
+    assert!(spec.prompt.text.contains("Please continue"));
+    assert!(f.queued().is_empty());
+    f.close().await;
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cleanup_under_home_does_not_reject_chat_or_next_up() {
+    let f = Fixture::in_project(false, true).await;
+    let project_id = f.task().project_id;
+    let previous = f.run().run_id;
+    f.finish();
+    let claimed = f.spec().await.cwd.join("scratch/fixture");
+    f.hub
+        .write(|tx| crate::health_facts::actions::test_claim_location(tx, &claimed))
+        .unwrap();
+
+    let receipt = f.resume("Continue this idle chat", None).await;
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    let spec = f.spec().await;
+    assert_ne!(spec.run_id, previous);
+    assert!(spec.prompt.text.contains("Continue this idle chat"));
+
+    f.started().await;
+    let (_, receipt) = f.send("Then read this message", None).await;
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    f.finish();
+    f.hub.advance_queues().await.unwrap();
+    let next = f.spec().await;
+    assert_ne!(next.run_id, spec.run_id);
+    assert!(next.prompt.text.contains("Then read this message"));
+
+    for placement in [
+        serde_json::json!({"mode":"start_now"}),
+        serde_json::json!({
+            "mode":"queue", "authorization":"ask_before_start"
+        }),
+    ] {
+        let receipt = f
+            .hub
+            .submit(
+                &Caller::local_owner(),
+                CommandEnvelope::new(Fixture::create_chat(project_id, false, placement)),
+            )
+            .await;
+        assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    }
+    f.hub
+        .read(|r| {
+            let queue: QueueView = r.require("queue", project_id)?;
+            assert_eq!(queue.items.len(), 1);
+            assert!(crate::health_facts::actions::ensure_location_idle(r, &claimed).is_err());
+            Ok(())
+        })
+        .unwrap();
+    f.close().await;
+}
+
+#[tokio::test]
+async fn automatic_messages_before_and_after_a_person_keep_their_own_starter() {
+    let f = Fixture::new().await;
+    let turns = [
+        ("automatic before", RunStarter::Ophio),
+        ("from the person", RunStarter::Person),
+        ("automatic after", RunStarter::Ophio),
+    ];
+    for (text, starter) in turns {
+        let (_, receipt) = f.send_from(text, None, starter).await;
+        assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    }
+    for (text, starter) in turns {
+        f.finish();
+        f.hub.advance_queues().await.unwrap();
+        let spec = f.spec().await;
+        assert_eq!(spec.started_by, starter, "{text}");
+        assert!(spec.prompt.text.contains(text));
+        f.started().await;
+    }
+    assert!(f.queued().is_empty());
+    f.finish();
+    f.close().await;
+}
+
 #[tokio::test]
 async fn queue_keeps_each_recipient_and_defaults_without_changing_the_running_task() {
     let f = Fixture::new().await;
     let original = f.task();
+    assert_eq!(f.spec().await.started_by, RunStarter::Person);
     let (first, receipt) = f.send("for-codex-only", Some(HarnessKind::Codex)).await;
     assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
     let (_, receipt) = f.send("legacy-for-claude-only", None).await;
@@ -257,6 +416,7 @@ async fn queue_keeps_each_recipient_and_defaults_without_changing_the_running_ta
     assert_eq!(f.task().harness, HarnessKind::Codex);
     assert!(f.task().model.is_none() && f.task().effort.is_none());
     let spec = f.spec().await;
+    assert_eq!(spec.started_by, RunStarter::Person);
     assert!(spec.prompt.text.contains("for-codex-only"));
     assert!(!spec.prompt.text.contains("legacy-for-claude-only"));
     assert!(!spec.prompt.text.contains("same-agent-defaults"));
@@ -445,7 +605,7 @@ async fn queued_choices_recheck_readiness_and_cancel_without_native_support() {
     assert_eq!(receipt.status, ReceiptStatus::Accepted);
     f.hub
         .write(|tx| {
-            let mut infos: Vec<HarnessInfo> = tx.read().require("meta", "harnesses")?;
+            let mut infos: Vec<HarnessInfo> = tx.read().require("meta", crate::CATALOG)?;
             infos
                 .iter_mut()
                 .find(|h| h.kind == HarnessKind::Codex)
@@ -453,7 +613,7 @@ async fn queued_choices_recheck_readiness_and_cancel_without_native_support() {
                 .account = AccountReadiness::SignedOut {
                 remedy: "Sign in again".into(),
             };
-            tx.put("meta", "harnesses", &infos)
+            tx.put("meta", crate::CATALOG, &infos)
         })
         .unwrap();
     f.finish();
@@ -493,6 +653,7 @@ async fn queued_choices_survive_reopening_after_safe_completion() {
     let f = Fixture { hub, ..f };
     // Startup itself may already have admitted the saved message.
     f.hub.advance_queues().await.unwrap();
+    assert_eq!(f.spec().await.started_by, RunStarter::Person);
     assert_eq!(f.task().harness, HarnessKind::Codex);
     assert!(f.task().model.is_none() && f.task().effort.is_none());
     f.started().await;
@@ -594,7 +755,7 @@ async fn queued_next_turn_messages_do_not_wait_on_terminal_send_commands() {
 #[tokio::test]
 async fn admission_rejects_unready_destinations_and_unsupported_choices() {
     let f = Fixture::new().await;
-    let original: Vec<HarnessInfo> = f.hub.read(|r| r.require("meta", "harnesses")).unwrap();
+    let original: Vec<HarnessInfo> = f.hub.read(|r| r.require("meta", crate::CATALOG)).unwrap();
     for case in 0..7 {
         let mut infos = original.clone();
         let info = infos
@@ -645,7 +806,7 @@ async fn admission_rejects_unready_destinations_and_unsupported_choices() {
             }
         }
         f.hub
-            .write(|tx| tx.put("meta", "harnesses", &infos))
+            .write(|tx| tx.put("meta", crate::CATALOG, &infos))
             .unwrap();
         let receipt = f
             .hub
@@ -765,5 +926,231 @@ async fn held_messages_advance_between_writing_chat_turns_without_self_blocking(
     let project_id = f.task().project_id;
     let project: Project = f.hub.read(|r| r.require("project", project_id)).unwrap();
     assert_eq!(project.active_writer, Some(next.run_id));
+    f.close().await;
+}
+
+impl Fixture {
+    /// The reply ends while a helper it started still runs.
+    async fn reply_ends_with_a_helper_running(&self) -> RunId {
+        let run = self.run().run_id;
+        for event in [
+            HarnessEvent::Child {
+                lifetime: Some(ChildLifetime::InProcess),
+                native_ref: "helper".into(),
+                label: "Helper".into(),
+                state: ChildState::Active,
+            },
+            HarnessEvent::ParentEnded {
+                exit: ports::RunExit::Completed,
+            },
+        ] {
+            self.hub.harness_event(run, event).await.unwrap();
+        }
+        assert_eq!(self.task().state, TaskState::Completed);
+        assert!(still_finishing(&self.run()));
+        run
+    }
+}
+
+/// Carrying a chat on is refused while helpers its last reply started still
+/// run. A message sent for the next turn is kept instead, as one sent during
+/// the reply is, and starts that turn once they have ended.
+#[tokio::test]
+async fn a_message_sent_while_helpers_finish_is_held_until_they_end() {
+    let f = Fixture::with_writing(true).await;
+    let first = f.reply_ends_with_a_helper_running().await;
+    let refused = f.resume("too early", None).await;
+    assert_eq!(refused.status, ReceiptStatus::Rejected, "{refused:?}");
+    assert_eq!(refused.error.unwrap().code, ErrorCode::Conflict);
+
+    let (_, receipt) = f.send("after the helpers", None).await;
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    assert_eq!(f.queued().len(), 1);
+    // Nothing starts it while the helper runs, however often queues advance.
+    f.hub.advance_queues().await.unwrap();
+    assert_eq!(f.queued().len(), 1);
+    assert_eq!(f.run().run_id, first);
+    // A second message waits behind the first.
+    let (_, receipt) = f.send("and then this", None).await;
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    assert_eq!(f.queued().len(), 2);
+
+    f.hub
+        .harness_event(
+            first,
+            HarnessEvent::Exited {
+                exit: ports::RunExit::Completed,
+                outcome: None,
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.task().current_run == Some(first) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let spec = f.spec().await;
+    assert!(spec.prompt.text.contains("after the helpers"));
+    assert!(!spec.prompt.text.contains("and then this"));
+    assert_eq!(spec.started_by, RunStarter::Person);
+    assert_eq!(f.queued().len(), 1);
+    f.started().await;
+    f.finish();
+    f.close().await;
+}
+
+/// The phone offers the held reply while it sees helpers running. They may
+/// end a moment before its message arrives: the message then starts the next
+/// turn at once instead of being refused for having no running turn.
+#[tokio::test]
+async fn a_message_arriving_just_after_the_helpers_ended_starts_the_next_turn() {
+    let f = Fixture::with_writing(true).await;
+    let first = f.reply_ends_with_a_helper_running().await;
+    f.hub
+        .harness_event(
+            first,
+            HarnessEvent::Exited {
+                exit: ports::RunExit::Completed,
+                outcome: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(f.task().state, TaskState::Completed);
+    assert!(!still_finishing(&f.run()));
+
+    let (_, receipt) = f.send("just after", None).await;
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while f.task().current_run == Some(first) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let spec = f.spec().await;
+    assert!(spec.prompt.text.contains("just after"));
+    assert_eq!(spec.started_by, RunStarter::Person);
+    assert!(f.queued().is_empty());
+    f.started().await;
+    f.finish();
+    f.close().await;
+}
+
+/// Steering needs a live reply; only a message for the next turn is held.
+#[tokio::test]
+async fn only_a_next_turn_message_is_held_while_helpers_finish() {
+    let f = Fixture::with_writing(true).await;
+    f.reply_ends_with_a_helper_running().await;
+    for delivery in [MessageDelivery::Steer, MessageDelivery::InterruptAndSend] {
+        let receipt = f
+            .hub
+            .submit(
+                &Caller::local_owner(),
+                CommandEnvelope::new(Command::SendMessage {
+                    task_id: f.task_id,
+                    text: "now".into(),
+                    bundle: None,
+                    delivery,
+                    harness: None,
+                    model: None,
+                    effort: None,
+                }),
+            )
+            .await;
+        let error = receipt.error.unwrap();
+        assert_eq!(error.code, ErrorCode::Conflict);
+        assert_eq!(error.message, "Task has no running turn");
+    }
+    assert!(f.queued().is_empty());
+    f.close().await;
+}
+
+/// Stop reaches the helpers a reply left running, and withdraws the message
+/// that waited for them: nothing starts after a Stop.
+#[tokio::test]
+async fn stop_withdraws_a_message_held_for_helpers() {
+    let f = Fixture::with_writing(true).await;
+    let first = f.reply_ends_with_a_helper_running().await;
+    let (_, receipt) = f.send("never after stop", None).await;
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    assert_eq!(f.queued().len(), 1);
+    let mut stop = CommandEnvelope::new(Command::StopTask {
+        task_id: f.task_id,
+        force: false,
+    });
+    stop.expected_revision = Some(f.task().revision);
+    let receipt = f.hub.submit(&Caller::local_owner(), stop).await;
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    assert!(f.queued().is_empty());
+    // A message sent once Stop was accepted is turned away, not held.
+    let (_, receipt) = f.send("after stop", None).await;
+    assert_eq!(receipt.status, ReceiptStatus::Rejected, "{receipt:?}");
+    assert!(f.queued().is_empty());
+    f.hub.advance_queues().await.unwrap();
+    assert_eq!(f.task().current_run, Some(first));
+    f.close().await;
+}
+
+/// What an agent does is on the chat's timeline. The chat itself only
+/// changes, and takes a new revision, when something about it does: a reply
+/// written from the last revision the phone saw is not out of date because a
+/// helper took another step.
+#[tokio::test]
+async fn agent_steps_that_leave_a_chat_as_it_was_keep_its_revision() {
+    let f = Fixture::with_writing(true).await;
+    let run = f.reply_ends_with_a_helper_running().await;
+    let before = f.task();
+    for step in ["Read the index", "Ran the tests"] {
+        f.hub
+            .harness_event(
+                run,
+                HarnessEvent::Activity {
+                    key: step.into(),
+                    evidence: None,
+                    tool: "Bash".into(),
+                    summary: step.into(),
+                    status: ActivityStatus::Succeeded,
+                    detail: None,
+                },
+            )
+            .await
+            .unwrap();
+    }
+    // A helper's own model turn is not a turn of the chat.
+    f.hub
+        .harness_event(run, HarnessEvent::TurnStarted)
+        .await
+        .unwrap();
+    let after = f.task();
+    assert_eq!(after.revision, before.revision);
+    assert_eq!(
+        Task {
+            updated_at: before.updated_at,
+            ..after
+        },
+        before
+    );
+    f.close().await;
+}
+
+/// An agent's event that changes the chat itself still takes a new revision.
+#[tokio::test]
+async fn an_agent_event_that_changes_a_chat_takes_a_new_revision() {
+    let f = Fixture::new().await;
+    f.finish();
+    let receipt = f.resume("again", None).await;
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    f.spec().await;
+    let dispatched = f.task();
+    assert_eq!(dispatched.state, TaskState::Dispatching);
+    f.started().await;
+    let working = f.task();
+    assert_eq!(working.state, TaskState::Working);
+    assert!(working.revision > dispatched.revision);
+    f.finish();
     f.close().await;
 }

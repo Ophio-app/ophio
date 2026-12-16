@@ -57,7 +57,7 @@ it("gives each agent's update line in its own card, below the version it already
   // The setting and Check now stay together; the versions are not repeated there.
   expect(within(updates).getAllByRole("radio")).toHaveLength(3);
   expect(within(updates).getByRole("button", { name: "Check now" })).toBeTruthy();
-  expect(updates.textContent).not.toMatch(/2\.4\.1|0\.212\.0/);
+  expect(updates.textContent).not.toMatch(/2\.4\.1|0\.212\.0|1\.5\.13/);
   const claude = card("Claude Code");
   expect(claude.textContent?.match(/2\.4\.1/g)).toHaveLength(1);
   expect(within(claude).getByText("Updates: 2.4.2 is out")).toBeTruthy();
@@ -65,6 +65,10 @@ it("gives each agent's update line in its own card, below the version it already
   expect(within(codex).getByText("Updates: latest version unknown")).toBeTruthy();
   expect(within(codex).getByText(/reach the update site/)).toBeTruthy();
   expect(within(codex).queryByRole("button", { name: /^Update .* now$/ })).toBeNull();
+  const antigravity = card("Antigravity");
+  expect(antigravity.textContent?.match(/1\.5\.13/g)).toHaveLength(1);
+  expect(within(antigravity).getByText(/Antigravity Starter Quota/)).toBeTruthy();
+  expect(within(antigravity).getByRole("button", { name: "Update Antigravity now" })).toBeTruthy();
   // An agent the app can't use has no update line.
   expect(card("Hermes").textContent).not.toMatch(/Updates:/);
 });

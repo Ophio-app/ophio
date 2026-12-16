@@ -225,12 +225,19 @@ impl Relay {
                 #[cfg(target_os = "macos")]
                 let Ok(listener) = containment::inherit::Accepting::new(listener) else { return };
                 let mut tasks = JoinSet::new();
+                let mut backoff = crate::backoff::Backoff::default();
                 loop {
                     tokio::select! {
                         biased;
                         _ = stopped.changed() => break,
                         accepted = listener.accept(), if tasks.len() < 128 => {
-                            let Ok((stream, _)) = accepted else { break };
+                            // A failed accept, such as running out of descriptors for a
+                            // moment, must not end the relay for the rest of the turn.
+                            let Ok((stream, _)) = accepted else {
+                                backoff.failed().await;
+                                continue;
+                            };
+                            backoff.succeeded();
                             let shared = server.clone();
                             tasks.spawn(async move {
                                 let service = service_fn(move |request| handle(request, shared.clone()));
@@ -786,6 +793,12 @@ async fn handle(
         }
     }
     let (sender, receiver) = mpsc::channel(2);
+    let finished = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let frames = Frames {
+        receiver,
+        finished: finished.clone(),
+        ended: false,
+    };
     tokio::spawn(async move {
         let mut observer = Observer::new(sse);
         let stream = async {
@@ -798,15 +811,12 @@ async fn handle(
             observer.finish(&mut audit)?;
             Ok::<_, io::Error>(())
         };
-        match tokio::time::timeout_at(deadline, stream).await {
-            Ok(Ok(())) => {
-                audit.complete = !sender.is_closed();
-                if audit.complete && observer.accounted(audit.path) {
-                    audit.settle();
-                }
-            }
-            _ => {
-                let _ = sender.try_send(Err(io::Error::other("relay response interrupted")));
+        // Otherwise Frames reports the interruption once this sender is gone.
+        if let Ok(Ok(())) = tokio::time::timeout_at(deadline, stream).await {
+            finished.store(true, std::sync::atomic::Ordering::Release);
+            audit.complete = !sender.is_closed();
+            if audit.complete && observer.accounted(audit.path) {
+                audit.settle();
             }
         }
         if audit.status < 300 && !observer.accounted(audit.path) {
@@ -814,10 +824,17 @@ async fn handle(
         }
         drop(audit);
     });
-    Ok(response.body(Frames(receiver).boxed()).unwrap())
+    Ok(response.body(frames.boxed()).unwrap())
 }
 
-struct Frames(mpsc::Receiver<Result<hyper::body::Frame<Bytes>, io::Error>>);
+/// A response body that ends cleanly only when the whole upstream response
+/// arrived. Ending early is an error, so the sandbox never mistakes a cut-off
+/// reply for a complete one.
+struct Frames {
+    receiver: mpsc::Receiver<Result<hyper::body::Frame<Bytes>, io::Error>>,
+    finished: Arc<std::sync::atomic::AtomicBool>,
+    ended: bool,
+}
 impl hyper::body::Body for Frames {
     type Data = Bytes;
     type Error = io::Error;
@@ -825,7 +842,15 @@ impl hyper::body::Body for Frames {
         mut self: Pin<&mut Self>,
         cx: &mut Context<'_>,
     ) -> Poll<Option<Result<hyper::body::Frame<Bytes>, io::Error>>> {
-        self.0.poll_recv(cx)
+        match self.receiver.poll_recv(cx) {
+            Poll::Ready(None)
+                if !self.ended && !self.finished.load(std::sync::atomic::Ordering::Acquire) =>
+            {
+                self.ended = true;
+                Poll::Ready(Some(Err(io::Error::other("relay response interrupted"))))
+            }
+            polled => polled,
+        }
     }
 }
 struct Observer {

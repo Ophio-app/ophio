@@ -355,6 +355,8 @@ fn add_helper(f: &Fixture, id: RunId, lifetime: Option<ChildLifetime>, state: Ch
                 account_id: None,
                 alert: None,
                 alert_handled_at: None,
+                schedule_digest: false,
+                schedule_digest_deferred: false,
                 agent_update: None,
                 new_version: None,
             };
@@ -542,6 +544,159 @@ async fn a_confirmed_contained_exit_settles_local_helpers_but_not_unknown_lifeti
     }
 }
 
+/// The agent says it started a helper, and the run lists it.
+async fn starts_helper(f: &Fixture, run: RunId, lifetime: Option<ChildLifetime>) {
+    f.harness
+        .emit(
+            run,
+            ports::HarnessEvent::Child {
+                native_ref: "serve".into(),
+                label: "Serve the preview".into(),
+                state: ChildState::Active,
+                lifetime,
+            },
+        )
+        .await;
+    let mut more = waiting();
+    while run_of(f, run).children.is_empty() {
+        assert!(more(), "helper was not listed");
+        tokio::time::sleep(Duration::from_millis(5)).await;
+    }
+}
+
+fn ended_with_the_run(child: &ChildAgent) {
+    assert_eq!(child.state, ChildState::Stopped);
+    assert!(child.ended_at.is_some());
+    assert_eq!(child.provenance, Provenance::Observed);
+    assert_eq!(
+        child.stop,
+        Some(Availability::Unsupported {
+            reason: "Ended with the run's processes".into()
+        })
+    );
+}
+
+#[tokio::test]
+async fn a_finished_runs_exit_settles_the_helpers_its_container_held() {
+    for contained in [true, false] {
+        for lifetime in [Some(ChildLifetime::SeparateProcess), None] {
+            // A turn can end and its agent go on to start a helper before
+            // the agent's process ends.
+            for after_the_turn in [false, true] {
+                let f = chat_fixture().await;
+                if contained {
+                    *f.harness.controls.containment.lock().unwrap() =
+                        Some(ports::Containment::Complete);
+                }
+                let (task, run) = chat(&f, "native-1").await;
+                if after_the_turn {
+                    f.harness
+                        .emit(
+                            run,
+                            ports::HarnessEvent::ParentEnded {
+                                exit: ports::RunExit::Completed,
+                            },
+                        )
+                        .await;
+                    let mut more = waiting();
+                    while run_of(&f, run).ended_at.is_none() {
+                        assert!(more(), "turn did not end");
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                }
+                starts_helper(&f, run, lifetime).await;
+                complete(&f, run).await;
+                let mut more = waiting();
+                while run_of(&f, run).children[0].state == ChildState::Active {
+                    assert!(more(), "the exit did not reach the helper");
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
+                let case = format!("{lifetime:?} contained={contained} late={after_the_turn}");
+                let ended = run_of(&f, run);
+                assert_eq!(ended.state, RunState::Completed, "{case}");
+                if contained && lifetime.is_some() {
+                    ended_with_the_run(&ended.children[0]);
+                    // Nobody is asked to check a helper known to have ended.
+                    assert_eq!(open_reviews(&f, task), 0, "{case}");
+                    assert_eq!(task_of(&f, task).attention_count, 0, "{case}");
+                } else {
+                    assert_eq!(ended.children[0].state, ChildState::Unknown, "{case}");
+                    assert_eq!(ended.children[0].ended_at, None, "{case}");
+                    assert_eq!(open_reviews(&f, task), 1, "{case}");
+                    assert_eq!(task_of(&f, task).attention_count, 1, "{case}");
+                }
+                f.close().await;
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn restart_settles_a_finished_runs_helpers_an_older_version_left_unknown() {
+    // Whether the run was in a full container, its exit was reported, its
+    // group is known (and empty), and its end is still unconfirmed.
+    for (contained, exited, group_empty, cleanup, settled) in [
+        // A full container's reported exit, with no group to look at.
+        (true, true, None, false, true),
+        // No exit on record, but its group is empty.
+        (true, false, Some(true), false, true),
+        (true, false, Some(false), false, false),
+        (true, false, None, false, false),
+        // Outside a full container a helper may have left the group.
+        (false, true, Some(true), false, false),
+        (true, true, Some(true), true, false),
+    ] {
+        let case = format!("{contained} {exited} {group_empty:?} {cleanup}");
+        let group = Group::new();
+        let f = chat_fixture().await;
+        if group_empty.is_some() {
+            *f.harness.controls.run_group.lock().unwrap() = Some(group.dir.clone());
+        }
+        if contained {
+            *f.harness.controls.containment.lock().unwrap() = Some(ports::Containment::Complete);
+        }
+        let (task, old) = chat(&f, "native-1").await;
+        add_helper(
+            &f,
+            old,
+            Some(ChildLifetime::SeparateProcess),
+            ChildState::Unknown,
+        );
+        add_helper(&f, old, None, ChildState::Unknown);
+        f.hub
+            .write(|tx| {
+                let mut run: Run = tx.read().require("run", old)?;
+                run.state = RunState::Completed;
+                run.ended_at = Some(run.admitted_at);
+                run.cleanup_pending = cleanup;
+                tx.put("run", old, &run)?;
+                if exited {
+                    tx.put("run_process_ended", old, &true)?;
+                }
+                Ok(())
+            })
+            .unwrap();
+        group.populated(group_empty != Some(true));
+        let f = crashed(f).await;
+        let run = run_of(&f, old);
+        // A helper that may run somewhere else is never settled from here.
+        assert_eq!(run.children[1].state, ChildState::Unknown, "{case}");
+        if settled {
+            ended_with_the_run(&run.children[0]);
+            assert_eq!(open_reviews(&f, task), 1, "{case}");
+            assert_eq!(task_of(&f, task).attention_count, 1, "{case}");
+        } else {
+            assert_eq!(run.children[0].state, ChildState::Unknown, "{case}");
+            assert_eq!(run.children[0].ended_at, None, "{case}");
+            assert!(open_reviews(&f, task) >= 2, "{case}");
+        }
+        // Starting again finds nothing more to settle.
+        let f = crashed(f).await;
+        assert_eq!(run_of(&f, old).children, run.children, "{case}");
+        f.close().await;
+    }
+}
+
 /// What the agent gets on the turn that carries the chat on.
 fn told(text: &str) -> String {
     format!("{}\n\n{text}", crate::cut_off::CUT_OFF_NOTE)
@@ -599,6 +754,7 @@ async fn a_chat_cut_off_by_a_restart_carries_on_in_the_same_session() {
     let spec = next_spec(&f, starts).await;
     // The same session, given only the new message, with one note for the
     // agent that its last reply was cut off.
+    assert_eq!(spec.started_by, ports::RunStarter::Person);
     assert_eq!(spec.resume_session.as_deref(), Some("native-1"));
     assert_eq!(spec.prompt.text, told("Where were we?"));
     assert_eq!(f.harness.specs.lock().unwrap().len(), starts + 1);
@@ -922,9 +1078,9 @@ async fn a_storage_failure_as_the_turn_ends_loses_no_confirmation() {
         failed.ended_at.is_none() && !failed.nothing_running,
         "{failed:?}"
     );
-    assert_eq!(failed.children[0].state, ChildState::Unknown);
-    assert!(failed.children[0].ended_at.is_none());
-    assert!(open_reviews(&f, task) > 0);
+    // The reported exit alone says the helper ended with the run's
+    // processes. That the chat may carry on still waits for the end.
+    ended_with_the_run(&failed.children[0]);
     db.execute_batch("DROP TRIGGER refuse_mark;").unwrap();
     drop(db);
     // The exit is tried again, and both are kept together.
@@ -1105,6 +1261,7 @@ async fn a_streamed_reply_survives_two_restarts_once_and_keeps_its_order() {
                 run,
                 ports::HarnessEvent::Activity {
                     key: "tool-1".into(),
+                    evidence: None,
                     tool: "Read".into(),
                     summary: "Read finished".into(),
                     status: ActivityStatus::Succeeded,
@@ -1207,6 +1364,7 @@ async fn helper_activity_does_not_split_one_streamed_reply_when_final_arrives() 
             run,
             ports::HarnessEvent::Activity {
                 key: "tool-1".into(),
+                evidence: None,
                 tool: "Read".into(),
                 summary: "Read finished".into(),
                 status: ActivityStatus::Succeeded,
@@ -2434,6 +2592,103 @@ async fn carry_on_without_a_phone_cache_includes_the_exact_bounded_durable_tail(
     assert!(!spec.prompt.text.contains("phone reports"));
     assert!(spec.prompt.text.len() < 8192 + 2000);
     assert!(spec.prompt.text.ends_with("Finish that sentence."));
+    f.close().await;
+}
+
+/// Without the phone's copy, a helper's stream saved after the main reply's
+/// is not passed off as the agent's own unfinished reply.
+#[tokio::test]
+async fn carry_on_without_a_phone_cache_does_not_quote_a_helpers_stream() {
+    let group = Group::new();
+    let f = chat_fixture().await;
+    *f.harness.controls.run_group.lock().unwrap() = Some(group.dir.clone());
+    let (task, old) = chat(&f, "native-1").await;
+    stop_jobs(&f).await;
+    f.hub
+        .buffer_reply(old, "main", "Main reply is interrupted during");
+    f.hub
+        .buffer_reply(old, "helper", "Helper's separate partial");
+    f.hub.save_replies().await.unwrap();
+    group.populated(false);
+    let f = crashed(f).await;
+    let starts = f.harness.specs.lock().unwrap().len();
+    assert_eq!(
+        reply(&f, task, "Finish that sentence.").await.status,
+        ReceiptStatus::Accepted
+    );
+    let spec = next_spec(&f, starts).await;
+    assert!(
+        spec.prompt.text.contains("was cut off"),
+        "{}",
+        spec.prompt.text
+    );
+    assert!(!spec.prompt.text.contains("Helper's separate partial"));
+    assert!(spec.prompt.text.ends_with("Finish that sentence."));
+    f.close().await;
+}
+
+/// A helper's final message after the main reply's saved words leaves the
+/// main reply as the one unfinished message, and it is quoted.
+#[tokio::test]
+async fn carry_on_quotes_the_unfinished_reply_behind_a_helpers_final_message() {
+    let group = Group::new();
+    let f = chat_fixture().await;
+    *f.harness.controls.run_group.lock().unwrap() = Some(group.dir.clone());
+    let (task, old) = chat(&f, "native-1").await;
+    stop_jobs(&f).await;
+    f.hub
+        .buffer_reply(old, "main", "Main reply is interrupted during");
+    f.hub.buffer_reply(old, "helper", "Helper's ");
+    f.hub.save_replies().await.unwrap();
+    let saved = run_of(&f, old);
+    f.hub
+        .write(|tx| f.hub.partial_boundary(tx, &saved))
+        .unwrap();
+    let completed = f
+        .hub
+        .write(|tx| {
+            f.hub
+                .complete_reply(tx, &saved, "helper", "Helper's answer".into())
+        })
+        .unwrap();
+    f.hub
+        .write(|tx| {
+            tx.emit(Event::TimelineAppended {
+                task_id: task,
+                item: TimelineItem {
+                    seq: 0,
+                    at: f.hub.inner.clock.now(),
+                    run_id: Some(old),
+                    item: TimelineBody::AgentMessage {
+                        text: completed.text,
+                        partial: false,
+                        message_key: completed.message_key,
+                        text_offset: Some(completed.text_offset),
+                    },
+                },
+            })
+            .map(|_| ())
+        })
+        .unwrap();
+    group.populated(false);
+    let f = crashed(f).await;
+    let current = task_of(&f, task);
+    let context = f
+        .hub
+        .read(|r| crate::cut_off::context(r, &current, None))
+        .unwrap();
+    assert!(
+        context.contains(&serde_json::to_string("Main reply is interrupted during").unwrap()),
+        "{context}"
+    );
+    assert!(!context.contains("Helper's"), "{context}");
+    // A carry-on Ophio starts itself isn't told to follow the person.
+    let from_ophio = crate::cut_off::from_ophio(&context);
+    assert!(
+        !from_ophio.contains("the person's next message"),
+        "{from_ophio}"
+    );
+    assert!(from_ophio.contains("Follow Ophio's message that follows;"));
     f.close().await;
 }
 

@@ -9,10 +9,10 @@
 //! itself.
 use crate::github_after::fence_line;
 use protocol::{
-    RunId, TaskId,
+    ProjectId, RunId, TaskId,
     model::{
-        CheckStatus, ChildState, NewWork, ReportStatus, Run, RunOutcome, RunReport, TaskMode,
-        TimelineBody,
+        CheckStatus, ChildState, NewWork, Project, ReportStatus, Run, RunOutcome, RunReport,
+        RunState, ScheduledRunSummary, Task, TaskMode, TimelineBody, VerificationStatus,
     },
     work_cards::WorkNeeds,
 };
@@ -25,10 +25,12 @@ pub(crate) const KIND: &str = "ophio-outcome";
 /// stays, since it is read from the summary when the messages lack it.
 const OTHERS: [&str; 3] = ["ophio-findings", "ophio-triage", "ophio-review"];
 /// At most this many questions, things left or pieces of new work.
-const MAX_ITEMS: usize = 8;
-const MAX_LINE: usize = 600;
-const MAX_TITLE: usize = 120;
-const MAX_BRIEF: usize = 4000;
+pub(crate) const MAX_ITEMS: usize = 8;
+pub(crate) const MAX_LINE: usize = 600;
+pub(crate) const MAX_TITLE: usize = 120;
+pub(crate) const MAX_BRIEF: usize = 4000;
+const MAX_SCHEDULED_ITEMS: usize = 5;
+const MAX_SCHEDULED_LINE: usize = 280;
 /// How far back the run's last message is looked for when its summary was
 /// cut short of the block.
 const LOOK_BACK: usize = 50;
@@ -38,6 +40,20 @@ const LOOK_BACK: usize = 50;
 /// may have lost the block there; the run's last message on the timeline
 /// still has it.
 pub(crate) fn keep(
+    r: &store::Read<'_>,
+    task_id: TaskId,
+    run_id: RunId,
+    outcome: &mut RunOutcome,
+) -> store::Result<()> {
+    find(r, task_id, run_id, outcome)?;
+    match &mut outcome.report {
+        Some(report) => place_all(r, task_id, report),
+        None => Ok(()),
+    }
+}
+
+/// The report a run ended with, as [`keep`] looks for it.
+fn find(
     r: &store::Read<'_>,
     task_id: TaskId,
     run_id: RunId,
@@ -189,12 +205,141 @@ pub(crate) fn read(block: &str) -> Option<RunReport> {
     let new_work = (said.get("new_work").and_then(Value::as_array))
         .map(|list| list.iter().filter_map(work).take(MAX_ITEMS).collect())
         .unwrap_or_default();
-    Some(RunReport {
+    let mut report = RunReport {
         status,
         questions,
         remaining: lines("remaining"),
         new_work,
+        scheduled: said.get("scheduled").and_then(read_scheduled),
+    };
+    let empty = |key| {
+        said.get(key)
+            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+    };
+    validate_nothing_new(
+        &mut report,
+        ["questions", "actions", "remaining", "new_work"]
+            .into_iter()
+            .all(empty),
+    );
+    Some(report)
+}
+
+fn read_scheduled(value: &Value) -> Option<ScheduledRunSummary> {
+    let headline = plain(value.get("headline")?.as_str()?, MAX_TITLE);
+    if headline.is_empty() {
+        return None;
+    }
+    let lines = |key: &str| {
+        value
+            .get(key)
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .take(MAX_SCHEDULED_ITEMS)
+            .filter_map(Value::as_str)
+            .map(|s| plain(s, MAX_SCHEDULED_LINE))
+            .filter(|s| !s.is_empty())
+            .collect()
+    };
+    // Be conservative when a quiet claim competes with any content, even a
+    // malformed list we can't show to the person.
+    let empty = |key: &str| {
+        value
+            .get(key)
+            .is_none_or(|v| v.as_array().is_some_and(Vec::is_empty))
+    };
+    Some(ScheduledRunSummary {
+        headline,
+        findings: lines("findings"),
+        actions: lines("actions"),
+        nothing_new: value.get("nothing_new").and_then(Value::as_bool) == Some(true)
+            && empty("findings")
+            && empty("actions"),
+        cleanup: None,
     })
+}
+
+fn validate_nothing_new(report: &mut RunReport, successful: bool) {
+    if let Some(summary) = &mut report.scheduled {
+        summary.nothing_new &= successful
+            && report.status == ReportStatus::Done
+            && report.questions.is_empty()
+            && report.remaining.is_empty()
+            && report.new_work.is_empty()
+            && summary.findings.is_empty()
+            && summary.actions.is_empty();
+        // Don't show an untrusted copy of the empty-state label as a headline.
+        if !summary.nothing_new
+            && summary
+                .headline
+                .trim_end_matches(['.', '!', ' '])
+                .eq_ignore_ascii_case("nothing new")
+        {
+            summary.headline = "Scheduled run summary".into();
+        }
+    }
+}
+
+/// Finish interpreting the scheduled report only after native completion and
+/// bridge suggestions are known. The report never affects notifications.
+pub(crate) fn finish_scheduled(
+    run: &mut Run,
+    scheduled: bool,
+    actionable: bool,
+    scrub: impl Fn(&str) -> String,
+) {
+    let successful = scheduled
+        && !actionable
+        && run.state == RunState::Completed
+        && !run.cleanup_pending
+        && doubts(run).is_empty()
+        && run.outcome.as_ref().is_some_and(|outcome| {
+            outcome.changed_files.is_empty()
+                && !outcome.verification.as_ref().is_some_and(|verification| {
+                    matches!(
+                        verification.status,
+                        VerificationStatus::Failed | VerificationStatus::Unknown
+                    )
+                })
+        });
+    let Some(report) = run.outcome.as_mut().and_then(|o| o.report.as_mut()) else {
+        return;
+    };
+    if !scheduled {
+        report.scheduled = None;
+    } else if let Some(summary) = &mut report.scheduled {
+        // JSON escaping might have hidden a secret from the raw-text masker.
+        summary.headline = plain(&scrub(&summary.headline), MAX_TITLE);
+        for list in [&mut summary.findings, &mut summary.actions] {
+            list.truncate(MAX_SCHEDULED_ITEMS);
+            for line in list.iter_mut() {
+                *line = plain(&scrub(line), MAX_SCHEDULED_LINE);
+            }
+            list.retain(|line| !line.is_empty());
+        }
+        if summary.headline.is_empty() {
+            report.scheduled = None;
+        }
+        validate_nothing_new(report, successful);
+    }
+}
+
+/// A bounded, single plain line, without terminal controls or directional
+/// overrides. Text keeps its punctuation but cannot open a new prompt line.
+pub(crate) fn plain(text: &str, max: usize) -> String {
+    let prefix: String = text
+        .chars()
+        .take(max * 4)
+        .filter(|&c| {
+            (c.is_whitespace() || !c.is_control())
+                && !matches!(c, '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        })
+        .collect();
+    clip(
+        &prefix.split_whitespace().collect::<Vec<_>>().join(" "),
+        max,
+    )
 }
 
 pub(crate) fn work(v: &Value) -> Option<NewWork> {
@@ -227,7 +372,7 @@ pub(crate) fn work(v: &Value) -> Option<NewWork> {
         Some(m) if m == "ask" => TaskMode::Ask,
         _ => TaskMode::Work,
     };
-    let refused = refusal(mode, issue, needs.as_ref());
+    let refused = two_projects(v).or_else(|| refusal(mode, issue, needs.as_ref()));
     Some(NewWork {
         title,
         brief: clip(brief, MAX_BRIEF),
@@ -237,6 +382,7 @@ pub(crate) fn work(v: &Value) -> Option<NewWork> {
         refused,
         after: None,
         all_issues: false,
+        schedule: None,
     })
 }
 
@@ -261,8 +407,16 @@ fn needs(o: &serde_json::Map<String, Value>) -> Option<WorkNeeds> {
     match get("read") {
         Some(Value::Array(list)) => {
             for n in list.iter().filter_map(name) {
+                // Only fold the case of names here: two POSIX folder paths
+                // can differ only by case. Resolve path aliases on the card.
+                let named = crate::work_card_binding::path_key(&n).is_none();
                 if read.len() < MAX_READS
-                    && !read.iter().any(|r| r.to_lowercase() == n.to_lowercase())
+                    && !read.iter().any(|r| {
+                        r == &n
+                            || (named
+                                && crate::work_card_binding::path_key(r).is_none()
+                                && r.to_lowercase() == n.to_lowercase())
+                    })
                 {
                     read.push(n);
                 }
@@ -273,13 +427,92 @@ fn needs(o: &serde_json::Map<String, Value>) -> Option<WorkNeeds> {
     }
     let needs = WorkNeeds {
         read,
-        changes: get("changes").and_then(name),
+        // Where the task runs: `project`, as agents are asked to write it,
+        // or `changes`, as they once were.
+        changes: o
+            .get("project")
+            .and_then(name)
+            .or_else(|| get("changes").and_then(name)),
         internet: on("internet"),
         local_network: on("local_network"),
         whole_computer: on("whole_computer"),
         desktop: on("desktop"),
     };
     (needs != WorkNeeds::default()).then_some(needs)
+}
+
+/// Why a piece of work that names two different projects to run in, as
+/// `project` and as `changes`, can't start: neither wins.
+fn two_projects(v: &Value) -> Option<String> {
+    let o = v.as_object()?;
+    let text = |v: Option<&Value>| {
+        v.and_then(Value::as_str)
+            .map(|s| clip(s, MAX_NAME))
+            .filter(|s| !s.is_empty())
+    };
+    let project = text(o.get("project"))?;
+    let changes = text(
+        o.get("needs")
+            .and_then(Value::as_object)
+            .and_then(|n| n.get("changes"))
+            .or_else(|| o.get("changes")),
+    )?;
+    (project.to_lowercase() != changes.to_lowercase())
+        .then(|| format!("It names two different projects to run in, {project} and {changes}."))
+}
+
+/// Checks where suggestion `w` of a run in project `own` runs, against
+/// this computer's `projects`. Naming its own project is the same as naming
+/// none. A project this computer doesn't have, or a name more than one
+/// project answers to, can't start as written: it never falls back to the
+/// run's own project.
+pub(crate) fn place(w: &mut NewWork, own: ProjectId, projects: &[Project]) {
+    // Made by Ophio, never with a project of the agent's.
+    if w.schedule.is_some() || w.all_issues {
+        return;
+    }
+    let Some(reference) = w.needs.as_ref().and_then(|n| n.changes.clone()) else {
+        return;
+    };
+    let found = crate::work_card_binding::named(&reference, projects, Some(own));
+    let why = match found.as_slice() {
+        [id] if *id == own => {
+            let before = refusal(w.mode, w.issue, w.needs.as_ref());
+            if let Some(needs) = &mut w.needs {
+                needs.changes = None;
+            }
+            if w.needs.as_ref() == Some(&WorkNeeds::default()) {
+                w.needs = None;
+            }
+            // A reason that came only from naming a project goes with it.
+            if w.refused == before {
+                w.refused = refusal(w.mode, w.issue, w.needs.as_ref());
+            }
+            return;
+        }
+        [_] => return,
+        [] => format!("It names a project this computer doesn’t have: {reference}."),
+        _ => format!(
+            "More than one project on this computer answers to {reference}, so it can’t tell where this would run."
+        ),
+    };
+    w.refused.get_or_insert(why);
+}
+
+/// [`place`] for every suggestion of `report`, from a run of task `task_id`.
+fn place_all(r: &store::Read<'_>, task_id: TaskId, report: &mut RunReport) -> store::Result<()> {
+    let names = |w: &NewWork| w.needs.as_ref().is_some_and(|n| n.changes.is_some());
+    if !report.new_work.iter().any(names) {
+        return Ok(());
+    }
+    let Some(task) = r.get::<Task>("task", task_id)? else {
+        return Ok(());
+    };
+    let projects = r.list::<Project>("project")?;
+    for w in &mut report.new_work {
+        place(w, task.project_id, &projects);
+    }
+    Ok(())
 }
 
 /// Why a piece of work can't start as the agent wrote it, in the person's
@@ -289,14 +522,13 @@ fn refusal(mode: TaskMode, issue: Option<u64>, needs: Option<&WorkNeeds>) -> Opt
         return Some("An issue is fixed or planned, not only asked about.".to_owned());
     }
     let needs = needs?;
+    // `changes` names the destination in every mode, not permission to write.
     let changes = needs.changes.is_some();
-    let reason = if issue.is_some() && (changes || needs.desktop) {
+    let reason = if issue.is_some() && needs.desktop {
         "An issue is fixed in its own project, on its own branch."
-    } else if changes && mode != TaskMode::Work {
-        "A question or a plan can’t change files, yet this one names a project to change."
     } else if needs.desktop && mode != TaskMode::Work {
         "Work on the desktop is a change, not a question or a plan."
-    } else if needs.whole_computer && changes {
+    } else if needs.whole_computer && changes && mode == TaskMode::Work {
         "It asks to change another project and read the whole computer at once."
     } else if needs.desktop && changes {
         "Work on the desktop doesn’t change a project."

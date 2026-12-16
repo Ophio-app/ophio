@@ -152,10 +152,10 @@
  Øphio can tell your phone when an agent needs you or a
  task ends, even while the app is closed.
 
- Nothing stays in the status bar while it waits. For alerts
- after you swipe the app away, the phone asks to let Øphio
- run without battery limits.
-
+ Nothing stays in the status bar while it waits, unless a
+ computer is out of reach. For alerts after you swipe the
+ app away, the phone asks to let Øphio run without battery
+ limits.
 
 
 
@@ -224,8 +224,8 @@
          Right for your own phone, which you keep locked.
      [e] Everyday
          Run and answer agent tasks, watch the desktop and
-         read the Library. Nothing that controls this
-         computer or changes who has access.
+         read the Library. Tasks can give agents full
+         access to this computer.
      [c] Choose each
      [k] Keep it as it is
  ↑↓ move · enter choose · ctrl-c leave
@@ -239,7 +239,7 @@
      [ ] 1 Watch the desktop
      [ ] 2 Control the desktop
      [ ] 3 Open terminals
-     [ ] 4 Run agent tasks
+     [ ] 4 Run tasks (can give full access)
      [ ] 5 Answer agents
      [ ] 6 Let an agent use the desktop
      [ ] 7 Read the Library

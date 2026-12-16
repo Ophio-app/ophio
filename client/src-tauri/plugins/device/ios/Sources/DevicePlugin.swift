@@ -39,7 +39,6 @@ final class DevicePlugin: Plugin {
   // On the main thread only.
   private var loaded = false
   private var observers: [NSObjectProtocol] = []
-  private var microphoneWaiting: [(invoke: Invoke, expected: Int64)] = []
   private var notificationPrompt = false
   private var scannerOpen = false
 
@@ -92,7 +91,7 @@ final class DevicePlugin: Plugin {
     microphone.interrupt("Recording stopped when the app left the foreground.")
     microphone.cancelPending()
     shell.apply(foreground: false)
-    send(["type": "background"])
+    send(["type": "stopped"])
   }
 
   private func resumed() {
@@ -101,9 +100,6 @@ final class DevicePlugin: Plugin {
     shell.apply(foreground: true)
     windowLayout.refresh()
     send(["type": "foreground"])
-    let waiting = microphoneWaiting
-    microphoneWaiting.removeAll()
-    waiting.forEach { beginMic($0.invoke, $0.expected) }
   }
 
   private func send(_ event: JsonObject) {
@@ -236,26 +232,30 @@ final class DevicePlugin: Plugin {
 
   // MARK: Microphone
 
+  @objc func micRequest(_ invoke: Invoke) {
+    onMain {
+      guard self.foreground else {
+        return invoke.reject("Open the app before requesting microphone access.")
+      }
+      // iOS answers a permission request on its own queue.
+      let finish: (Bool) -> Void = { granted in
+        onMain { invoke.resolve(["granted": granted] as JsonObject) }
+      }
+      switch Microphone.permission() {
+      case .granted: finish(true)
+      case .denied: finish(false)
+      case .undetermined: Microphone.request(finish)
+      }
+    }
+  }
+
   @objc func micStart(_ invoke: Invoke) {
     onMain {
       guard self.foreground else { return invoke.reject("Open the app before recording.") }
-      let expected = self.microphone.prepare()
-      let denied = "Microphone permission was denied. Typing is still available."
-      switch Microphone.permission() {
-      case .granted: self.beginMic(invoke, expected)
-      case .denied: invoke.reject(denied)
-      case .undetermined:
-        Microphone.request { granted in
-          onMain {
-            guard granted else { return invoke.reject(denied) }
-            if self.foreground {
-              self.beginMic(invoke, expected)
-            } else {
-              self.microphoneWaiting.append((invoke, expected))
-            }
-          }
-        }
+      guard Microphone.permission() == .granted else {
+        return invoke.reject("Microphone permission was denied. Typing is still available.")
       }
+      self.beginMic(invoke, self.microphone.prepare())
     }
   }
 
@@ -264,7 +264,9 @@ final class DevicePlugin: Plugin {
       invoke,
       "The microphone could not start. Check its permission and whether another app is recording."
     ) { a in
-      guard self.foreground else { throw Failure("Recording cancelled.") }
+      guard self.foreground, Microphone.permission() == .granted else {
+        throw Failure("Recording cancelled.")
+      }
       try self.microphone.start(a.int64("linkId"), expected: expected)
       return .none
     }
@@ -342,6 +344,8 @@ final class DevicePlugin: Plugin {
   @objc func appUpdateCancel(_ invoke: Invoke) { invoke.reject(DevicePlugin.unsupported) }
   @objc func alertsService(_ invoke: Invoke) { invoke.reject(DevicePlugin.unsupported) }
   @objc func alertsInfo(_ invoke: Invoke) { invoke.reject(DevicePlugin.unsupported) }
+  @objc func alertsTier(_ invoke: Invoke) { invoke.reject(DevicePlugin.unsupported) }
+  @objc func pushDistributor(_ invoke: Invoke) { invoke.reject(DevicePlugin.unsupported) }
   @objc func alertsBattery(_ invoke: Invoke) { invoke.reject(DevicePlugin.unsupported) }
   @objc func alertsChannel(_ invoke: Invoke) { invoke.reject(DevicePlugin.unsupported) }
 

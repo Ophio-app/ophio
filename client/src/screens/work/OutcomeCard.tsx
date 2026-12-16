@@ -13,8 +13,8 @@
 // previews and asks, is here with what it came to, however far up the
 // conversation it was shown.
 
-import { useEffect, useId, useMemo, useState } from "react";
-import { Archive, CircleDot, FileDiff, GitPullRequest, ListChecks, MessageSquare, Pencil, Play } from "lucide-react";
+import { useEffect, useId, useMemo, useState, type ReactNode } from "react";
+import { Archive, CircleDot, FileDiff, GitPullRequest, ListChecks, MessageSquare, Pencil, Play, SquareArrowOutUpRight } from "lucide-react";
 import { describeError, shallowEqual, useApp, useHost, useLink, useUi } from "../../app/context";
 import { draftNewTask, taskPr, useGithubSupported } from "../../app/github";
 import { Age } from "../../design/Age";
@@ -31,6 +31,8 @@ import { ModeSwitch } from "../talk/ModeSwitch";
 import { writerHoldState } from "../talk/intent";
 import { sendOnOpen, takeSendAsk } from "../talk/sendOnOpen";
 import { ShownCard } from "../talk/Shown";
+import { ChatResults } from "../talk/ChatResults";
+import { isResult, reportShown, type ChatResultHistory } from "../talk/resultItems";
 import { useGithubLinkable } from "../github/GithubDoors";
 import { PrSheet } from "../github/PrSheet";
 import { ReviewResultCard, TaskFindings } from "../github/ReviewResult";
@@ -41,7 +43,7 @@ import { useCanWork } from "./shared";
 import { followUpLine, verificationLine } from "./logic";
 import "./work.css";
 
-export function OutcomeCard({ task, run, project, outcome, plan, writing, compact, onWrite, onSent, onCorrect, onFollow, onSeeChanges }: {
+export function OutcomeCard({ task, run, project, outcome, plan, writing, compact, onWrite, onSent, onCorrect, onFollow, onSeeChanges, chatReport }: {
   task: Task;
   run: Run;
   project: Project;
@@ -61,6 +63,8 @@ export function OutcomeCard({ task, run, project, outcome, plan, writing, compac
   onFollow?: () => void;
   /** Shows the changed files where they already are; otherwise the receipt opens at them. */
   onSeeChanges?: () => void;
+  /** Shows this task's result under a turn of the chat that started it. */
+  chatReport?: { history: ChatResultHistory; visible: boolean; canContinue: boolean; queued: boolean; requests: ReactNode; onOpenTask: () => void };
 }) {
   const app = useApp();
   const { ui, profile } = app;
@@ -82,8 +86,11 @@ export function OutcomeCard({ task, run, project, outcome, plan, writing, compac
   const now = useNow();
   const found = task.github?.link.type === "find";
   const ended = outcome.kind !== "waiting";
-  const shown = useRunShown(task, run, ended);
-  const showing = shown.slice(-SHOWN_IN_CARD);
+  const shown = useRunShown(task, run, ended, chatReport?.visible, chatReport?.history);
+  const visuals = chatReport ? shown.filter(isResult) : [];
+  const cards = chatReport ? shown.filter(r => !isResult(r)) : shown;
+  const showing = chatReport ? cards.slice(0, SHOWN_IN_CARD) : cards.slice(-SHOWN_IN_CARD);
+  const more = cards.length - showing.length;
   const size = compact ? "sm" : undefined;
   // A chat's “Stopped” line above already says it stopped: only the way on is left.
   const quiet = compact && !!task.conversation && outcome.kind === "stopped" && !outcome.items.length;
@@ -131,20 +138,24 @@ export function OutcomeCard({ task, run, project, outcome, plan, writing, compac
   const pr = taskPr(task.github);
   const prShown = useGithubSupported() && !!pr;
   const changed = run.outcome?.changed_files.length ?? 0;
-  const result = outcome.kind === "done" && !plan && (prShown
+  const result = (outcome.kind === "done" || chatReport) && !plan && (prShown
     ? <Button variant="primary" size={size} icon={GitPullRequest} onClick={() => setPrOpen(true)}>See pull request #{pr!.number}</Button>
     : changed > 0 && <Button variant="primary" size={size} icon={FileDiff}
       onClick={onSeeChanges ?? (() => ui.push({ screen: "receipt", taskId: task.task_id, runId: run.run_id, section: "changes" }))}>
       See changes · {changed} {changed === 1 ? "file" : "files"}</Button>);
-  const archiveButtons = ended && <>
+  const archiveButtons = ended && !chatReport && <>
     <Button icon={Archive} size={size} variant={outcome.kind === "done" && !plan && !outcome.doubts.length && !outcome.newWork.length && !result ? "primary" : "secondary"}
       disabled={!archive.can} onClick={() => archive.ask([task], archived)}>Archive</Button>
     {outcome.kind === "done" && <Button icon={Pencil} size={size} disabled={!archive.can}
       onClick={() => archive.ask([task], () => ui.openTask(task.project_id, null))}>Archive and start new</Button>}
   </>;
+  const mayContinue = !chatReport || chatReport.canContinue;
   return (
     <section className={`receipt-outcome receipt-outcome--${outcome.kind}${outcome.doubts.length ? " receipt-outcome--doubt" : ""}${quiet ? " receipt-outcome--quiet" : ""}`} aria-labelledby={heading}>
-      <h2 id={heading} className={quiet ? "visually-hidden" : "receipt-outcome__title"}>{outcome.title}</h2>
+      {chatReport ? <>
+        <h3 id={heading} className="receipt-outcome__title">{task.title}</h3>
+        <p className="task-report__status">{outcome.title}</p>
+      </> : <h2 id={heading} className={quiet ? "visually-hidden" : "receipt-outcome__title"}>{outcome.title}</h2>}
       {outcome.detail && !quiet && <p className="receipt-outcome__detail">{outcome.detail}</p>}
       {outcome.kind === "done" && run.outcome?.verification?.status !== "failed" && verificationLine(run) && <p className="fine">{verificationLine(run)}</p>}
       {followUpLine(run) && <p className="fine">{followUpLine(run)}</p>}
@@ -154,25 +165,27 @@ export function OutcomeCard({ task, run, project, outcome, plan, writing, compac
       {outcome.items.length > 0 && <ul className="receipt-outcome__items">
         {outcome.items.map((item, i) => <li key={i}>{item}</li>)}
       </ul>}
+      {chatReport?.requests}
       {/* Its pull request's review, and what a review task's findings came to. */}
       {prShown && <ReviewResultCard task={task} />}
       <TaskFindings review={task.review} />
-      {showing.length > 0 && <div className="receipt-outcome__shown">
+      {shown.length > 0 && <div className="receipt-outcome__shown">
         <h3>{shown.length === 1 ? "What it showed you" : `What it showed you · ${shown.length}`}</h3>
+        {chatReport && visuals.length > 0 && <ChatResults items={visuals} chatId={chatReport.history.chatId} fromTask={task.task_id} inReport />}
         {showing.map((r) => <ShownCard key={r.key} shown={r.shown} taskId={task.task_id} at={r.at} />)}
-        {shown.length > showing.length && <p className="fine">{shown.length - showing.length === 1
-          ? "It showed you one more earlier in the conversation."
-          : `It showed you ${shown.length - showing.length} more earlier in the conversation.`}</p>}
+        {more > 0 && (chatReport ? <MoreShown items={cards.slice(SHOWN_IN_CARD)} taskId={task.task_id} />
+          : <p className="fine">{more === 1 ? "It showed you one more earlier in the conversation."
+            : `It showed you ${more} more earlier in the conversation.`}</p>)}
       </div>}
       {/* Carrying out a plan is Work: said right above the button. */}
       {outcome.kind === "done" && plan && <ModeSwitch from={task.mode ?? "work"} to="work" who="It"
         flags={task.launch_policy ? { harness: task.harness, launchPolicy: task.launch_policy } : null} />}
       <div className="work-actions">
         {outcome.kind === "waiting" && onFollow && <Button variant="primary" icon={MessageSquare} onClick={onFollow}>Open the conversation</Button>}
-        {outcome.kind === "needs_you" && !writing && onWrite && <Button variant="primary" icon={MessageSquare} onClick={onWrite}>Answer</Button>}
-        {(outcome.kind === "unfinished" || outcome.kind === "stopped") && carryButton("Carry on", CARRY_ON)}
-        {outcome.kind === "watching" && carryButton("Carry on now", CARRY_ON, "secondary")}
-        {outcome.kind === "failed" && <>
+        {outcome.kind === "needs_you" && !writing && onWrite && <Button variant="primary" size={size} icon={MessageSquare} onClick={onWrite}>Answer</Button>}
+        {mayContinue && (outcome.kind === "unfinished" || outcome.kind === "stopped") && carryButton("Carry on", CARRY_ON)}
+        {mayContinue && outcome.kind === "watching" && carryButton("Carry on now", CARRY_ON, "secondary")}
+        {mayContinue && outcome.kind === "failed" && <>
           {carryButton("Try again", TRY_AGAIN)}
           {onCorrect && <Button onClick={onCorrect}>Say what to fix</Button>}
         </>}
@@ -180,12 +193,14 @@ export function OutcomeCard({ task, run, project, outcome, plan, writing, compac
         {outcome.kind === "done" && plan && <Button variant="primary" size={size} pending={planning} disabled={!can} onClick={() => void carryOutPlan()}>Carry out this plan</Button>}
         {result}
         {archiveButtons}
+        {chatReport && <Button size={size} icon={SquareArrowOutUpRight} onClick={chatReport.onOpenTask}>Open task</Button>}
       </div>
-      {hold && (outcome.kind === "unfinished" || outcome.kind === "stopped" || outcome.kind === "failed" || outcome.kind === "watching") && <p className="fine">
+      {chatReport?.queued && <p className="fine">In Next up</p>}
+      {mayContinue && hold && (outcome.kind === "unfinished" || outcome.kind === "stopped" || outcome.kind === "failed" || outcome.kind === "watching") && <p className="fine">
         {outcome.kind === "failed" ? "Try again" : outcome.kind === "watching" ? "Carry on now" : "Carry on"} waits in Next up. {writerHoldState(hold)}.
       </p>}
-      {inDoubt && (outcome.kind === "unfinished" || outcome.kind === "stopped" || outcome.kind === "failed" || outcome.kind === "watching") && <p className="fine">
-        Check the message below first: it may already have reached {profile.name}.
+      {mayContinue && inDoubt && (outcome.kind === "unfinished" || outcome.kind === "stopped" || outcome.kind === "failed" || outcome.kind === "watching") && <p className="fine">
+        {chatReport ? "Open the task to check the message" : "Check the message below first"}: it may already have reached {profile.name}.
       </p>}
       {found && <div className="receipt-outcome__found">
         <p>What it found is filed as issues, and fixes are queued where the review asked for them.</p>
@@ -195,7 +210,7 @@ export function OutcomeCard({ task, run, project, outcome, plan, writing, compac
         </div>
       </div>}
       {/* A chat shows its suggested work as a card under the turn instead. */}
-      {outcome.newWork.length > 0 && !task.conversation && <div className="receipt-outcome__new">
+      {outcome.newWork.length > 0 && !task.conversation && !chatReport && <div className="receipt-outcome__new">
         <h3>{outcome.newWork.length === 1 ? "New work it found" : `New work it found · ${outcome.newWork.length}`}</h3>
         {outcome.newWork.map((w, i) => <div className="receipt-new-work work-card" key={i}>
           <div className="receipt-new-work__head">
@@ -214,30 +229,45 @@ export function OutcomeCard({ task, run, project, outcome, plan, writing, compac
   );
 }
 
-/** How many of the things a run showed its card holds, the latest. */
+function MoreShown({ items, taskId }: { items: RunShown[]; taskId: string }) {
+  const [open, setOpen] = useState(false);
+  return <details className="work-details" onToggle={e => setOpen(e.currentTarget.open)}>
+    <summary>{items.length === 1 ? "Show one more item" : `Show ${items.length} more items`}</summary>
+    {open && items.map(r => <ShownCard key={r.key} shown={r.shown} taskId={taskId} at={r.at} />)}
+  </details>;
+}
+
+/** How many of the things a run showed its card holds open. */
 const SHOWN_IN_CARD = 4;
 
-/** What the run showed the person. Once it ended, earlier pages of the
- * conversation are read until they reach the run's start, so nothing it
- * showed is missing however long it went on after. */
-function useRunShown(task: Task, run: Run, ended: boolean): RunShown[] {
+// A report is a guest in another conversation. Bound automatic look-back;
+// Open task still has the full history, however long the work took.
+const REPORT_LOOKBACK = 480;
+
+function useRunShown(task: Task, run: Run, ended: boolean, reportVisible?: boolean, history?: ChatResultHistory): RunShown[] {
   const { session } = useApp();
   const link = useLink();
   const timeline = useHost((s) => s.timelines[task.task_id]);
-  const items = timeline?.loaded ? timeline.items : null;
-  const loaded = !!items;
+  const items = timeline?.items;
+  const loaded = timeline?.loaded;
+  const { shown, more } = useMemo(() => {
+    if (!items?.length || (!loaded && !history)) return { shown: [], more: false };
+    return history ? reportShown(items, task, run, history)
+      : { shown: runShown(items, run.run_id), more: !reachesRunStart(items, run.run_id) };
+  }, [items, loaded, task, run, history]);
+  // Receipts and task conversations already load and retain their timeline.
+  // A report in a different chat reads the task's timeline when reached.
   useEffect(() => {
-    if (!ended || !loaded || link.state !== "online") return;
-    let alive = true;
-    void (async () => {
-      while (alive) {
-        const page = session.state.get().timelines[task.task_id];
-        if (!page?.loaded || !page.hasMore || reachesRunStart(page.items, run.run_id)) return;
-        await session.loadTimeline(task.task_id, true);
-        if (session.state.get().timelines[task.task_id]?.items.length === page.items.length) return;
-      }
-    })().catch(() => undefined);
-    return () => { alive = false; };
-  }, [ended, loaded, link.state, session, task.task_id, run.run_id]);
-  return useMemo(() => (items ? runShown(items, run.run_id) : []), [items, run.run_id]);
+    if (!reportVisible || link.state !== "online") return;
+    return session.watchTimeline(task.task_id);
+  }, [reportVisible, link.state, session, task.task_id]);
+  // A new first sequence starts the next read. No progress stops paging.
+  const before = ended && more && timeline?.hasMore && (!history || timeline.items.length < REPORT_LOOKBACK)
+    ? timeline.items[0]?.seq : undefined;
+  useEffect(() => {
+    if (link.state !== "online" || reportVisible === false) return;
+    if (reportVisible && !loaded) void session.loadTimeline(task.task_id).catch(() => undefined);
+    else if (loaded && before !== undefined) void session.loadTimeline(task.task_id, true).catch(() => undefined);
+  }, [before, loaded, reportVisible, link.state, session, task.task_id]);
+  return shown;
 }

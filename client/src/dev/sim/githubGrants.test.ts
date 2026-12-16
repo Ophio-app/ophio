@@ -27,7 +27,23 @@ it("requires approval for automatic merging but not leaving merging to the perso
 
 afterEach(() => { window.__sim?.host.dispose(); vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); });
 
-it.each(["merge_pr", "merge_together"] as const)("the simulator transport refuses %s without approvals, then permits it to reach the host", async (action) => {
+it("simulates starring only with an active GitHub account", () => {
+  vi.useFakeTimers();
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  createSimPlatform();
+  const host = window.__sim!.host;
+  const star = { action: "star_ophio" } as const;
+  expect(host.github.act(star)).toBeNull();
+  host.accounts.act({ action: "pause", account_id: "github" });
+  expect(() => host.github.act(star)).toThrow(expect.objectContaining({ code: "account_not_ready" }));
+});
+
+const approvalActions = [
+  { action: "merge_pr", project_id: "missing", repo: "test/repo", number: 1, expected_head: "head", method: "squash" },
+  { action: "merge_together", project_id: "missing", repo: "test/repo", prs: [] },
+] satisfies GithubAction[];
+
+it.each(approvalActions)("the simulator transport refuses $action without approvals, then permits it to reach the host", async (action) => {
   vi.useFakeTimers();
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   const platform = createSimPlatform();
@@ -41,13 +57,13 @@ it.each(["merge_pr", "merge_together"] as const)("the simulator transport refuse
   await vi.advanceTimersByTimeAsync(900);
   const send = (id: string) => control.send({
     type: "command", command_id: id, issued_at: Date.now(), expected_revision: null, expires_at: null,
-    body: { command: "github", action: { action, project_id: "missing", repo: "test/repo", number: 1, expected_head: "head", method: "squash", prs: [] } as GithubAction },
+    body: { command: "github", action },
   });
   send("without-approval");
   await vi.advanceTimersByTimeAsync(900);
   expect(receipts).toMatchObject([{ type: "receipt", status: "rejected", error: { code: "permission_denied" } }]);
   expect(host).not.toHaveBeenCalled();
-  window.__sim!.permissions({ approvals: true });
+  window.__sim!.permissions({ tasks: true, approvals: true });
   control.connect();
   await vi.advanceTimersByTimeAsync(900);
   send("with-approval");

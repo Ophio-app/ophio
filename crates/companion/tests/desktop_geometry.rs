@@ -90,6 +90,7 @@ async fn recorded_linux_output_sequences_reach_the_phone_without_an_input_comman
                 Query::Snapshot {
                     reads_withheld: None,
                     account_items: false,
+                    schedule_digest: false,
                 },
             )
             .await
@@ -111,6 +112,7 @@ async fn recorded_linux_output_sequences_reach_the_phone_without_an_input_comman
                     Query::Snapshot {
                         reads_withheld: None,
                         account_items: false,
+                        schedule_digest: false,
                     },
                 )
                 .await

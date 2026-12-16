@@ -10,6 +10,7 @@ import { RouteProvider } from "../../shell/Screen";
 import { unresolvedAttention as openAttention } from "../../state/projection";
 import Receipt from "./Receipt";
 import { taskMatches } from "./logic";
+import * as pictures from "./pictures";
 import type { AnnotationBundle, TimelineItem } from "../../protocol/types";
 
 let app: App;
@@ -281,6 +282,48 @@ it("keeps non-delivery and preview origin, and restores the exact picture to a r
   const markup = annotationStore(app.profile.profileId).get()[draft.annotationId!]!;
   expect(markup.sources[0]?.origin).toEqual(bundle.sources[0]!.origin);
   expect(markup.marks).toEqual(bundle.marks);
+});
+
+it("opens either side of a receipt's picture comparison in zoom", async () => {
+  const host = window.__sim!.host;
+  const task = host.tasks.find(t => t.task_id === workIds.receipt)!;
+  const run = host.runs.find(r => r.run_id === task.current_run)!;
+  const blob = new Blob([], { type: "image/png" });
+  const sha256 = "0".repeat(64);
+  const source = host.addArtifact(new Uint8Array(), "image/png", sha256, "Original", task.task_id);
+  const bundle: AnnotationBundle = {
+    bundle_id: "zoom-comparison", revision: 1,
+    marks: [{ mark_id: "zoom-mark", color: 0, created_at: 1000, source_key: "S1", label: "Z",
+      shape: { kind: "rect", rect: { x: 0.1, y: 0.1, w: 0.5, h: 0.5 } }, deleted: false }],
+    sources: [{ key: "S1", artifact_id: source.artifact_id, sha256, media_type: "image/png", width: 390, height: 200,
+      captured_at: 1000, derived_from: null, derivation: null, origin: { kind: "phone_import", original_name: "before.png" } }],
+    comments: [], steps: [], general_note: null, speech: null,
+  };
+  const after = host.addArtifact(new Uint8Array(), "image/png", sha256, "Returned", task.task_id, undefined, [{
+    task_id: task.task_id, run_id: run.run_id, role: "after",
+    annotation: { bundle_id: bundle.bundle_id, revision: bundle.revision, mark_ids: ["zoom-mark"] },
+  }]);
+  vi.spyOn(pictures, "usePicture").mockImplementation(id => ({
+    picture: id ? { url: `blob:${id}`, blob, sha256, width: 390, height: 200 } : undefined, retry() {},
+  }));
+  host.emit({ type: "timeline_appended", task_id: task.task_id, item: { seq: host.seq + 1, at: Date.now(), run_id: run.run_id,
+    item: { kind: "user_message", text: "Compare this picture", bundle, delivery: "native_delivered" } } });
+  const route = { screen: "receipt", taskId: task.task_id } as const;
+  view(<Receipt route={route} />, route);
+  await tick(900);
+
+  const openZoom = (label: string, id: string) => {
+    fireEvent.click(screen.getByRole("button", { name: `View picture: ${label}` }));
+    const viewer = screen.getByRole("dialog", { name: label });
+    expect(within(viewer).getByRole("img", { name: label }).getAttribute("src")).toBe(`blob:${id}`);
+    fireEvent.click(within(viewer).getByRole("button", { name: /^close/i }));
+    expect(screen.queryByRole("dialog", { name: label })).toBeNull();
+  };
+  openZoom("Returned picture for mark Z", after.artifact_id);
+  const sides = screen.getByRole("radiogroup", { name: "Picture for Z" });
+  fireEvent.click(within(sides).getByRole("radio", { name: "Before" }));
+  openZoom("Original picture for mark Z", source.artifact_id);
+  expect(screen.getByRole("button", { name: "Not quite — Z" })).toBeTruthy();
 });
 
 it("a receipt says so when a run reported no steps, files or checks, and draws no empty group", async () => {

@@ -5,7 +5,7 @@ use crate::unconfirmed;
 use ports::HarnessError;
 use std::{
     io,
-    os::windows::io::{AsHandle, AsRawHandle, BorrowedHandle, FromRawHandle, OwnedHandle},
+    os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle},
     sync::Mutex,
     time::Duration,
 };
@@ -212,10 +212,6 @@ impl Job {
             return Err(native_error("Assigning native process to its job"));
         }
         Ok(())
-    }
-
-    pub(crate) fn creation_handle(&self) -> BorrowedHandle<'_> {
-        self.0.as_handle()
     }
 
     /// Assigns a process that was not started suspended; the caller says
@@ -709,6 +705,7 @@ mod limits_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::os::windows::io::BorrowedHandle;
     use std::process::Stdio;
     use windows_sys::Win32::{
         Foundation::{WAIT_OBJECT_0, WAIT_TIMEOUT},

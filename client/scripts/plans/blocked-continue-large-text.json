@@ -1,6 +1,6 @@
 [
   {
-    "name": "U26-preview-retry",
+    "name": "preview-retry",
     "width": 780,
     "height": 844,
     "scale": 1,
@@ -42,7 +42,7 @@
     ]
   },
   {
-    "name": "U26-draft-choice",
+    "name": "draft-choice",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -84,7 +84,7 @@
     ]
   },
   {
-    "name": "U26-online-light",
+    "name": "online-light",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -114,7 +114,7 @@
     ]
   },
   {
-    "name": "U26-offline-light",
+    "name": "offline-light",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -152,7 +152,7 @@
     ]
   },
   {
-    "name": "U26-online-dark",
+    "name": "online-dark",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -182,7 +182,7 @@
     ]
   },
   {
-    "name": "U26-offline-dark",
+    "name": "offline-dark",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -220,7 +220,7 @@
     ]
   },
   {
-    "name": "U26-ask-light",
+    "name": "ask-light",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -302,7 +302,7 @@
     ]
   },
   {
-    "name": "U26-ask-dark",
+    "name": "ask-dark",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -384,7 +384,7 @@
     ]
   },
   {
-    "name": "U26-queue-two-projects",
+    "name": "queue-two-projects",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -454,7 +454,7 @@
     ]
   },
   {
-    "name": "U26-slow-send",
+    "name": "slow-send",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -496,7 +496,7 @@
     ]
   },
   {
-    "name": "U26-slow-message",
+    "name": "slow-message",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -538,7 +538,7 @@
     ]
   },
   {
-    "name": "U26-blocked-continue",
+    "name": "blocked-continue",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -576,7 +576,7 @@
     ]
   },
   {
-    "name": "U26-ended-terminal",
+    "name": "ended-terminal",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -619,7 +619,7 @@
     ]
   },
   {
-    "name": "U26-sheet-stop",
+    "name": "sheet-stop",
     "width": 360,
     "height": 780,
     "scale": 1,

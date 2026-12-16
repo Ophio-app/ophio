@@ -514,11 +514,18 @@ impl SnapshotStore {
         let cutoff = unix_seconds(now).saturating_sub(retain_days.saturating_mul(86_400));
         let mut references = BTreeSet::new();
         let mut expired = Vec::new();
+        // Files left by a write interrupted by a crash or power loss. Every
+        // write happens under the lock held here, so none is still in use.
+        let mut leftovers = Vec::new();
         for entry in fs::read_dir(self.data.join("manifests"))
             .map_err(|error| io_error("list saved file records", error))?
         {
             let entry = entry.map_err(|error| io_error("read a saved file record", error))?;
             let path = entry.path();
+            if is_temporary(&entry) {
+                leftovers.extend(interrupted_write(&entry)?);
+                continue;
+            }
             if path.extension().is_none_or(|extension| extension != "json") {
                 continue;
             }
@@ -547,11 +554,11 @@ impl SnapshotStore {
         {
             let entry =
                 entry.map_err(|error| io_error("read a saved file content entry", error))?;
-            let name = entry.file_name().to_string_lossy().into_owned();
-            // Interrupted atomic writes have no references and can be removed.
-            if name.starts_with(".tmp") {
+            if is_temporary(&entry) {
+                leftovers.extend(interrupted_write(&entry)?);
                 continue;
             }
+            let name = entry.file_name().to_string_lossy().into_owned();
             validate_hash(&name)?;
             require_regular(&entry.path())?;
             if !references.contains(&name) {
@@ -572,6 +579,11 @@ impl SnapshotStore {
         for (path, size) in garbage {
             fs::remove_file(path).map_err(|error| io_error("remove old saved content", error))?;
             report.blobs_removed += 1;
+            report.bytes_removed += size;
+        }
+        for (path, size) in leftovers {
+            fs::remove_file(path)
+                .map_err(|error| io_error("remove an unfinished saved file", error))?;
             report.bytes_removed += size;
         }
         Ok(report)
@@ -755,6 +767,20 @@ impl SnapshotStore {
         ensure_directory(&self.data.join("manifests"))?;
         Ok(lock)
     }
+}
+
+/// Whether an entry has the name `write_new`'s temporary files get.
+fn is_temporary(entry: &fs::DirEntry) -> bool {
+    entry.file_name().as_encoded_bytes().starts_with(b".tmp")
+}
+
+/// Returns the path and size of a temporary file left by an interrupted
+/// `write_new`. A directory with such a name is not ours and is left alone.
+fn interrupted_write(entry: &fs::DirEntry) -> Result<Option<(PathBuf, u64)>, SnapshotError> {
+    let metadata = entry
+        .metadata()
+        .map_err(|error| io_error("read an unfinished saved file", error))?;
+    Ok((!metadata.is_dir()).then(|| (entry.path(), metadata.len())))
 }
 
 fn validate_manifest(manifest: &Manifest) -> Result<(), SnapshotError> {

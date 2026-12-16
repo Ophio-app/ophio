@@ -2,7 +2,9 @@
 //! Owner-only storage on local Windows volumes. Reparse points at every path
 //! component, non-files and hard links are rejected. Reads have a hard bound.
 #[cfg(windows)]
-pub use crate::win::fs::{atomic_write, private_dir, private_open, protected_read};
+pub use crate::win::fs::{
+    atomic_write, private_dir, private_open, protected_read, verify_regular_file,
+};
 
 /// Whether Win32 opens a path component under its own name. It would read a
 /// colon as an alternate data stream, drop a trailing dot or space, and open

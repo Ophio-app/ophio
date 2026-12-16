@@ -28,13 +28,28 @@ impl Connector for Arc<Fake> {
                 }
             }
             let upgrade = text.to_ascii_lowercase().contains("upgrade: websocket");
+            let denies_frames = text.starts_with("GET /no-frame ");
+            let denies_motion = text.starts_with("GET /no-motion ");
             fake.requests.lock().unwrap().push(text);
             if upgrade {
                 peer.write_all(b"HTTP/1.1 101 Switching Protocols\r\nConnection: upgrade\r\nUpgrade: websocket\r\n\r\n").await.unwrap();
                 let (mut reader, mut writer) = tokio::io::split(peer);
                 let _ = tokio::io::copy(&mut reader, &mut writer).await;
             } else {
-                let _ = peer.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\nSet-Cookie: preview_attack=bad\r\n\r\nhello").await;
+                let frames = if denies_frames {
+                    "X-Frame-Options: DENY\r\n"
+                } else {
+                    ""
+                };
+                let motion = if denies_motion {
+                    "Permissions-Policy: accelerometer=(), gyroscope=(), magnetometer=()\r\n"
+                } else {
+                    ""
+                };
+                let reply = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: 5\r\nSet-Cookie: preview_attack=bad\r\nAccess-Control-Allow-Origin: *\r\nAccess-Control-Allow-Credentials: true\r\n{frames}{motion}\r\nhello"
+                );
+                let _ = peer.write_all(reply.as_bytes()).await;
             }
         });
         Ok((client, "[::1]:5173".into()))
@@ -58,11 +73,25 @@ impl Events for Seen {
     }
 }
 async fn request(authority: &str, path: &str, headers: &str) -> String {
-    let mut stream = TcpStream::connect(authority).await.unwrap();
+    request_at(authority, authority, path, headers).await
+}
+
+async fn request_at(socket: &str, host: &str, path: &str, headers: &str) -> String {
+    request_with_method(socket, host, "GET", path, headers).await
+}
+
+async fn request_with_method(
+    socket: &str,
+    host: &str,
+    method: &str,
+    path: &str,
+    headers: &str,
+) -> String {
+    let mut stream = TcpStream::connect(socket).await.unwrap();
     stream
         .write_all(
             format!(
-                "GET {path} HTTP/1.1\r\nHost: {authority}\r\n{headers}Connection: close\r\n\r\n"
+                "{method} {path} HTTP/1.1\r\nHost: {host}\r\n{headers}Connection: close\r\n\r\n"
             )
             .as_bytes(),
         )
@@ -83,6 +112,7 @@ async fn http_cookie_origin_filtering_upgrade_and_control_loss() {
     let seen = Arc::new(Seen::default());
     let id = manager
         .open(
+            GateKind::CookieOnly,
             Arc::new(fake.clone()),
             control.clone(),
             Arc::new(AtomicBool::new(true)),
@@ -135,6 +165,7 @@ async fn http_cookie_origin_filtering_upgrade_and_control_loss() {
     .await;
     assert!(answer.ends_with("hello"));
     assert!(!answer.contains("preview_attack"));
+    assert!(answer.contains("frame-ancestors 'none'"));
     let text = fake.requests.lock().unwrap()[0].clone();
     assert!(text.contains("GET /asset.js"));
     assert!(text.contains("host: [::1]:5173"));
@@ -168,6 +199,290 @@ async fn http_cookie_origin_filtering_upgrade_and_control_loss() {
     assert!(manager.url(&id).is_err());
     assert_eq!(fake.requests.lock().unwrap().len(), 2); // No byte stream was replayed.
 }
+async fn sandbox_preview(fake: &Arc<Fake>) -> (Arc<Previews>, url::Url, String) {
+    let manager = Arc::new(Previews::default());
+    let id = manager
+        .open(
+            GateKind::SandboxedFrames,
+            Arc::new(fake.clone()),
+            CancellationToken::new(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(ports::SystemClock),
+            Arc::new(Seen::default()),
+        )
+        .await
+        .unwrap();
+    let url = url::Url::parse(&manager.url(&id).unwrap()).unwrap();
+    let authority = format!("{}:{}", url.host_str().unwrap(), url.port().unwrap());
+    (manager, url, authority)
+}
+
+#[tokio::test]
+async fn localhost_preview_serves_the_same_gate_on_ipv6_and_ipv4() {
+    let fake = Arc::new(Fake::default());
+    let (_manager, url, authority) = sandbox_preview(&fake).await;
+    let port = url.port().unwrap();
+    let ipv6 = format!("[::1]:{port}");
+    let start = request_at(&ipv6, &authority, url.path(), "").await;
+    assert!(start.starts_with("HTTP/1.1 303"));
+    let cookie = gate_cookie(&start);
+    let ipv4 = format!("127.0.0.1:{port}");
+    for socket in [&ipv4, &ipv6] {
+        let page = request_at(socket, &authority, "/", &format!("Cookie: {cookie}\r\n")).await;
+        assert!(page.starts_with("HTTP/1.1 200"));
+    }
+    // The opposite address family still has to present the private Host.
+    assert!(
+        request_at(&ipv6, &ipv6, "/", &format!("Cookie: {cookie}\r\n"))
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+}
+
+#[tokio::test]
+async fn localhost_preview_skips_a_port_with_an_ipv6_listener() {
+    use std::net::Ipv6Addr;
+    let occupied = TcpListener::bind((Ipv6Addr::LOCALHOST, 0)).await.unwrap();
+    let old_port = occupied.local_addr().unwrap().port();
+    let mut candidates = [old_port, 0].into_iter();
+    let listener = Loopback::bind_from(GateKind::SandboxedFrames, async || {
+        TcpListener::bind((Ipv4Addr::LOCALHOST, candidates.next().unwrap())).await
+    })
+    .await
+    .unwrap();
+    assert_ne!(listener.v4.local_addr().unwrap().port(), old_port);
+    // The rejected IPv4 reservation was dropped, not left listening.
+    assert!(
+        TcpListener::bind((Ipv4Addr::LOCALHOST, old_port))
+            .await
+            .is_ok()
+    );
+}
+
+fn gate_cookie(answer: &str) -> &str {
+    answer
+        .lines()
+        .find_map(|line| line.strip_prefix("set-cookie: "))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap()
+}
+
+#[tokio::test]
+async fn null_origin_form_post_requires_same_origin_navigation_and_cookie() {
+    let fake = Arc::new(Fake::default());
+    let (_manager, url, authority) = sandbox_preview(&fake).await;
+    let socket = format!("127.0.0.1:{}", url.port().unwrap());
+    let start = request_at(&socket, &authority, url.path(), "").await;
+    let cookie = gate_cookie(&start);
+    let form = format!(
+        "Origin: null\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: document\r\nCookie: {cookie}\r\n"
+    );
+    assert!(
+        request_with_method(&socket, &authority, "POST", "/form", &form)
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    for headers in [
+        form.replace("same-origin", "cross-site"),
+        form.replace("same-origin", "same-site"),
+        form.replace("navigate", "cors"),
+        form.replace(&format!("Cookie: {cookie}\r\n"), ""),
+        format!("{form}Sec-Fetch-Site: same-origin\r\n"),
+        format!("{form}Sec-Fetch-Mode: navigate\r\n"),
+        format!("{form}Origin: null\r\n"),
+    ] {
+        assert!(
+            request_with_method(&socket, &authority, "POST", "/form", &headers)
+                .await
+                .starts_with("HTTP/1.1 403")
+        );
+    }
+    assert!(
+        request_at(&socket, &authority, "/form", &form)
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    assert!(
+        request_with_method(&socket, &socket, "POST", "/form", &form)
+            .await
+            .starts_with("HTTP/1.1 403")
+    );
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(requests[0].contains("origin: http://[::1]:5173\r\n"));
+    assert!(!requests[0].contains("origin: null"));
+}
+
+#[tokio::test]
+async fn preview_leaves_motion_permissions_to_the_served_page() {
+    let fake = Arc::new(Fake::default());
+    let (_manager, url, authority) = sandbox_preview(&fake).await;
+    let socket = format!("127.0.0.1:{}", url.port().unwrap());
+    let start = request_at(&socket, &authority, url.path(), "").await;
+    let headers = format!("Cookie: {}\r\n", gate_cookie(&start));
+    let page = request_at(&socket, &authority, "/", &headers).await;
+    assert!(page.starts_with("HTTP/1.1 200"));
+    assert!(!page.contains("permissions-policy:"));
+    let opt_out = request_at(&socket, &authority, "/no-motion", &headers).await;
+    assert!(opt_out.starts_with("HTTP/1.1 200"));
+    assert!(
+        opt_out.contains("permissions-policy: accelerometer=(), gyroscope=(), magnetometer=()\r\n")
+    );
+}
+
+#[tokio::test]
+async fn opaque_request_does_not_forward_cookies_or_authorization() {
+    let fake = Arc::new(Fake::default());
+    let (_manager, url, authority) = sandbox_preview(&fake).await;
+    let socket = format!("127.0.0.1:{}", url.port().unwrap());
+    let headers = "Origin: null\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: cors\r\nCookie: login=secret\r\nCookie: other=value\r\nAuthorization: Basic dGVzdA==\r\nAuthorization: Bearer not-a-token\r\n";
+    assert!(
+        request_at(&socket, &authority, "/asset", headers)
+            .await
+            .starts_with("HTTP/1.1 200")
+    );
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 1);
+    assert!(!requests[0].contains("cookie:"));
+    assert!(!requests[0].contains("authorization:"));
+}
+
+#[tokio::test]
+async fn opaque_cross_site_websocket_is_refused() {
+    let fake = Arc::new(Fake::default());
+    let (_manager, url, authority) = sandbox_preview(&fake).await;
+    let socket = format!("127.0.0.1:{}", url.port().unwrap());
+    for mode in ["websocket", "cors"] {
+        let headers = format!(
+            "Origin: null\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: {mode}\r\nConnection: Upgrade\r\nUpgrade: websocket\r\nSec-WebSocket-Version: 13\r\nSec-WebSocket-Key: dGhlIHNhbXBsZSBub25jZQ==\r\n"
+        );
+        assert!(
+            request_at(&socket, &authority, "/socket", &headers)
+                .await
+                .starts_with("HTTP/1.1 403")
+        );
+    }
+    assert!(fake.requests.lock().unwrap().is_empty());
+}
+
+#[tokio::test]
+async fn same_preview_sandbox_can_frame_and_fetch_without_a_cookie() {
+    let manager = Arc::new(Previews::default());
+    let fake = Arc::new(Fake::default());
+    let id = manager
+        .open(
+            GateKind::SandboxedFrames,
+            Arc::new(fake.clone()),
+            CancellationToken::new(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(ports::SystemClock),
+            Arc::new(Seen::default()),
+        )
+        .await
+        .unwrap();
+    let url = url::Url::parse(&manager.url(&id).unwrap()).unwrap();
+    let port = url.port().unwrap();
+    let host = url.host_str().unwrap();
+    let authority = format!("{host}:{port}");
+    let socket = format!("127.0.0.1:{port}");
+    let start = request_at(&socket, &authority, url.path(), "").await;
+    assert!(start.starts_with("HTTP/1.1 303"));
+    assert!(start.contains("HttpOnly; SameSite=Strict; Path=/; Secure"));
+    let cookie = start
+        .lines()
+        .find_map(|line| line.strip_prefix("set-cookie: "))
+        .unwrap()
+        .split(';')
+        .next()
+        .unwrap();
+
+    let frame = request_at(
+        &socket,
+        &authority,
+        "/game/index.html",
+        &format!("Cookie: {cookie}\r\nSec-Fetch-Site: same-origin\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: iframe\r\n"),
+    )
+    .await;
+    assert!(frame.starts_with("HTTP/1.1 200"));
+    assert!(frame.contains("frame-ancestors 'self'"));
+    assert!(!frame.contains("access-control-allow-origin:"));
+    assert!(!frame.contains("preview_attack"));
+
+    let cors = "Origin: null\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: cors\r\nSec-Fetch-Dest: empty\r\n";
+    let asset = request_at(&socket, &authority, "/game/data", cors).await;
+    assert!(asset.starts_with("HTTP/1.1 200"));
+    assert!(asset.contains("access-control-allow-origin: *\r\n"));
+    assert!(asset.contains("vary: Origin, Sec-Fetch-Site, Sec-Fetch-Mode\r\n"));
+    assert!(!asset.contains("access-control-allow-credentials:"));
+    let script = request_at(
+        &socket,
+        &authority,
+        "/game/loader.js",
+        "Sec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: no-cors\r\nSec-Fetch-Dest: script\r\n",
+    )
+    .await;
+    assert!(script.starts_with("HTTP/1.1 200"));
+    assert!(!script.contains("access-control-allow-origin:"));
+
+    let other = format!("different.localhost:{port}");
+    for wrong_host in [&socket, &other] {
+        let answer = request_at(&socket, wrong_host, "/game/data", cors).await;
+        assert!(answer.starts_with("HTTP/1.1 403"));
+    }
+    for (method, headers) in [
+        ("POST", cors.to_owned()),
+        (
+            "OPTIONS",
+            format!("{cors}Access-Control-Request-Method: POST\r\n"),
+        ),
+        ("GET", format!("{cors}Host: {authority}\r\n")),
+        (
+            "GET",
+            format!("{cors}Origin: https://different.example\r\n"),
+        ),
+        (
+            "GET",
+            format!(
+                "Cookie: {cookie}\r\nSec-Fetch-Site: cross-site\r\nSec-Fetch-Mode: navigate\r\nSec-Fetch-Dest: iframe\r\n"
+            ),
+        ),
+        (
+            "GET",
+            format!(
+                "Cookie: {cookie}\r\nOrigin: http://{host}:1\r\nSec-Fetch-Site: same-site\r\nSec-Fetch-Mode: cors\r\nSec-Fetch-Dest: empty\r\n"
+            ),
+        ),
+        ("GET", String::new()),
+    ] {
+        let answer = request_with_method(&socket, &authority, method, "/game/data", &headers).await;
+        assert!(answer.starts_with("HTTP/1.1 403"));
+    }
+    let preflight = request_with_method(
+        &socket,
+        &authority,
+        "OPTIONS",
+        "/game/data",
+        &format!("{cors}Access-Control-Request-Method: GET\r\n"),
+    )
+    .await;
+    assert!(preflight.starts_with("HTTP/1.1 200"));
+    assert!(preflight.contains("access-control-allow-origin: *\r\n"));
+    let denied = request_at(
+        &socket,
+        &authority,
+        "/no-frame",
+        &format!("Cookie: {cookie}\r\n"),
+    )
+    .await;
+    assert!(denied.contains("frame-ancestors 'none'"));
+    let requests = fake.requests.lock().unwrap();
+    assert_eq!(requests.len(), 5);
+    assert!(requests[1].contains("origin: null\r\n"));
+    assert!(requests.iter().all(|request| !request.contains(host)));
+}
+
 #[tokio::test]
 async fn background_idle_deadline_closes_origin_and_reports_reason() {
     let manager = Arc::new(Previews::default());
@@ -176,6 +491,7 @@ async fn background_idle_deadline_closes_origin_and_reports_reason() {
     let seen = Arc::new(Seen::default());
     let id = manager
         .open(
+            GateKind::CookieOnly,
             Arc::new(fake),
             CancellationToken::new(),
             Arc::new(AtomicBool::new(false)),
@@ -255,6 +571,7 @@ async fn websocket_relays_count_against_the_connection_limit() {
     let manager = Arc::new(Previews::default());
     let id = manager
         .open(
+            GateKind::CookieOnly,
             Arc::new(Arc::new(Fake::default())),
             CancellationToken::new(),
             Arc::new(AtomicBool::new(true)),
@@ -342,6 +659,7 @@ async fn bytes_streaming_either_way_keep_a_preview_open() {
     let seen = Arc::new(Seen::default());
     let id = manager
         .open(
+            GateKind::CookieOnly,
             Arc::new(fake.clone()),
             CancellationToken::new(),
             Arc::new(AtomicBool::new(true)),

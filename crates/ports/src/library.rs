@@ -8,6 +8,8 @@
 
 use std::path::{Path, PathBuf};
 
+pub mod protected;
+
 use async_trait::async_trait;
 use tokio::sync::broadcast;
 
@@ -151,6 +153,13 @@ pub trait LibraryFs: Send + Sync + std::fmt::Debug + 'static {
     }
 
     fn changes(&self) -> broadcast::Receiver<LibraryChange>;
+
+    /// Counts the times the Library's watcher missed changes (an overflow or
+    /// a watch error), so a listener can have every folder listed again.
+    /// `None` when there is no watcher.
+    fn rescans(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        None
+    }
 
     async fn list_recovery(
         &self,
@@ -324,10 +333,6 @@ mod tests {
     }
 }
 
-/// Where `path` leads, named as people and other programs name it. Windows
-/// writes a folder's canonical form with a `\\?\` prefix that a harness's
-/// working directory, a session's recorded folder and a typed path all lack,
-/// so a drive path comes back without it wherever that names the same place.
 /// Whether a root at `root`, limited to `only` or to nothing when it is
 /// unset, reaches `path` on the computer or anything in it.
 pub fn meets(root: &Path, only: Option<&[String]>, path: &Path) -> bool {
@@ -339,6 +344,10 @@ pub fn meets(root: &Path, only: Option<&[String]>, path: &Path) -> bool {
     }
 }
 
+/// Where `path` leads, named as people and other programs name it. Windows
+/// writes a folder's canonical form with a `\\?\` prefix that a harness's
+/// working directory, a session's recorded folder and a typed path all lack,
+/// so a drive path comes back without it wherever that names the same place.
 pub fn canonical(path: &Path) -> std::io::Result<PathBuf> {
     std::fs::canonicalize(path).map(plain)
 }

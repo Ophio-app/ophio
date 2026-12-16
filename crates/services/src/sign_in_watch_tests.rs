@@ -83,6 +83,7 @@ async fn snapshot_of(f: &Fixture, caller: &Caller) -> Snapshot {
             Query::Snapshot {
                 reads_withheld: Some(true),
                 account_items: true,
+                schedule_digest: false,
             },
         )
         .await
@@ -250,6 +251,7 @@ async fn a_run_refused_at_the_start_checks_the_sign_in_again() {
     f.says(signed_in());
     let create = || {
         CommandEnvelope::new(Command::CreateTask {
+            goal: false,
             origin: None,
             from_chat: None,
             github: None,
@@ -272,6 +274,7 @@ async fn a_run_refused_at_the_start_checks_the_sign_in_again() {
             place: None,
             browser: None,
             conversation: None,
+            continue_outside: None,
             access: None,
             review: None,
         })
@@ -508,6 +511,39 @@ async fn signing_an_agent_out_on_purpose_raises_nothing_until_it_signs_in_again(
 }
 
 #[tokio::test]
+async fn a_run_begun_before_a_sign_out_on_purpose_answering_after_it_raises_nothing() {
+    use crate::sign_in_watch::{Seen, proven, seen};
+    let f = Fixture::new().await;
+    let claude = HarnessKind::ClaudeCode;
+    let at = Timestamp;
+    f.hub
+        .write(|tx| seen(tx, claude, Seen::In, "Studio", at(1_000), at(1_000)))
+        .unwrap();
+    // The person signs out at 5 s, while a run begun at 4 s still goes.
+    f.hub
+        .write(|tx| {
+            seen(
+                tx,
+                claude,
+                Seen::SignedOutOnPurpose,
+                "Studio",
+                at(5_000),
+                at(5_000),
+            )
+        })
+        .unwrap();
+    // Its model answers once more at 7 s: that says nothing of now.
+    f.hub
+        .write(|tx| proven(tx, claude, at(4_000), at(7_000)))
+        .unwrap();
+    f.hub
+        .write(|tx| seen(tx, claude, Seen::Out, "Studio", at(8_000), at(8_000)))
+        .unwrap();
+    assert!(f.notices().is_empty(), "a sign-out asked for isn't a lapse");
+    f.close().await;
+}
+
+#[tokio::test]
 async fn a_sign_out_from_accounts_raises_no_notice() {
     let accounts = Arc::new(super::accounts_tests::FakeAccounts::default());
     let given = accounts.clone();
@@ -587,11 +623,11 @@ async fn an_agent_signed_in_before_the_update_still_alerts() {
         .write(|tx| {
             tx.delete("meta", "sign_in_known")?;
             let mut kept: Vec<protocol::capability::HarnessInfo> =
-                tx.read().get("meta", "harnesses")?.unwrap_or_default();
+                tx.read().get("meta", crate::CATALOG)?.unwrap_or_default();
             for info in &mut kept {
                 info.account = signed_out();
             }
-            tx.put("meta", "harnesses", &kept)?;
+            tx.put("meta", crate::CATALOG, &kept)?;
             Ok(())
         })
         .unwrap();

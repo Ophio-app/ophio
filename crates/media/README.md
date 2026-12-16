@@ -6,8 +6,10 @@ One capture task owns the source. A single latest-frame slot coalesces damage; t
 
 Stream parameters require nonzero dimensions, quality 1–100, frame rate 1–120, and window 1–16. Invalid starts or adjustments end the stream with an explicit reason. Capture permission and temporary-unavailability errors pause the stream; recovery emits Resumed and a keyframe. Other errors terminate it. Error messages do not include captured pixels or native error strings.
 
+`agent_image::for_agent` makes the copies of a person's photos and screenshots that agents are sent: upright from the EXIF orientation, within 2000 pixels on the long side, and re-encoded as JPEG or PNG, or the original when a copy would gain nothing. It refuses pictures over the same 64-million-pixel limit before decoding them.
+
 The default is pure Rust and builds for Windows. Linux may opt into `--features turbojpeg` to use an installed system libturbojpeg through pkg-config, without cmake or nasm. [BENCHMARKS.md](BENCHMARKS.md) records measured performance and tile-size selection.
 
-Direct dependencies and licenses: `async-trait` (MIT/Apache-2.0), `bytes` (MIT), `fast_image_resize` (MIT/Apache-2.0), `jpeg-encoder` ((MIT/Apache-2.0) AND IJG), `png` (MIT/Apache-2.0), `xxhash-rust` (Boost Software License 1.0); optional `turbojpeg` (MIT/Unlicense, with system libjpeg-turbo's IJG/BSD/Zlib notices). Test-only `jpeg-decoder` is MIT/Apache-2.0. Tokio, tracing, and thiserror retain the workspace's declared licenses. None is GPL-licensed.
+Direct dependencies and licenses: `async-trait` (MIT/Apache-2.0), `bytes` (MIT), `fast_image_resize` (MIT/Apache-2.0), `jpeg-encoder` ((MIT/Apache-2.0) AND IJG), `png` (MIT/Apache-2.0), `jpeg-decoder` (MIT/Apache-2.0), `xxhash-rust` (Boost Software License 1.0); optional `turbojpeg` (MIT/Unlicense, with system libjpeg-turbo's IJG/BSD/Zlib notices). Tokio and thiserror retain the workspace's declared licenses. None is GPL-licensed.
 
 This software is based in part on the work of the Independent JPEG Group. Preserve dependency copyright/license files and this attribution in binary distributions; product-owned code remains Apache-2.0.

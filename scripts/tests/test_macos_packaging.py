@@ -73,6 +73,7 @@ class MacArchiveTests(unittest.TestCase):
         with contextlib.redirect_stdout(io.StringIO()):
             self.assertTrue(licenses.emit(root, "macos", evidence, [], {}, [], POLICY))
         patches = [
+            mock.patch("sign_android.PUBLIC_CERTIFICATE", self.public.decode("ascii")),
             mock.patch.object(package_artifacts, "ROOT", root),
             mock.patch.object(package_artifacts, "identity", functools.partial(release_common.identity, root)),
             mock.patch.object(

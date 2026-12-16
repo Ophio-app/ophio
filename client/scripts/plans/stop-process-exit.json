@@ -1,6 +1,6 @@
 [
   {
-    "name": "U16-1-stop-process-ended",
+    "name": "stop-process-ended",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -41,7 +41,7 @@
     ]
   },
   {
-    "name": "U16-2-preview-queued_for_boundary",
+    "name": "preview-queued_for_boundary",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -99,7 +99,7 @@
     "fresh": false
   },
   {
-    "name": "U16-2-preview-failed",
+    "name": "preview-failed",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -157,7 +157,7 @@
     "fresh": false
   },
   {
-    "name": "U16-2-preview-cancelled",
+    "name": "preview-cancelled",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -215,7 +215,7 @@
     "fresh": false
   },
   {
-    "name": "U16-2-preview-native_delivered",
+    "name": "preview-native_delivered",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -273,7 +273,7 @@
     "fresh": false
   },
   {
-    "name": "U16-3-picture-targets",
+    "name": "picture-targets",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -331,7 +331,7 @@
     "fresh": false
   },
   {
-    "name": "U16-4-leftover-pointer",
+    "name": "leftover-pointer",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -381,7 +381,7 @@
     "fresh": false
   },
   {
-    "name": "U16-6-terminal-ended-1280",
+    "name": "terminal-ended-1280",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -434,7 +434,7 @@
     ]
   },
   {
-    "name": "U16-6-terminal-ended-844",
+    "name": "terminal-ended-844",
     "width": 844,
     "height": 390,
     "scale": 1,

@@ -12,6 +12,7 @@ account's name, who it is signed in as and its state, never a secret.
 |---|---|---|---|
 | Claude Code | Agent login | `claude auth login`, on the computer or the phone | The agent uses its own login |
 | Codex | Agent login | `codex login`, or `codex login --device-auth` from the phone | The agent uses its own login |
+| Antigravity | Agent login | Google, through `agy acp --login`, or a Gemini API key pasted on the phone | The agent uses its own login, or the key as `GEMINI_API_KEY` for Antigravity runs only |
 | GitHub | CLI login | `gh auth login --web` | `GH_CONFIG_DIR`, a private folder for this account |
 | OpenRouter | API key | The key, pasted on the phone | `OPENROUTER_API_KEY` |
 | Google (Gmail) | OAuth app | Google's page, with your own OAuth client | `GOOGLE_OAUTH_ACCESS_TOKEN` and `GOOGLE_APPLICATION_CREDENTIALS` |
@@ -26,8 +27,22 @@ account's name, who it is signed in as and its state, never a secret.
 - **CLI login:** the sign-in, status and optional sign-out commands, and the
   variable that names the tool's config folder, such as `CLOUDSDK_CONFIG`.
 
-Variables the computer or Ophio itself needs, such as `PATH`, `HOME` or
-`GH_TOKEN`, cannot be set by a service.
+Adding a service needs the phone's **Terminals** permission as well as
+**Accounts**, because a service's variable reaches every later task and a CLI
+login runs the commands it names. Setting or replacing the key of a service
+already in Accounts needs only **Accounts**. Programs Ophio started, such as an
+agent's task, can't add a service or set a key.
+
+An API key's or OAuth app's variable must be named like a key: it ends in
+`_API_KEY`, `_KEY`, `_TOKEN` or `_SECRET`, such as `MY_SERVICE_KEY`. No service
+may set a variable the computer or Ophio itself needs, such as `PATH`, `HOME` or
+`GH_TOKEN`, nor one that agents and common tools read to choose where they
+connect, which account they use or what extra code they load: the `ANTHROPIC_`,
+`CLAUDE`, `CODEX_`, `OPENAI_`, `GEMINI_`, `GOOGLE_`, `GIT_`, `GH_`, `SSH_`,
+`NODE_`, `NPM_`, `PERL`, `PYTHON`, `RUBY` and `JAVA_` families, proxy and
+certificate settings, and a few more. A service an older Ophio added under such
+a name still shows, as needing attention, but tasks no longer receive it;
+delete it and add it again under another name.
 
 ## Signing in
 
@@ -84,6 +99,52 @@ only to the sign-in it was copied for. A computer that doesn't offer this yet
 On Windows, Claude Code also opens its own sign-in page in the computer's
 browser while you finish on the phone: Ophio can't stand in for the browser
 there. Close that page; the sign-in on the phone isn't affected.
+
+### Antigravity
+
+Antigravity signs in one of two ways, and its account says which is in use:
+
+- **A Google account.** Tap **Sign in**. The phone opens Google's page; after
+  signing in, copy the code (or the whole address the page ends on) into
+  **Paste the code from the sign-in page**. Like Claude Code's code, it crosses
+  the paired link once and is never logged or saved.
+- **A Gemini API key.** Tap **Use a Gemini API key** and paste a key from
+  Google AI Studio. It goes into the computer's keyring, the same as any
+  other key, and only Antigravity runs receive it. The computer refuses it when
+  the keyring is locked, rather than keeping it in a plain file.
+
+Google's terms for Antigravity, as of December 2026, let another program run
+the unmodified Antigravity program through its supported interfaces: wrapped
+by another app, called as a tool or helper of another agent, or run without a
+window. So with either sign-in, Ophio runs Antigravity for chats and tasks you
+start, for scheduled tasks, for automatic follow-ups and for reviews it
+starts. The terms still forbid using Antigravity's sign-in directly in other
+software, using it as a plain model service, and sharing one person's access
+with others: Ophio only ever starts Antigravity itself, for you. Ophio never
+uses the Google sign-in itself and never calls Google with it. The only thing
+it does with the sign-in is hand Antigravity a copy, for a helper (below),
+that holds just its access token and is kept inside the helper's sandbox. An
+Ophio computer from before these terms still runs only the turns you start
+yourself with a Google sign-in, and its Accounts screen says so. The plan
+shown is Antigravity's own tier, such as "Antigravity Starter Quota".
+
+**Sign out** removes a saved key; with no key saved, it ends Antigravity's own
+Google sign-in.
+
+Antigravity can also be an allowed helper of a Claude Code or Codex model
+(Library, then the model's **Helpers**), on a Linux computer with a Google
+sign-in. Such a helper only ever reads: Ophio starts it in its helper
+sandbox, which lets it read only the project and reach only Antigravity's
+Google services, with no other settings or keys of yours. It is given the
+current access part of the Google sign-in, never the part that renews it,
+and that token is hidden from its answer. The copy is deleted when the
+helper ends, and any copy a crash left behind is deleted when Ophio next
+starts. Antigravity can't turn off its own helpers, so if it starts one, or
+takes more steps than Ophio can follow, Ophio stops it and the main agent is
+told the helper was refused. A helper isn't started while Antigravity is
+paused in Accounts or set to use a Gemini API key there. On a Mac or Windows,
+or with only a Gemini API key, Antigravity isn't offered as a helper, and
+Antigravity can't have helper rules of its own.
 
 ### When an agent isn't signed in
 
@@ -193,9 +254,10 @@ Account actions need the **accounts** permission, which only the computer can
 give, device by device:
 
 ```sh
-ophio devices allow "Galaxy" accounts control
+ophio devices allow "Example phone" accounts control
 ```
 
+Replace `Example phone` with the name shown by `ophio devices`.
 `control` lets that phone use Desktop control to sign in. Revoking a phone's
 pairing takes both with it.
 

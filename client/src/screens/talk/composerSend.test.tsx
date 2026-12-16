@@ -5,8 +5,10 @@ import { AppProvider, type App } from "../../app/context";
 import { UiStore } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
+import { JOURNAL_WAIT_MS } from "../../host/commandResult";
 import { HostSession, NotConnectedError } from "../../host/session";
 import type { CommandReceipt } from "../../protocol/types";
+import { applyEvent } from "../../state/projection";
 import { RouteProvider } from "../../shell/Screen";
 import { Composer } from "./Composer";
 
@@ -76,5 +78,52 @@ it("releases the fast-tap guard after failure so the kept text can be retried", 
   fireEvent.click(screen.getByRole("button", { name: "Send again" }));
   await tick();
   expect(command).toHaveBeenCalledTimes(2);
+  expect(app.ui.draft(ids.pTide, ids.tHeaders)).toBeNull();
+});
+
+it("keeps a sent message in the composer until the conversation has it, so it is never missing from both", async () => {
+  vi.spyOn(app.session, "online", "get").mockReturnValue(true);
+  const head = app.session.state.get().journalHead;
+  // The computer answers before the message's own record reaches the phone.
+  vi.spyOn(app.session, "command").mockResolvedValue({ ...receipt, seq: head + 2 });
+  const shown = () => (app.session.state.get().timelines[ids.tHeaders]?.items ?? [])
+    .some((i) => i.item.kind === "user_message" && i.item.text === "Please continue.");
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await tick();
+  expect(shown()).toBe(false);
+  expect(app.ui.draft(ids.pTide, ids.tHeaders)).toMatchObject({ text: "Please continue." });
+  expect(screen.getByRole("button", { name: /^Sending to/ })).toBeTruthy();
+
+  const at = Date.now();
+  act(() => app.session.state.set((s) => applyEvent(s, { seq: head + 1, at, source: { kind: "companion" }, provenance: "native",
+    event: { type: "timeline_appended", task_id: ids.tHeaders, item: { seq: head + 1, at, run_id: null, item: { kind: "user_message", text: "Please continue.", bundle: null, delivery: "host_accepted" } } } }, at)));
+  await tick();
+  // Still short of the answer's own place in the journal.
+  expect(app.ui.draft(ids.pTide, ids.tHeaders)).toMatchObject({ text: "Please continue." });
+  act(() => app.session.state.set((s) => applyEvent(s, { seq: head + 2, at, source: { kind: "companion" }, provenance: "native",
+    event: { type: "command_progress", command_id: receipt.command_id, stage: "host_accepted", detail: null } }, at)));
+  await tick();
+  expect(shown()).toBe(true);
+  expect(app.ui.draft(ids.pTide, ids.tHeaders)).toBeNull();
+});
+
+it("lets the sent words go if the conversation's record of them is slow, or the link drops", async () => {
+  const online = vi.spyOn(app.session, "online", "get").mockReturnValue(true);
+  const head = app.session.state.get().journalHead;
+  vi.spyOn(app.session, "command").mockResolvedValue({ ...receipt, seq: head + 5 });
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await tick();
+  expect(app.ui.draft(ids.pTide, ids.tHeaders)).toMatchObject({ text: "Please continue." });
+  await act(async () => { await vi.advanceTimersByTimeAsync(JOURNAL_WAIT_MS); });
+  expect(app.ui.draft(ids.pTide, ids.tHeaders)).toBeNull();
+
+  app.ui.saveDraft(ids.pTide, ids.tHeaders, { text: "And then this." });
+  await tick();
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await tick();
+  expect(app.ui.draft(ids.pTide, ids.tHeaders)).toMatchObject({ text: "And then this." });
+  online.mockReturnValue(false);
+  act(() => app.session.link.set({ ...app.session.link.get() }));
+  await tick();
   expect(app.ui.draft(ids.pTide, ids.tHeaders)).toBeNull();
 });

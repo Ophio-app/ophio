@@ -19,7 +19,11 @@ import { MovedDrafts } from "./MovedDrafts";
 import { RecoveryList } from "./RecoveryList";
 import { Diff } from "./shared";
 import { saveDraft } from "./save";
-vi.mock("./Editor", () => ({ default: ({ initialText, onChange }: { initialText: string; onChange?(text: string): void }) => <textarea aria-label="Markdown source" defaultValue={initialText} onChange={(e) => onChange?.(e.target.value)} /> }));
+vi.mock("./Editor", () => ({
+  default: ({ initialText, onChange }: { initialText: string; onChange(text: string, previous: string): void }) => (
+    <textarea aria-label="Markdown source" value={initialText} onChange={event => onChange(event.target.value, initialText)} />
+  ),
+}));
 let app: App,
   serial = 0;
 const advance = async (ms = 500) =>
@@ -142,7 +146,9 @@ it("discards local text after an uncertain save without discarding its unresolve
   const store = libraryStore(app.profile.profileId), draft = store.draft(route.rootId, route.path);
   if (!draft) throw new Error("Missing draft");
   host().library.uncertainNextSave();
-  expect((await run(() => saveDraft(app.session, store, { ...draft, text: "Saved despite uncertainty\n" }))).kind).toBe("unknown");
+  const edited = { ...draft, text: "Saved despite uncertainty\n" };
+  act(() => store.saveDraft(edited));
+  expect((await run(() => saveDraft(app.session, store, edited))).kind).toBe("unknown");
   fireEvent.click(screen.getByRole("button", { name: "Close editor" }));
   const confirm = within(screen.getByRole("dialog", { name: "Keep your device draft?" }));
   expect(confirm.getByText(/earlier save may already have changed/)).toBeTruthy();
@@ -163,7 +169,9 @@ it.each([false, true])("defers a change notice during an uncertain save, foreign
   await advance();
   const store = libraryStore(app.profile.profileId), draft = store.draft(route.rootId, route.path)!;
   host().library.uncertainNextSave();
-  await run(() => saveDraft(app.session, store, { ...draft, text: "My saved text\n" }));
+  const edited = { ...draft, text: "My saved text\n" };
+  act(() => store.saveDraft(edited));
+  await run(() => saveDraft(app.session, store, edited));
   if (foreign) await act(async () => {
     await host().library.editOnComputer(route.rootId, route.path, "Someone else changed it\n");
   });

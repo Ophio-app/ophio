@@ -12,6 +12,7 @@ import Vision
 
 final class Scanner: UIViewController, AVCaptureVideoDataOutputSampleBufferDelegate {
   static let failed = "The camera could not scan. Paste the pairing link instead."
+  static let closed = "The scanner closed without reading a code. Scan again."
 
   private let session = AVCaptureSession()
   private let frames = DispatchQueue(label: "app.ophio.pairing-scanner")
@@ -106,6 +107,15 @@ final class Scanner: UIViewController, AVCaptureVideoDataOutputSampleBufferDeleg
     super.viewDidDisappear(animated)
     let session = self.session
     frames.async { if session.isRunning { session.stopRunning() } }
+    // Dismissed by something other than its own finish: it still reports, so
+    // the scanner isn't left marked open and the scan doesn't wait for ever.
+    if isBeingDismissed || presentingViewController == nil {
+      let first = lock.sync { () -> Bool in
+        defer { ended = true }
+        return !ended
+      }
+      if first { done(.failure(Failure(Scanner.closed))) }
+    }
   }
 
   private func configure() {

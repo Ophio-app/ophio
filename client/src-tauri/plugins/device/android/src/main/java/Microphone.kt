@@ -1,12 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 package app.ophio.device
 
+import android.Manifest
 import android.annotation.SuppressLint
+import android.content.Context
+import android.content.pm.PackageManager
 import android.media.AudioFormat
 import android.media.AudioManager
 import android.media.AudioRecord
 import android.media.AudioRecordingConfiguration
 import android.media.MediaRecorder
+import androidx.core.content.ContextCompat
 import java.util.concurrent.ArrayBlockingQueue
 import java.util.concurrent.Executor
 import java.util.concurrent.TimeUnit
@@ -14,6 +18,12 @@ import java.util.concurrent.atomic.AtomicBoolean
 import kotlin.math.sqrt
 
 internal class Microphone {
+    companion object {
+        fun hasPermission(context: Context): Boolean =
+            ContextCompat.checkSelfPermission(context, Manifest.permission.RECORD_AUDIO) ==
+                PackageManager.PERMISSION_GRANTED
+    }
+
     private class Session(val id: Long, val recorder: AudioRecord) {
         val running = AtomicBoolean(true)
         val queue = ArrayBlockingQueue<ByteArray>(8)
@@ -37,8 +47,9 @@ internal class Microphone {
 
     @SuppressLint("MissingPermission")
     @Synchronized
-    fun start(id: Long, expectedGeneration: Long) {
+    fun start(context: Context, id: Long, expectedGeneration: Long) {
         check(generation == expectedGeneration) { "This recording request was cancelled." }
+        check(hasPermission(context)) { "Microphone permission was denied. Typing is still available." }
         check(session == null) { "The microphone is already in use." }
         val minimum =
             AudioRecord.getMinBufferSize(

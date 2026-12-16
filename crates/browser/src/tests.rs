@@ -57,6 +57,7 @@ async fn private_pipe_snapshot_click_type_stale_sensitive_picture_and_detach() {
             scroll_y: 0,
             previous_tab: false,
             app: None,
+            window_id: None,
         };
         browser
             .act(&action, &initial, std::sync::Arc::new(Allowed))
@@ -84,6 +85,7 @@ async fn private_pipe_snapshot_click_type_stale_sensitive_picture_and_detach() {
             scroll_y: 0,
             previous_tab: false,
             app: None,
+            window_id: None,
         };
         browser
             .act(&click, &snapshot, std::sync::Arc::new(Allowed))
@@ -109,6 +111,7 @@ async fn private_pipe_snapshot_click_type_stale_sensitive_picture_and_detach() {
             scroll_y: 0,
             previous_tab: false,
             app: None,
+            window_id: None,
         };
         // Authority withdrawn after the first check (while focusing runs the
         // page's handlers): nothing may be typed.
@@ -235,6 +238,7 @@ while True:
             scroll_y: 0,
             previous_tab: false,
             app: None,
+            window_id: None,
         };
         browser
             .act(&action, &initial, std::sync::Arc::new(Allowed))

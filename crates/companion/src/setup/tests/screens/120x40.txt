@@ -294,9 +294,9 @@
 │  │                 │  Øphio can tell your phone when an agent needs you or a task ends, even while the               │
 │  ● Agents          │  app is closed.                                                                                 │
 │  │                 │                                                                                                 │
-│  ◉ Phone ──────────┤  Nothing stays in the status bar while it waits. For alerts after you swipe the                 │
-│  ┊                 │  app away, the phone asks to let Øphio run without battery limits.                              │
-│  ○ Extras          │                                                                                                 │
+│  ◉ Phone ──────────┤  Nothing stays in the status bar while it waits, unless a computer is out of                    │
+│  ┊                 │  reach. For alerts after you swipe the app away, the phone asks to let Øphio run                │
+│  ○ Extras          │  without battery limits.                                                                        │
 │  ┊                 │                                                                                                 │
 │  ○ Check           │                                                                                                 │
 │                    │                                                                                                 │
@@ -444,7 +444,7 @@
 │                    │          Right for your own phone, which you keep locked.                                       │
 │                    │      [e] Everyday                                                                               │
 │                    │          Run and answer agent tasks, watch the desktop and read the Library.                    │
-│                    │          Nothing that controls this computer or changes who has access.                         │
+│                    │          Tasks can give agents full access to this computer.                                    │
 │                    │      [c] Choose each                                                                            │
 │                    │      [k] Keep it as it is                                                                       │
 │                    │                                                                                                 │
@@ -470,8 +470,8 @@
 │                    │            Use its mouse and keyboard                                                           │
 │                    │      [ ] 3 Open terminals                                                                       │
 │                    │            Run any command as you                                                               │
-│                    │      [ ] 4 Run agent tasks                                                                      │
-│                    │            Start, continue and stop them                                                        │
+│                    │      [ ] 4 Run tasks (can give full access)                                                     │
+│                    │            Agents can run commands as you                                                       │
 │                    │      [ ] 5 Answer agents                                                                        │
 │                    │            Approve or refuse what they ask                                                      │
 │                    │      [ ] 6 Let an agent use the desktop                                                         │

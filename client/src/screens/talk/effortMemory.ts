@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { AgentChoice } from "../../app/ui";
 import type { HarnessInfo, Run, Task } from "../../protocol/types";
-import { effortForModel, modelName } from "./catalog";
+import { effortForModel, modelName, reportedDefaultModelId } from "./catalog";
 import { effortLabel } from "./intent";
 export interface Memory {
   efforts: Record<string, string | null>;
@@ -37,33 +37,59 @@ export function conversationMemory(task: Task, runs: Record<string, Run>, cached
   memory.applied![task.harness] = { at: current?.admitted_at ?? task.updated_at, run: task.current_run ?? "" };
   return memory;
 }
-export function rememberEffort(profile: string, choice: AgentChoice): void {
-  const value = readEffortMemory(profile);
-  keepEffort(value, choice);
-  saveEffortMemory(profile, value);
-}
 export function keepEffort(value: Memory, choice: AgentChoice): void {
   value.efforts[choiceKey(choice.harness, choice.model)] = choice.effort;
   value.models[choice.harness] = choice.model;
 }
+/** The most chats whose choices this phone keeps for one computer. */
+export const KEPT_CONVERSATIONS = 100;
 export function saveEffortMemory(profile: string, value: Memory, conversation?: string): void {
-  try { localStorage.setItem(key(profile, conversation), JSON.stringify(value)); } catch { /* Applied task choice still survives in its draft. */ }
+  try {
+    const k = key(profile, conversation), text = JSON.stringify(value);
+    const before = localStorage.getItem(k);
+    // The agent sheet saves on every run update; most change nothing here.
+    if (before === text) return;
+    localStorage.setItem(k, text);
+    if (conversation && before === null) forgetOldConversations(profile, k);
+  } catch { /* Applied task choice still survives in its draft. */ }
 }
-export function rememberedModel(profile: string, harness: HarnessInfo, memory = readEffortMemory(profile)): string | null {
-  const model = memory.models[harness.kind];
-  return model && harness.models.some(m => m.id === model) ? model : null;
+
+/** Newest run time a chat's saved choices know about; 0 when there is none. */
+function lastApplied(text: string | null): number {
+  try {
+    const value = JSON.parse(text ?? "null") as Memory | null;
+    return Math.max(0, ...Object.values(value?.applied ?? {}).map(a => (typeof a?.at === "number" ? a.at : 0)));
+  } catch { return 0; }
+}
+
+/** Each chat ever opened keeps its own entry, so keep only the chats used most
+ * recently. A dropped chat's choices are read again from its runs. */
+function forgetOldConversations(profile: string, kept: string): void {
+  const prefix = `${key(profile)}.conversation.`;
+  const saved: { key: string; at: number }[] = [];
+  for (let i = 0; i < localStorage.length; i++) {
+    const k = localStorage.key(i);
+    if (k?.startsWith(prefix) && k !== kept) saved.push({ key: k, at: lastApplied(localStorage.getItem(k)) });
+  }
+  if (saved.length < KEPT_CONVERSATIONS) return;
+  saved.sort((a, b) => b.at - a.at);
+  for (const old of saved.slice(KEPT_CONVERSATIONS - 1)) localStorage.removeItem(old.key);
 }
 export function switchEffort(profile: string, harness: HarnessInfo | undefined, model: string | null, previous: AgentChoice, choices = readEffortMemory(profile)): { effort: string | null; notice: string | null } {
   if (!harness) return { effort: null, notice: "Agent choices are unavailable. Effort changed to the agent’s default." };
   const memory = choices.efforts;
   const k = choiceKey(harness.kind, model);
   const remembered = Object.hasOwn(memory, k);
-  const wanted = remembered ? memory[k] ?? null : previous.effort;
+  const sameRoute = harness.kind === previous.harness && model === previous.model;
+  const wanted = remembered ? memory[k] ?? null : sameRoute ? previous.effort : null;
   const effort = effortForModel(harness, model, wanted);
-  const shown = model ?? harness.models.find(m => m.is_default)?.id;
+  const oldEffort = !remembered && !sameRoute ? previous.effort : null;
+  const unsupported = wanted && !effort ? wanted
+    : oldEffort && !effortForModel(harness, model, oldEffort) ? oldEffort : null;
+  const shown = model ?? reportedDefaultModelId(harness);
   const name = `${harness.display_name} · ${shown ? modelName(shown, harness, harness.display_name) : "default model"}`;
   const label = effort ? effortLabel(effort) : "the agent’s default";
-  return { effort, notice: wanted && !effort
-    ? `${name} doesn’t offer ${effortLabel(wanted)} effort. Effort changed to the agent’s default.`
+  return { effort, notice: unsupported
+    ? `${name} doesn’t offer ${effortLabel(unsupported)} effort. Effort changed to the agent’s default.`
     : previous.effort !== effort ? `Effort changed to ${label} for ${name}${remembered ? ", restoring your choice" : ""}.` : null };
 }

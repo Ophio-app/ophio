@@ -280,6 +280,17 @@ impl SpeechSession for Session {
         if self.finished {
             return Ok(Vec::new());
         }
+        // An empty or entirely gated recording can finish even when another
+        // session is using the decoder. An audible partial frame still needs it.
+        if self
+            .state
+            .as_ref()
+            .is_some_and(StreamState::has_nothing_to_finalize)
+        {
+            self.state = None;
+            self.finished = true;
+            return Ok(Vec::new());
+        }
         let result = self.run(Vec::new(), true).await;
         self.finished = true;
         result

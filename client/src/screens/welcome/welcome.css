@@ -407,3 +407,21 @@
 }
 
 .welcome-download { display: grid; gap: var(--s3); margin-block: var(--s4); }
+
+/* Permission choices get their own short step. Keeping every action in the
+   normal flow lets the instructions wrap at large text without an overlay. */
+.welcome:has(.welcome__network) {
+  scroll-padding-bottom: 0;
+}
+.welcome__network .welcome__title {
+  font-size: var(--text-2xl);
+}
+.welcome__network-copy {
+  color: var(--ink-2);
+  text-wrap: pretty;
+}
+.welcome__network-actions {
+  display: grid;
+  gap: var(--s2);
+  margin-block: var(--s4);
+}

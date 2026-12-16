@@ -16,7 +16,6 @@ export const GITHUB_ISSUES_UPDATE = "Update Øphio on this computer to file issu
 
 /** Reviewers who use the app on a screen, as computer use. */
 export const GITHUB_UAT_FEATURE = "github_uat_v1";
-export const GITHUB_UAT_UPDATE = "Update Øphio on this computer for reviewers who use the app on its screen.";
 
 /** Run all on the Issues tab, and moving an issue between groups. */
 export const GITHUB_RUN_FEATURE = "github_run_v1";

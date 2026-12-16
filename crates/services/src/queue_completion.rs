@@ -90,7 +90,7 @@ impl CompanionHub {
         }
         let task: Task = tx.read().require("task", task_id)?;
         let catalog: Vec<protocol::capability::HarnessInfo> =
-            tx.read().get("meta", "harnesses")?.unwrap_or_default();
+            tx.read().get("meta", crate::CATALOG)?.unwrap_or_default();
         let capability = catalog
             .iter()
             .find(|h| h.kind == task.harness)
@@ -271,6 +271,8 @@ impl CompanionHub {
         depends_on: Vec<QueueItemId>,
     ) -> store::Result<QueueItemId> {
         let now = self.inner.clock.now();
+        let project: Project = tx.read().require("project", task.project_id)?;
+        ensure_project_location_idle(&tx.read(), &project)?;
         let mut q: QueueView = tx.read().require("queue", task.project_id)?;
         let position = position.unwrap_or(q.items.len() as u32) as usize;
         if position > q.items.len() {
@@ -473,6 +475,7 @@ impl CompanionHub {
         for item in [
             TimelineBody::Note {
                 text: "Queued prompt updated".into(),
+                update: None,
             },
             TimelineBody::UserMessage {
                 text: prompt.to_owned(),
@@ -503,14 +506,32 @@ impl CompanionHub {
         }
         tx.put("task", task.task_id, &task)?;
         tx.emit(Event::TaskUpserted { task })?;
-        // It, and what waits on it, ask again; the rest keep their go-ahead.
-        for item_id in domain::queue::withdraw(&mut queue, &[item_id]) {
+        // Editing the request, and everything that waits on it, asks again.
+        // Include cross-project followers so none keeps an old go-ahead.
+        let queues = crate::queue_commands::with_current_queue(
+            tx.read().list::<QueueView>("queue")?,
+            &queue,
+        );
+        let affected = crate::queue_commands::affected_items(&queues, &[item_id]);
+        let affected_ids: Vec<_> = affected.iter().copied().collect();
+        for item_id in domain::queue::withdraw(&mut queue, &affected_ids) {
             tx.delete("queue_permit", item_id)?;
         }
+        for item in queue
+            .items
+            .iter()
+            .filter(|item| item.is_pending() && affected.contains(&item.item_id))
+        {
+            crate::github_run::let_go(tx, queue.project_id, item.task_id)?;
+        }
         crate::runs::bump_queue_revision(tx, &mut queue)?;
+        let now = self.inner.clock.now();
         self.refresh_queue(tx, &mut queue)?;
         tx.put("queue", queue.project_id, &queue)?;
-        crate::runs::sync_queue_attention(tx, &queue, self.inner.clock.now())?;
+        self.withdraw_foreign_followers(tx, queue.project_id, &affected, now, true)?;
+        self.refresh_queue(tx, &mut queue)?;
+        tx.put("queue", queue.project_id, &queue)?;
+        crate::runs::sync_queue_attention(tx, &queue, now)?;
         tx.emit(Event::QueueChanged { queue })?;
         Ok(())
     }
@@ -569,6 +590,7 @@ impl CompanionHub {
         envelope: &CommandEnvelope,
         item_id: QueueItemId,
         task_revision: u64,
+        started_by: RunStarter,
     ) -> store::Result<()> {
         let queue = queue_for(tx, item_id)?;
         domain::revision(envelope.expected_revision, queue.revision)?;
@@ -597,7 +619,14 @@ impl CompanionHub {
             .into());
         }
         self.check_pending_start(tx, &task, true)?;
-        self.new_run(tx, &mut task, envelope.command_id, None, None, false)?;
+        self.new_run(
+            tx,
+            &mut task,
+            RunTrigger::new(envelope.command_id, started_by),
+            None,
+            None,
+            false,
+        )?;
         tx.put("task", task.task_id, &task)?;
         tx.emit(Event::TaskUpserted { task })?;
         Ok(())

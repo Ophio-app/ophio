@@ -1,6 +1,6 @@
 [
   {
-    "name": "U14-1-terminal-gone-1280",
+    "name": "terminal-gone-1280",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -49,7 +49,7 @@
     ]
   },
   {
-    "name": "U14-1-terminal-gone-844",
+    "name": "terminal-gone-844",
     "width": 844,
     "height": 390,
     "scale": 1,
@@ -98,7 +98,7 @@
     ]
   },
   {
-    "name": "U14-5-preview-sent",
+    "name": "preview-sent",
     "width": 1280,
     "height": 800,
     "scale": 1,

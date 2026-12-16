@@ -3,7 +3,7 @@ use crate::{
     Actor,
     wire::{Id, Turn, Usage},
 };
-use ports::{HarnessError, HarnessEvent, RunExit};
+use ports::{ActivityEvidence, HarnessError, HarnessEvent, RunExit};
 use protocol::model::{ActivityStatus, ChildState, UsageSummary};
 use serde_json::Value;
 
@@ -18,6 +18,21 @@ fn plain_warning(message: &str) -> String {
     } else {
         format!("Codex warns: {message}")
     }
+}
+/// Codex couldn't start Ophio's tool server for this run.
+fn tools_failed(error: &str) -> String {
+    let error: String = error
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(300)
+        .collect();
+    let error = error.trim();
+    let mut text = "Codex couldn’t load Ophio’s tools, so in this chat it can’t show you pictures or previews, use checklists or ask for more access. Updating Ophio usually fixes this.".to_owned();
+    if !error.is_empty() {
+        text.push_str(" Codex says: ");
+        text.push_str(error);
+    }
+    text
 }
 /// Part of something still under way, which Codex sends again whole once
 /// it is done: a delta, or progress.
@@ -35,6 +50,7 @@ impl Actor {
         if let Some(thread) = params["threadId"].as_str()
             && self.thread.as_deref() != Some(thread)
         {
+            self.child_notification(method, params)?;
             return Ok(false);
         }
         self.results.observe(method, params);
@@ -47,7 +63,10 @@ impl Actor {
             "turn/started" => {
                 let turn: Turn = serde_json::from_value(params["turn"].clone())
                     .map_err(|_| HarnessError::Protocol("invalid turn notification".into()))?;
-                self.turn = Some(turn.id);
+                if self.computer.is_some() && self.finished_turns.contains(&turn.id) {
+                    return Ok(false);
+                }
+                self.observe_turn(turn.id);
                 self.turn_exit = None;
                 self.usage_limited = false;
                 self.signed_out = false;
@@ -69,6 +88,7 @@ impl Actor {
                     self.finished_turns.pop_front();
                 }
                 self.turn = None;
+                self.computer_turn.send_replace(None);
                 self.file_changes.clear();
                 if turn.status == "failed" {
                     self.usage_limit(&params["turn"]["error"])?;
@@ -150,21 +170,15 @@ impl Actor {
                     });
                     return Err(HarnessError::Unsupported(reason));
                 }
-                if kind == "fileChange" {
-                    let id = text(item, "id");
-                    if completed {
-                        self.file_changes.remove(&id);
-                    } else if self.file_changes.len() < 64 {
-                        self.file_changes
-                            .insert(id, crate::approval::planned_changes(item));
-                    }
-                }
+                self.track_item(item, completed);
                 match kind {
                     "agentMessage" if completed => self.emit(HarnessEvent::AgentMessage {
                         message_key: text(item, "id"),
                         text: text(item, "text"),
                     })?,
                     "agentMessage" | "userMessage" | "reasoning" | "plan" => {}
+                    // The item form of thread/compacted, not a tool step.
+                    "contextCompaction" => {}
                     "collabAgentToolCall" => {
                         if let Some(agents) = item["agentsStates"].as_object() {
                             for (id, state) in agents {
@@ -206,19 +220,7 @@ impl Actor {
                     }
                 }
             }
-            "serverRequest/resolved" => {
-                let id: Id = serde_json::from_value(params["requestId"].clone())
-                    .map_err(|_| HarnessError::Protocol("invalid resolved request id".into()))?;
-                if self.approvals.remove(&id.key()).is_some() {
-                    // The verified v2 notification carries no decision. Our own
-                    // responses already removed the request; only unsolicited
-                    // resolution/cleanup should be reported as closed elsewhere.
-                    self.emit(HarnessEvent::ApprovalClosed {
-                        native_request_id: id.key(),
-                        outcome: None,
-                    })?;
-                }
-            }
+            "serverRequest/resolved" => self.resolved(params)?,
             "error" => {
                 self.sign_in(&params["error"], params["willRetry"] == true)?;
                 if !self.usage_limit(&params["error"])? {
@@ -285,9 +287,29 @@ impl Actor {
                     })?;
                 }
             }
+            // Codex leaves out a tool server that fails to start and carries
+            // on. When that is Ophio's own, the agent can't show the person
+            // anything or ask for more, so say so rather than fail quietly.
+            "mcpServer/startupStatus/updated" => {
+                if params["status"] == "failed"
+                    && let Some(bridge) = &self.spec.bridge
+                    && params["name"] == bridge.server_name.as_str()
+                    && self.unknown.insert("ophio tools failed".into())
+                {
+                    self.emit(HarnessEvent::Warning {
+                        text: tools_failed(&text(params, "error")),
+                    })?;
+                }
+            }
             // Nothing in the app follows Codex's thread goals.
             "thread/goal/updated" | "thread/goal/cleared" => {}
-            "thread/started"
+            // A helper's thread, which may ask for approvals of its own.
+            "thread/started" => {
+                if let Some(id) = params["thread"]["id"].as_str() {
+                    self.adopt_child(id);
+                }
+            }
+            "skills/changed"
             | "thread/status/changed"
             | "thread/name/updated"
             | "thread/settings/updated"
@@ -302,7 +324,6 @@ impl Actor {
             | "turn/plan/updated"
             | "hook/started"
             | "hook/completed"
-            | "mcpServer/startupStatus/updated"
             | "account/updated"
             | "thread/readState/changed"
             | "turn/moderationMetadata" => {}
@@ -323,6 +344,72 @@ impl Actor {
             }
         }
         Ok(false)
+    }
+    /// What a helper's thread reports: only what its approvals need.
+    fn child_notification(&mut self, method: &str, params: &Value) -> Result<(), HarnessError> {
+        match method {
+            "item/started" | "item/completed" => {
+                self.track_item(&params["item"], method == "item/completed")
+            }
+            "serverRequest/resolved" => self.resolved(params)?,
+            _ => {}
+        }
+        Ok(())
+    }
+    /// Keeps what a file change plans to change for its approval, and notes
+    /// the threads of helpers an item started.
+    fn track_item(&mut self, item: &Value, completed: bool) {
+        match item["type"].as_str() {
+            Some("fileChange") => {
+                let id = text(item, "id");
+                if completed {
+                    self.file_changes.remove(&id);
+                } else if self.file_changes.len() < 64 {
+                    self.file_changes
+                        .insert(id, crate::approval::planned_changes(item));
+                }
+            }
+            Some("collabAgentToolCall") => {
+                let receivers = item["receiverThreadIds"].as_array().into_iter().flatten();
+                let states = item["agentsStates"]
+                    .as_object()
+                    .into_iter()
+                    .flat_map(|states| states.keys());
+                for id in receivers
+                    .filter_map(Value::as_str)
+                    .chain(states.map(String::as_str))
+                {
+                    self.adopt_child(id);
+                }
+            }
+            Some("subAgentActivity") => {
+                if let Some(id) = item["agentThreadId"].as_str() {
+                    self.adopt_child(id);
+                }
+            }
+            _ => {}
+        }
+    }
+    /// Every thread on this run's own app-server is this run's or one of its
+    /// helpers'.
+    fn adopt_child(&mut self, id: &str) {
+        if self.thread.as_deref() != Some(id) && self.children.len() < 64 {
+            self.children.insert(id.to_owned());
+        }
+    }
+    fn resolved(&mut self, params: &Value) -> Result<(), HarnessError> {
+        let id: Id = serde_json::from_value(params["requestId"].clone())
+            .map_err(|_| HarnessError::Protocol("invalid resolved request id".into()))?;
+        if self.approvals.remove(&id.key()).is_some() {
+            // The verified v2 notification carries no decision. Our own
+            // responses already removed the request; only unsolicited
+            // resolution/cleanup should be reported as closed elsewhere.
+            self.emit(HarnessEvent::ApprovalClosed {
+                native_request_id: id.key(),
+                outcome: None,
+            })?;
+        }
+        Ok(())
     }
     /// Report a refusal for usage once per turn, with the reset time of the
     /// exhausted rate-limit windows. Returns whether `error` was one.
@@ -352,18 +439,11 @@ impl Actor {
         Ok(())
     }
     fn activity(&self, item: &Value, kind: &str, completed: bool) -> Result<(), HarnessError> {
-        let status = match item["status"].as_str() {
-            Some("failed") | Some("declined") => ActivityStatus::Failed,
-            Some("completed") => ActivityStatus::Succeeded,
-            Some("inProgress") => ActivityStatus::Running,
-            _ if !completed => ActivityStatus::Running,
-            _ => ActivityStatus::Unknown,
-        };
         self.emit(HarnessEvent::Activity {
             key: text(item, "id"),
             tool: item["tool"].as_str().unwrap_or(kind).into(),
             summary: step_summary(item, kind, completed),
-            status,
+            status: activity_status(item, kind, completed),
             detail: item["command"]
                 .as_str()
                 .map(
@@ -379,7 +459,45 @@ impl Actor {
                         item.get("arguments").map(Value::to_string)
                     }
                 }),
+            evidence: activity_evidence(item, kind, completed),
         })
+    }
+}
+
+fn activity_evidence(item: &Value, kind: &str, completed: bool) -> Option<ActivityEvidence> {
+    let not_executed = completed && item["status"] == "declined";
+    let (command, output) = if kind == "commandExecution" {
+        (
+            item["command"].as_str().map(str::to_owned),
+            item["aggregatedOutput"]
+                .as_str()
+                .filter(|output| completed && !output.is_empty())
+                .map(str::to_owned),
+        )
+    } else {
+        (None, None)
+    };
+    (command.is_some() || output.is_some() || not_executed).then_some(ActivityEvidence {
+        command,
+        output,
+        not_executed,
+    })
+}
+
+fn activity_status(item: &Value, kind: &str, completed: bool) -> ActivityStatus {
+    match item["status"].as_str() {
+        Some("failed" | "declined") => ActivityStatus::Failed,
+        // A completed command can still have exited unsuccessfully.
+        _ if completed
+            && kind == "commandExecution"
+            && item["exitCode"].as_i64().is_some_and(|code| code != 0) =>
+        {
+            ActivityStatus::Failed
+        }
+        Some("completed") => ActivityStatus::Succeeded,
+        Some("inProgress") => ActivityStatus::Running,
+        _ if !completed => ActivityStatus::Running,
+        _ => ActivityStatus::Unknown,
     }
 }
 
@@ -405,5 +523,56 @@ fn step_summary(item: &Value, kind: &str, completed: bool) -> String {
         format!("{name} finished")
     } else {
         name.to_owned()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn activity_evidence_keeps_command_output_and_native_decline_separate() {
+        let command = "cd app\ncargo test";
+        let output = "cargo clippy\nSome tests failed";
+        let item = json!({"command": command, "aggregatedOutput": output, "status": "failed"});
+        let evidence = activity_evidence(&item, "commandExecution", true).unwrap();
+        assert_eq!(evidence.command.as_deref(), Some(command));
+        assert_eq!(evidence.output.as_deref(), Some(output));
+        assert!(!evidence.not_executed);
+        assert!(activity_evidence(&item, "fileChange", true).is_none());
+        let declined = json!({"status": "declined"});
+        assert!(
+            activity_evidence(&declined, "fileChange", true)
+                .unwrap()
+                .not_executed
+        );
+        assert!(activity_evidence(&declined, "fileChange", false).is_none());
+    }
+
+    #[test]
+    fn a_finished_command_with_a_nonzero_exit_is_a_failed_step() {
+        let status = |item, completed| activity_status(&item, "commandExecution", completed);
+        for code in [1, -1] {
+            assert_eq!(
+                status(json!({"status": "completed", "exitCode": code}), true),
+                ActivityStatus::Failed
+            );
+        }
+        assert_eq!(status(json!({"exitCode": 7}), true), ActivityStatus::Failed);
+        assert_eq!(
+            status(json!({"status": "completed", "exitCode": 0}), true),
+            ActivityStatus::Succeeded
+        );
+        assert_eq!(
+            status(json!({"status": "inProgress", "exitCode": null}), false),
+            ActivityStatus::Running
+        );
+        // Keep the terminal status that allows the service to annotate an
+        // explicit denial using the matching approval, with no exit needed.
+        assert_eq!(
+            status(json!({"status": "declined", "exitCode": null}), true),
+            ActivityStatus::Failed
+        );
     }
 }

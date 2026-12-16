@@ -195,7 +195,7 @@ it("checks the clip before transfer and sends the reviewed immutable Blob", asyn
     "artifact",
   );
 });
-it("clears a confirmed failed transfer so an explicit retry can start anew", async () => {
+it.each([false, true])("keeps the clip transfer for retry only when the failure is unconfirmed (%s)", async (unconfirmed) => {
   const { TransferError } = await import("../../host/transfer");
   const { store, id, source } = await setup();
   await prepareReproduction(
@@ -216,7 +216,7 @@ it("clears a confirmed failed transfer so an explicit retry can start anew", asy
     ),
   }));
   vi.mocked(upload).mockRejectedValueOnce(
-    new TransferError("Transfer refused", "failed", false),
+    new TransferError("Transfer refused", "failed", false, null, unconfirmed),
   );
   await expect(
     sendReviewedClip({} as AnnotationContext, store, id, {
@@ -224,7 +224,9 @@ it("clears a confirmed failed transfer so an explicit retry can start anew", asy
       clipTransfer: { transferId: "failed", artifactId: null },
     }),
   ).rejects.toThrow("Transfer refused");
-  expect(store.get()[id]?.sources[1]?.clipTransfer).toBeUndefined();
+  expect(store.get()[id]?.sources[1]?.clipTransfer).toEqual(
+    unconfirmed ? { transferId: "failed", artifactId: null } : undefined,
+  );
 });
 it("rolls back derivatives when their draft metadata cannot persist", async () => {
   const { store, id, source, stored } = await setup();

@@ -168,3 +168,32 @@ it("keeps earlier pages while reading and releases them when the transcript clos
   expect(session.state.get().timelines[task.task_id]!.items).toHaveLength(80);
   expect(session.state.get().timelines[task.task_id]!.hasMore).toBe(true);
 });
+
+it("keeps the conversation on screen while a reconnect reloads its newest page", async () => {
+  const { session } = app;
+  vi.spyOn(session, "loadTimeline").mockResolvedValue();
+  const task = session.state.get().tasks[ids.tHeaders]!;
+  session.state.set((s) => applyTimelinePage(s, task.task_id, conversation(task.current_run!), false));
+  render(<AppProvider app={app}><Transcript task={task} agent="Claude Code" /></AppProvider>);
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(screen.getByText("Question 3")).toBeTruthy();
+
+  // As a reconnect's snapshot does: every timeline is to be reloaded, its items kept.
+  act(() => session.state.set((s) => ({ ...s, timelines: Object.fromEntries(Object.entries(s.timelines).map(([id, tl]) => [id, { ...tl, loaded: false }])) })));
+  expect(screen.queryByLabelText("Loading the conversation")).toBeNull();
+  expect(screen.getByText("Question 3")).toBeTruthy();
+
+  // A journal reset leaves nothing to show, so it loads again.
+  act(() => session.state.set((s) => ({ ...s, timelines: { ...s.timelines, [task.task_id]: { items: [], hasMore: true, loaded: false } } })));
+  expect(screen.getByLabelText("Loading the conversation")).toBeTruthy();
+});
+
+it("shows the loading dots for a conversation it has not shown yet", async () => {
+  const { session } = app;
+  vi.spyOn(session, "loadTimeline").mockResolvedValue();
+  const task = session.state.get().tasks[ids.tHeaders]!;
+  session.state.set((s) => ({ ...s, timelines: { ...s.timelines, [task.task_id]: { items: conversation(task.current_run!), hasMore: true, loaded: false } } }));
+  render(<AppProvider app={app}><Transcript task={task} agent="Claude Code" /></AppProvider>);
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(screen.getByLabelText("Loading the conversation")).toBeTruthy();
+});

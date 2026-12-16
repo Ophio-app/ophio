@@ -67,6 +67,7 @@ fn target(tab: &OwnerTab) -> ControlTarget {
         geometry: GEOMETRY,
         capture: Availability::Available,
         input: Availability::Available,
+        features: Some(vec![protocol::control::CONTROL_PASTE_FEATURE.into()]),
     }
 }
 

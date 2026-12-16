@@ -70,6 +70,7 @@ export class WorkSim {
       attention_count: 0,
       status_line: null,
       target_id: null,
+      instructions_from_person: true,
     });
     const tasks = [
       task(
@@ -137,6 +138,14 @@ export class WorkSim {
       outcome: {
         summary:
           "I adjusted the heading spacing and kept the checkout button’s color. I couldn’t finish the card-row review. The small-screen helper is still checking its layout.",
+        struggle: {
+          failed_calls: 9,
+          failures: [
+            { label: "npm run dev", count: 6, excerpt: "Port 5173 is already in use." },
+            { label: "Read", count: 2, excerpt: "Couldn’t find the old checkout stylesheet." },
+            { label: "Edit", count: 1, excerpt: "The text to replace was not found." },
+          ],
+        },
         changed_files: [
           { path: "README.md", change: "modified", added: 12, removed: 4 },
           {
@@ -393,7 +402,8 @@ export class WorkSim {
       },
     });
     const project = this.host.tasks.find((t) => t.task_id === workIds.receipt)?.project_id;
-    if (project) await seedShown(this.host, run, project, afterB);
+    const results = this.host.cards && new URLSearchParams(location.search).get("results") === "1";
+    if (project) await seedShown(this.host, run, project, afterB, results ? after : undefined);
   }
   reusableDraft(taskId: string, name: string, slug: string): string {
     const task = this.host.tasks.find((t) => t.task_id === taskId);

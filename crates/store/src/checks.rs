@@ -103,9 +103,6 @@ impl Read<'_> {
     pub fn project_checks(&self, project_id: ProjectId) -> Result<Option<ProjectChecks>> {
         self.get(APPROVED, project_id)
     }
-    pub fn all_project_checks(&self) -> Result<Vec<ProjectChecks>> {
-        self.list(APPROVED)
-    }
     /// Newest first, including the current version, independent of journal retention.
     pub fn checks_history(&self, project_id: ProjectId) -> Result<Vec<ProjectChecks>> {
         let mut versions: Vec<ProjectChecks> = self.list(&history_kind(project_id))?;

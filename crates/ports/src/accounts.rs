@@ -3,9 +3,9 @@
 //! Keys and tokens stay behind this trait; services see names and states.
 use crate::harness::RunEnv;
 use async_trait::async_trait;
-use protocol::TaskId;
 use protocol::accounts::{AccountAction, AccountsView};
 use protocol::capability::HarnessKind;
+use protocol::{RunId, TaskId};
 use std::path::PathBuf;
 use std::sync::Arc;
 use tokio::sync::watch;
@@ -288,6 +288,9 @@ pub fn mask_value(value: &mut serde_json::Value, secrets: &[String]) {
 }
 
 /// Applies `hide` to every string in a JSON value, its object keys included.
+/// Keys that are the same once hidden, such as two that each held a secret,
+/// are all kept: each later one is numbered, as "key (2)", rather than
+/// replacing the one before it.
 pub fn mask_strings(value: &mut serde_json::Value, hide: &mut dyn FnMut(&mut String)) {
     use serde_json::Value;
     match value {
@@ -298,6 +301,12 @@ pub fn mask_strings(value: &mut serde_json::Value, hide: &mut dyn FnMut(&mut Str
             for (mut key, mut field) in std::mem::take(fields) {
                 hide(&mut key);
                 mask_strings(&mut field, hide);
+                if masked.contains_key(&key) {
+                    key = (2..)
+                        .map(|n| format!("{key} ({n})"))
+                        .find(|numbered| !masked.contains_key(numbered))
+                        .expect("an unused number");
+                }
                 masked.insert(key, field);
             }
             *fields = masked;
@@ -353,22 +362,35 @@ pub trait Accounts: Send + Sync + std::fmt::Debug + 'static {
     async fn view(&self) -> AccountsView;
     /// `by` names the paired device or local user, for the history.
     async fn act(&self, action: AccountAction, by: &str) -> Result<(), AccountsError>;
-    /// The environment for a task about to start on `harness`, or why it may
-    /// not start: its agent account is paused.
+    /// The environment for `run` of `task`, about to start on `harness`, or
+    /// why it may not start: its agent account is paused.
     async fn for_run(
         &self,
         harness: HarnessKind,
         task: TaskId,
+        run: RunId,
+    ) -> Result<RunAccounts, AccountsError> {
+        self.for_run_without(harness, task, run, &[]).await
+    }
+    /// [`Self::for_run`], without the accounts whose ids are in `without`:
+    /// the run isn't given them, so it can't renew them either.
+    async fn for_run_without(
+        &self,
+        harness: HarnessKind,
+        task: TaskId,
+        run: RunId,
+        without: &[&str],
     ) -> Result<RunAccounts, AccountsError>;
-    /// A key or fresh access token for `account`, which `task` must have been
-    /// given when it started, for `ophio token` run inside the task.
-    async fn renew(&self, task: TaskId, account: &str) -> Result<String, AccountsError>;
+    /// A key or fresh access token for `account`, which `run` must have been
+    /// given when it started, for `ophio token` run inside it.
+    async fn renew(&self, run: RunId, account: &str) -> Result<String, AccountsError>;
     /// Every key and token held since Accounts started, masked in every run:
     /// a key replaced or a token renewed while a run is going is hidden in it
     /// too, and so is the value it replaced.
     fn secrets(&self) -> Arc<Vec<String>>;
-    /// The task's run ended; it no longer uses the accounts it was given.
-    fn run_ended(&self, task: TaskId);
+    /// The run ended; it no longer uses the accounts it was given. Another
+    /// run of the same task keeps what it was given.
+    fn run_ended(&self, run: RunId);
     /// Changes whenever the view does.
     fn changed(&self) -> watch::Receiver<u64>;
 }
@@ -402,6 +424,29 @@ mod tests {
         }
         mask(&mut held, secrets);
         shown + &held
+    }
+
+    #[test]
+    fn keys_that_are_the_same_once_hidden_are_all_kept() {
+        let secrets = vec!["sk-first-secret".to_owned(), "sk-other-secret".to_owned()];
+        let mut value = serde_json::json!({
+            "sk-first-secret": 1,
+            "sk-other-secret": 2,
+            MASK: 3,
+            "nested": [{ "a sk-first-secret": "x", "a sk-other-secret": "y" }],
+        });
+        mask_value(&mut value, &secrets);
+        let fields = value.as_object().unwrap();
+        assert_eq!(fields.len(), 4);
+        let mut numbers: Vec<_> = (fields.iter())
+            .filter(|(key, _)| key.starts_with(MASK))
+            .map(|(_, n)| n.as_i64().unwrap())
+            .collect();
+        numbers.sort_unstable();
+        assert_eq!(numbers, [1, 2, 3]);
+        let nested = value["nested"][0].as_object().unwrap();
+        assert_eq!(nested.len(), 2);
+        assert!(nested.keys().all(|key| !key.contains("secret")));
     }
 
     #[test]
@@ -600,6 +645,7 @@ mod tests {
             usage: None,
             report: None,
             verification: None,
+            struggle: None,
         };
         crate::harness::visit_serialized(&mut outcome, &mut |text| mask(text, &secrets));
         let shown = serde_json::to_string(&outcome).unwrap();

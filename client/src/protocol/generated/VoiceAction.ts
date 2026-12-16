@@ -11,4 +11,4 @@ literal: string | null, scroll_y: number, previous_tab: boolean,
 /**
  * The app a launch opens. Absent from older computers' receipts.
  */
-app?: VoiceApp, };
+app?: VoiceApp, window_id?: string, };

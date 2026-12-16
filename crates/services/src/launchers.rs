@@ -39,11 +39,20 @@ pub struct LauncherDirs {
     /// The person's own copies of Øphio's built-in skills, to edit: a task
     /// starts from the copy while there is one.
     pub ophio_skills: Option<PathBuf>,
+    /// The person's own scheduled-task templates, and their copies of
+    /// Ophio's built-in ones, to edit.
+    pub ophio_templates: Option<PathBuf>,
     /// Where tasks started "On its own" get their folders.
     pub one_offs: Option<PathBuf>,
     /// Where Øphio's built-in agents and skills are written for the tasks
     /// that use them. Unset, they aren't offered.
     pub setup_skills: Option<PathBuf>,
+}
+
+/// Antigravity keeps its settings and global customizations under the home
+/// directory already resolved by the companion.
+pub(crate) fn antigravity_home(home: Option<&Path>) -> Option<PathBuf> {
+    home.map(|home| home.join(".gemini"))
 }
 
 /// Øphio's built-in skills, for setting it up, for work on GitHub and for
@@ -540,6 +549,7 @@ fn harness_named(name: &str) -> Option<HarnessKind> {
     match name.to_ascii_lowercase().replace(['-', ' '], "_").as_str() {
         "claude" | "claude_code" => Some(HarnessKind::ClaudeCode),
         "codex" => Some(HarnessKind::Codex),
+        "antigravity" => Some(HarnessKind::Antigravity),
         _ => None,
     }
 }
@@ -727,10 +737,23 @@ pub(crate) fn automatic_roots(
     let mut automatic: Vec<RootSpec> = Vec::new();
     // One-offs first: agents and skills kept inside its folder are reached
     // through it.
-    for (folder, kind) in [
-        (dirs.one_offs.as_deref(), RootKind::Notes),
-        (dirs.ophio_agents.as_deref(), RootKind::Agents),
-        (dirs.ophio_skills.as_deref(), RootKind::Skills),
+    for (folder, kind, label) in [
+        (dirs.one_offs.as_deref(), RootKind::Notes, None),
+        (
+            dirs.ophio_agents.as_deref(),
+            RootKind::Agents,
+            Some("Ophio agents"),
+        ),
+        (
+            dirs.ophio_skills.as_deref(),
+            RootKind::Skills,
+            Some("Ophio skills"),
+        ),
+        (
+            dirs.ophio_templates.as_deref(),
+            RootKind::Notes,
+            Some("Ophio templates"),
+        ),
     ] {
         let Some(path) = folder.and_then(|f| ports::library::canonical(f).ok()) else {
             continue;
@@ -744,10 +767,9 @@ pub(crate) fn automatic_roots(
         {
             continue;
         }
-        let label = match kind {
-            RootKind::Agents => "Ophio agents".to_owned(),
-            RootKind::Skills => "Ophio skills".to_owned(),
-            _ => path
+        let label = match label {
+            Some(label) => label.to_owned(),
+            None => path
                 .file_name()
                 .and_then(|n| n.to_str())
                 .unwrap_or("One-offs")
@@ -1361,9 +1383,9 @@ pub(crate) fn agent_file(
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct OwnFolder {
     /// "agents" or "skills".
-    what: &'static str,
+    pub(crate) what: &'static str,
     /// What is made in it: "a new agent".
-    made: &'static str,
+    pub(crate) made: &'static str,
 }
 
 const AGENTS: OwnFolder = OwnFolder {
@@ -1607,8 +1629,14 @@ impl CompanionHub {
         })
         .await
         .map_err(|_| internal("Reading what the task starts from stopped"))??;
-        if let Some(resolved) = &resolved {
-            self.refuse_disabled_start(&resolved.run)?;
+        if let Some(resolved) = &resolved
+            && let Err(e) = self.refuse_disabled_start(&resolved.run)
+        {
+            // The one-off made for it is still empty: no task is left in it.
+            if let Some(folder) = &folder {
+                let _ = std::fs::remove_dir(folder);
+            }
+            return Err(e);
         }
         if first {
             // The one-offs folder is new, and joins Library now. Library
@@ -1676,7 +1704,7 @@ impl CompanionHub {
     /// Where `folder`, one of Ophio's folders for the person's own files, is
     /// in Library: made when it is missing, and joining Library when it's
     /// new, so what is made in it is written only where Library may write.
-    async fn own_folder(
+    pub(crate) async fn own_folder(
         &self,
         folder: &Path,
         own: OwnFolder,
@@ -1928,9 +1956,13 @@ impl CompanionHub {
         };
         // Disabled since the task started from it, its later runs aren't
         // given it again.
-        if self.refuse_disabled_start(&start).is_err() {
-            tracing::info!(%task_id, "What the task started from is disabled in Ophio; the run isn't given it");
-            return Ok(None);
+        match self.refuse_disabled_start(&start) {
+            Ok(()) => {}
+            Err(e) if e.code == ErrorCode::Conflict => {
+                tracing::info!(%task_id, "What the task started from is disabled in Ophio; the run isn't given it");
+                return Ok(None);
+            }
+            Err(e) => return Err(e),
         }
         if start.native_file().is_some() {
             let dirs = self.inner.launchers.clone();

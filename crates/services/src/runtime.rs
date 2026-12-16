@@ -87,6 +87,7 @@ impl CompanionHub {
             discord: self.channel_availability(protocol::auth::ChannelKind::Discord),
             features: vec![
                 protocol::checks::CHECKS_FEATURE.into(),
+                protocol::model::RUN_STRUGGLE_FEATURE.into(),
                 "reports_v1".into(),
                 // The owner can rename the computer for every phone paired
                 // to it (Command::RenameComputer, HostInfo::renamed).
@@ -102,6 +103,7 @@ impl CompanionHub {
                 "task_branch_v1".into(),
                 // The phone's background watcher has its own connection.
                 "alerts_v1".into(),
+                protocol::alerts::ANTIGRAVITY_FEATURE.into(),
                 // Tasks can start from an agent, a skill or a scratch pad,
                 // in a project or in a one-off folder.
                 "launchers_v1".into(),
@@ -118,6 +120,11 @@ impl CompanionHub {
                 // Agents can be told not to ask questions; every run says
                 // which system blocks it.
                 "agent_preferences_v1".into(),
+                protocol::star_prompt::FEATURE.into(),
+                protocol::agent_preferences::REPEAT_OFFERS_FEATURE.into(),
+                protocol::agent_preferences::CHAT_REPORTS_FEATURE.into(),
+                protocol::model_tools::MODEL_TOOL_RULES_FEATURE.into(),
+                protocol::accounts::ANTIGRAVITY_UNATTENDED_FEATURE.into(),
                 // Alerts can be turned off by topic, everywhere or in one
                 // project, and folded into one per project.
                 "notification_settings_v1".into(),
@@ -128,6 +135,15 @@ impl CompanionHub {
                 // Agents keep a checklist of what the person has to do in a
                 // project; ticking an item off starts the agent waiting on it.
                 "checklist_v1".into(),
+                // Tasks that start themselves on a timing (docs/scheduled-tasks.md).
+                protocol::schedules::FEATURE.into(),
+                protocol::schedules::CHAT_FEATURE.into(),
+                protocol::schedules::DIGEST_FEATURE.into(),
+                // A person's reply can start a Chat without changing the receipt.
+                "scheduled_summary_chat_v1".into(),
+                // Ready-made schedules to set up, the person's own templates,
+                // and schedules for the whole computer, which run in Home.
+                protocol::schedule_templates::FEATURE.into(),
                 // An agent's own work on the checklist, which waits on the
                 // person's items and starts the agent once they are done.
                 "checklist_agent_items_v1".into(),
@@ -147,11 +163,29 @@ impl CompanionHub {
                 "conversations_v1".into(),
                 "chat_agent_switch_v1".into(),
                 "conversation_access_v1".into(),
+                // A person can read outside conversations and continue one in a new chat.
+                "outside_conversations_v1".into(),
                 // A chat whose reply was cut off, once its agent and what it
                 // started have stopped (Run::nothing_running), carries on when the
                 // person writes (ResumeTask), without Mark failed first.
                 "chat_carry_on_v1".into(),
+                // A new chat can be started as a goal (CreateTask::goal): its
+                // agent works on its own until it says it is done, Ophio asking
+                // it whether it is whenever a turn ends (Task::goal).
+                "chat_goal_v1".into(),
+                // A chat whose reply ended while helpers it started still run
+                // takes the person's next message (SendMessage, next_turn) and
+                // holds it until they end, instead of refusing ResumeTask.
+                "chat_reply_held_v1".into(),
                 "chat_reply_recovery_v1".into(),
+                // Computer corrections are bound to the active native turn;
+                // older computers can carry the same message into a new one.
+                "computer_correction_v1".into(),
+                // A project-limited screen question keeps native Ask tools.
+                "screen_guide_v1".into(),
+                // The Antigravity sandbox requires Linux and a Google sign-in.
+                #[cfg(target_os = "linux")]
+                "screen_guide_antigravity_v1".into(),
                 // A Plan or Ask task, or a chat, carries on in Work in one
                 // tap (SwitchToWork), and each pending approval says which
                 // ways forward it has (Approval::actions).
@@ -172,10 +206,12 @@ impl CompanionHub {
                 // Skills, agents and agent files can be disabled in Ophio,
                 // which keeps them from every agent it runs.
                 protocol::disabled::FEATURE.into(),
+                protocol::health_facts::FEATURE.into(),
                 protocol::work_cards::FEATURE.into(),
                 protocol::work_cards::HEARS_BACK.into(),
                 protocol::work_cards::SETS.into(),
                 protocol::work_cards::REVIEWED.into(),
+                protocol::work_cards::CROSS_PROJECT.into(),
                 // A task can be made a review: it is given the project's
                 // REVIEW.md from the trusted base, and says which it read.
                 "review_rules_v1".into(),
@@ -191,6 +227,10 @@ impl CompanionHub {
             // Keep HostOs compatible with older phones, which only know Linux
             // and Windows. New phones use this additive hint for Mac guidance.
             .chain(cfg!(target_os = "macos").then(|| "macos_startup_v1".into()))
+            .chain(
+                cfg!(target_os = "linux")
+                    .then(|| protocol::health_facts::CLEANUP_ACTIONS_FEATURE.into()),
+            )
             .chain(self.inner.accounts.is_some().then(|| "accounts_v1".into()))
             .chain(
                 self.inner
@@ -1004,10 +1044,13 @@ impl CompanionHub {
                 .filter_map(|v| {
                     v.lease
                         .filter(|l| {
-                            matches!(
-                                l.state,
-                                LeaseState::Active | LeaseState::Revoking | LeaseState::Unknown
-                            )
+                            // Unknown still needs a Stop warning for this boot's
+                            // worker, not for a worker that no longer exists.
+                            l.boot_epoch == self.inner.epoch
+                                && matches!(
+                                    l.state,
+                                    LeaseState::Active | LeaseState::Revoking | LeaseState::Unknown
+                                )
                         })
                         .map(|l| l.owner)
                 })
@@ -1087,9 +1130,12 @@ impl CompanionHub {
         let mut failure = None;
         for target in targets {
             let mut target = target.lock().await;
-            let released = self.revoke_locked(&mut target, false).await;
+            let released = self.release_locked(&mut target, false).await;
             crate::control::keep_worse(&mut failure, released);
         }
+        // Do this even when there were no workers. Don't re-show a dismissed
+        // notification for a screen still waiting its turn to be released.
+        crate::control::keep_worse(&mut failure, self.refresh_local_indicator().await);
         let tasks = self.read(|r| {
             let runs = r.list::<Run>("run")?;
             Ok(r.list::<Task>("task")?

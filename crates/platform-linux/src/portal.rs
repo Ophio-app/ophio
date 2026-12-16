@@ -241,6 +241,10 @@ async fn close_once(
 }
 #[async_trait]
 impl Driver for PortalDriver {
+    fn paste_supported(&self) -> bool {
+        self.session().clipboard.is_some()
+    }
+
     fn input_availability(&self) -> Option<protocol::capability::Availability> {
         self.session()
             .source_removed
@@ -713,13 +717,6 @@ fn key_state(pressed: bool) -> KeyState {
     } else {
         KeyState::Released
     }
-}
-pub fn portal_point(
-    outputs: &[(u32, Output)],
-    x: f64,
-    y: f64,
-) -> Result<(u32, f64, f64), PlatformError> {
-    mapped_portal_point(outputs, x, y, PointerSpace::Logical)
 }
 fn mapped_portal_point(
     outputs: &[(u32, Output)],
@@ -1661,7 +1658,7 @@ mod tests {
             rotation: 0,
         };
         assert_eq!(
-            portal_point(&[(7, output)], 0.0, 100.0).unwrap(),
+            mapped_portal_point(&[(7, output)], 0.0, 100.0, PointerSpace::Logical).unwrap(),
             (7, 100.0, 50.0)
         );
     }

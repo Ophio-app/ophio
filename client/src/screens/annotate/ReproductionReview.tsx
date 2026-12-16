@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
+import { PicturePreview } from "../../design/PictureViewer";
 import {
   outgoingSources,
   type AnnotationDraft,
@@ -27,7 +28,12 @@ function ReviewedImage({
   return (
     <figure className="an-reviewed-image">
       {url ? (
-        <img src={url} alt={`Outgoing image ${source.key}`} />
+        <PicturePreview
+          src={url}
+          alt={`Outgoing image ${source.key}`}
+          buttonClassName="an-reviewed-image__preview"
+          imageClassName="an-reviewed-image__still"
+        />
       ) : (
         <Notice tone="warn">{error ?? "Opening image…"}</Notice>
       )}
@@ -168,7 +174,7 @@ export function ReproductionReview({ draft }: { draft: AnnotationDraft }) {
     </Section>
   );
 }
-export function PreviewCaptureReceipt({ bundle }: { bundle: AnnotationBundle }) {
+function PreviewCaptureReceipt({ bundle }: { bundle: AnnotationBundle }) {
   return <>{bundle.sources.map(source => {
     const words = previewCaptureWords(source.origin);
     return words ? <p key={source.key} className="fine">{source.key} · {words}</p> : null;

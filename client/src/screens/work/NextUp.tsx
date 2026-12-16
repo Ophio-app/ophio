@@ -9,7 +9,7 @@ import {
   Pause,
   Play,
 } from "lucide-react";
-import { useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import {
   shallowEqual,
   useApp,
@@ -50,11 +50,30 @@ type Editing = {
   item: QueueItem;
   revision: number;
 };
+type ForeignDependency = { item: QueueItem; title: string };
+
 export default function NextUp(_: RouteProps<"next_up">) {
   const { ui, session } = useApp();
   const projectId = useUi((s) => s.projectId);
   const { queue, error, allowed, reload } = useQueue(projectId);
   const tasks = useHost((s) => s.tasks);
+  const projects = useHost((s) => s.projects);
+  const queues = useHost((s) => s.queues);
+  const foreignItems = useMemo(() => {
+    const items = new Map<string, ForeignDependency>();
+    for (const other of Object.values(queues)) {
+      if (other.project_id === projectId) continue;
+      const project = projects[other.project_id]?.name ?? "Another project";
+      for (const item of other.items) {
+        const title = tasks[item.task_id]?.title ?? "Task not reported";
+        items.set(item.item_id, { item, title: `${title} (${project})` });
+      }
+    }
+    return items;
+  }, [projectId, projects, queues, tasks]);
+  const missingQueues = useMemo(() => Object.keys(projects).filter(
+    (id) => id !== projectId && !queues[id],
+  ), [projectId, projects, queues]);
   const writer = useHost((s) =>
     queue?.writer ? s.tasks[s.runs[queue.writer]?.task_id ?? ""] ?? Object.values(s.tasks).find(t => t.checking?.job_id === queue.writer) : undefined,
   );
@@ -155,11 +174,14 @@ export default function NextUp(_: RouteProps<"next_up">) {
     const pausing = body.command === "queue_pause" || body.command === "queue_resume";
     if (body.command === "queue_pause")
       setPauseAfter(session.state.get().journalHead);
-    if (pausing) setPending(true);
+    // A move, removal or resume shows at once. If the computer refuses it,
+    // the queue goes back and the refusal is a toast, so it never changes
+    // back silently. A pause waits for the computer: until it answers,
+    // tasks may still start.
+    const shown = body.command === "queue_move" || body.command === "queue_remove" || body.command === "queue_resume";
+    const waits = pausing && !shown;
+    if (waits) setPending(true);
     const before = line.current;
-    // A move or removal shows at once. If the computer refuses it, the item
-    // goes back and the refusal is a toast, so it never moves back silently.
-    const shown = body.command === "queue_move" || body.command === "queue_remove";
     const expected = projectId && shown ? expectQueue(session.state, projectId, body, revision, !!before) : null;
     const mine = (async () => {
       let at = before ? await before : revision;
@@ -182,7 +204,7 @@ export default function NextUp(_: RouteProps<"next_up">) {
     line.current = mine;
     void mine.finally(() => {
       if (line.current === mine) line.current = null;
-      if (pausing) setPending(false);
+      if (waits) setPending(false);
     });
     return mine;
   };
@@ -355,7 +377,9 @@ export default function NextUp(_: RouteProps<"next_up">) {
                                 {dependency
                                   ? (tasks[dependency.task_id]?.title ??
                                     "Task not reported")
-                                  : "Item no longer in queue"}
+                                  : foreignItems.get(id)?.title ?? (missingQueues.length
+                                    ? "May be in a queue that hasn’t loaded"
+                                    : "Item no longer in queue")}
                               </Pill>
                             );
                           })}
@@ -508,6 +532,8 @@ export default function NextUp(_: RouteProps<"next_up">) {
                 editing={editing}
                 queue={queue}
                 tasks={tasks}
+                foreignItems={foreignItems}
+                missingQueues={missingQueues}
                 safety={safety}
                 warn={warn}
                 remove={sendQueue}
@@ -525,6 +551,8 @@ function QueueEdit({
   editing,
   queue,
   tasks,
+  foreignItems,
+  missingQueues,
   safety,
   warn,
   remove,
@@ -533,6 +561,8 @@ function QueueEdit({
   editing: Editing;
   queue: QueueView;
   tasks: Record<string, Task>;
+  foreignItems: Map<string, ForeignDependency>;
+  missingQueues: string[];
   /** Remove's warning. */
   warn: ReturnType<typeof useWarning>;
   safety: React.ReactNode;
@@ -540,7 +570,8 @@ function QueueEdit({
   remove: (body: Command, label: string, revision: number) => unknown;
   onClose: () => void;
 }) {
-  const { profile } = useApp();
+  const { profile, session } = useApp();
+  const online = useLink().state === "online";
   const send = useCommand();
   const can = useCanWork();
   const { item, mode, revision } = editing;
@@ -562,13 +593,48 @@ function QueueEdit({
   }
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
+  const [removed, setRemoved] = useState<string[]>([]);
   const stale = queue.revision !== revision;
   const earlier = queue.items.filter((i) => i.position < item.position);
+  const existingForeign = item.depends_on.filter((id) => foreignItems.has(id));
+  const localChoices = new Set(earlier.map((i) => i.item_id));
+  // An older draft may omit a link it could not see. Removing anything outside
+  // the local choices requires an explicit action in this sheet.
+  dependencies = [...dependencies, ...item.depends_on.filter((id) =>
+    !localChoices.has(id) && !dependencies.includes(id),
+  )].filter((id) => !removed.includes(id));
+  const available = new Set([...localChoices, ...existingForeign]);
+  const hasUnavailable = dependencies.some((id) => !available.has(id));
+  const needsLookup = mode === "dependencies" && missingQueues.length > 0 &&
+    [...item.depends_on, ...dependencies].some((id) =>
+      !foreignItems.has(id) && !queue.items.some((i) => i.item_id === id),
+    );
+  const requestedQueues = useRef(new Set<string>());
+  const [failedQueues, setFailedQueues] = useState<string[]>([]);
+  const checkingQueues = !stale && online && missingQueues.some((id) => !failedQueues.includes(id));
+  useEffect(() => {
+    if (!needsLookup || !online || stale) return;
+    for (const id of missingQueues) {
+      if (requestedQueues.current.has(id)) continue;
+      requestedQueues.current.add(id);
+      void session.query({ kind: "queue", project_id: id }).then(({ queue: found }) => {
+        session.state.set((s) =>
+          (s.queues[id]?.revision ?? -1) >= found.revision
+            ? s
+            : { ...s, queues: { ...s.queues, [id]: found } },
+        );
+      }).catch(() => setFailedQueues((ids) => [...ids, id]));
+    }
+  }, [missingQueues, needsLookup, online, session, stale]);
   const submit = async () => {
-    const issue =
-      mode === "dependencies"
-        ? dependencyError(queue.items, item.item_id, dependencies)
-        : null;
+    if (needsLookup) return;
+    const issue = mode === "dependencies"
+      ? dependencyError(
+          [...queue.items, ...Array.from(foreignItems.values(), ({ item }) => item)],
+          item.item_id,
+          dependencies,
+        ) ?? (hasUnavailable ? "Choose dependencies earlier in this queue." : null)
+      : null;
     setError(issue);
     if (issue) return;
     // A removal leaves the list and this sheet at once; if the computer
@@ -643,10 +709,23 @@ function QueueEdit({
         ) : (
           <>
             <p className="work-muted">
-              Wait for these earlier items to finish successfully. Unknown or
+              Wait for the selected tasks to finish successfully. Unknown or
               failed results keep dependent work blocked.
             </p>
-            {!earlier.length && <p>No earlier items to depend on.</p>}
+            {!earlier.length && <p>No earlier items in this project to depend on.</p>}
+            {existingForeign.map((id) => (
+              <label key={id} className="work-check">
+                <input
+                  type="checkbox"
+                  checked={!removed.includes(id)}
+                  disabled={stale || needsLookup || pending}
+                  onChange={(e) => {
+                    setRemoved(e.target.checked ? removed.filter((link) => link !== id) : [...removed, id]);
+                  }}
+                />
+                <span>{foreignItems.get(id)?.title}</span>
+              </label>
+            ))}
             {earlier.map((i) => (
               <label key={i.item_id} className="work-check">
                 <input
@@ -666,21 +745,22 @@ function QueueEdit({
                 <span>{tasks[i.task_id]?.title ?? "Task not reported"}</span>
               </label>
             ))}
-            {dependencies.some(
-              (id) => !earlier.some((i) => i.item_id === id),
-            ) && (
+            {needsLookup && (
+              <Notice tone="unknown">
+                {checkingQueues
+                  ? "Checking other project queues for existing dependencies…"
+                  : "Couldn’t check all project queues. Reopen Dependencies when connected to try again."}
+              </Notice>
+            )}
+            {!needsLookup && hasUnavailable && (
               <Notice tone="unknown">
                 An existing dependency is no longer earlier in the queue.{" "}
                 <Button
-                  onClick={() =>
-                    setRaw(
-                      JSON.stringify(
-                        dependencies.filter((id) =>
-                          earlier.some((i) => i.item_id === id),
-                        ),
-                      ),
-                    )
-                  }
+                  onClick={() => {
+                    setRemoved([...removed, ...dependencies.filter((id) => !available.has(id))]);
+                    setRaw(JSON.stringify(dependencies.filter((id) => available.has(id))));
+                    setError(null);
+                  }}
                 >
                   Remove unavailable dependencies
                 </Button>
@@ -696,7 +776,7 @@ function QueueEdit({
         {error && <Notice tone="stop">{error}</Notice>}
         <Button
           variant={mode === "remove" ? "stop-outline" : "primary"}
-          disabled={!can || stale || uncertain}
+          disabled={!can || stale || uncertain || needsLookup}
           pending={pending}
           onClick={() => { if (mode === "remove") warn.agreed(); void submit(); }}
         >

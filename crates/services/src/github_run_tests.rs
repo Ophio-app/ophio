@@ -252,6 +252,55 @@ async fn pause_stops_the_fix_under_way_resume_carries_it_on_and_stop_ends_it_all
 }
 
 #[tokio::test]
+async fn start_on_a_paused_run_carries_on_its_fixes_and_stop_drops_its_pause() {
+    let r = repo(true).await;
+    r.set(agents()).await.unwrap();
+    use TriageGroup::AgentCanTake;
+    r.issues(&[(4, Some(AgentCanTake)), (5, Some(AgentCanTake))]);
+    r.run_all(RunStep::Start).await.unwrap();
+    let (first, run) = r.next_fix().await;
+    r.run_all(RunStep::Pause).await.unwrap();
+    r.exits(run, ports::RunExit::Interrupted).await;
+    r.until("the fix didn't stop", |r| {
+        r.get(first).state == TaskState::Interrupted
+    })
+    .await;
+
+    // Start from elsewhere, as a chat's card or an agent can, carries on
+    // the fix Pause stopped rather than leaving it stopped.
+    r.run_all(RunStep::Start).await.unwrap();
+    r.until("the fix wasn't carried on", |r| {
+        r.get(first).current_run.is_some_and(|c| c != run)
+    })
+    .await;
+    assert!(!r.issue_run().paused && !r.next_up().paused);
+    run_started(&r.f, first).await;
+    r.f.close().await;
+
+    // Paused while nothing it started is working, as while it sorts, and
+    // then stopped: Next up stays paused, but not with a reason pointing
+    // at Run all's Resume, which is gone.
+    let r = repo(true).await;
+    r.set(agents()).await.unwrap();
+    r.issues(&[(4, None)]);
+    r.run_all(RunStep::Start).await.unwrap();
+    r.run_all(RunStep::Pause).await.unwrap();
+    assert_eq!(
+        r.next_up().pause_reason.as_deref(),
+        Some("Run all is paused. Resume it to carry on.")
+    );
+    r.run_all(RunStep::Stop).await.unwrap();
+    assert!(r.issue_run().ended_at.is_some());
+    let queue = r.next_up();
+    assert!(queue.paused);
+    assert_eq!(
+        queue.pause_reason.as_deref(),
+        Some("Next up is paused. Resume it to let tasks start.")
+    );
+    r.f.close().await;
+}
+
+#[tokio::test]
 async fn issues_not_sorted_are_sorted_first_and_what_the_agent_can_take_joins_the_run() {
     let r = repo(true).await;
     r.set(agents()).await.unwrap();
@@ -734,6 +783,7 @@ async fn run_all_from_a_chats_card_starts_once_and_not_from_an_archived_chat() {
             tasks,
             in_order: false,
             all_issues,
+            schedule: None,
         };
         r.f.hub
             .work_request(run, &task, call.clone())
@@ -937,6 +987,7 @@ async fn run_all_card(r: &Repo) -> protocol::work_cards::TaskOrigin {
                 tasks: vec![],
                 in_order: false,
                 all_issues: true,
+                schedule: None,
             },
         )
         .await
@@ -969,7 +1020,7 @@ fn run_all_notes(r: &Repo, chat: TaskId) -> Vec<String> {
     items
         .into_iter()
         .filter_map(|item| match item.item {
-            TimelineBody::Note { text } if text.starts_with("Run all") => Some(text),
+            TimelineBody::Note { text, .. } if text.starts_with("Run all") => Some(text),
             _ => None,
         })
         .collect()

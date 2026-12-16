@@ -1,6 +1,6 @@
 [
   {
-    "name": "U20-1-rail-390",
+    "name": "rail-390",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -24,7 +24,7 @@
     ]
   },
   {
-    "name": "U20-1-rail-200",
+    "name": "rail-200",
     "width": 360,
     "height": 780,
     "text": 2,
@@ -41,7 +41,7 @@
     ]
   },
   {
-    "name": "U20-2-handback",
+    "name": "handback",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -101,7 +101,7 @@
     ]
   },
   {
-    "name": "U20-3-force-stopped-row",
+    "name": "force-stopped-row",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -181,7 +181,7 @@
     ]
   },
   {
-    "name": "U20-4-terminal",
+    "name": "terminal",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -193,11 +193,23 @@
       ],
       [
         "wait",
+        400
+      ],
+      [
+        "click",
+        "Terminals",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      [
+        "wait",
         500
       ],
       [
-        "clickSel",
-        "section:has(#control-terminals) button:has-text(\"New\")"
+        "click",
+        "New terminal"
       ],
       [
         "click",
@@ -216,16 +228,32 @@
         "Back"
       ],
       [
+        "click",
+        "Terminals",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      [
+        "wait",
+        200
+      ],
+      [
         "eval",
-        "document.querySelector('#control-terminals')?.scrollIntoView({block:'start'})"
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      [
+        "wait",
+        200
       ],
       [
         "shot",
         "list"
       ],
       [
-        "clickSel",
-        "section:has(#control-terminals) .row:last-child button:has-text(\"Attach\")"
+        "eval",
+        "document.querySelector('.control-part [aria-label^=\"Attach \"]').click()"
       ],
       [
         "wait",
@@ -249,12 +277,12 @@
       ],
       [
         "eval",
-        "document.querySelector('.terminal-screen .screen__body').scrollTop=0; if([...document.querySelectorAll('.terminal-session button')].some(e=>e.textContent.includes('Detach'))) throw Error('Ended session still offers Detach')"
+        "const s=document.querySelector('.tab:not(.is-hidden) .route:not(.is-hidden) .terminal-screen');if(s&&[...s.querySelectorAll('button')].some(e=>(e.getAttribute('aria-label')??e.textContent).includes('Detach')))throw Error('Ended session still offers Detach')"
       ]
     ]
   },
   {
-    "name": "U20-5-force-stop-sheet",
+    "name": "force-stop-sheet",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -314,7 +342,7 @@
     ]
   },
   {
-    "name": "U20-5-revoked-200",
+    "name": "revoked-200",
     "width": 360,
     "height": 780,
     "text": 2,

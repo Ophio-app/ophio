@@ -78,8 +78,13 @@ function gptName(id: string): string | null {
   const m = /^gpt-(\d{1,2}(?:\.\d{1,2})?)((?:-[a-z]+)*)$/.exec(id);
   return m ? `GPT-${m[1]}${m[2]!.replace(/-([a-z])/g, (_, c: string) => `-${c.toUpperCase()}`)}` : null;
 }
+/** The host's current model for a task that requests its tool's default. */
+export function reportedDefaultModelId(h: HarnessInfo | undefined): string | null {
+  return h?.catalog?.default_model ?? h?.models.find(m => m.is_default)?.id ?? null;
+}
 export function modelEfforts(h: HarnessInfo | undefined, model: string | null): EffortOption[] {
-  const m = model ? h?.models.find((m) => m.id === model) : h?.models.find((m) => m.is_default);
+  const id = model ?? reportedDefaultModelId(h);
+  const m = h?.models.find(m => m.id === id);
   return m?.details?.efforts ?? [];
 }
 export function modelChoiceValid(h: HarnessInfo | undefined, model: string | null, effort: string | null): boolean {

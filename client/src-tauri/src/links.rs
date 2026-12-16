@@ -9,7 +9,7 @@ use crate::{
     profiles::Record,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{FutureExt, SinkExt, StreamExt};
 use protocol::{
     ServerFrame,
     auth::{Authenticated, Challenge, ConnectionKind},
@@ -252,10 +252,12 @@ impl Links {
         }
         if handle.kind == ConnectionKind::Control
             && !self.foreground.load(Ordering::SeqCst)
-            && is_input(&message)
+            && let Some(handled) = covered_control(&message)
         {
-            handle.reset.notify_one();
-            return Ok(false);
+            if !handled {
+                handle.reset.notify_one();
+            }
+            return Ok(handled);
         }
         let generation = handle.generation.load(Ordering::SeqCst);
         if generation == 0 || handle.stop.is_cancelled() {
@@ -391,8 +393,17 @@ fn validate_outgoing(kind: ConnectionKind, message: &Message) -> Result<()> {
         )),
     }
 }
-fn is_input(message: &Message) -> bool {
-    matches!(message, Message::Text(s) if serde_json::from_str::<serde_json::Value>(s).ok().is_some_and(|v| matches!(v["type"].as_str(), Some("input" | "renew_lease"))))
+fn covered_control(message: &Message) -> Option<bool> {
+    let Message::Text(text) = message else {
+        return None;
+    };
+    match serde_json::from_str::<serde_json::Value>(text).ok()?["type"].as_str() {
+        // A heartbeat racing a native pause must not reach the companion,
+        // but losing it does not require tearing down the whole connection.
+        Some("renew_lease") => Some(true),
+        Some("input") => Some(false),
+        _ => None,
+    }
 }
 fn state(handle: &Handle, s: LinkState) -> Result<()> {
     handle.events.event(LinkEvent::State { state: s })
@@ -436,7 +447,7 @@ async fn run(
                 }
                 attempt = 0;
                 generation = generation.saturating_add(1).max(1);
-                handle.generation.store(generation, Ordering::SeqCst);
+                begin_session(&handle, generation);
                 if handle
                     .events
                     .event(LinkEvent::Authenticated {
@@ -497,7 +508,10 @@ async fn run(
                 code: error.remote_code(),
                 retry_at: retry.as_ref().map(|r| r.wall_ms),
                 mismatch: matches!(error, Error::CertificateMismatch),
-                no_tailscale: matches!(error, Error::NoTailscale),
+                no_tailscale: matches!(
+                    error,
+                    Error::NoTailscale | Error::NoTailscaleWithLocalNetworkOff
+                ),
             },
         )
         .is_err()
@@ -511,6 +525,14 @@ async fn run(
     let _ = state(&handle, LinkState::Idle);
 }
 
+/// Makes `generation` the live session. A reset asked for while no session
+/// was live (a refused frame while offline, or one racing the end of the
+/// last session) is not for this one: `Notify` keeps that request until
+/// someone waits, and it would end the new session the moment it began.
+fn begin_session(handle: &Handle, generation: u64) {
+    let _ = handle.reset.notified().now_or_never();
+    handle.generation.store(generation, Ordering::SeqCst);
+}
 /// Returns once the page has asked to try now and [`backoff::Asks`] lets
 /// the request end the wait. One it drops leaves the wait as it was.
 async fn asked_now(handle: &Handle, clock: &dyn ports::Clock, asks: &mut backoff::Asks) {
@@ -544,7 +566,13 @@ async fn session(
             // Handle cancellation and application commands before another PCM batch.
             biased;
             Some(out) = queue.recv() => {
-                if out.generation != generation || (handle.kind == ConnectionKind::Control && !foreground.load(Ordering::SeqCst) && is_input(&out.message)) { let _ = out.reply.send(false); handle.reset.notify_one(); continue; }
+                if out.generation != generation { let _ = out.reply.send(false); handle.reset.notify_one(); continue; }
+                if handle.kind == ConnectionKind::Control && !foreground.load(Ordering::SeqCst)
+                    && let Some(handled) = covered_control(&out.message) {
+                    let _ = out.reply.send(handled);
+                    if !handled { handle.reset.notify_one(); }
+                    continue;
+                }
                 let sent = if handle.kind == ConnectionKind::Speech {
                     speech_command(handle, &mut socket, audio, &mut recording, out.message).await
                 } else { network::send(&mut socket, out.message).await };
@@ -596,7 +624,10 @@ impl Reachability {
     fn failed(&mut self, error: Error) -> Error {
         match error {
             Error::Timeout if self.unreachable => return Error::Unreachable,
-            Error::Unreachable | Error::NoTailscale => self.unreachable = true,
+            Error::Unreachable
+            | Error::NoTailscale
+            | Error::NoTailscaleWithLocalNetworkOff
+            | Error::AlternateUnreachableWithLocalNetworkOff => self.unreachable = true,
             // The computer answered, if only to refuse.
             Error::Remote(_) => self.heard(),
             _ => {}
@@ -679,9 +710,8 @@ fn speech_error_to(events: &dyn Events, message: &str) -> Result<()> {
         text: serde_json::json!({"type":"error","message":message}).to_string(),
     })
 }
-/// Starts the phone's microphone, before the computer is asked to listen:
-/// a delayed Android prompt must not consume the companion's speech-session
-/// timeout. Whether it captures; capture is stopped on failure.
+/// Starts the pre-authorized microphone before asking the computer to listen.
+/// Whether it captures; capture is stopped on failure.
 async fn start_capture(id: u32, events: &dyn Events, audio: &dyn Audio) -> Result<bool> {
     if let Err(error) = audio.start(id).await {
         speech_error_to(events, &error.to_string())?;
@@ -745,6 +775,13 @@ mod tests {
             },
         },
     };
+    #[test]
+    fn covered_control_skips_heartbeats_without_resetting_the_transport() {
+        let frame = |kind| Message::Text(serde_json::json!({"type": kind}).to_string().into());
+        assert_eq!(covered_control(&frame("renew_lease")), Some(true));
+        assert_eq!(covered_control(&frame("input")), Some(false));
+        assert_eq!(covered_control(&frame("command")), None);
+    }
     #[test]
     fn binary_limits_and_auth_cannot_be_bypassed_from_webview() {
         assert!(
@@ -1278,6 +1315,22 @@ mod tests {
             matches!(next, Ok(Some(LinkState::Connecting { .. }))),
             "{next:?}"
         );
+        links.close(id).await;
+    }
+    /// A frame the shell refuses asks for the live session to end, so the
+    /// page's offline state is followed by a fresh sign-in. Refused while no
+    /// session was live, it must not end the next one as it begins.
+    #[tokio::test]
+    async fn a_frame_refused_while_offline_does_not_end_the_next_session() {
+        let (links, id, _states) = control_link("127.0.0.1:9".into(), "ab".repeat(32)).await;
+        let refused = Message::Text(r#"{"type":"hello"}"#.into());
+        assert!(links.send(id, refused.clone()).await.is_err());
+        let handle = links.handles.lock().await.get(&id).cloned().unwrap();
+        begin_session(&handle, 1);
+        assert!(handle.reset.notified().now_or_never().is_none());
+        // Once the session is live, a refusal still ends it.
+        assert!(links.send(id, refused).await.is_err());
+        assert!(handle.reset.notified().now_or_never().is_some());
         links.close(id).await;
     }
     #[tokio::test]

@@ -1,11 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useCallback, useEffect, useState } from "react";
+import { useEffect, useState } from "react";
 import { describeError, useApp, useHost, useLink } from "../../app/context";
 import { Age } from "../../design/Age";
 import { Button } from "../../design/Button";
-import { Markdown } from "../../design/Markdown";
 import type { Approval } from "../../protocol/types";
-import { projectFileLink } from "../talk/fileLink";
+import { TaskMarkdown } from "../talk/TaskMarkdown";
 import { answerTime, answeredQuestion, questionReply } from "./answeredReply";
 
 /** Read-only continuation of this answer, not another transcript or a way to
@@ -15,15 +14,7 @@ export function QuestionReply({ approval, onOpenTask }: { approval: Approval; on
 }
 
 function SavedQuestionReply({ approval, onOpenTask }: { approval: Approval; onOpenTask?: () => void }) {
-  const { session, profile, platform, ui } = useApp();
-  // Match transcript navigation: project files stay inside Ophio's existing
-  // file reader; other links use the platform's checked external opener.
-  const root = useHost(s => s.libraryRoots.find(r => r.kind === "project" && r.project_id === s.tasks[approval.task_id]?.project_id));
-  const openLink = useCallback((href: string) => {
-    const path = projectFileLink(href, root);
-    if (path && root) ui.push({ screen: "file", rootId: root.root_id, path, taskId: approval.task_id });
-    else void platform.openExternal(href);
-  }, [platform, root, ui, approval.task_id]);
+  const { session, profile } = useApp();
   const online = useLink().state === "online";
   const allowed = useHost(s => s.grants?.tasks === true && s.grants?.approvals === true);
   const caughtUp = useHost(s => s.caughtUp);
@@ -77,7 +68,7 @@ function SavedQuestionReply({ approval, onOpenTask }: { approval: Approval; onOp
     <h3 className="work-card-title">Agent’s reply</h3>
     {allowed && reply.messages.map(i => <div className="work-stack" key={i.seq}>
       <p className="work-caption"><Age at={i.at} clock />{i.item.kind === "agent_message" && i.item.partial ? " · Saved partial reply" : ""}</p>
-      {i.item.kind === "agent_message" && <Markdown text={i.item.text} onLink={openLink} />}
+      {i.item.kind === "agent_message" && <TaskMarkdown text={i.item.text} taskId={approval.task_id} />}
     </div>)}
     {status && <p className="work-muted" role="status">{status}</p>}
     {allowed && reply.uncertain && <p className="work-muted">Some messages can’t be safely matched to this answer. Open the task to read them in context.</p>}

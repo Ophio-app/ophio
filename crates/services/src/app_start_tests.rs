@@ -40,6 +40,7 @@ impl<T: ports::TerminalHost> App<T> {
             .submit(
                 &Caller::local_owner(),
                 CommandEnvelope::new(Command::CreateTask {
+                    goal: false,
                     origin: None,
                     from_chat: None,
                     github: Some(Box::new(GithubLink::Find {
@@ -68,6 +69,7 @@ impl<T: ports::TerminalHost> App<T> {
                     place: None,
                     browser: None,
                     conversation: None,
+                    continue_outside: None,
                     access: None,
                     review: None,
                 }),
@@ -576,6 +578,66 @@ async fn an_exited_desktop_command_restarts_even_when_its_shell_stays_open() {
     a.close().await;
 }
 
+/// An app that never answers.
+#[derive(Debug)]
+struct Silent;
+#[async_trait::async_trait]
+impl crate::preview::PreviewChecker for Silent {
+    async fn check(&self, _: &url::Url) -> Result<bool, ProtocolError> {
+        Ok(false)
+    }
+}
+
+#[tokio::test]
+async fn a_start_command_that_ends_without_the_app_answering_ends_the_wait() {
+    let terminal = Arc::new(FakeTerminal::default());
+    let host = terminal.clone();
+    let r = repo_with(true, move |b| {
+        b.terminal(host).preview_checker(Arc::new(Silent))
+    })
+    .await;
+    r.set(drafts()).await.unwrap();
+    let a = App { r, terminal };
+    let f = &a.r.f;
+    f.hub
+        .write(|tx| {
+            tx.put(
+                START,
+                a.r.project_id,
+                &AppStart {
+                    command: "npm run dev".into(),
+                    url: Some("http://localhost:5173/".into()),
+                    allowed_by: Principal::LocalOwner,
+                    allowed_at: protocol::time::Timestamp(1),
+                },
+            )
+        })
+        .unwrap();
+    let review = a.review("Try the app as a novice user.").await;
+    let mut opened = None;
+    for _ in 0..5000 {
+        if let Some(t) = a.terminal.list().await.first() {
+            opened = Some(t.terminal_id);
+            break;
+        }
+        tokio::time::sleep(Duration::from_millis(2)).await;
+    }
+    let opened = opened.expect("the app's terminal opens");
+    // The command failed: its shell is left with nothing running in it.
+    a.terminal.set_running_children(opened, Some(false));
+    // The review starts well before the five minutes are up.
+    let started = run_started(f, review).await;
+    let told = a.r.spec(started).github.unwrap();
+    assert!(told.contains("the command ended"), "{told}");
+    let seen = notes(f, review).await;
+    assert!(
+        seen.iter()
+            .any(|n| n.contains("what it printed there says why")),
+        "{seen:?}"
+    );
+    a.close().await;
+}
+
 #[tokio::test]
 async fn a_start_the_person_declines_or_nobody_gives_leaves_the_reviewer_to_it() {
     let a = app().await;
@@ -679,5 +741,53 @@ async fn a_review_stopped_while_the_person_is_asked_ends_without_starting_the_ap
             .await
             .contains_key(&asked[0].approval_id)
     );
+    a.close().await;
+}
+
+/// Stopped while an agent still works out how to start its app, the review
+/// ends at once and lets the project go: no agent was started to answer
+/// Stop, and the helper's answer later starts nothing.
+#[tokio::test]
+async fn a_review_stopped_while_its_app_setup_is_worked_out_ends_at_once() {
+    let a = app().await;
+    let f = &a.r.f;
+    let review = a.review("Try the app as a novice user.").await;
+    let mut helper = None;
+    until("an agent works out how to start the app", || {
+        helper = (f.hub.read(|r| r.list::<Task>("task")).unwrap().into_iter())
+            .find(|t| t.asked_by == Some(review));
+        helper.is_some()
+    })
+    .await;
+    let waiting = task(f, review).current_run.unwrap();
+    assert_eq!(run(f, waiting).state, RunState::Admitted);
+    let helper_run = run_started(f, helper.unwrap().task_id).await;
+    let stop = (f.hub)
+        .submit(
+            &Caller::local_owner(),
+            CommandEnvelope::new(Command::StopTask {
+                task_id: review,
+                force: false,
+            }),
+        )
+        .await;
+    assert_eq!(stop.status, ReceiptStatus::Accepted, "{stop:?}");
+    until("the review ended", || run(f, waiting).state.is_terminal()).await;
+    assert_eq!(run(f, waiting).state, RunState::Interrupted);
+    let project: Project = f
+        .hub
+        .read(|r| r.require("project", a.r.project_id))
+        .unwrap();
+    assert_ne!(project.active_writer, Some(waiting));
+    let message = ports::HarnessEvent::AgentMessage {
+        message_key: "m".into(),
+        text: VITE.into(),
+    };
+    f.harness.emit(helper_run, message).await;
+    ended(f, helper_run, ports::RunExit::Completed).await;
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(run(f, waiting).state, RunState::Interrupted);
+    assert!(a.started().is_none());
+    assert!(a.asked(review).is_empty());
     a.close().await;
 }

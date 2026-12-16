@@ -234,7 +234,11 @@ async fn run(
             }}
             continue;
         }
-        if let Some(reason) = ended.filter(|_| !has_frame && generation == desired_generation) {
+        // A paused stream encodes nothing more, so one whose capture has
+        // ended ends now, even with a keyframe still owed.
+        if let Some(reason) =
+            ended.filter(|_| paused || (!has_frame && generation == desired_generation))
+        {
             end(&output, &control, reason).await;
             break;
         }

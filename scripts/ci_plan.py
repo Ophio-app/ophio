@@ -75,12 +75,25 @@ def all_stages() -> list[str]:
     return [s for s in listed if s not in SEPARATE]
 
 
+def grep(*args: str) -> list[str]:
+    """git grep's output words. No match is an empty list; a failure is an error.
+
+    Only exit status 1 means "no match": treating a broken search as an empty
+    one would drop couplings and so skip stages a change needs.
+    """
+    result = subprocess.run(
+        ["git", "grep", *args], cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
+    )
+    if result.returncode not in (0, 1):
+        raise subprocess.CalledProcessError(
+            result.returncode, result.args, result.stdout, result.stderr,
+        )
+    return result.stdout.split()
+
+
 def references(pattern: str, *trees: str, exclude: tuple[str, ...] = ()) -> set[str]:
     """Paths one part of the repository reads from another, by relative path."""
-    found = subprocess.run(
-        ["git", "grep", "-ohE", pattern, "--", *trees, *(f":!{e}" for e in exclude)],
-        cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
-    ).stdout.split()
+    found = grep("-ohE", pattern, "--", *trees, *(f":!{e}" for e in exclude))
     return {re.sub(f"^{RELATIVE}", "", p).rstrip("/") for p in found}
 
 
@@ -93,10 +106,7 @@ def coupled() -> set[str]:
         exclude=("*Cargo.toml", BINDINGS),
     )
     # Crates that export bindings; the client stage checks they are current.
-    exporters = subprocess.run(
-        ["git", "grep", "-l", "^ts-rs", "--", "crates/*/Cargo.toml"],
-        cwd=ROOT, capture_output=True, text=True, encoding="utf-8",
-    ).stdout.split()
+    exporters = grep("-l", "^ts-rs", "--", "crates/*/Cargo.toml")
     exporting = {str(Path(manifest).parent) for manifest in exporters}
     return client_read_by_rust | rust_read_by_client | exporting | {BINDINGS}
 

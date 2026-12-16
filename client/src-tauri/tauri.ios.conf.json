@@ -1,3 +1,14 @@
 {
-  "productName": "Ophio"
+  "productName": "Ophio",
+  "identifier": "app.ophio",
+  "build": {
+    "beforeBuildCommand": "node src-tauri/tools/sync-native.mjs && python3 ../scripts/sign_ios.py stage-project --icons-only && npm run build"
+  },
+  "bundle": {
+    "icon": ["icons/icon.png"],
+    "iOS": {
+      "bundleVersion": "1",
+      "template": "src-tauri/ios-project.yml"
+    }
+  }
 }

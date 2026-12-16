@@ -73,7 +73,7 @@ it("lets Never check explicitly and update once without changing mode", async ()
 it("shows not checked yet rather than unsupported before the first saved check", async () => {
   sim.view.agents = sim.view.agents.map(a => ({ ...a, installed_version: null, latest_version: null, checked_at: null, update_supported: false, problem: null }));
   render(<AgentUpdates />); await ready();
-  expect(screen.getAllByText(/not checked yet/)).toHaveLength(2);
+  expect(screen.getAllByText(/not checked yet/)).toHaveLength(3);
   expect(screen.queryByText(/can’t update this agent/)).toBeNull();
   expect(screen.queryByText(/usual installer/)).toBeNull();
   expect(screen.queryByText(/up to date/)).toBeNull();
@@ -101,7 +101,7 @@ it("keeps checking available on an unsupported installation platform", async () 
   render(<AgentUpdates />); await ready();
   expect(screen.queryByRole("button", { name: /Update .* now/ })).toBeNull();
   expect((screen.getByRole("button", { name: "Check now" }) as HTMLButtonElement).disabled).toBe(false);
-  expect(screen.getAllByText(/usual installer/)).toHaveLength(1);
+  expect(screen.getAllByText(/usual installer/)).toHaveLength(2);
   expect(screen.getByText("Claude Code · version unknown")).toBeTruthy();
 });
 it("disables changes and actions offline or without Manage access", async () => {

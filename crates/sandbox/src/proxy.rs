@@ -32,12 +32,41 @@ const CODEX: &[&str] = &[
     "ab.chatgpt.com",
 ];
 
+const ANTIGRAVITY: &[&str] = &[
+    // Code Assist's production endpoint and the default advertised by `agy help acp`.
+    "cloudcode-pa.googleapis.com",
+    "daily-cloudcode-pa.googleapis.com",
+    // Direct Gemini API requests authenticated with an API key.
+    "generativelanguage.googleapis.com",
+    // Not Google's token host: a limited chat is given an access token with
+    // no renewal token, renewed outside the sandbox, so agy has nothing to
+    // renew there (checked with agy 1.5.13). Google's other hosts, the
+    // sign-in page, telemetry and updates stay out.
+];
+
+/// Hosts agy reaches on its own when a session starts, for the account's
+/// email and picture and for its own feature switches, refused with the
+/// internet off without telling the person: the chat's agent didn't ask for
+/// them, and the session works without them (checked with agy 1.5.13).
+const ANTIGRAVITY_OWN: &[&str] = &[
+    "www.googleapis.com",
+    "aicode.googleapis.com",
+    "lh3.googleusercontent.com",
+];
+
+/// Whether a refused host is one the agent's own program reaches by itself,
+/// which the person isn't told about.
+fn unasked(kind: HarnessKind, host: &str, port: u16) -> bool {
+    port == 443 && kind == HarnessKind::Antigravity && ANTIGRAVITY_OWN.contains(&host)
+}
+
 pub fn allowed(kind: HarnessKind, internet: bool, host: &str, port: u16) -> bool {
     internet
         || (port == 443
             && match kind {
                 HarnessKind::ClaudeCode => CLAUDE,
                 HarnessKind::Codex => CODEX,
+                HarnessKind::Antigravity => ANTIGRAVITY,
                 _ => &[],
             }
             .contains(&host))
@@ -117,6 +146,7 @@ impl Proxy {
             #[cfg(target_os = "macos")]
             let Ok(listener) = Accepting::new(listener) else { return };
             let mut tasks = JoinSet::new();
+            let mut backoff = crate::backoff::Backoff::default();
             loop {
                 tokio::select! {
                     biased;
@@ -124,7 +154,13 @@ impl Proxy {
                         if changed.is_err() || changes.borrow_and_update().is_none() { break; }
                     }
                     accepted = listener.accept(), if tasks.len() < 128 => {
-                        let Ok((stream, _)) = accepted else { break };
+                        // A failed accept, such as running out of descriptors for a
+                        // moment, must not cut the sandbox off for the rest of its turn.
+                        let Ok((stream, _)) = accepted else {
+                            backoff.failed().await;
+                            continue;
+                        };
+                        backoff.succeeded();
                         let changes = changes.clone();
                         let blocked = blocked.clone();
                         tasks.spawn(async move { let _ = serve(stream, kind, changes, blocked, allow_loopback).await; });
@@ -284,7 +320,7 @@ async fn serve(
         policy.is_some_and(|p| allowed(kind, p.internet, &host, port) && (!local || p.local))
     };
     if !permits(*changes.borrow_and_update(), literal_local) {
-        if let Some(blocked) = blocked {
+        if let Some(blocked) = blocked.filter(|_| !unasked(kind, &host, port)) {
             blocked(match literal_local {
                 true => Blocked::Local(host),
                 false => Blocked::Host(host),
@@ -494,6 +530,49 @@ mod tests {
         client.read_to_string(&mut response).await.unwrap();
         assert!(response.starts_with("HTTP/1.1 403"));
     }
+    /// Running out of descriptors for a moment once stopped the proxy for
+    /// the rest of the turn. The descriptor limit is the whole process's, so
+    /// the test runs itself again in a process of its own with a low one.
+    #[test]
+    #[cfg(target_os = "linux")]
+    fn the_proxy_keeps_listening_after_running_out_of_descriptors() {
+        if !crate::backoff::exhaustion::alone(
+            "proxy::tests::the_proxy_keeps_listening_after_running_out_of_descriptors",
+        ) {
+            return;
+        }
+        tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .unwrap()
+            .block_on(async {
+                let state = tempfile::tempdir().unwrap();
+                let proxy = Proxy::start(state.path(), HarnessKind::Codex, NONE, None).unwrap();
+                let mut filler = crate::backoff::exhaustion::every_descriptor();
+                filler.pop();
+                let mut client = reach(&proxy).await;
+                client
+                    .write_all(b"CONNECT 127.0.0.1:1 HTTP/1.1\r\n\r\n")
+                    .await
+                    .unwrap();
+                // The proxy tries to take the connection and has no descriptor
+                // to give it.
+                tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+                drop(filler);
+                let mut response = String::new();
+                let _ = tokio::time::timeout(
+                    std::time::Duration::from_secs(5),
+                    client.read_to_string(&mut response),
+                )
+                .await;
+                assert!(response.starts_with("HTTP/1.1 403"), "{response:?}");
+                assert!(
+                    connect(&proxy, "127.0.0.1:1")
+                        .await
+                        .starts_with("HTTP/1.1 403")
+                );
+            });
+    }
     #[tokio::test]
     async fn the_persons_own_network_still_refuses_loopback_tunnels() {
         let state = tempfile::tempdir().unwrap();
@@ -599,6 +678,64 @@ mod tests {
         for host in ["a@api.openai.com:443", "a/b:443", "x:0", "x", "x:65536"] {
             assert!(authority(host).is_err());
         }
+    }
+    #[test]
+    fn antigravity_uses_only_exact_provider_hosts_with_internet_off() {
+        for host in [
+            "cloudcode-pa.googleapis.com",
+            "daily-cloudcode-pa.googleapis.com",
+            "generativelanguage.googleapis.com",
+        ] {
+            assert!(allowed(HarnessKind::Antigravity, false, host, 443));
+            assert!(!allowed(HarnessKind::Antigravity, false, host, 80));
+            assert!(!allowed(HarnessKind::Codex, false, host, 443));
+        }
+        for host in [
+            "generativelanguage.googleapis.com.example.org",
+            "generativelanguage.googleapis.com.",
+            "oauth2.googleapis.com",
+            "www.googleapis.com",
+            "aicode.googleapis.com",
+            "lh3.googleusercontent.com",
+            "accounts.google.com",
+            "play.googleapis.com",
+            "storage.googleapis.com",
+            "api.openai.com",
+        ] {
+            assert!(
+                !allowed(HarnessKind::Antigravity, false, host, 443),
+                "{host}"
+            );
+        }
+        assert!(allowed(HarnessKind::Antigravity, true, "example.org", 443));
+    }
+    #[tokio::test]
+    async fn agys_own_background_hosts_are_refused_without_asking() {
+        let state = tempfile::tempdir().unwrap();
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let proxy = Proxy::start(
+            state.path(),
+            HarnessKind::Antigravity,
+            NONE,
+            Some(Arc::new(move |b| {
+                let _ = tx.send(b);
+            })),
+        )
+        .unwrap();
+        for authority in ["www.googleapis.com:443", "aicode.googleapis.com:443"] {
+            assert!(connect(&proxy, authority).await.starts_with("HTTP/1.1 403"));
+        }
+        assert!(rx.try_recv().is_err(), "nothing asks the person");
+        assert!(
+            connect(&proxy, "www.googleapis.com:80")
+                .await
+                .starts_with("HTTP/1.1 403")
+        );
+        assert_eq!(
+            rx.recv().await,
+            Some(Blocked::Host("www.googleapis.com".into()))
+        );
+        assert!(!unasked(HarnessKind::Codex, "www.googleapis.com", 443));
     }
     #[tokio::test]
     async fn unix_connect_policy_relay_and_live_revoke() {

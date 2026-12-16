@@ -225,6 +225,20 @@ async fn mac_launch_catalog_names_roles_defaults_and_nested_utilities() {
 }
 
 #[tokio::test]
+async fn mac_launch_default_browser_matches_its_id_in_any_case() {
+    let root = tempfile::tempdir().unwrap();
+    fixture(
+        root.path(),
+        "Browser.app",
+        "id=Test.Browser\ndisplay=Fixture Browser\nschemes=https\n",
+    );
+    let driver = Arc::new(FixtureDriver::new(Outcome::Accepted));
+    let apps = launcher(root.path(), driver).apps().await.unwrap();
+    let browser = apps.iter().find(|a| a.name == "Fixture Browser").unwrap();
+    assert_eq!(browser.defaults, vec![AppRole::Browser]);
+}
+
+#[tokio::test]
 async fn mac_launch_duplicate_browser_ids_require_choice_and_fake_finder_is_not_default() {
     let root = tempfile::tempdir().unwrap();
     fixture(

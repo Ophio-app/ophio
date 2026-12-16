@@ -223,6 +223,8 @@ async fn a_bridge_question_outlives_the_turn_and_a_late_answer_starts_it_again()
     let run_id = run_started(&f, task_id).await;
     super::watch_tests::working(&f, run_id).await;
     let binding = BridgeBinding {
+        proposal_exposure: Default::default(),
+        helper_exposure: Default::default(),
         checks: false,
         run_id,
         target_id: None,
@@ -488,6 +490,84 @@ async fn a_plan_tasks_request_switches_to_work_after_its_turn_ended() {
 
 /// What keeps its own time limit (a saved login, say) still ends when its
 /// agent stops waiting.
+/// A switch that can't start its turn yet, because something the last turn
+/// started hasn't ended, still tells the agent why it may now change the
+/// project: its next Work turn carries Ophio's word.
+#[tokio::test]
+async fn a_switch_that_fails_before_its_turn_still_tells_the_next_turn_why() {
+    let f = Fixture::new().await;
+    all_modes(&f);
+    let project = f.project().await;
+    let (task_id, spec) = started(&f, create(project, TaskMode::Plan, None)).await;
+    let (_, a) = asked_then_let_go(&f, &spec, vec![AccessNeed::ChangeFiles]).await;
+    ended(&f, spec.run_id, ports::RunExit::Completed).await;
+    let still_finishing = |on: bool| {
+        f.hub
+            .write(|tx| {
+                let mut run: Run = tx.read().require("run", spec.run_id)?;
+                run.cleanup_pending = on;
+                tx.put("run", spec.run_id, &run)
+            })
+            .unwrap();
+    };
+    still_finishing(true);
+    let switch = CommandEnvelope::new(Command::SwitchToWork {
+        task_id,
+        approval_id: Some(a.approval_id),
+        text: None,
+    });
+    let command_id = switch.command_id;
+    let receipt = f.hub.submit(&Caller::local_owner(), switch).await;
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    until("the switch failed", || {
+        f.hub
+            .read(|r| r.command(command_id))
+            .unwrap()
+            .is_some_and(|c| c.stage == CommandStage::Failed)
+    })
+    .await;
+    assert_eq!(task(&f, task_id).mode, TaskMode::Work);
+    still_finishing(false);
+    let receipt = f
+        .hub
+        .submit(
+            &Caller::local_owner(),
+            edit(
+                Command::ResumeTask {
+                    observed_reply: None,
+                    harness: None,
+                    task_id,
+                    text: Some("Go ahead".into()),
+                    bundle: None,
+                    mode: None,
+                    carried_plan: None,
+                    read_only: false,
+                    model: None,
+                    effort: None,
+                },
+                task(&f, task_id).revision,
+            ),
+        )
+        .await;
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    let next = spec_after(&f, task_id, &[spec.run_id]).await;
+    assert_eq!(next.mode, TaskMode::Work);
+    let text = &next.prompt.text;
+    assert!(
+        text.contains("so you can do what you asked for (to fix the build)"),
+        "{text}"
+    );
+    assert!(text.ends_with("Go ahead"), "{text}");
+    // Once only.
+    assert!(
+        f.hub
+            .read(|r| r.get::<String>(crate::switch_work::CARRY, task_id))
+            .unwrap()
+            .is_none()
+    );
+    f.close().await;
+}
+
 #[tokio::test]
 async fn a_login_request_still_expires_when_its_agent_stops_waiting() {
     let f = Fixture::new().await;
@@ -1557,6 +1637,7 @@ fn private_question(
     let project_id = task(f, task_id).project_id;
     Approval {
         headline: None,
+        why_asked: None,
         facts: Vec::new(),
         approval_id,
         task_id,

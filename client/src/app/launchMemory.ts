@@ -26,7 +26,6 @@ import { effortForModel, modelEfforts } from "../screens/talk/catalog";
 
 /** What a piece of work is, from the work itself. */
 export type WorkKind = "find" | "plan" | "change" | "fix" | "desktop";
-export const WORK_KINDS: readonly WorkKind[] = ["find", "plan", "change", "fix", "desktop"];
 
 /** The kind a task made by hand is: its mode, or the issue it fixes, or the desktop. */
 export function kindOf(mode: TaskMode | null | undefined, opts: { issue?: boolean; desktop?: boolean } = {}): WorkKind {
@@ -132,6 +131,22 @@ export function asOffered(a: AgentChoice, harnesses: HarnessInfo[]): AgentChoice
   return { harness: a.harness, model, effort, launchPolicy: policy };
 }
 
+/**
+ * The agent, model and effort a chat is using, for a task it suggested, as it
+ * will really run here. Null when that agent can't start here, or can't hold
+ * this kind of task the way it needs (a question or a plan read-only): the
+ * kind's usual agent is used then. The agent's own permission default applies,
+ * not the chat's.
+ */
+export function chatsAgent(chat: Pick<AgentChoice, "harness" | "model" | "effort">, kind: WorkKind, harnesses: HarnessInfo[]): AgentChoice | null {
+  const offered = asOffered({ harness: chat.harness, model: chat.model, effort: chat.effort }, harnesses);
+  const h = offered ? harnesses.find((x) => x.kind === offered.harness) : undefined;
+  if (!offered || !h || modeSupport(h, modeOf(kind)).availability.state !== "available") return null;
+  return offered;
+}
+
+const modeOf = (kind: WorkKind): TaskMode => kind === "find" ? "ask" : kind === "plan" ? "plan" : "work";
+
 /** The agent, model and effort this kind of task starts with here, and where that came from. */
 export function usualAgent(profile: string, project: Project | undefined, kind: WorkKind, harnesses: HarnessInfo[]): { agent: AgentChoice; from: UsualFrom } | null {
   const r = project ? remembered(profile, project.project_id, kind) : null;
@@ -141,8 +156,7 @@ export function usualAgent(profile: string, project: Project | undefined, kind: 
   if (!fallback) return null;
   // A question or a plan needs an agent that holds it read-only: the first
   // ready one that does, when the default can't.
-  const mode: TaskMode = kind === "find" ? "ask" : kind === "plan" ? "plan" : "work";
-  const able = (x: HarnessInfo | undefined) => !!x && canStart(x) && modeSupport(x, mode).availability.state === "available";
+  const able = (x: HarnessInfo | undefined) => !!x && canStart(x) && modeSupport(x, modeOf(kind)).availability.state === "available";
   if (!able(harnesses.find((x) => x.kind === fallback!.harness))) {
     const other = harnesses.find(able);
     if (other) fallback = { harness: other.kind, model: null, effort: null, launchPolicy: defaultLaunchPolicy(other.kind) };

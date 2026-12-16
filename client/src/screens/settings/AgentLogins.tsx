@@ -124,7 +124,7 @@ export default function AgentLogins(_: RouteProps<"agent_logins">) {
             )}
             <History view={view} />
             <p className="settings-meta">
-              Passwords stay on {profile.name}, in {view.store}. {PRODUCT_NAME} types them into the page itself; agents and this phone’s task screens never see one.
+              Passwords stay on {profile.name}, in {view.store}. {PRODUCT_NAME} types them into the page rather than sending them to the agent.
             </p>
           </>}
         </>}

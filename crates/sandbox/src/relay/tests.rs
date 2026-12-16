@@ -53,6 +53,18 @@ impl Fake {
                         request.push(stream.read_u8().await.unwrap());
                     }
                     let header = String::from_utf8(request.clone()).unwrap();
+                    // The relay always adds the provider key. Anything else is a
+                    // stray probe of this ephemeral port from elsewhere on the
+                    // machine. It must neither count as a relayed request nor
+                    // take a turn at the shared gate.
+                    if !header.contains("fixture-provider-key") {
+                        let _ = stream
+                            .write_all(
+                                b"HTTP/1.1 404 Stray\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                            )
+                            .await;
+                        return;
+                    }
                     let length: usize = header
                         .lines()
                         .find_map(|line| {
@@ -230,6 +242,21 @@ async fn inspector_refuses_raw_and_json_escaped_canaries_before_upstream() {
             RelaySignal::HijackAttempt
         ]
     );
+}
+/// Wait until exactly one request is queued behind the request holding the
+/// admission lock. A queued request owns a clone of the lock's `Arc` inside its
+/// pending `lock_owned` future, as does the holder's guard, so with the relay's
+/// own handle the count is three. The holder keeps the lock until the test
+/// opens the gate, so a queued request cannot get past it in the meantime.
+async fn wait_until_one_request_is_queued(relay: &Relay) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while Arc::strong_count(&relay.shared.admission) < 3 {
+            tokio::task::yield_now().await;
+        }
+    })
+    .await
+    .expect("the second request never queued behind the first");
+    assert_eq!(Arc::strong_count(&relay.shared.admission), 3);
 }
 fn http(relay: &Relay) -> (String, reqwest::Client) {
     let client = reqwest::Client::builder().no_proxy();
@@ -692,6 +719,34 @@ async fn missing_usage_fails_closed_and_deadline_ends_an_active_stream() {
 }
 
 #[tokio::test]
+async fn a_reply_cut_off_while_the_sandbox_reads_slowly_never_looks_complete() {
+    // More than the sockets and the relay hold, so the relay is still waiting
+    // to pass it on when the deadline ends the reply.
+    let big = b":\n".repeat(4 << 20);
+    let fake = Fake::new(
+        "text/event-stream",
+        vec![big, b"data: {}\n\n".to_vec()],
+        Some(Arc::new(Notify::new())),
+    )
+    .await;
+    let mut f = Fixture::new(RelayProvider::OpenAi);
+    f.spec.budget.deadline = Some(SystemTime::now() + Duration::from_millis(500));
+    let relay = f.relay(&fake);
+    let mut stream = RelayStream::connect(address(&relay)).await.unwrap();
+    let req = request("/v1/responses", r#"{"model":"fixture"}"#, "");
+    stream
+        .write_all(authenticated(&relay, &req).as_bytes())
+        .await
+        .unwrap();
+    tokio::time::sleep(Duration::from_secs(1)).await;
+    let mut response = Vec::new();
+    let _ = tokio::time::timeout(Duration::from_secs(5), stream.read_to_end(&mut response)).await;
+    assert!(response.starts_with(b"HTTP/1.1 200"));
+    assert!(response.len() > 1 << 16);
+    assert!(!response.ends_with(b"\r\n0\r\n\r\n"));
+}
+
+#[tokio::test]
 async fn refuses_hosted_tools_remote_inputs_background_work_and_duplicate_keys() {
     let fake = Fake::json().await;
     let f = Fixture::new(RelayProvider::OpenAi);
@@ -741,7 +796,7 @@ async fn concurrent_requests_recheck_budget_after_usage_and_disconnects_still_co
     first.write_all(req.as_bytes()).await.unwrap();
     first.read_u8().await.unwrap();
     let socket = address(&relay);
-    let mut second = tokio::spawn(async move {
+    let second = tokio::spawn(async move {
         let mut stream = RelayStream::connect(socket).await.unwrap();
         stream.write_all(req.as_bytes()).await.unwrap();
         let mut response = String::new();
@@ -749,11 +804,9 @@ async fn concurrent_requests_recheck_budget_after_usage_and_disconnects_still_co
         response
     });
     drop(first);
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut second)
-            .await
-            .is_err()
-    );
+    wait_until_one_request_is_queued(&relay).await;
+    assert!(!second.is_finished());
+    assert_eq!(fake.requests.lock().unwrap().len(), 1);
     gate.notify_one();
     assert!(
         tokio::time::timeout(Duration::from_secs(2), second)
@@ -896,12 +949,9 @@ async fn concurrent_requests_cannot_share_the_last_input_allowance() {
         }
     );
     assert!(f.signals.lock().unwrap().is_empty());
-    let mut second = tokio::spawn(async move { client.post(url).body(body).send().await.unwrap() });
-    assert!(
-        tokio::time::timeout(Duration::from_millis(50), &mut second)
-            .await
-            .is_err()
-    );
+    let second = tokio::spawn(async move { client.post(url).body(body).send().await.unwrap() });
+    wait_until_one_request_is_queued(&relay).await;
+    assert!(!second.is_finished());
     assert_eq!(fake.requests.lock().unwrap().len(), 1);
     gate.notify_one();
     first.bytes().await.unwrap();
@@ -1009,6 +1059,49 @@ async fn usage_exceeding_either_reservation_is_charged_and_closes_admission() {
     }
 }
 
+#[test]
+fn keeps_listening_after_running_out_of_descriptors() {
+    if !crate::backoff::exhaustion::alone(
+        "relay::tests::keeps_listening_after_running_out_of_descriptors",
+    ) {
+        return;
+    }
+    tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .unwrap()
+        .block_on(async {
+            let fake = Fake::json().await;
+            let f = Fixture::new(RelayProvider::Anthropic);
+            let relay = f.relay(&fake);
+            // A request the relay refuses by itself, so its answer does not
+            // depend on reaching the provider while descriptors are short.
+            let refused = authenticated(
+                &relay,
+                &request("/v1/files", r#"{"model":"fixture-model"}"#, ""),
+            );
+            // One descriptor is left for this end of the connection.
+            let mut filler = crate::backoff::exhaustion::every_descriptor();
+            filler.pop();
+            let mut stream = RelayStream::connect(address(&relay)).await.unwrap();
+            stream.write_all(refused.as_bytes()).await.unwrap();
+            // The relay tries to take the connection and has no descriptor
+            // to give it.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            drop(filler);
+            let mut response = String::new();
+            tokio::time::timeout(Duration::from_secs(5), stream.read_to_string(&mut response))
+                .await
+                .unwrap()
+                .unwrap();
+            assert!(response.starts_with("HTTP/1.1 403"), "{response:?}");
+            assert!(
+                raw_unauthenticated(&relay, &refused)
+                    .await
+                    .starts_with("HTTP/1.1 403")
+            );
+        });
+}
 #[tokio::test]
 async fn shutdown_closes_partial_requests_and_refuses_reconnects() {
     let fake = Fake::json().await;

@@ -2,7 +2,6 @@
 
 import { ChevronRight, CircleCheck, CircleDashed, CircleHelp, CircleMinus, CircleX, Minus, type LucideIcon } from "lucide-react";
 import type { ReactNode } from "react";
-import type { Provenance } from "../protocol/types";
 import { Age } from "./Age";
 
 /** `unavailable`: out for now, as input while the computer is locked; nothing failed. */
@@ -27,17 +26,6 @@ const WORD: Record<EvidenceStatus, string> = {
   unavailable: "Unavailable",
   info: "",
 };
-
-export function provenanceText(p: Provenance, harness?: string): string {
-  switch (p) {
-    case "native":
-      return harness ? `Reported by ${harness}` : "Reported by the agent";
-    case "observed":
-      return "Observed on the computer";
-    case "inferred":
-      return "Inferred, not confirmed";
-  }
-}
 
 /** Evidence row: the claimed result, where the claim came from, its age and how to open it. */
 export function EvidenceRow({

@@ -7,6 +7,7 @@ import { toast } from "../../design/Toast";
 import { commandResult } from "../../host/commandResult";
 import type { AutoStart, Project } from "../../protocol/types";
 import "./autoStartSetting.css";
+import { updateAction } from "../../app/updates";
 
 const TITLE = "Start what the agent proposes without asking";
 const DEFAULT: AutoStart = { per_reply: 4, at_once: 4 };
@@ -30,7 +31,7 @@ export function AutoStartSettingRow({ project }: { project: Project }) {
 type Pending = { target: AutoStart | null; before: AutoStart | null; optimistic: boolean; confirmed: boolean; label: string };
 
 function AutoStartSetting({ project, onClose }: { project: Project; onClose: () => void }) {
-  const { session, profile } = useApp();
+  const { session, profile, ui } = useApp();
   const current = useHost((s) => s.projects[project.project_id]);
   const online = useLink().state === "online";
   const allowed = useHost((s) => s.capabilities?.features.includes("chat_work_sets_v1") === true && s.grants?.tasks === true && s.grants?.approvals === true);
@@ -71,7 +72,7 @@ function AutoStartSetting({ project, onClose }: { project: Project; onClose: () 
     } catch (e) {
       busy.current = false;
       setPending(null);
-      toast(describeError(e, profile.name), { tone: "stop" });
+      toast(describeError(e, profile.name), { tone: "stop", action: updateAction(e, ui) });
     }
   };
 

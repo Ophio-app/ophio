@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useId, useState, type ReactNode } from "react";
+import { useId, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   shallowEqual,
@@ -13,7 +13,7 @@ import { TextField } from "../../design/Field";
 import { ListRow, Section } from "../../design/ListRow";
 import { CapabilityNote, Notice, availabilityText } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
-import type { HarnessInfo, HarnessKind, Project } from "../../protocol/types";
+import type { HarnessInfo, Project } from "../../protocol/types";
 import { hostPathError } from "./logic";
 import { useLocalText } from "./local";
 import {
@@ -21,7 +21,9 @@ import {
   ConnectionNote,
   useUnconfirmedCommand,
 } from "./shared";
-import { effortLabel } from "../talk/intent";
+import { canStart, effortLabel } from "../talk/intent";
+import { modelEfforts } from "../talk/catalog";
+import { MODEL_ROUTE_HIDDEN, exactModelRouteKey, modelRouteGroups, preferredModelRoute, readModelRouteMemory, rememberModelRoute, selectableModelRoute, type ModelRoute, type ModelRouteGroup } from "../talk/modelRoutes";
 import { PathText } from "../../design/PathText";
 import { ProjectFolderBrowser } from "./ProjectFolderBrowser";
 import { FolderOpen } from "lucide-react";
@@ -38,8 +40,14 @@ import { ProjectChecksRow } from "./ProjectChecksRow";
 import "./work.css";
 
 function selectable(h: HarnessInfo) {
-  return h.installed.state === "available" && h.account.state === "signed_in";
+  return canStart(h) && h.installed.state === "available" && h.account.state === "signed_in";
 }
+/** Older hosts report effort for the entire tool, not each model. */
+function defaultEfforts(h: HarnessInfo | undefined, model: string | null): string[] {
+  if (h?.capabilities.effort_selection.state !== "available") return [];
+  return h.models.some((m) => m.details) ? modelEfforts(h, model).map((e) => e.id) : h.efforts;
+}
+
 export default function ProjectSheet({
   project,
   onClose,
@@ -132,6 +140,7 @@ export default function ProjectSheet({
                 title={`Remove ${project.name}${removeWarning.more}`}
                 subtitle="Keep its files and task history"
                 chevron={removeWarning.more !== ""}
+                disabled={removeProject.pending}
                 onClick={() => removeWarning.ask(() => setMode("remove"), () => void removeProject.run(project))}
               />
             </div>
@@ -141,13 +150,13 @@ export default function ProjectSheet({
     </Sheet>
   );
 }
-/** A task started on its own: its folder, making it a project of its own,
- * and deleting it. */
 /** Turning GitHub on or off, for a project that can use it; its sheet opens over this one. */
 function GithubRow({ project }: { project: Project }) {
   return useGithubLinkable(project) ? <GithubSettingsRow project={project} /> : null;
 }
 
+/** A task started on its own: its folder, making it a project of its own,
+ * and deleting it. */
 function OneOff({ project, onClose, onDelete, more, pending: deleting }: {
   project: Project; onClose: () => void; onDelete: () => void;
   /** The “…” Delete ends with while it still opens its warning. */
@@ -242,6 +251,24 @@ function Defaults({
   const h = catalog.find((h) => h.kind === kind);
   const modelAllowed = h?.capabilities.model_selection.state === "available";
   const effortAllowed = h?.capabilities.effort_selection.state === "available";
+  const efforts = defaultEfforts(h, model || null);
+  const current = h ? { harness: h.kind, model: model || null } : null;
+  const groups = modelRouteGroups(catalog.filter(selectable), current);
+  const selectedGroup = groups.find((group) => group.current);
+  const currentAvailable = !!h && selectable(h) && (!model || (modelAllowed && h.models.some((m) => m.id === model))) &&
+    selectableModelRoute(h, model || null);
+  const selectedValue = kind ? selectedGroup ? `model:${selectedGroup.key}` : "unavailable" : "";
+  const routeEfforts = useRef(new Map<string, string>());
+  const choose = (group: ModelRouteGroup, route: ModelRoute, deliberate = false) => {
+    if (group.currentOnly || !selectableModelRoute(route.harness, route.model?.id ?? null)) return;
+    const next = { harness: route.harness.kind, model: route.model?.id ?? null };
+    if (current) routeEfforts.current.set(exactModelRouteKey(current), effort);
+    const remembered = routeEfforts.current.get(exactModelRouteKey(next)) ?? "";
+    setKind(next.harness);
+    setModel(next.model ?? "");
+    setEffort(defaultEfforts(route.harness, next.model).includes(remembered) ? remembered : "");
+    if (deliberate) rememberModelRoute(profile.profileId, group, route);
+  };
   return (
     <div className="work-stack">
       <dl className="work-facts">
@@ -256,25 +283,43 @@ function Defaults({
       </dl>
       <Section title="Defaults for new tasks">
         <label className="field">
-          <span className="field__label">Agent</span>
+          <span className="field__label">Model</span>
           <select
             className="field__input"
-            value={kind}
+            value={selectedValue}
             onChange={(e) => {
-              setKind(e.target.value);
-              setModel("");
-              setEffort("");
+              if (!e.target.value) {
+                if (current) routeEfforts.current.set(exactModelRouteKey(current), effort);
+                setKind("");
+                setModel("");
+                setEffort("");
+                return;
+              }
+              const group = groups.find((g) => `model:${g.key}` === e.target.value);
+              if (group) choose(group, preferredModelRoute(group, readModelRouteMemory(profile.profileId)));
             }}
           >
             <option value="">Use the computer’s default</option>
-            {catalog.map((h) => (
-              <option key={h.kind} value={h.kind} disabled={!selectable(h)}>
-                {h.display_name}
-                {!selectable(h) ? " — unavailable" : ""}
-              </option>
-            ))}
+            {selectedValue === "unavailable" && <option value="unavailable" disabled>{model || h?.display_name || kind} — unavailable</option>}
+            {groups.map((group) => <option key={group.key} value={`model:${group.key}`} disabled={group.currentOnly}>{group.label}</option>)}
           </select>
         </label>
+        {h && !selectableModelRoute(h, model || null) && <Notice tone="warn">{MODEL_ROUTE_HIDDEN}</Notice>}
+        {currentAvailable && selectedGroup && h && selectedGroup.routes.length > 1 && (
+          <label className="field">
+            <span className="field__label">Runs in</span>
+            <select className="field__input" style={{ width: "fit-content", maxWidth: "100%" }}
+              value={selectedGroup.routes.findIndex((route) => route.harness.kind === h.kind && (route.model?.id ?? "") === model)}
+              onChange={(e) => {
+                const route = selectedGroup.routes[Number(e.target.value)];
+                if (route) choose(selectedGroup, route, true);
+              }}>
+              {selectedGroup.routes.map((route, i) => (
+                <option key={`${route.harness.kind}/${route.model?.id ?? ""}`} value={i}>{route.harness.display_name}</option>
+              ))}
+            </select>
+          </label>
+        )}
         {/* Why an agent can't be chosen is a tap away, not a wall of notices. */}
         {unavailable.length > 0 && (
           <details className="work-details">
@@ -291,35 +336,14 @@ function Defaults({
                     ? h.account.remedy
                     : h.account.state === "unknown"
                       ? h.account.reason
-                      : "Unavailable"}
+                      : availabilityText(h.capabilities.start_run).detail ?? "Unavailable"}
               </Notice>
             ))}
           </details>
         )}
         {h && (
           <>
-            {modelAllowed ? (
-              <label className="field">
-                <span className="field__label">Model</span>
-                <select
-                  className="field__input"
-                  value={model}
-                  onChange={(e) => setModel(e.target.value)}
-                >
-                  <option value="">Agent default</option>
-                  {h.models.map((m) => (
-                    <option key={m.id} value={m.id}>
-                      {m.label}
-                    </option>
-                  ))}
-                </select>
-              </label>
-            ) : (
-              <CapabilityNote
-                what="Model selection"
-                availability={h.capabilities.model_selection}
-              />
-            )}
+            {!modelAllowed && <CapabilityNote what="Model selection" availability={h.capabilities.model_selection} />}
             <AgentModelUpdate harness={h} leave={onClose} />
             {effortAllowed ? (
               <label className="field">
@@ -330,7 +354,8 @@ function Defaults({
                   onChange={(e) => setEffort(e.target.value)}
                 >
                   <option value="">Agent default</option>
-                  {h.efforts.map((e) => (
+                  {effort && !efforts.includes(effort) && <option value={effort} disabled>{effortLabel(effort)} — unavailable</option>}
+                  {efforts.map((e) => (
                     <option key={e} value={e}>
                       {effortLabel(e)}
                     </option>
@@ -361,11 +386,8 @@ function Defaults({
               uncertain ||
               link.state !== "online" ||
               !admin ||
-              (!!kind && (!h || !selectable(h))) ||
-              (!!model &&
-                modelAllowed &&
-                !h?.models.some((m) => m.id === model)) ||
-              (!!effort && effortAllowed && !h?.efforts.includes(effort))
+              (!!kind && !currentAvailable) ||
+              (!!effort && effortAllowed && !efforts.includes(effort))
             }
             onClick={async () => {
               setPending(true);
@@ -373,7 +395,7 @@ function Defaults({
                 {
                   command: "update_project_defaults",
                   project_id: project.project_id,
-                  harness: (h?.kind ?? null) as HarnessKind | null,
+                  harness: h?.kind ?? null,
                   model: modelAllowed ? model || null : null,
                   effort: effortAllowed ? effort || null : null,
                 },
@@ -504,17 +526,23 @@ export function ManualAddProject({
     </form>
   );
 }
-/** Removes a project from the app's list, choosing another, then closes. */
+/** Removes a project from the app's list, choosing another, then closes. A
+ * refusal is a toast unless the caller shows the command's feedback itself
+ * (`inline`); a second tap while one is on its way does nothing. */
 function useRemoveProject(onClose: () => void) {
   const { ui, session } = useApp();
   const send = useCommand();
   const [pending, setPending] = useState(false);
-  const run = async (project: Project) => {
+  const sending = useRef(false);
+  const run = async (project: Project, inline = false) => {
+    if (sending.current) return;
+    sending.current = true;
     setPending(true);
     const r = await send(
       { command: "remove_project", project_id: project.project_id },
-      { toastErrors: false, label: `Remove ${project.name}` },
+      { toastErrors: !inline, label: `Remove ${project.name}` },
     );
+    sending.current = false;
     setPending(false);
     if (r) {
       const next = Object.values(session.state.get().projects).find((p) => p.project_id !== project.project_id);
@@ -557,7 +585,7 @@ function RemoveProject({
             variant="stop"
             disabled={link.state !== "online" || !admin || uncertain}
             pending={remove.pending}
-            onClick={() => { warn.agreed(); void remove.run(project); }}
+            onClick={() => { warn.agreed(); void remove.run(project, true); }}
           >
             Remove {project.name}
           </Button>

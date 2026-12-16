@@ -10,7 +10,7 @@
 //! read (pull requests, comments, issues, marking ready, merging) goes
 //! through the computer, which says the agent did it.
 use crate::capability::HarnessKind;
-use crate::ids::{ProjectId, TaskId};
+use crate::ids::{ProjectId, RunId, TaskId};
 use crate::model::LaunchPolicy;
 use crate::project_folders::ProjectFolder;
 use crate::time::Timestamp;
@@ -20,13 +20,6 @@ use serde::{Deserialize, Serialize};
 pub const MAX_FINDINGS_PER_RUN: u32 = 20;
 /// The longest branch prefix.
 pub const MAX_BRANCH_PREFIX: usize = 40;
-
-/// The warning shown before Through merge is kept. `{branch}` is the
-/// repository's default branch.
-pub const THROUGH_MERGE_WARNING: &str = "The agent will merge its own pull requests into `{branch}` on {repo} when every check passes and no review comment is open, without asking you first. A merge can be undone with a revert, but anything that deploys from `{branch}` deploys it.";
-/// The setting row's reminder while Through merge is on.
-pub const THROUGH_MERGE_REMINDER: &str =
-    "The agent merges its own pull requests when they're green.";
 
 #[derive(
     Debug,
@@ -402,13 +395,6 @@ pub enum FindFocus {
     PowerUser,
 }
 impl FindFocus {
-    /// The first four were all there were before `github_review_v1`.
-    pub fn since_review_v1(self) -> bool {
-        !matches!(
-            self,
-            Self::Bugs | Self::Security | Self::Tests | Self::Accessibility
-        )
-    }
     /// A reviewer that uses the app, as computer use on a screen, rather
     /// than reading its source. Only a computer advertising `github_uat_v1`
     /// knows them.
@@ -493,22 +479,6 @@ impl GithubLink {
     /// Read-only runs that read the source begin in Plan.
     pub fn plan(&self) -> bool {
         self.read_only() && !self.uses_it()
-    }
-    /// Whether only a computer advertising `github_review_v1` can follow it.
-    pub fn needs_review_v1(&self) -> bool {
-        match self {
-            Self::Find {
-                focus,
-                max_issues,
-                fix_findings,
-                ..
-            } => {
-                focus.is_some_and(FindFocus::since_review_v1)
-                    || max_issues.is_some()
-                    || fix_findings.is_some()
-            }
-            _ => false,
-        }
     }
 }
 
@@ -640,6 +610,46 @@ pub struct TaskGithub {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub when_green: Option<WhenGreen>,
+    /// A scheduled run's branch, which stays on this computer: Øphio
+    /// pushes nothing of it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub scheduled: Option<ScheduledBranch>,
+}
+
+/// Where a scheduled run's branch started, and what it saved there.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[ts(export)]
+pub struct ScheduledBranch {
+    /// The default branch the run's branch started from.
+    pub default_branch: String,
+    /// The commit it started from.
+    pub start: String,
+    /// GitHub couldn't be reached as the run started, so it started from
+    /// the default branch as this computer had it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub local: bool,
+    /// What each of the task's runs added to the branch, on this computer
+    /// only, oldest first: a run that added no commits has no entry, and an
+    /// earlier run keeps its own count after the task is continued.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<ScheduledSaved>>", optional)]
+    pub saved: Vec<ScheduledSaved>,
+}
+
+/// A scheduled run's commits, saved on its branch on this computer.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[ts(export)]
+pub struct ScheduledSaved {
+    /// The run that made these commits: only its receipt shows them.
+    pub run_id: RunId,
+    /// The branch they are on.
+    pub branch: String,
+    /// How many commits this run added, past where the branch was as it
+    /// started.
+    #[schemars(range(min = 1))]
+    pub commits: u32,
 }
 
 /// What happens to a task's pull request once its checks pass and its
@@ -865,6 +875,8 @@ pub struct GithubPrView {
 #[serde(tag = "action", rename_all = "snake_case")]
 #[ts(export)]
 pub enum GithubAction {
+    /// Star the public Ophio repository as the signed-in GitHub account.
+    StarOphio,
     /// Change a project's settings. Turning Through merge on leaves the
     /// warning unanswered.
     SetSettings {

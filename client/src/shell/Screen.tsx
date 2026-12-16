@@ -122,12 +122,3 @@ export function Screen({ title, bodyHeading = false, backLabel, stepBack, subtit
   );
 }
 
-/** Large heading at the top of a tab root's body. */
-export function ScreenTitle({ children, meta }: { children: ReactNode; meta?: ReactNode }) {
-  return (
-    <div className="screen__head">
-      <h1 className="screen__title">{children}</h1>
-      {meta && <div className="screen__meta">{meta}</div>}
-    </div>
-  );
-}

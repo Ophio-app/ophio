@@ -139,11 +139,11 @@ class PublicSourceReview(unittest.TestCase):
                 + b"ning/design.md\n"
             )
             commit_all(root)
-            with (
-                mock.patch.object(source_candidate, "LEGACY_NAME_LENGTH", len(sentinel)),
-                mock.patch.object(source_candidate, "LEGACY_NAME_SHA256", hashlib.sha256(sentinel.lower()).hexdigest()),
-            ):
-                _, hits = source_candidate.audit(root)
+            digest = hashlib.sha256(sentinel.lower()).hexdigest()
+            (root / ".git/info/private-terms").write_text(
+                f"OtherPrivateTerm\n# fingerprint-sha256 {len(sentinel)} {digest}\n", encoding="utf-8"
+            )
+            _, hits = source_candidate.audit(root, require_private_terms=True)
             self.assertEqual(
                 {hit["rule"] for hit in hits if hit["path"] == path.name},
                 {"absolute-home-path", "internal-codename-content", "private-tree-reference"},

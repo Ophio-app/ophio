@@ -9,4 +9,4 @@
  * they aren't viewing. Other things worth a look show silently, and
  * routine progress waits in the app.
  */
-export type AlertType = "question" | "approval" | "sign_in" | "decision" | "failed" | "pr_needs_you" | "report_question" | "go_ahead" | "reply" | "pr_ready" | "batch" | "issue_call" | "reports" | "app_update" | "new_version" | "agent_update" | "finished" | "merged" | "issues" | "slow";
+export type AlertType = "question" | "approval" | "sign_in" | "decision" | "failed" | "pr_needs_you" | "report_question" | "go_ahead" | "reply" | "pr_ready" | "batch" | "issue_call" | "reports" | "app_update" | "new_version" | "agent_update" | "schedule_digest" | "finished" | "merged" | "issues" | "slow";

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../../app/context";
 import { UiStore, type Route, type Tab } from "../../app/ui";
@@ -205,7 +205,7 @@ it("gives one queue truth on Chat after the computer's records restart", async (
   expect(screen.queryByText(/not yet confirmed|In Next up|Waiting in Next up/)).toBeNull();
 });
 
-it("names a retry that opens Review, and only Review's Try again sends", async () => {
+it("retries both text and pictures for a running task directly from Chat", async () => {
   const state = app.session.state.get();
   const task = state.tasks[ids.tDash]!;
   const composer = () => <Composer project={state.projects[task.project_id]!} task={task} run={state.runs[task.current_run!]!} harness={state.harnesses.find(h => h.kind === task.harness)!} agent={null} />;
@@ -221,25 +221,19 @@ it("names a retry that opens Review, and only Review's Try again sends", async (
   expect(app.ui.route()).toEqual({ screen: "talk" });
   cleanup();
 
-  // Markup is shown again before it leaves, so the retry says it opens Review.
+  // A picture is part of the original message. Retry it the same way as text.
   const store = annotationStore(app.profile.profileId);
   const markup = store.create(task.project_id, task.task_id);
   store.update(markup.id, d => ({ ...d, sources: [{ key: "S1", blobKey: null, artifactId: "artifact", sha256: "abc", mediaType: "image/png", width: 640, height: 360, durationMs: null, origin: { kind: "phone_import", original_name: null }, capturedAt: 123, derivedFrom: null, derivation: null }] }));
   app.ui.saveDraft(task.project_id, task.task_id, { text: "Move the title", annotationId: markup.id, attempt: failed("Move the title", markup.id) });
   view(composer(), { screen: "talk" });
   await tick();
-  expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Review and send again" }));
-  const route = app.ui.route();
-  expect(route).toMatchObject({ screen: "review", projectId: task.project_id, taskId: task.task_id });
-  expect(sends()).toBe(1);
-  cleanup();
-
-  view(<Review route={route as Route & { screen: "review" }} />, route);
-  await tick();
+  expect(screen.queryByRole("button", { name: "Review and send again" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Try again" }));
   await tick(900);
+  expect(app.ui.route()).toEqual({ screen: "talk" });
   expect(sends()).toBe(2);
+  expect(store.get()[markup.id]?.sentRevision).toBe(1);
   expect(app.ui.draft(task.project_id, task.task_id)?.attempt ?? null).toBeNull();
 });
 
@@ -321,4 +315,35 @@ it("shows a task Next up holds for the go-ahead as needing the person, and its c
   expect(screen.getByPlaceholderText("Describe a separate task")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Review and start" }));
   expect(app.ui.get().stacks.talk.at(-1)).toMatchObject({ screen: "review", taskId: task.task_id, queueItemId: item.item_id });
+});
+
+
+it("reviews leftover annotation text and clears it from the text box after sending", async () => {
+  const task = app.session.state.get().tasks[ids.tDash]!;
+  const store = annotationStore(app.profile.profileId);
+  const markup = store.create(task.project_id, task.task_id);
+  const words = "Keep the chart headings short";
+  store.record(markup.id, d => ({ ...d, composer: { text: words, targets: [], general: false } }));
+  app.ui.saveDraft(task.project_id, task.task_id, { text: "A small follow-up", annotationId: markup.id });
+  const route = { screen: "review", projectId: task.project_id, taskId: task.task_id, intent: "next_turn" } as const;
+  view(<Review route={route} />, route);
+  await tick();
+
+  // Capture what was on Review, then send to check both sides of the gap.
+  const reviewed = screen.queryByRole("list", { name: "Markup comments" });
+  const reviewedWords = reviewed && within(reviewed).getByRole("listitem").textContent;
+  const reviewCount = screen.getByRole("button", { name: /^Markup/ }).textContent;
+  const command = vi.spyOn(app.session, "command");
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await tick(1500);
+
+  expect(command.mock.calls.map(([body]) => body).filter(body => body.command === "send_message")).toEqual([
+    expect.objectContaining({ bundle: expect.objectContaining({ comments: [expect.objectContaining({ text: words, mark_ids: [] })] }) }),
+  ]);
+  const saved = store.get()[markup.id]!;
+  expect({ reviewedWords, reviewCount, editor: saved.composer?.text, revision: saved.sentRevision }).toEqual({
+    reviewedWords: `General ${words}`, reviewCount: expect.stringContaining("1 comment"), editor: "", revision: 1,
+  });
+  expect(saved.comments.map(c => c.text)).toEqual([words]);
+  expect(app.ui.draft(task.project_id, task.task_id)?.annotationId ?? null).toBeNull();
 });

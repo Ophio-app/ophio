@@ -111,6 +111,79 @@ async fn an_outside_issue_is_held_and_a_members_issue_keeps_ordinary_access() {
 }
 
 #[tokio::test]
+async fn a_failed_check_explains_the_hold_on_the_followup_and_a_later_wake() {
+    use super::github_after_tests::{test_check, watched_pr};
+
+    let r = repo(true).await;
+    r.set(drafts()).await.unwrap();
+    r.gh.answer("GET /repos/octo/app/pulls/7", pull(7, "octo/app", "me"));
+    let (id, first) = r.start(GithubLink::Pr { number: 7 }, "Finish it").await;
+    assert!(r.get(id).access.is_none());
+    assert!(r.spec(first).bridge.is_some());
+    let started = || ports::HarnessEvent::SessionStarted {
+        native_session: "synthetic-pr-session".into(),
+        actual_model: None,
+        actual_effort: None,
+        account_label: None,
+    };
+    r.f.harness.emit(first, started()).await;
+    r.f.hub
+        .wake_me(first, &r.get(id), 20, "Check the build".into(), None)
+        .unwrap();
+    r.ends(id, first, None).await;
+
+    // No outside comments: the check alone triggers the safety limit.
+    r.gh.query(
+        "viewer{login}",
+        watched_pr("aaa", test_check("FAILURE"), json!([]), "BLOCKED"),
+    );
+    r.f.hub.watch_prs().await.unwrap();
+    let followup = r.next_run(id, first).await;
+    let check_held = |run| {
+        let spec = r.spec(run);
+        assert_eq!(spec.resume_session.as_deref(), Some("synthetic-pr-session"));
+        assert!(spec.sandbox.is_some() && spec.bridge.is_none());
+        let access = r.get(id).access.unwrap();
+        assert_eq!(access.write, vec![r.project_id]);
+        assert!(!access.internet && !access.local_network && !access.whole_write);
+        let text = spec.prompt.text;
+        for expected in [
+            "safety limit",
+            "GitHub content",
+            "The internet is off",
+            "this task's Read",
+            "locally",
+        ] {
+            assert!(text.contains(expected), "{expected}: {text}");
+        }
+        for misleading in [
+            "the person changed this",
+            "is their choice",
+            "request_access",
+            "github_comment",
+            "and push",
+        ] {
+            assert!(!text.contains(misleading), "{misleading}: {text}");
+        }
+        assert!(spec.github.unwrap().contains("Don't push or post"));
+        text
+    };
+    assert!(check_held(followup).contains("Keep changes local"));
+    r.f.harness.emit(followup, started()).await;
+    r.ends(id, followup, None).await;
+
+    r.f.clock.advance(Duration::from_secs(20 * 60));
+    r.f.hub.pass_on_followups().await.unwrap();
+    let wake = r.next_run(id, followup).await;
+    let text = check_held(wake);
+    assert!(
+        text.contains("Check the build") && text.contains("only if available"),
+        "{text}"
+    );
+    r.f.close().await;
+}
+
+#[tokio::test]
 async fn one_stranger_comment_holds_a_working_turn_to_its_project() {
     let r = repo(true).await;
     r.set(drafts()).await.unwrap();
@@ -462,7 +535,11 @@ async fn taint_survives_removed_comments_and_the_owners_access_edit_survives_lat
     let task = r.get(id);
     assert_eq!(task.access, Some(chosen));
     assert!(r.f.hub.github_tools_held(&task).unwrap());
-    assert!(r.spec(task.current_run.unwrap()).bridge.is_none());
+    let spec = r.spec(task.current_run.unwrap());
+    assert!(spec.bridge.is_none());
+    assert!(spec.prompt.text.contains("You may reach the internet"));
+    assert!(!spec.prompt.text.contains("The internet is off"));
+    assert!(spec.github.unwrap().contains("Don't push or post"));
     r.f.close().await;
 }
 

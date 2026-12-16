@@ -20,3 +20,6 @@
 /* The second content gives the glyph empty alt text, so screen readers skip it. */
 .agent-sheet__more summary::before { content: "▸"; content: "▸" / ""; margin-right: var(--s2); }
 .agent-sheet__more[open] > summary::before { content: "▾"; content: "▾" / ""; }
+.agent-sheet .agent-sheet__route { align-items: center; margin-block: var(--s1); }
+.agent-sheet .agent-sheet__route .fine { margin-block: 0; margin-inline-end: var(--s1); }
+.agent-sheet .agent-sheet__route .chip { font-size: var(--text-sm); padding-inline: var(--s2); }

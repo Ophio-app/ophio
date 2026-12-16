@@ -5,6 +5,10 @@
 //! the chat's next turn, as Ophio's report: information about what happened,
 //! never instructions, so another agent's words can't steer this one.
 //!
+//! While the person lets chats report back, the chat's agent doesn't wait
+//! for the person's next turn: Ophio asks it to report back in the chat,
+//! read-only, once the work has ended (`crate::chat_report`).
+//!
 //! The person is told calmly. The card already shows each task as it goes,
 //! so a card's task finishing raises its item quietly; once nothing started
 //! from that chat's cards is still going, one alert says how it all went.
@@ -13,8 +17,11 @@
 
 use protocol::{
     Event, RunId, TaskId,
-    github::PrState,
-    model::{AttentionKind, Run, RunState, Task, TaskState, TimelineBody, TimelineItem},
+    github::{GithubMode, GithubSettings, PrStage, PrState},
+    model::{
+        AttentionKind, CheckStatus, ReportStatus, Run, RunState, Task, TaskState, TimelineBody,
+        TimelineItem,
+    },
     notifications::{AlertTopic, AlertType},
     queue::{QueueAuthorization, QueueView},
     time::Timestamp,
@@ -36,6 +43,9 @@ pub(crate) struct News {
     pub task_id: TaskId,
     pub run_id: RunId,
     pub text: String,
+    /// Another automatic check can replace this update until the chat hears it.
+    #[serde(default)]
+    reviewing: bool,
 }
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -46,7 +56,7 @@ struct Calm {
 }
 
 /// The chat `task` was started from, while it is still one in its project.
-fn chat_of(r: &store::Read<'_>, task: &Task) -> store::Result<Option<Task>> {
+pub(crate) fn chat_of(r: &store::Read<'_>, task: &Task) -> store::Result<Option<Task>> {
     let Some(id) = task.origin.as_ref().map(|o| o.chat).or(task.from_chat) else {
         return Ok(None);
     };
@@ -80,7 +90,10 @@ pub(crate) fn run_all_ended(
             seq: 0,
             at: now,
             run_id: None,
-            item: TimelineBody::Note { text: text.clone() },
+            item: TimelineBody::Note {
+                text: text.clone(),
+                update: None,
+            },
         },
     })?;
     let mut news: Vec<News> = tx.read().get(NEWS, chat.task_id)?.unwrap_or_default();
@@ -88,6 +101,7 @@ pub(crate) fn run_all_ended(
     news.push(News {
         task_id: chat.task_id,
         run_id: origin.run,
+        reviewing: false,
         text,
     });
     let over = news.len().saturating_sub(KEPT);
@@ -105,31 +119,103 @@ fn quoted(title: &str) -> String {
     format!("“{}”", title.trim())
 }
 
-/// The plain line for the chat: what came of `task`, ended `state`.
-fn line(task: &Task, state: RunState) -> Option<String> {
-    let title = quoted(&task.title);
-    let pr = (task.github.as_deref()).and_then(|g| g.pr.as_ref());
-    let ended = match state {
-        RunState::Completed => match pr {
-            Some(p) if p.state == PrState::Merged => {
-                return Some(format!(
-                    "{title} finished. Pull request #{} is merged.",
-                    p.number
-                ));
+/// A turn ending normally doesn't mean the work is finished. Re-read the
+/// review when the report goes out: it can settle without another agent run.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Progress {
+    Finished,
+    Reviewing,
+    NeedsYou,
+    Unfinished,
+    ChecksFailed,
+    Failed,
+    Stopped,
+}
+
+impl Progress {
+    pub(crate) fn read(r: &store::Read<'_>, task: &Task, run: &Run) -> store::Result<Self> {
+        match run.state {
+            RunState::Failed => return Ok(Self::Failed),
+            RunState::Interrupted => return Ok(Self::Stopped),
+            RunState::Completed => {}
+            _ => return Ok(Self::NeedsYou),
+        }
+        let outcome = run.outcome.as_ref();
+        let report = outcome.and_then(|o| o.report.as_ref());
+        if report
+            .is_some_and(|rep| rep.status == ReportStatus::NeedsYou || !rep.questions.is_empty())
+            || !crate::checklist::waited_on(r, task.project_id, task.task_id)?.is_empty()
+        {
+            return Ok(Self::NeedsYou);
+        }
+        if outcome.is_some_and(|o| match &o.verification {
+            Some(v) => v.failed > 0 || v.failed_not_rerun > 0,
+            None => o.checks.iter().any(|c| c.status == CheckStatus::Failed),
+        }) {
+            return Ok(Self::ChecksFailed);
+        }
+        if let Some(g) = task.github.as_deref()
+            && !g.link.read_only()
+            && let Some(pr) = g.pr.as_ref().filter(|p| p.state == PrState::Open)
+        {
+            // A future merge may require approval from the first commit.
+            // That isn't a request to approve each intermediate revision.
+            if (g.approval.is_some() && g.stage == Some(PrStage::Ready))
+                || matches!(g.stage, Some(PrStage::Capped | PrStage::NotReproduced))
+            {
+                return Ok(Self::NeedsYou);
             }
-            Some(p) if p.state == PrState::Open => {
-                return Some(format!(
-                    "{title} finished. Pull request #{} is open.",
-                    p.number
-                ));
+            if pr.failed > 0 || pr.conflict {
+                return Ok(Self::ChecksFailed);
             }
-            _ => "finished",
-        },
-        RunState::Failed => "failed",
-        RunState::Interrupted => "was stopped",
-        _ => return None,
-    };
-    Some(format!("{title} {ended}."))
+            if matches!(
+                g.stage,
+                Some(PrStage::Checking | PrStage::Babysitting | PrStage::Merging)
+            ) {
+                let settings: GithubSettings = r
+                    .get(crate::github::SETTINGS, task.project_id)?
+                    .unwrap_or_default();
+                if settings.mode != GithubMode::Off {
+                    return Ok(match crate::review_loop::next(&settings, g) {
+                        crate::review_loop::Next::Hold(_) => Self::NeedsYou,
+                        _ => Self::Reviewing,
+                    });
+                }
+            }
+        }
+        Ok(
+            if report.is_some_and(|rep| rep.status == ReportStatus::Unfinished) {
+                Self::Unfinished
+            } else {
+                Self::Finished
+            },
+        )
+    }
+
+    pub(crate) fn line(self, task: &Task) -> String {
+        let title = quoted(&task.title);
+        let ended = match self {
+            Self::Finished => "finished",
+            Self::Reviewing => "is still being checked",
+            Self::NeedsYou => "needs you",
+            Self::Unfinished => "is unfinished",
+            Self::ChecksFailed => "has a check or merge problem",
+            Self::Failed => "failed",
+            Self::Stopped => "was stopped",
+        };
+        let mut line = format!("{title} {ended}.");
+        if !matches!(self, Self::Failed | Self::Stopped)
+            && let Some(pr) = task.github.as_deref().and_then(|g| g.pr.as_ref())
+        {
+            let state = match pr.state {
+                PrState::Merged => "merged",
+                PrState::Open => "open",
+                PrState::Closed => "closed",
+            };
+            line.push_str(&format!(" Pull request #{} is {state}.", pr.number));
+        }
+        line
+    }
 }
 
 /// What the chat's agent hears: the line, and what the task's agent said
@@ -154,7 +240,7 @@ fn report(line: &str, run: &Run) -> String {
 /// Whether `task` is still going, as far as the person's summary is
 /// concerned: working, or in Next up to start by itself. One waiting for
 /// the person's go-ahead, or for their answer, is theirs, and alerts so.
-fn going(task: &Task, queue: Option<&QueueView>) -> bool {
+pub(crate) fn going(task: &Task, queue: Option<&QueueView>) -> bool {
     match task.state {
         TaskState::Dispatching | TaskState::Working => true,
         TaskState::Accepted => queue.is_some_and(|q| {
@@ -170,7 +256,8 @@ fn going(task: &Task, queue: Option<&QueueView>) -> bool {
 /// came from gets its line, the chat's agent its report, and the person
 /// their summary once nothing from the chat's cards is going. `quiet` says
 /// whether this end's own item was raised quietly. A side turn of a chat,
-/// or a turn that ends only to be woken again, isn't work ending.
+/// or a turn that ends only to be woken again, isn't work ending. True when
+/// it asked for the chat's report (`crate::chat_report::work_ended`).
 pub(crate) fn ended(
     tx: &mut store::Write<'_>,
     task: &Task,
@@ -178,27 +265,43 @@ pub(crate) fn ended(
     state: RunState,
     quiet: bool,
     now: Timestamp,
-) -> store::Result<()> {
+) -> store::Result<bool> {
     let Some(chat) = chat_of(&tx.read(), task)? else {
-        return Ok(());
+        return Ok(false);
     };
-    let Some(text) = line(task, state) else {
-        return Ok(());
-    };
-    tx.emit(Event::TimelineAppended {
-        task_id: chat.task_id,
-        item: TimelineItem {
-            seq: 0,
-            at: now,
-            run_id: None,
-            item: TimelineBody::Note { text: text.clone() },
-        },
-    })?;
-    let mut news: Vec<News> = tx.read().get(NEWS, chat.task_id)?.unwrap_or_default();
-    news.retain(|n| n.run_id != run.run_id);
+    if !state.is_terminal() {
+        return Ok(false);
+    }
+    let progress = Progress::read(&tx.read(), task, run)?;
+    let reviewing = progress == Progress::Reviewing;
+    let text = progress.line(task);
+    let mut news = pending(&tx.read(), chat.task_id)?;
+    let repeated = reviewing
+        && news
+            .iter()
+            .rev()
+            .find(|n| n.task_id == task.task_id)
+            .is_some_and(|n| n.reviewing);
+    if !repeated {
+        tx.emit(Event::TimelineAppended {
+            task_id: chat.task_id,
+            item: TimelineItem {
+                seq: 0,
+                at: now,
+                run_id: None,
+                item: TimelineBody::Note {
+                    text: text.clone(),
+                    update: None,
+                },
+            },
+        })?;
+    }
+    // Pending checks for one pull request share one of the chat's 20 slots.
+    news.retain(|n| n.run_id != run.run_id && !(n.task_id == task.task_id && n.reviewing));
     news.push(News {
         task_id: task.task_id,
         run_id: run.run_id,
+        reviewing,
         text: report(&text, run),
     });
     let over = news.len().saturating_sub(KEPT);
@@ -207,7 +310,7 @@ pub(crate) fn ended(
     if task.origin.is_some() {
         tell(tx, &chat, Some(task), quiet, now)?;
     }
-    Ok(())
+    crate::chat_report::work_ended(tx, &chat, now)
 }
 
 /// A card leaving Next up may have been the only reason an earlier end was
@@ -265,11 +368,28 @@ fn tell(
         let Some(t) = tasks.iter().find(|t| t.task_id == *id) else {
             continue;
         };
-        let state = task
-            .filter(|ended| ended.task_id == t.task_id)
-            .map_or(t.state, |ended| ended.state);
-        let how = match state {
-            TaskState::Completed => "finished",
+        let t = task.filter(|ended| ended.task_id == t.task_id).unwrap_or(t);
+        let how = match t.state {
+            TaskState::Completed => {
+                let run = t
+                    .current_run
+                    .map(|id| tx.read().history_run(id))
+                    .transpose()?
+                    .flatten();
+                match run
+                    .as_ref()
+                    .map(|run| Progress::read(&tx.read(), t, run))
+                    .transpose()?
+                {
+                    // The watcher raises the real ready or held alert. Don't
+                    // announce that a quiet intermediate check finished.
+                    Some(Progress::Reviewing) => continue,
+                    Some(Progress::NeedsYou) => "need you",
+                    Some(Progress::Unfinished) => "unfinished",
+                    Some(Progress::ChecksFailed) => "need a look",
+                    _ => "finished",
+                }
+            }
             TaskState::Failed => "failed",
             TaskState::Interrupted | TaskState::Archived => "stopped",
             _ => "need you",
@@ -279,7 +399,12 @@ fn tell(
     let (title, body, alert) = match came.as_slice() {
         [] => return Ok(()),
         [(how, one)] => {
-            let how = if *how == "need you" { "needs you" } else { how };
+            let how = match *how {
+                "need you" => "needs you",
+                "need a look" => "needs a look",
+                "unfinished" => "is unfinished",
+                how => how,
+            };
             (
                 format!("{one} {how}"),
                 Some(format!("From the chat {}.", quoted(&chat.title))),
@@ -289,7 +414,14 @@ fn tell(
         _ => {
             let mut parts: Vec<String> = Vec::new();
             let mut lines: Vec<String> = Vec::new();
-            for how in ["need you", "failed", "finished", "stopped"] {
+            for how in [
+                "need you",
+                "failed",
+                "need a look",
+                "unfinished",
+                "finished",
+                "stopped",
+            ] {
                 let named: Vec<String> = came
                     .iter()
                     .filter(|(h, _)| *h == how)
@@ -300,6 +432,7 @@ fn tell(
                 }
                 parts.push(match (how, named.len()) {
                     ("need you", 1) => "1 needs you".into(),
+                    ("need a look", 1) => "1 needs a look".into(),
                     (how, n) => format!("{n} {how}"),
                 });
                 let mut head = how.to_owned();
@@ -307,11 +440,7 @@ fn tell(
                 lines.push(format!("{head}: {}.", crate::github_tools::listed(&named)));
             }
             (
-                format!(
-                    "Work from {} is done: {}",
-                    quoted(&chat.title),
-                    parts.join(", ")
-                ),
+                format!("Work from {}: {}", quoted(&chat.title), parts.join(", ")),
                 Some(lines.join("\n")),
                 Some(AlertType::Batch),
             )

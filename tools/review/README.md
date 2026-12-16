@@ -15,7 +15,9 @@ model and without a shell:
 ## Up and down
 
 Source the toolchain environment from `BUILDING.md` first. It must provide the
-Android SDK, an AVD named `buildphone` and the isolated ADB server (`tcp:5038`).
+Android SDK and the isolated ADB server (`tcp:5038`). To start a new emulator,
+set `OPHIO_REVIEW_AVD` to the name of a disposable x86-64 Android virtual
+device from `emulator -list-avds`. Use only a dedicated test emulator.
 
 ```sh
 bash tools/review/connected.sh up          # or: up --rebuild

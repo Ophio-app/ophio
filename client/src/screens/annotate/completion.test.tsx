@@ -312,7 +312,7 @@ describe("annotation composer", () => {
         .disabled,
     ).toBe(false);
     const review = screen.getByRole("button", { name: "Review and send" });
-    expect(review.getAttribute("aria-disabled")).toBe("true");
+    expect(review.getAttribute("aria-disabled")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
     expect(document.activeElement).toBe(field);
     expect(document.querySelector(".is-composing")).toBeTruthy();
@@ -322,7 +322,9 @@ describe("annotation composer", () => {
     expect(review.getAttribute("aria-disabled")).toBeNull();
     fireEvent.click(screen.getByRole("button", { name: "Target A" }));
     fireEvent.change(field, { target: { value: "Another note" } });
-    expect(screen.getByText(/Choose a mark or General comment/)).toBeTruthy();
+    expect(screen.queryByText(/Choose a mark or General comment/)).toBeNull();
+    fireEvent.click(screen.getByRole("button", { name: "Add comment" }));
+    expect(store.get()[d.id]?.comments.at(-1)).toMatchObject({ text: "Another note", mark_ids: [] });
   });
   it("keeps the picture above the field while typing and shows whole source pictures", async () => {
     HTMLDialogElement.prototype.showModal = function () { this.open = true; };
@@ -356,9 +358,9 @@ describe("annotation composer", () => {
       return true;
     };
     try {
-      expect(document.querySelector(".an-source img")).toBeNull();
+      expect(document.querySelector(".an-source__still")).toBeNull();
       fireEvent.click(screen.getByRole("button", { name: /^Draft/ }));
-      const thumbnail = document.querySelector(".an-source img");
+      const thumbnail = document.querySelector(".an-source__still");
       expect(thumbnail && getComputedStyle(thumbnail).objectFit).toBe("contain");
       fireEvent.click(screen.getByRole("button", { name: /^Pin$/ }));
       fireEvent.click(screen.getByRole("button", { name: "Add pin in center" }));
@@ -448,7 +450,7 @@ describe("preview fallback states", () => {
         />
       </AppProvider>,
     );
-    fireEvent.click(screen.getByRole("button", { name: "Open Development" }));
+    fireEvent.click(screen.getByRole("button", { name: "Open Development in browser" }));
     expect(
       screen.getByRole("button", { name: /Opening preview/ }),
     ).toBeTruthy();
@@ -456,7 +458,7 @@ describe("preview fallback states", () => {
       rejectOpen(new Error("Browser unavailable"));
     });
     expect(screen.getByText("Browser unavailable")).toBeTruthy();
-    expect(screen.getByRole("button", { name: "Open Development" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Open Development in browser" })).toBeTruthy();
   });
   it("disables opening after access is revoked", () => {
     const { app, openExternal } = setup();

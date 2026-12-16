@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
+use crate::api::Subscription;
 use std::collections::{HashMap, HashSet};
 
 const FRAME: usize = 1024 * 1024;
@@ -66,6 +67,7 @@ impl Template {
             usage: None,
             report: None,
             verification: None,
+            struggle: None,
         });
         task.current_run = Some(run.run_id);
         let review = AttentionItem {
@@ -86,6 +88,8 @@ impl Template {
             account_id: None,
             alert: None,
             alert_handled_at: None,
+            schedule_digest: false,
+            schedule_digest_deferred: false,
             agent_update: None,
             new_version: None,
         };
@@ -119,6 +123,7 @@ impl Template {
                     usage: None,
                     report: None,
                     verification: None,
+                    struggle: None,
                 });
                 let review = AttentionItem {
                     child_id: None,
@@ -138,6 +143,8 @@ impl Template {
                     account_id: None,
                     alert: None,
                     alert_handled_at: None,
+                    schedule_digest: false,
+                    schedule_digest_deferred: false,
                     agent_update: None,
                     new_version: None,
                 };
@@ -156,6 +163,7 @@ impl Template {
 fn approval(task: &Task, run: RunId, state: ApprovalState) -> Approval {
     Approval {
         headline: None,
+        why_asked: None,
         facts: Vec::new(),
         approval_id: ApprovalId::new(),
         run_id: run,
@@ -196,6 +204,7 @@ async fn snapshot_for(f: &Fixture, reads_withheld: Option<bool>) -> Snapshot {
         Query::Snapshot {
             reads_withheld,
             account_items: false,
+            schedule_digest: false,
         },
     )
     .await
@@ -206,6 +215,86 @@ async fn snapshot_for(f: &Fixture, reads_withheld: Option<bool>) -> Snapshot {
         }
         _ => panic!("snapshot expected"),
     }
+}
+
+#[tokio::test]
+async fn only_opted_in_phones_receive_digest_attention_in_a_snapshot() {
+    let f = Fixture::new().await;
+    let attention_id = AttentionId::new();
+    let item = AttentionItem {
+        attention_id,
+        kind: AttentionKind::Completed,
+        title: "Morning schedule digest".into(),
+        body: None,
+        task_id: None,
+        run_id: None,
+        child_id: None,
+        approval_id: None,
+        created_at: Timestamp(0),
+        resolved_at: None,
+        priority: 1,
+        topic: None,
+        quiet: false,
+        report_id: None,
+        account_id: None,
+        alert: None,
+        alert_handled_at: None,
+        new_version: None,
+        agent_update: None,
+        schedule_digest: true,
+        schedule_digest_deferred: false,
+    };
+    f.hub
+        .write(|tx| tx.put("attention", attention_id, &item))
+        .unwrap();
+    for schedule_digest in [false, true] {
+        let QueryData::Snapshot(snapshot) = query(
+            &f,
+            Query::Snapshot {
+                reads_withheld: Some(true),
+                account_items: true,
+                schedule_digest,
+            },
+        )
+        .await
+        else {
+            panic!("snapshot expected")
+        };
+        assert_eq!(
+            snapshot
+                .attention
+                .iter()
+                .any(|item| item.attention_id == attention_id),
+            schedule_digest
+        );
+    }
+    let handled = f
+        .hub
+        .submit(
+            &Caller::local_owner(),
+            CommandEnvelope::new(Command::AcknowledgeAttention { attention_id }),
+        )
+        .await;
+    assert_eq!(handled.status, ReceiptStatus::Accepted, "{handled:?}");
+    let QueryData::Snapshot(snapshot) = query(
+        &f,
+        Query::Snapshot {
+            reads_withheld: Some(true),
+            account_items: false,
+            schedule_digest: true,
+        },
+    )
+    .await
+    else {
+        panic!("snapshot expected")
+    };
+    let item = snapshot
+        .attention
+        .iter()
+        .find(|item| item.attention_id == attention_id)
+        .expect("opening the notification keeps the digest discoverable after reconnect");
+    assert!(item.alert_handled_at.is_some());
+    assert!(item.resolved_at.is_none());
 }
 
 #[tokio::test]
@@ -559,6 +648,7 @@ async fn a_chat_connector_reads_every_task_within_the_companion() {
             Query::Snapshot {
                 reads_withheld: None,
                 account_items: false,
+                schedule_digest: false,
             },
         )
         .await
@@ -712,6 +802,7 @@ async fn a_phone_that_cannot_read_withheld_approvals_gets_every_one_or_a_reason(
             Query::Snapshot {
                 reads_withheld: None,
                 account_items: false,
+                schedule_digest: false,
             },
         )
         .await
@@ -758,6 +849,7 @@ impl<'a> Queued<'a> {
             .submit(
                 caller,
                 CommandEnvelope::new(Command::CreateTask {
+                    goal: false,
                     origin: None,
                     from_chat: None,
                     github: None,
@@ -792,6 +884,7 @@ impl<'a> Queued<'a> {
                     place: None,
                     browser: None,
                     conversation: None,
+                    continue_outside: None,
                     access: None,
                     review: None,
                 }),
@@ -987,6 +1080,7 @@ async fn a_task_names_its_model_and_effort_in_a_label() {
             .submit(
                 &Caller::local_owner(),
                 CommandEnvelope::new(Command::CreateTask {
+                    goal: false,
                     origin: None,
                     from_chat: None,
                     github: None,
@@ -1012,6 +1106,7 @@ async fn a_task_names_its_model_and_effort_in_a_label() {
                     place: None,
                     browser: None,
                     conversation: None,
+                    continue_outside: None,
                     access: None,
                     review: None,
                 }),
@@ -1081,6 +1176,7 @@ async fn next_up_asks_before_a_start_that_would_outgrow_a_first_load() {
         .submit(
             &device,
             CommandEnvelope::new(Command::CreateTask {
+                goal: false,
                 origin: None,
                 from_chat: None,
                 github: None,
@@ -1111,6 +1207,7 @@ async fn next_up_asks_before_a_start_that_would_outgrow_a_first_load() {
                 place: None,
                 browser: None,
                 conversation: None,
+                continue_outside: None,
                 access: None,
                 review: None,
             }),
@@ -1528,6 +1625,8 @@ async fn snapshot_preserves_live_reasons_and_grants() {
         account_id: None,
         alert: None,
         alert_handled_at: None,
+        schedule_digest: false,
+        schedule_digest_deferred: false,
         agent_update: None,
         new_version: None,
     };
@@ -1575,7 +1674,7 @@ async fn snapshot_preserves_live_reasons_and_grants() {
             .hub
             .read(|r| {
                 let mut snapshot = crate::history::always(r, &g)?;
-                crate::history::fill(r, &g, &mut snapshot, true, false)?;
+                crate::history::fill(r, &g, &mut snapshot, true, false, false, false)?;
                 Ok(snapshot)
             })
             .unwrap();
@@ -1655,7 +1754,7 @@ async fn snapshot_skips_finished_history_beyond_its_budget() {
                 store::take_read_cost();
                 RELATED_READS.with(|n| n.set(0));
                 let mut snapshot = crate::history::always(r, &g)?;
-                crate::history::fill(r, &g, &mut snapshot, true, false)?;
+                crate::history::fill(r, &g, &mut snapshot, true, false, false, false)?;
                 let cost = (RELATED_READS.with(|n| n.get()), store::take_read_cost());
                 eprintln!("snapshot read cost (related queries, (rows, bytes)): {cost:?}");
                 assert!(snapshot.tasks.contains(&template.task));
@@ -1695,7 +1794,7 @@ async fn unrelated_finished_history_does_not_increase_read_cost() {
                 let g = protocol::auth::Grants::owner();
                 store::take_read_cost();
                 let start = std::time::Instant::now();
-                crate::history::task(r, &g, template.task.task_id)?;
+                crate::history::task(r, &g, template.task.task_id, false)?;
                 let task = store::take_read_cost();
                 crate::history::page(
                     r,
@@ -1706,6 +1805,7 @@ async fn unrelated_finished_history_does_not_increase_read_cost() {
                         task_id: template.task.task_id,
                     },
                     1,
+                    false,
                 )?;
                 let page = store::take_read_cost();
                 crate::history::live_weight(r)?;
@@ -1935,6 +2035,14 @@ async fn queue_dependency_summaries_preserve_outcomes_and_skip_diffs() {
         f.hub.write(|tx| tx.put("run", run.run_id, &run)).unwrap();
         check(&queue, reason, 1);
     }
+    let cleanup_pending = Run {
+        cleanup_pending: true,
+        ..run.clone()
+    };
+    f.hub
+        .write(|tx| tx.put("run", cleanup_pending.run_id, &cleanup_pending))
+        .unwrap();
+    check(&queue, Some("A prerequisite requires reconciliation"), 1);
     for field in ["still_active", "unknowns"] {
         let mut changed = run.clone();
         let outcome = changed.outcome.as_mut().unwrap();
@@ -1986,5 +2094,284 @@ async fn queue_dependency_summaries_preserve_outcomes_and_skip_diffs() {
     check(&queue, Some("Waiting for a prerequisite"), 0);
     queue.items.remove(1);
     check(&queue, Some("A prerequisite was removed"), 0);
+    f.close().await;
+}
+
+const CLEANUP_LOCATION: &str = "/home/sam/project/private-cleanup-location";
+const CLEANUP_ID: &str = "opaque-cleanup-review-id";
+
+fn write_cleanup_review(f: &Fixture, run_id: RunId) -> u64 {
+    use protocol::health_facts::*;
+    f.hub
+        .write(|tx| {
+            let mut run: Run = tx.read().require("run", run_id)?;
+            run.outcome.as_mut().unwrap().report = Some(RunReport {
+                status: ReportStatus::NeedsYou,
+                questions: vec![],
+                remaining: vec![],
+                new_work: vec![],
+                scheduled: Some(ScheduledRunSummary {
+                    headline: "Clean-up finished".into(),
+                    findings: vec!["One item to review".into()],
+                    actions: vec!["No files removed".into()],
+                    nothing_new: false,
+                    cleanup: Some(CleanupRunReview {
+                        candidates: vec![CleanupReviewItem {
+                            id: Some(CLEANUP_ID.into()),
+                            kind: CleanupKind::BuildFolder,
+                            class: CleanupClass::ProjectApproval,
+                            location: CLEANUP_LOCATION.into(),
+                            bytes: Some(4096),
+                            reason: "Old build".into(),
+                        }],
+                        results: vec![CleanupActionResult {
+                            id: CLEANUP_ID.into(),
+                            status: CleanupActionStatus::Skipped,
+                            bytes: None,
+                            reason: None,
+                        }],
+                    }),
+                }),
+            });
+            tx.put("run", run_id, &run)?;
+            tx.emit(Event::RunUpserted { run: Box::new(run) })
+        })
+        .unwrap()
+}
+
+fn assert_cleanup_review(run: &Run, allowed: bool) {
+    let scheduled = run
+        .outcome
+        .as_ref()
+        .unwrap()
+        .report
+        .as_ref()
+        .unwrap()
+        .scheduled
+        .as_ref()
+        .unwrap();
+    assert_eq!(scheduled.headline, "Clean-up finished");
+    assert_eq!(scheduled.findings, ["One item to review"]);
+    assert_eq!(scheduled.actions, ["No files removed"]);
+    let wire = serde_json::to_string(run).unwrap();
+    assert_eq!(scheduled.cleanup.is_some(), allowed);
+    assert_eq!(wire.contains(CLEANUP_LOCATION), allowed);
+    assert_eq!(wire.contains(CLEANUP_ID), allowed);
+    assert_eq!(wire.contains("\"cleanup\":"), allowed);
+}
+
+fn snapshot_query() -> Query {
+    Query::Snapshot {
+        reads_withheld: Some(true),
+        account_items: false,
+        schedule_digest: false,
+    }
+}
+
+#[tokio::test]
+async fn cleanup_review_in_run_queries_is_for_managing_devices_only() {
+    let f = Fixture::new().await;
+    let manager = f.device().await;
+    assert!(manager.grants.admin);
+    let ordinary = pair(&f.hub, 2).await;
+    assert!(ordinary.grants.tasks && !ordinary.grants.admin);
+    let project = f.project().await;
+    let task =
+        Template::new(&f, project)
+            .await
+            .record(&f, project, TaskState::Completed, 1_000, 16);
+    let run_id = task.current_run.unwrap();
+    write_cleanup_review(&f, run_id);
+    let channel = ChannelIdentityId::new();
+    f.hub
+        .write(|tx| {
+            tx.put(
+                "channel",
+                channel,
+                &ChannelIdentity {
+                    id: channel,
+                    channel: ChannelKind::Telegram,
+                    external_user: "1".into(),
+                    external_chat: "2".into(),
+                    display_name: "Synthetic channel".into(),
+                    linked_at: Timestamp(0),
+                    revoked_at: None,
+                    grants: Grants::owner(),
+                    project_id: None,
+                },
+            )
+        })
+        .unwrap();
+    let chat = Caller {
+        principal: Principal::Channel {
+            identity_id: channel,
+        },
+        grants: Grants::owner(),
+    };
+    for (caller, agent, allowed) in [
+        (&ordinary, false, false),
+        (&Caller::local_owner(), false, false),
+        (&chat, false, false),
+        (&manager, true, false),
+        (&manager, false, true),
+    ] {
+        for query in [
+            snapshot_query(),
+            Query::TaskHistory {
+                project_id: project,
+                from: TaskCursor {
+                    updated_at: task.updated_at,
+                    task_id: task.task_id,
+                },
+                limit: 5,
+            },
+            Query::Task {
+                task_id: task.task_id,
+            },
+            Query::Run { run_id },
+        ] {
+            let data = if agent {
+                f.hub.agent_query(caller, query).await.unwrap()
+            } else {
+                f.hub.query(caller, query).await.unwrap()
+            };
+            let runs = match data {
+                QueryData::Snapshot(snapshot) => snapshot.runs,
+                QueryData::TaskHistory { records, .. } | QueryData::Task { records } => {
+                    records.runs
+                }
+                QueryData::Run { run, .. } => vec![*run],
+                _ => panic!("expected run data"),
+            };
+            assert_cleanup_review(
+                runs.iter().find(|run| run.run_id == run_id).unwrap(),
+                allowed,
+            );
+        }
+    }
+    let report = f
+        .hub
+        .query(
+            &manager,
+            Query::ReportPreview {
+                salt: "a".repeat(32),
+                extras: vec![protocol::reports::ReportExtra::TaskTranscript {
+                    task_id: task.task_id,
+                }],
+            },
+        )
+        .await
+        .unwrap();
+    assert!(matches!(report, QueryData::ReportPreview { .. }));
+    let report = serde_json::to_string(&report).unwrap();
+    assert!(!report.contains(CLEANUP_LOCATION));
+    assert!(!report.contains(CLEANUP_ID));
+    f.close().await;
+}
+
+fn assert_cleanup_event(envelope: &EventEnvelope, seq: u64, run_id: RunId, allowed: bool) {
+    let Event::RunUpserted { run } = &envelope.event else {
+        panic!("expected run event");
+    };
+    assert_eq!(envelope.seq, seq);
+    assert_eq!(run.run_id, run_id);
+    assert_cleanup_review(run, allowed);
+}
+
+#[tokio::test]
+async fn cleanup_review_in_live_and_replayed_events_uses_current_device_grants() {
+    let f = Fixture::new().await;
+    let manager = f.device().await;
+    let ordinary = pair(&f.hub, 2).await;
+    let project = f.project().await;
+    let task =
+        Template::new(&f, project)
+            .await
+            .record(&f, project, TaskState::Completed, 1_000, 16);
+    let run_id = task.current_run.unwrap();
+    let mut manager_feed = f.hub.subscribe(&manager, None).await.unwrap();
+    let mut ordinary_feed = f.hub.subscribe(&ordinary, None).await.unwrap();
+    let mut agent_feed = f.hub.agent_subscribe(&manager, None).await.unwrap();
+    let seq = write_cleanup_review(&f, run_id);
+    async fn next(subscription: &mut Subscription, seq: u64) -> Arc<EventEnvelope> {
+        tokio::time::timeout(WAIT, async {
+            loop {
+                if let Outbound::Event(event) = subscription.live.recv().await.unwrap()
+                    && event.seq == seq
+                {
+                    return event;
+                }
+            }
+        })
+        .await
+        .unwrap()
+    }
+    for (feed, allowed) in [
+        (&mut ordinary_feed, false),
+        (&mut agent_feed, false),
+        (&mut manager_feed, true),
+    ] {
+        assert_cleanup_event(next(feed, seq).await.as_ref(), seq, run_id, allowed);
+    }
+
+    let (page, _) = f.hub.backlog(&manager, seq - 1, seq, 20).await.unwrap();
+    let Backlog::Events(events) = page else {
+        panic!("expected journal events")
+    };
+    assert_cleanup_event(&events[0], seq, run_id, true);
+    let (page, _) = f
+        .hub
+        .agent_backlog(&manager, seq - 1, seq, 20)
+        .await
+        .unwrap();
+    let Backlog::Events(events) = page else {
+        panic!("expected journal events")
+    };
+    assert_cleanup_event(&events[0], seq, run_id, false);
+
+    // Keep using the old credentials and the existing subscription after a demotion.
+    let Principal::Device { device_id } = manager.principal else {
+        panic!("expected a device")
+    };
+    f.hub
+        .write(|tx| {
+            let mut stored: crate::identity::Device = tx.read().require("device", device_id)?;
+            stored.record.grants.admin = false;
+            tx.put("device", device_id, &stored)
+        })
+        .unwrap();
+    let next_seq = write_cleanup_review(&f, run_id);
+    assert_cleanup_event(
+        next(&mut manager_feed, next_seq).await.as_ref(),
+        next_seq,
+        run_id,
+        false,
+    );
+    let QueryData::Run { run, .. } = f.hub.query(&manager, Query::Run { run_id }).await.unwrap()
+    else {
+        panic!("expected a run")
+    };
+    assert_cleanup_review(&run, false);
+
+    let subscription = f.hub.subscribe(&manager, Some(seq - 1)).await.unwrap();
+    let (page, through) = f.hub.backlog(&manager, seq - 1, seq, 20).await.unwrap();
+    assert_eq!(through, seq);
+    let (agent_page, through) = f
+        .hub
+        .agent_backlog(&manager, seq - 1, seq, 20)
+        .await
+        .unwrap();
+    assert_eq!(through, seq);
+    for backlog in [subscription.backlog, page, agent_page] {
+        let Backlog::Events(events) = backlog else {
+            panic!("expected journal events")
+        };
+        assert_cleanup_event(
+            events.iter().find(|event| event.seq == seq).unwrap(),
+            seq,
+            run_id,
+            false,
+        );
+    }
     f.close().await;
 }

@@ -1,15 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { HarnessInfo, ModelOption } from "../../protocol/types";
+import type { HarnessInfo, HarnessKind, ModelOption } from "../../protocol/types";
 import type { Memory } from "./effortMemory";
 import { modelName } from "./catalog";
 
-/** A full Claude version pins the model; Codex's alias:false does not establish this. */
-export function isFixedModel(model: ModelOption): boolean {
-  return /^claude-(?:[a-z]+-\d+(?:-\d+)?|\d+(?:-\d+)?-[a-z]+)(?:[-@]\d{8})?(?:\[1m\])?$/.test(model.id);
+/** Claude Code pins full model versions. Other agents may publish the same IDs without that guarantee. */
+export function isFixedModel(model: ModelOption, harness: HarnessKind = "claude_code"): boolean {
+  return harness === "claude_code" && /^claude-(?:[a-z]+-\d+(?:-\d+)?|\d+(?:-\d+)?-[a-z]+)(?:[-@]\d{8})?(?:\[1m\])?$/.test(model.id);
 }
 
 /** Human-readable picker text, even when native catalogs label exact twins with IDs. */
-export function pickerModelLabel(model: ModelOption, harnessDisplayName?: string): string {
+export function pickerModelLabel(model: ModelOption, harnessDisplayName?: string, harness?: HarnessKind): string {
   const id = model.id;
   const name = model.label === id ? modelName(id) : model.label;
   let readable = name === id ? id.replace(/[-_]+/g, " ").replace(/\b[a-z]/g, c => c.toUpperCase()) : name;
@@ -24,7 +24,7 @@ export function pickerModelLabel(model: ModelOption, harnessDisplayName?: string
     readable = readable.replace(new RegExp(`(?:[-@ ]${compact})$`), "");
     readable += ` · ${date[1]}-${date[2]}-${date[3]}`;
   }
-  if (isFixedModel(model)) readable += " · fixed";
+  if (isFixedModel(model, harness)) readable += " · fixed";
   return readable;
 }
 
@@ -55,9 +55,9 @@ function version(model: ModelOption): number {
 }
 
 /** The expanded list groups families, newest first, with fixed versions last. */
-export function orderExtraModels(models: ModelOption[]): ModelOption[] {
-  return [...models].sort((a, b) => Number(isFixedModel(a)) - Number(isFixedModel(b)) ||
-    family(a).localeCompare(family(b), "en") || version(b) - version(a) || b.id.localeCompare(a.id, "en"));
+export function compareExtraModels(a: ModelOption, b: ModelOption, aTool?: HarnessKind, bTool?: HarnessKind): number {
+  return Number(isFixedModel(a, aTool)) - Number(isFixedModel(b, bTool)) ||
+    family(a).localeCompare(family(b), "en") || version(b) - version(a) || b.id.localeCompare(a.id, "en");
 }
 
 /** Four explicit choices; the agent's default remains a separate caller-owned pill. */
@@ -92,11 +92,11 @@ export function shortlistModels(harness: HarnessInfo, current: string | null, me
     const newestVersion = Math.max(...members.map(version));
     const latest = members.filter(m => version(m) === newestVersion);
     add(latest.find(m => m.id === family(m).replace(/^claude-/, ""))?.id ??
-      latest.find(m => !isFixedModel(m))?.id ?? latest[0]?.id);
+      latest.find(m => !isFixedModel(m, harness.kind))?.id ?? latest[0]?.id);
   }
   // Fill spare places with current alternatives, then older aliases, then pins.
-  for (const model of models.filter(m => !isFixedModel(m)).sort((a, b) => version(b) - version(a))) add(model.id);
-  for (const model of models.filter(isFixedModel).sort((a, b) => version(b) - version(a))) add(model.id);
+  for (const model of models.filter(m => !isFixedModel(m, harness.kind)).sort((a, b) => version(b) - version(a))) add(model.id);
+  for (const model of models.filter(m => isFixedModel(m, harness.kind)).sort((a, b) => version(b) - version(a))) add(model.id);
   const result = models.filter(m => selected.has(m.id));
   if (unavailable) {
     return [{ id: current!, label: current!, is_default: false, suggested_for_computer_use: false }, ...result];

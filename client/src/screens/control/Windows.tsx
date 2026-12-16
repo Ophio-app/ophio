@@ -19,7 +19,7 @@ import { StateLine } from "../../design/StateLine";
 import { Age } from "../../design/Age";
 import { Sheet } from "../../design/Sheet";
 import { announce } from "../../design/Announcer";
-import { Screen } from "../../shell/Screen";
+import { Screen, useRoute } from "../../shell/Screen";
 import type {
   WindowAction,
   WindowActionReceipt,
@@ -50,7 +50,8 @@ export default function Windows({ route }: RouteProps<"windows">) {
   const caps = useHost((s) => s.capabilities?.window_actions);
   const hostCaps = useHost((s) => s.capabilities);
   const media = useMedia(target, visible && !!grants?.view);
-  const control = useControl(route.targetId, media.latest, visible);
+  const navigation = useRoute();
+  const control = useControl(route.targetId, media.latest, visible, navigation);
   const run = useCommand();
   const lastCommand = useStore(session.commands, (all) =>
     Object.values(all)
@@ -237,7 +238,7 @@ export default function Windows({ route }: RouteProps<"windows">) {
               target={target}
               canvas={media.canvas} backdrop={media.backdrop} onRegion={media.setRegion}
               picture={media.picture}
-              enabled={false}
+              hasControl={control.mine}
               send={() => false}
               retry={media.retry}
             />
@@ -432,10 +433,10 @@ export default function Windows({ route }: RouteProps<"windows">) {
         open={!!closing && visible}
         title="Close this window?"
         onClose={() => setClosing(null)}
-        footer={
+        footer={<>
+          <Button onClick={() => setClosing(null)}>Cancel</Button>
           <Button
             variant="stop"
-            block
             disabled={!ready || !closing}
             onClick={() => {
               if (!closing) return;
@@ -448,7 +449,7 @@ export default function Windows({ route }: RouteProps<"windows">) {
           >
             Request close
           </Button>
-        }
+        </>}
       >
         <p className="windows-close-title">{closing?.title}</p>
         <p>
@@ -456,16 +457,6 @@ export default function Windows({ route }: RouteProps<"windows">) {
           assuming the window has closed.
         </p>
         {warn.check}
-        {control.mine && (
-          <SafetyActions
-            target={target}
-            human
-            onLeave={() => {
-              setClosing(null);
-              control.leave();
-            }}
-          />
-        )}
       </Sheet>
     </Screen>
   );

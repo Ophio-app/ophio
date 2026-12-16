@@ -128,7 +128,7 @@ function frontmatter(text: string): Record<string, string> {
   return out;
 }
 
-const HARNESS: Record<string, HarnessKind> = { claude: "claude_code", claude_code: "claude_code", codex: "codex" };
+const HARNESS: Record<string, HarnessKind> = { claude: "claude_code", claude_code: "claude_code", codex: "codex", antigravity: "antigravity" };
 const PERMISSION: Record<string, LaunchPolicy> = { default: "standard", acceptEdits: "accept_edits", bypassPermissions: "bypass_permissions" };
 
 function entry(kind: CatalogKind, source: CatalogSource, id: string, hostPath: string, text: string, digest: string, library: CatalogEntry["library"]): CatalogEntry {

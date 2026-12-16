@@ -9,6 +9,7 @@ import type { HarnessKind } from "./HarnessKind";
 import type { NewVersionAlert } from "./NewVersionAlert";
 import type { ProjectId } from "./ProjectId";
 import type { ReportAlert } from "./ReportAlert";
+import type { ScheduleDigestAlert } from "./ScheduleDigestAlert";
 import type { SignInAlert } from "./SignInAlert";
 import type { TaskId } from "./TaskId";
 import type { Tier } from "./Tier";
@@ -72,6 +73,19 @@ new_version?: NewVersionAlert,
  * Agent release/model news; sent only when Watch advertises agent_updates.
  */
 agent_update?: AgentUpdateNotice, 
+/**
+ * Only sent when Watch advertises `schedule_digest_v1`.
+ */
+schedule_digest?: ScheduleDigestAlert, 
+/**
+ * Held for the morning schedule digest, and so sent quiet. Unlike
+ * another quiet alert, the phone doesn't count it as raised: if the
+ * computer lets it go before the digest (the person turned grouping
+ * off), it comes again under the same id, no longer held, and rises
+ * then. Only set for a phone whose `Watch` advertises
+ * `schedule_digest_v1`; any other phone was never told it was held.
+ */
+schedule_digest_held?: boolean, 
 /**
  * What the notification is about, in the types the person chooses
  * by. Older computers send none; the phone then works it out. A type

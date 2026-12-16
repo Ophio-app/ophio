@@ -119,8 +119,11 @@ class LinuxArchiveTests(unittest.TestCase):
                 # A stale companion is refused before dist is even created,
                 # including public preparation and ordinary local packaging.
                 for mode, public_mode, wrong_pin in (("0", "1", personal), ("0", "0", personal), ("1", "0", public)):
-                    with self.subTest(mode=mode, public_mode=public_mode), mock.patch.dict(os.environ, {
+                    with self.subTest(mode=mode, public_mode=public_mode), mock.patch(
+                        "sign_android.PUBLIC_CERTIFICATE", public.decode("ascii")
+                    ), mock.patch.dict(os.environ, {
                         "OPHIO_PERSONAL_SIGNING": mode, "OPHIO_PUBLIC_RELEASE": public_mode,
+                        "OPHIO_PERSONAL_CERT_SHA256": personal.decode("ascii"),
                     }):
                         (release / "ophio").write_bytes(executable + wrong_pin)
                         with self.assertRaisesRegex(release_common.ReleaseError, "rebuild.*OPHIO_PERSONAL_SIGNING"):
@@ -184,6 +187,53 @@ class LinuxArchiveTests(unittest.TestCase):
                 (evidence / "license-report.json").write_text(json.dumps(report), encoding="utf-8")
                 with self.assertRaises(release_common.ReleaseError):
                     package_artifacts.linux()
+
+
+class PackageCommonTests(unittest.TestCase):
+    """The shared packaging prologue chooses the archives' timestamps."""
+
+    def run_prologue(self, *, epoch: str | None, commit: bool):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            (root / "scripts").mkdir()
+            common = release_common.ROOT / "scripts/package-common.sh"
+            (root / "scripts/package-common.sh").write_text(common.read_text(encoding="utf-8"), encoding="utf-8")
+            (root / "scripts/package-artifacts.py").write_text(
+                "import os\nprint('epoch=' + os.environ['SOURCE_DATE_EPOCH'])\n", encoding="utf-8"
+            )
+            environment = {k: v for k, v in os.environ.items() if not k.startswith("GIT_")}
+            environment.pop("SOURCE_DATE_EPOCH", None)
+            environment.pop("BUILD_ENV_FILE", None)
+            environment.update(
+                GIT_CEILING_DIRECTORIES=str(root.parent), GIT_CONFIG_GLOBAL=os.devnull,
+                GIT_CONFIG_NOSYSTEM="1", CARGO_TARGET_DIR=str(root / "target"),
+            )
+            if epoch is not None:
+                environment["SOURCE_DATE_EPOCH"] = epoch
+            if commit:
+                git = ["git", "-c", "user.name=Fixture", "-c", "user.email=fixture@example.invalid"]
+                for args in (["init", "-q"], ["commit", "-q", "--allow-empty", "-m", "start", "--date=@1600000000"]):
+                    subprocess.run(git + args, cwd=root, env=dict(environment, GIT_COMMITTER_DATE="@1600000000"),
+                                   check=True, capture_output=True)
+            return subprocess.run(
+                ["bash", "-c", "source scripts/package-common.sh"], cwd=root, env=environment,
+                capture_output=True, text=True, encoding="utf-8", stdin=subprocess.DEVNULL,
+            )
+
+    def test_build_time_comes_from_the_environment_or_the_last_commit(self):
+        given = self.run_prologue(epoch="1700000000", commit=False)
+        self.assertEqual((given.returncode, given.stdout), (0, "epoch=1700000000\n"), given.stderr)
+        committed = self.run_prologue(epoch=None, commit=True)
+        self.assertEqual((committed.returncode, committed.stdout), (0, "epoch=1600000000\n"), committed.stderr)
+
+    def test_missing_or_malformed_build_time_stops_before_packaging(self):
+        # Outside a Git checkout git log fails; `export VAR=$(...)` once hid
+        # that and handed packaging an empty timestamp.
+        for epoch in (None, "", "yesterday", "-1"):
+            with self.subTest(epoch=epoch):
+                result = self.run_prologue(epoch=epoch, commit=False)
+                self.assertNotEqual(result.returncode, 0)
+                self.assertNotIn("epoch=", result.stdout)
 
 
 if __name__ == "__main__":

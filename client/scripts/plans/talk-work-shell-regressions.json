@@ -1825,7 +1825,7 @@
     "text": 2,
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -1837,8 +1837,24 @@
         300
       ],
       [
+        "click",
+        "Previews",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      [
+        "wait",
+        200
+      ],
+      [
         "eval",
-        "(()=>{const e=document.querySelector('#control-previews');const b=e?.closest('.screen__body');if(e&&b)b.scrollTop+=e.getBoundingClientRect().top-b.getBoundingClientRect().top})()"
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      [
+        "wait",
+        200
       ],
       [
         "eval",

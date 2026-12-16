@@ -137,6 +137,7 @@ impl Desktop {
                 },
                 capture: Availability::Available,
                 input: Availability::Available,
+                features: Some(vec![]),
             },
             queue: Arc::new(NativeQueue::new(delay)),
         }
@@ -273,6 +274,7 @@ async fn revoke_acknowledgement_fences_queued_native_actions() {
             Query::Snapshot {
                 reads_withheld: None,
                 account_items: false,
+                schedule_digest: false,
             },
         )
         .await
@@ -465,6 +467,7 @@ async fn failed_barrier_refuses_both_human_admissions_until_pause_recovers() {
             Query::Snapshot {
                 reads_withheld: None,
                 account_items: false,
+                schedule_digest: false,
             },
         )
         .await

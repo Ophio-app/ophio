@@ -134,6 +134,8 @@ async fn start(
     let adapter = harness_claude::ClaudeAdapter::with_binary(review.binary.clone());
     let broker = Arc::new(Broker {
         binding: BridgeBinding {
+            helper_exposure: Default::default(),
+            proposal_exposure: Default::default(),
             run_id: RunId::new(),
             target_id: None,
             computer_use: false,
@@ -165,6 +167,8 @@ async fn start(
     .await
     .unwrap();
     let bridge = (mode == TaskMode::Work).then(|| ToolBridge {
+        helper_exposure: Default::default(),
+        proposal_exposure: Default::default(),
         server_name: "computer".into(),
         command: env!("CARGO_BIN_EXE_computer-mcp").into(),
         args: Vec::new(),
@@ -183,6 +187,7 @@ async fn start(
         check_names: vec![],
     });
     let spec = RunSpec {
+        started_by: ports::RunStarter::Ophio,
         run_id: broker.binding.run_id,
         task_id: TaskId::new(),
         cwd: review.project.clone(),
@@ -195,6 +200,7 @@ async fn start(
         effort: None,
         launch_policy: None,
         resume_session: None,
+        fork_from: None,
         resume_from_mode: None,
         mission: None,
         branch: None,
@@ -209,6 +215,7 @@ async fn start(
         sandbox: None,
         web: false,
         disabled: Default::default(),
+        helper_policy: None,
     };
     let run = adapter.start_run(spec).await.unwrap();
     Started {

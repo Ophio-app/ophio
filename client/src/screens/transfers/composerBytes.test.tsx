@@ -384,11 +384,12 @@ it("Send uploads a replacement from the capture inbox with the same name and siz
   expect(composer.get()).toMatchObject({ fileName: "notes.txt", fileSize: 3 });
   // The replaced bytes are let go.
   expect(await transferBytes.get(composerFileKey(app.profile.profileId, first))).toBeNull();
-  // Back in Library, the name and size Send shows are unchanged. Send.
+  // Library sees the new file ID before its bytes are ready. A click while
+  // Send is disabled would be discarded, not queued for the read to finish.
+  await vi.waitFor(() => expect(sendButton(library.container).disabled).toBe(false));
   fireEvent.click(sendButton(library.container));
   await advance(1000);
-  // Reading the replacement's bytes is real storage work, slower when the whole suite runs.
-  await vi.waitFor(() => expect(startUpload).toHaveBeenCalledOnce());
+  expect(startUpload).toHaveBeenCalledOnce();
   const [name, blob] = startUpload.mock.calls[0]!;
   expect(name).toBe("notes.txt");
   expect(await blob.text()).toBe("new");

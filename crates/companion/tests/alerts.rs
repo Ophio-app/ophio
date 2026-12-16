@@ -10,6 +10,7 @@ use protocol::{
     event::Event,
     ids::*,
     model::{AttentionItem, AttentionKind},
+    schedules::DIGEST_FEATURE,
     time::Timestamp,
 };
 use std::time::Duration;
@@ -35,9 +36,11 @@ fn alert(kind: AttentionKind, at: i64) -> Alert {
         sign_in: None,
         new_version: None,
         agent_update: None,
+        schedule_digest: None,
         alert_type: None,
         follow: false,
         project_tier: None,
+        schedule_digest_held: false,
     }
 }
 fn item(alert: &Alert, resolved: bool) -> AttentionItem {
@@ -61,6 +64,8 @@ fn item(alert: &Alert, resolved: bool) -> AttentionItem {
         alert_handled_at: None,
         new_version: None,
         agent_update: None,
+        schedule_digest: alert.schedule_digest.is_some(),
+        schedule_digest_deferred: false,
     }
 }
 async fn watching(fixture: &Fixture) -> support::Client {
@@ -76,6 +81,7 @@ async fn watching_quietly(fixture: &Fixture, quiet: bool) -> support::Client {
             sign_in: false,
             new_version: false,
             agent_updates: false,
+            features: vec![],
             handled: vec![],
             types: false,
         })
@@ -371,6 +377,7 @@ async fn muting_a_project_sends_a_phone_choosing_by_type_its_alerts_quiet() {
             sign_in: false,
             new_version: false,
             agent_updates: false,
+            features: vec![],
             handled: vec![],
             types: true,
         })
@@ -432,6 +439,7 @@ async fn a_reconnect_behind_a_full_list_names_what_the_phone_shows_that_closed_m
             sign_in: false,
             new_version: false,
             agent_updates: false,
+            features: vec![],
             handled: vec![],
             types: false,
         })
@@ -497,6 +505,7 @@ async fn watch_names_a_bounded_list() {
             sign_in: false,
             new_version: false,
             agent_updates: false,
+            features: vec![],
             handled: vec![],
             types: false,
         })
@@ -616,6 +625,7 @@ async fn report_alerts_require_the_watch_capability_in_lists_and_live_events() {
             sign_in: false,
             new_version: false,
             agent_updates: false,
+            features: vec![],
             handled: vec![],
             types: false,
         })
@@ -702,6 +712,7 @@ async fn sign_in_alerts_reach_only_a_phone_that_says_it_reads_them() {
             sign_in: true,
             new_version: false,
             agent_updates: false,
+            features: vec![],
             handled: vec![],
             types: false,
         })
@@ -770,6 +781,7 @@ async fn new_version_alerts_reach_only_a_phone_that_says_it_reads_them() {
             sign_in: false,
             new_version: true,
             agent_updates: false,
+            features: vec![],
             handled: vec![],
             types: true,
         })
@@ -808,6 +820,7 @@ async fn agent_update_alerts_require_capability_and_clear_when_resolved() {
             sign_in: false,
             new_version: false,
             agent_updates: true,
+            features: vec![],
             handled: vec![],
             types: true,
         })
@@ -855,6 +868,218 @@ async fn agent_update_alerts_require_capability_and_clear_when_resolved() {
     fixture.stop().await;
 }
 
+#[tokio::test]
+async fn one_antigravity_alert_cannot_hide_an_older_phones_other_alerts() {
+    use protocol::agent_updates::{AgentUpdateNotice, AgentUpdateNoticeKind};
+    use protocol::alerts::ANTIGRAVITY_FEATURE;
+    let fixture = Fixture::new().await;
+    let task = Alert {
+        harness: HarnessKind::Antigravity,
+        ..alert(AttentionKind::Question, 10)
+    };
+    // A notice can also name the new agent only inside its update details.
+    let news = Alert {
+        agent_update: Some(Box::new(AgentUpdateNotice {
+            harness: HarnessKind::Antigravity,
+            kind: AgentUpdateNoticeKind::Behind,
+            version: None,
+            models: vec![],
+        })),
+        ..alert(AttentionKind::Completed, 11)
+    };
+    let normal = alert(AttentionKind::Approval, 12);
+    let batch = [task, news, normal.clone()];
+    fixture
+        .hub
+        .alerts
+        .lock()
+        .unwrap()
+        .extend(batch.iter().cloned().map(|a| (a, true)));
+    let mut old = fixture.authenticated(ConnectionKind::Alerts).await;
+    let mut current = fixture.authenticated(ConnectionKind::Alerts).await;
+    for (client, features, expected) in [
+        (&mut old, vec![], vec![normal]),
+        (
+            &mut current,
+            vec![ANTIGRAVITY_FEATURE.into()],
+            batch.to_vec(),
+        ),
+    ] {
+        client
+            .send(&AlertClientFrame::Watch {
+                showing: vec![],
+                quiet: true,
+                reports: true,
+                sign_in: true,
+                new_version: true,
+                agent_updates: true,
+                features,
+                handled: vec![],
+                types: true,
+            })
+            .await;
+        let AlertServerFrame::Open { alerts, .. } = client.receive().await else {
+            panic!("open list first");
+        };
+        assert_eq!(alerts, expected);
+    }
+    // Each fresh alert is also filtered on the live connection. The old
+    // phone's first frame must be the ordinary approval, not an unknown agent.
+    for mut raised in batch {
+        raised.attention_id = AttentionId::new();
+        fixture
+            .hub
+            .alerts
+            .lock()
+            .unwrap()
+            .push((raised.clone(), true));
+        fixture.hub.publish(Event::AttentionUpserted {
+            item: item(&raised, false),
+        });
+        let ordinary = raised.kind == AttentionKind::Approval;
+        let expected = AlertServerFrame::Raised {
+            alert: Box::new(raised),
+        };
+        assert_eq!(current.receive::<AlertServerFrame>().await, expected);
+        if ordinary {
+            assert_eq!(old.receive::<AlertServerFrame>().await, expected);
+        }
+    }
+    fixture.stop().await;
+}
+
+#[tokio::test]
+async fn schedule_digest_alerts_require_the_watch_feature() {
+    let fixture = Fixture::new().await;
+    let digest = Alert {
+        schedule_digest: Some(Box::new(protocol::alerts::ScheduleDigestAlert {
+            runs: 3,
+            needs_you: 1,
+            daytime: false,
+        })),
+        ..alert(AttentionKind::Completed, 10)
+    };
+    let urgent = alert(AttentionKind::Question, 11);
+    (fixture.hub.alerts.lock().unwrap()).extend([(digest.clone(), true), (urgent.clone(), true)]);
+
+    // An older watch omits the feature. Its ordinary alerts are unchanged.
+    let mut old = watching(&fixture).await;
+    let AlertServerFrame::Open { alerts, .. } = old.receive().await else {
+        panic!("open list first");
+    };
+    assert_eq!(alerts, vec![urgent.clone()]);
+    let mut current = fixture.authenticated(ConnectionKind::Alerts).await;
+    current
+        .send(&AlertClientFrame::Watch {
+            showing: vec![],
+            quiet: true,
+            reports: false,
+            sign_in: false,
+            new_version: false,
+            agent_updates: false,
+            features: vec![DIGEST_FEATURE.into()],
+            handled: vec![],
+            types: true,
+        })
+        .await;
+    let AlertServerFrame::Open { alerts, .. } = current.receive().await else {
+        panic!("open list first");
+    };
+    assert_eq!(alerts, vec![digest.clone(), urgent.clone()]);
+
+    let next_digest = Alert {
+        attention_id: AttentionId::new(),
+        ..digest
+    };
+    let next_urgent = alert(AttentionKind::Approval, 20);
+    (fixture.hub.alerts.lock().unwrap())
+        .extend([(next_digest.clone(), true), (next_urgent.clone(), true)]);
+    // The digest and a repeat event for an already-listed question must not
+    // cause this question to be announced again.
+    for raised in [&next_digest, &urgent, &next_urgent] {
+        fixture.hub.publish(Event::AttentionUpserted {
+            item: item(raised, false),
+        });
+    }
+    assert_eq!(
+        current.receive::<AlertServerFrame>().await,
+        AlertServerFrame::Raised {
+            alert: Box::new(next_digest),
+        }
+    );
+    for client in [&mut current, &mut old] {
+        assert_eq!(
+            client.receive::<AlertServerFrame>().await,
+            AlertServerFrame::Raised {
+                alert: Box::new(next_urgent.clone()),
+            }
+        );
+    }
+    fixture.stop().await;
+}
+
+/// A result held for the morning digest is listed held; when the person
+/// turns grouping off it is let go under the same id, and a phone that
+/// reads the digest is sent it again, once, to raise it then.
+#[tokio::test]
+async fn a_held_schedule_result_is_sent_again_once_when_let_go() {
+    let fixture = Fixture::new().await;
+    let held = Alert {
+        quiet: true,
+        schedule_digest_held: true,
+        ..alert(AttentionKind::Completed, 10)
+    };
+    (fixture.hub.alerts.lock().unwrap()).push((held.clone(), true));
+    let mut current = fixture.authenticated(ConnectionKind::Alerts).await;
+    current
+        .send(&AlertClientFrame::Watch {
+            showing: vec![],
+            quiet: true,
+            reports: false,
+            sign_in: false,
+            new_version: false,
+            agent_updates: false,
+            features: vec![DIGEST_FEATURE.into()],
+            handled: vec![],
+            types: true,
+        })
+        .await;
+    let AlertServerFrame::Open { alerts, .. } = current.receive().await else {
+        panic!("open list first");
+    };
+    assert_eq!(alerts, vec![held.clone()]);
+    // Still held: a repeat event sends nothing.
+    fixture.hub.publish(Event::AttentionUpserted {
+        item: item(&held, false),
+    });
+    let let_go = Alert {
+        quiet: false,
+        schedule_digest_held: false,
+        ..held.clone()
+    };
+    for (alert, _) in fixture.hub.alerts.lock().unwrap().iter_mut() {
+        if alert.attention_id == held.attention_id {
+            *alert = let_go.clone();
+        }
+    }
+    let next = alert(AttentionKind::Approval, 20);
+    (fixture.hub.alerts.lock().unwrap()).push((next.clone(), true));
+    for raised in [&let_go, &let_go, &next] {
+        fixture.hub.publish(Event::AttentionUpserted {
+            item: item(raised, false),
+        });
+    }
+    for alert in [let_go, next] {
+        assert_eq!(
+            current.receive::<AlertServerFrame>().await,
+            AlertServerFrame::Raised {
+                alert: Box::new(alert),
+            }
+        );
+    }
+    fixture.stop().await;
+}
+
 async fn watching_by_type(fixture: &Fixture, handled: Vec<AttentionId>) -> support::Client {
     let mut client = fixture.authenticated(ConnectionKind::Alerts).await;
     client
@@ -865,6 +1090,7 @@ async fn watching_by_type(fixture: &Fixture, handled: Vec<AttentionId>) -> suppo
             sign_in: true,
             new_version: false,
             agent_updates: false,
+            features: vec![],
             types: true,
             handled,
         })
@@ -1014,6 +1240,7 @@ async fn handled_frames_are_refused_from_older_phones_and_when_too_long() {
             sign_in: false,
             new_version: false,
             agent_updates: false,
+            features: vec![],
             types: true,
             handled: Vec::new(),
         })

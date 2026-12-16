@@ -872,6 +872,8 @@ def main() -> int:
         default=target / "packaging/android/gradle-runtime.json",
     )
     parser.add_argument("--web-bundle", type=Path)
+    parser.add_argument("--android-x86-64", action="store_true",
+                        help="include x86_64 Android native dependencies as well as ARM64")
     parser.add_argument("--root", type=Path, default=ROOT, help=argparse.SUPPRESS)
     args = parser.parse_args()
     if args.web_bundle and not args.web_bundle.is_dir():
@@ -883,12 +885,17 @@ def main() -> int:
     ok = True
     for artifact in TARGETS if args.artifact == "all" else [args.artifact]:
         components, graph, gaps = [], {}, []
-        try:
-            native, edges = cargo_components(root, artifact, TARGETS[artifact])
-            components.extend(native)
-            graph.update(edges)
-        except (LicenseError, OSError) as error:
-            gaps.append(str(error))
+        native_targets = [TARGETS[artifact]]
+        if artifact == "android" and args.android_x86_64:
+            native_targets.append("x86_64-linux-android")
+        for native_target in native_targets:
+            try:
+                native, edges = cargo_components(root, artifact, native_target)
+                components.extend(native)
+                for component, dependencies in edges.items():
+                    graph.setdefault(component, set()).update(dependencies)
+            except (LicenseError, OSError) as error:
+                gaps.append(str(error))
         if artifact == "android":
             for getter in (
                 lambda: npm_components(root),

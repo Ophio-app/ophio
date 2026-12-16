@@ -302,6 +302,12 @@ impl Runtime {
             },
             harness_codex::CodexAdapter::with_binary,
         );
+        // Runs with a Gemini API key use a folder of Øphio's own, holding
+        // only agy's setting for the Gemini API and its session history;
+        // the key itself is only ever in the run's environment.
+        let antigravity = harness_acp::antigravity::AntigravityAdapter::new()
+            .with_copy(agents.join(crate::agent_updates::Agent::ANTIGRAVITY.folder))
+            .with_api_key_home(paths.data.join("antigravity-api-key"));
         let named_path = options.environment.get("PATH").cloned().unwrap_or_default();
         let executable = bridge_executable(&options.executable_dir, cfg!(windows));
         let bridge_available = executable_is_usable(&executable);
@@ -352,6 +358,7 @@ impl Runtime {
             .retention(config.retention())
             .harness(Arc::new(ManagedClaude(claude)))
             .harness(Arc::new(codex))
+            .harness(Arc::new(antigravity))
             // An agent started in a terminal is kept from what is disabled
             // in Ophio as its tasks are.
             .terminal_block(ports::TerminalBlock(Arc::new(
@@ -361,6 +368,9 @@ impl Runtime {
                     }
                     protocol::capability::HarnessKind::Codex => {
                         harness_codex::terminal_arguments(cwd, disabled)
+                    }
+                    protocol::capability::HarnessKind::Antigravity => {
+                        harness_acp::antigravity::terminal_arguments(cwd, disabled)
                     }
                     _ => Ok(Vec::new()),
                 },
@@ -498,7 +508,10 @@ impl Runtime {
             let held = logins.clone();
             tokio::spawn(async move { held.hold_all().await });
             builder = builder.agent_logins(Arc::new(logins));
-            let accounts = accounts::ComputerAccounts::new(config);
+            let accounts = accounts::ComputerAccounts::with_antigravity(
+                config,
+                Arc::new(services::AntigravityAuth),
+            );
             builder = builder
                 .accounts(Arc::new(accounts.clone()))
                 .github(Arc::new(accounts::github::GithubApi::new(accounts.clone())));
@@ -519,8 +532,23 @@ impl Runtime {
         // Again, now with the agents and one-offs folders that join them.
         hub.set_library_roots(config.root_specs()).await?;
         crate::voice::configure(&hub, paths.data.clone(), jev, &options.environment).await?;
-        if let Some(home) = home {
-            hub.set_session_observer(Arc::new(crate::observed::NativeSessions::new(home)));
+        let claude_home = agent_home(
+            &options.environment,
+            home.as_deref(),
+            "CLAUDE_CONFIG_DIR",
+            ".claude",
+        );
+        let codex_home = agent_home(
+            &options.environment,
+            home.as_deref(),
+            "CODEX_HOME",
+            ".codex",
+        );
+        if codex_home.is_some() || claude_home.is_some() {
+            hub.set_session_observer(Arc::new(crate::observed::NativeSessions::new(
+                codex_home,
+                claude_home,
+            )));
         }
         let speech =
             crate::frontdoors::open_speech(&paths, &config, options.speech_factory.clone()).await;
@@ -863,6 +891,7 @@ impl OwnerRuntime for Runtime {
                     protocol::Query::Snapshot {
                         reads_withheld: Some(true),
                         account_items: false,
+                        schedule_digest: false,
                     },
                 )
                 .await?
@@ -1170,6 +1199,7 @@ fn launcher_dirs(
         hermes_home: own("HERMES_HOME", ".hermes"),
         ophio_agents: ophio.as_ref().map(|ophio| ophio.join("Agents")),
         ophio_skills: ophio.as_ref().map(|ophio| ophio.join("Skills")),
+        ophio_templates: ophio.as_ref().map(|ophio| ophio.join("Templates")),
         one_offs: config.one_offs_path.clone().or(ophio),
         // Inside Øphio's data, which the caller knows.
         setup_skills: None,
@@ -1545,7 +1575,7 @@ async fn native_desktop(paths: &Paths, options: &ComposeOptions) -> Result<Deskt
                 .filter(|p| p.is_absolute())
         };
         if let Some(socket) = socket {
-            let driver = WaylandDriver::new(socket);
+            let driver = WaylandDriver::new(socket).with_environment(&options.environment);
             if let Ok(globals) = driver.advertised_globals().await {
                 env.wayland_globals = globals;
                 wayland = Some(driver);
@@ -2054,6 +2084,7 @@ mod path_tests {
     #[test]
     fn only_work_that_prompts_needs_the_permission_bridge() {
         let spec = |mode| ports::RunSpec {
+            started_by: ports::RunStarter::Ophio,
             run_id: protocol::RunId::new(),
             task_id: protocol::TaskId::new(),
             mode,
@@ -2066,6 +2097,7 @@ mod path_tests {
             effort: None,
             launch_policy: None,
             resume_session: None,
+            fork_from: None,
             resume_from_mode: None,
             mission: None,
             branch: None,
@@ -2079,6 +2111,7 @@ mod path_tests {
             sandbox: None,
             web: false,
             disabled: Default::default(),
+            helper_policy: None,
             start: None,
         };
         assert!(missing_bridge(&spec(protocol::model::TaskMode::Ask)).is_none());

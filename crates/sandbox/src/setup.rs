@@ -4,14 +4,15 @@
 //!
 //! A sandboxed run gets a settings folder of its own conversation's, so the
 //! agent would otherwise start without the instructions and skills the person
-//! keeps in their real one. Only what [`CLAUDE`] and [`CODEX`] name is shared,
-//! and only read-only: settings, tool servers, hooks, plugins, subagents,
-//! commands, sessions, memories, history and databases never are.
+//! keeps in their real one. Only what [`CLAUDE`], [`CODEX`], and
+//! [`ANTIGRAVITY`] name is shared, and only read-only: settings, tool servers,
+//! hooks, plugins, subagents, commands, sessions, memories, history and
+//! databases never are.
 //!
 //! A link is followed once, to the real place it names, and only if that place
 //! has no further link in it. Nothing shared may be the whole computer, the
 //! home folder or a folder holding it or the working folder, or be, hold or sit
-//! inside anything private: either agent's settings folder (but for what is
+//! inside anything private: any agent's settings folder (but for what is
 //! really in this agent's own `skills/` and `rules/`), Ophio's data, signed-in
 //! accounts and the private paths the run is given. Something refused is left
 //! out, noted once in the log by name only, and the run starts without it.
@@ -34,6 +35,8 @@ use std::{
 enum Item {
     /// A file of instructions the agent reads as it starts.
     File(&'static str),
+    /// The global skill manifest only when it excludes skills, never adds paths.
+    SkillExclusions(&'static str),
     /// A folder whose entries are each shared under the same name, but for
     /// the names the agent keeps up itself.
     Folder(&'static str, Entries, &'static [&'static str]),
@@ -63,6 +66,17 @@ const CODEX: &[Item] = &[
     Item::Folder("skills", Entries::Skills, &[]),
 ];
 
+/// Project `.agents/skills/` remains within the existing project grant.
+/// Only the global setup needs an overlay in the conversation's private home.
+const ANTIGRAVITY: &[Item] = &[
+    Item::File("AGENTS.md"),
+    Item::File("GEMINI.md"),
+    Item::File("config/AGENTS.md"),
+    Item::File("config/GEMINI.md"),
+    Item::SkillExclusions("config/skills.json"),
+    Item::Folder("config/skills", Entries::Skills, &[]),
+];
+
 /// How many entries of one folder are looked at.
 const MOST: usize = 256;
 /// How much of a `SKILL.md` is read to find its front matter.
@@ -75,14 +89,14 @@ const NAME: usize = 255 * 4;
 /// every name at its longest, each on a line of its own.
 const RECORD_MOST: u64 = {
     let mut most = 0;
-    let lists = [CLAUDE, CODEX];
+    let lists = [CLAUDE, CODEX, ANTIGRAVITY];
     let mut l = 0;
     while l < lists.len() {
         let mut size = 0;
         let mut i = 0;
         while i < lists[l].len() {
             size += match lists[l][i] {
-                Item::File(name) => name.len() + 1,
+                Item::File(name) | Item::SkillExclusions(name) => name.len() + 1,
                 Item::Folder(name, _, _) => MOST * (name.len() + 1 + NAME + 1),
             };
             i += 1;
@@ -137,13 +151,14 @@ pub struct Shared {
 }
 
 /// The paths [`Bounds::private`] needs besides the run's own private list:
-/// both agents' default settings folders and Claude Code's account file, each
+/// the agents' default settings folders and Claude Code's account file, each
 /// in its real spelling too.
 pub fn private(home: &Path, given: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
     let mut paths: Vec<PathBuf> = given.into_iter().collect();
     paths.extend([
         home.join(".claude"),
         home.join(".codex"),
+        home.join(crate::antigravity::HOME_DIR),
         home.join(".claude.json"),
     ]);
     let real: Vec<PathBuf> = paths.iter().filter_map(|p| p.canonicalize().ok()).collect();
@@ -176,6 +191,7 @@ pub fn select(kind: HarnessKind, config: &Path, bounds: &Bounds<'_>) -> Vec<Shar
     let items = match kind {
         HarnessKind::ClaudeCode => CLAUDE,
         HarnessKind::Codex => CODEX,
+        HarnessKind::Antigravity => ANTIGRAVITY,
         _ => return Vec::new(),
     };
     // The sandbox's list of what to check names each place by this path.
@@ -189,8 +205,21 @@ pub fn select(kind: HarnessKind, config: &Path, bounds: &Bounds<'_>) -> Vec<Shar
     let mut shared = Vec::new();
     for item in items {
         match *item {
-            Item::File(name) => {
-                if let Some(found) = one(config, Path::new(name), None, bounds) {
+            Item::File(name) | Item::SkillExclusions(name) => {
+                let relative = Path::new(name);
+                if let Some(parent) = relative.parent().filter(|p| !p.as_os_str().is_empty())
+                    && crate::sys::folder(&config.join(parent)).is_err()
+                {
+                    continue;
+                }
+                if let Some(found) = one(config, relative, None, bounds) {
+                    if matches!(item, Item::SkillExclusions(_))
+                        && (found.source != config.join(relative)
+                            || !skill_exclusions(&found._held))
+                    {
+                        note(name, "it isn't a local, exclusions-only skill manifest");
+                        continue;
+                    }
                     shared.push(found);
                 }
             }
@@ -231,6 +260,26 @@ pub fn select(kind: HarnessKind, config: &Path, bounds: &Bounds<'_>) -> Vec<Shar
         }
     }
     shared
+}
+
+/// Entries and inheritance can discover paths outside the skills already
+/// screened by `select`. Only a manifest with no path declarations is shared.
+fn skill_exclusions(mut file: &File) -> bool {
+    #[derive(serde::Deserialize)]
+    #[serde(deny_unknown_fields)]
+    struct Exclusions {
+        #[serde(default, rename = "exclude")]
+        _exclude: Vec<String>,
+        #[serde(default)]
+        entries: Vec<serde_json::Value>,
+        #[serde(default)]
+        inherits: Vec<serde_json::Value>,
+    }
+    let mut text = Vec::new();
+    file.by_ref().take(HEAD + 1).read_to_end(&mut text).is_ok()
+        && text.len() as u64 <= HEAD
+        && serde_json::from_slice::<Exclusions>(&text)
+            .is_ok_and(|manifest| manifest.entries.is_empty() && manifest.inherits.is_empty())
 }
 
 /// Checks the entry at `relative`. `entries` says which folder it is in.
@@ -497,7 +546,7 @@ fn first(key: String) -> bool {
 /// agent can read nothing it wasn't already allowed to, since it resolves
 /// every real path before it decides.
 pub fn place(native: &Path, state: &Path, shared: Vec<Shared>, link: bool) -> Vec<Shared> {
-    use crate::sys::{folder_at, remove_at};
+    use crate::sys::remove_at;
     let record = state.join(RECORD);
     let before = crate::sys::history_file(&record, false)
         .ok()
@@ -527,15 +576,14 @@ pub fn place(native: &Path, state: &Path, shared: Vec<Shared>, link: bool) -> Ve
         };
         // A folder that is now a link, or can't be opened, is left as it is.
         let held;
-        let parent = match folder {
-            None => &root,
-            Some(folder) => match folder_at(&root, folder, false) {
-                Ok(opened) => {
-                    held = opened;
-                    &held
-                }
-                Err(_) => continue,
-            },
+        let parent = if folder.as_os_str().is_empty() {
+            &root
+        } else {
+            let Ok(opened) = setup_folder(&root, folder, false) else {
+                continue;
+            };
+            held = opened;
+            &held
         };
         // Only an empty place, or a link, is Ophio's: the agent's own things stay.
         let _ = match crate::sys::kind_at(parent, name) {
@@ -545,20 +593,19 @@ pub fn place(native: &Path, state: &Path, shared: Vec<Shared>, link: bool) -> Ve
             _ => Ok(()),
         };
     }
-    let mut folders: HashMap<OsString, File> = HashMap::new();
+    let mut folders: HashMap<PathBuf, File> = HashMap::new();
     let mut placed = Vec::new();
     for item in shared {
         let done = parts(&item.relative)
             .ok_or_else(|| io::Error::other("not a place of ours"))
             .and_then(|(folder, name)| {
-                let parent = match folder {
-                    None => &root,
-                    Some(folder) => {
-                        if !folders.contains_key(folder) {
-                            folders.insert(folder.to_owned(), folder_of_its_own(&root, folder)?);
-                        }
-                        &folders[folder]
+                let parent = if folder.as_os_str().is_empty() {
+                    &root
+                } else {
+                    if !folders.contains_key(folder) {
+                        folders.insert(folder.to_owned(), setup_folder(&root, folder, true)?);
                     }
+                    &folders[folder]
                 };
                 if link {
                     linked(parent, name, &item.source)
@@ -584,35 +631,49 @@ pub fn place(native: &Path, state: &Path, shared: Vec<Shared>, link: bool) -> Ve
     placed
 }
 
-/// The folder a place of ours is in, if any, and its own name.
-fn parts(relative: &Path) -> Option<(Option<&OsStr>, &OsStr)> {
-    let names: Vec<&OsStr> = relative
+/// The folder a place of ours is in (empty for a file at the root) and its name.
+fn parts(relative: &Path) -> Option<(&Path, &OsStr)> {
+    if !relative
         .components()
-        .map(|part| match part {
-            Component::Normal(name) => Some(name),
-            _ => None,
-        })
-        .collect::<Option<_>>()?;
-    match names[..] {
-        [name] => Some((None, name)),
-        [folder, name] => Some((Some(folder), name)),
-        _ => None,
+        .all(|p| matches!(p, Component::Normal(_)))
+    {
+        return None;
     }
+    Some((relative.parent()?, relative.file_name()?))
 }
 
-/// Only names this module could have written: one or two plain parts, under
-/// an item in the lists.
+/// Only names this module could have recorded: one of the named files, or
+/// a direct child of one of the named folders.
 fn ours(relative: &Path) -> bool {
-    let parts: Vec<_> = relative.components().collect();
-    let first = match parts.first() {
-        Some(Component::Normal(name)) => name.to_str().unwrap_or_default(),
-        _ => return false,
+    let Some((folder, _)) = parts(relative) else {
+        return false;
     };
-    let known = CLAUDE.iter().chain(CODEX).any(|item| match item {
-        Item::File(name) => parts.len() == 1 && *name == first,
-        Item::Folder(name, _, _) => parts.len() == 2 && *name == first,
-    });
-    known && parts.iter().all(|p| matches!(p, Component::Normal(_)))
+    CLAUDE
+        .iter()
+        .chain(CODEX)
+        .chain(ANTIGRAVITY)
+        .any(|item| match item {
+            Item::File(name) | Item::SkillExclusions(name) => relative == Path::new(name),
+            Item::Folder(name, _, _) => folder == Path::new(name),
+        })
+}
+
+/// Walk each parent through its handle, never through a planted link.
+fn setup_folder(root: &File, path: &Path, create: bool) -> io::Result<File> {
+    let mut held: Option<File> = None;
+    for part in path.components() {
+        let Component::Normal(name) = part else {
+            return Err(io::Error::other("not a plain setup folder"));
+        };
+        let parent = held.as_ref().unwrap_or(root);
+        let next = if create {
+            folder_of_its_own(parent, name)?
+        } else {
+            crate::sys::folder_at(parent, name, false)?
+        };
+        held = Some(next);
+    }
+    held.ok_or_else(|| io::Error::other("no setup folder"))
 }
 
 /// Opens `name` in the folder held by `root` as a real folder, in place of a
@@ -646,7 +707,7 @@ fn make_way(parent: &File, name: &OsStr, keep: Option<Kind>) -> io::Result<bool>
 
 /// Moves `name` to a hidden name in the same folder, which is never one of
 /// the person's shared names and never in the record.
-fn aside(parent: &File, name: &OsStr) -> io::Result<()> {
+pub(crate) fn aside(parent: &File, name: &OsStr) -> io::Result<()> {
     for n in 0..100 {
         let mut to = OsString::from(".ophio-aside-");
         to.push(name);
@@ -769,3 +830,95 @@ pub fn verify(expected: &str) -> io::Result<()> {
 #[cfg(test)]
 #[path = "setup_tests.rs"]
 mod tests;
+
+#[cfg(test)]
+mod antigravity_tests {
+    use super::*;
+    use std::fs;
+
+    #[test]
+    fn antigravity_places_only_checked_global_setup_in_nested_paths() {
+        for link in [false, true] {
+            let dir = tempfile::tempdir().unwrap();
+            let root = dir.path().canonicalize().unwrap();
+            let home = root.join("home");
+            let cwd = root.join("project");
+            let config = home.join(".gemini");
+            let state = root.join("state");
+            let native = state.join("native");
+            for folder in [
+                config.join("config/skills/one"),
+                cwd.clone(),
+                native.clone(),
+            ] {
+                fs::create_dir_all(folder).unwrap();
+            }
+            fs::write(config.join("AGENTS.md"), "root").unwrap();
+            fs::write(config.join("config/GEMINI.md"), "instructions").unwrap();
+            fs::write(config.join("config/mcp_config.json"), "{}").unwrap();
+            fs::write(config.join("config/skills/one/SKILL.md"), "# One").unwrap();
+            let manifest = config.join("config/skills.json");
+            fs::write(&manifest, r#"{"exclude":["skip"]}"#).unwrap();
+            // A planted directory link in the conversation's home is replaced,
+            // never followed, while preparing either mounts or links.
+            std::os::unix::fs::symlink(&cwd, native.join("config")).unwrap();
+            let private = private(&home, []);
+            assert!(private.contains(&config));
+            let bounds = Bounds {
+                home: &home,
+                cwd: &cwd,
+                private: &private,
+                writes: false,
+                withheld: &[],
+            };
+            let selected = || select(HarnessKind::Antigravity, &config, &bounds);
+            let placed = place(&native, &state, selected(), link);
+            let expected = [
+                "AGENTS.md",
+                "config/GEMINI.md",
+                "config/skills.json",
+                "config/skills/one",
+            ];
+            assert_eq!(
+                placed
+                    .iter()
+                    .map(|p| p.relative.as_path())
+                    .collect::<Vec<_>>(),
+                expected.map(Path::new)
+            );
+            for path in expected {
+                assert_eq!(
+                    fs::symlink_metadata(native.join(path))
+                        .unwrap()
+                        .is_symlink(),
+                    link,
+                    "{path}"
+                );
+            }
+            assert!(!native.join("config/mcp_config.json").exists());
+            assert!(!cwd.join("skills").exists());
+
+            // A manifest that can pull in paths bypasses the bounded skill
+            // selection and is not mounted or linked by the next run.
+            fs::write(
+                &manifest,
+                r#"{"inherits":[{"path":"/somewhere/skills.json"}]}"#,
+            )
+            .unwrap();
+            let withheld = [config.join("config/skills/one")];
+            let bounds = Bounds {
+                withheld: &withheld,
+                ..bounds
+            };
+            let placed = place(
+                &native,
+                &state,
+                select(HarnessKind::Antigravity, &config, &bounds),
+                link,
+            );
+            assert_eq!(placed.len(), 2);
+            assert!(!native.join("config/skills.json").exists());
+            assert!(!native.join("config/skills/one").exists());
+        }
+    }
+}

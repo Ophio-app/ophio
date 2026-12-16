@@ -12,7 +12,7 @@ import { LiveRegions } from "../../design/Announcer";
 import { HostSession } from "../../host/session";
 import type { Checklist, ChecklistItem, ChecklistSummary } from "../../protocol/types";
 import { RouteProvider } from "../../shell/Screen";
-import ChecklistScreen, { ChecklistBody, ChecklistEntry } from "./Checklist";
+import { ChecklistBody, ChecklistEntry } from "./Checklist";
 import Todo from "./Todo";
 import { ChecklistRow, rowWords, summaryWords } from "./RequestChecklist";
 
@@ -38,9 +38,11 @@ function view(node: ReactNode, route: Route) {
   return render(<AppProvider app={app}><RouteProvider value={{ tab: route.screen === "todo" ? "todo" : "work", depth: 1, active: true, route }}>{node}<Toasts /></RouteProvider></AppProvider>);
 }
 const project = (id: string) => app.session.state.get().projects[id]!;
-const openList = async () => {
-  const route = { screen: "checklist", projectId: ids.pTide } as const;
-  view(<ChecklistScreen route={route} />, route); await tick(); await tick();
+/** A project's checklist as the app shows it: its project in To-Do. */
+const openList = async (projectId: string = ids.pTide) => {
+  app.ui.openChecklist(projectId);
+  const route = { screen: "todo" } as const;
+  view(<Todo route={route} />, route); await tick(); await tick();
 };
 /** An item's fold opener, by the title it starts with. */
 const toggle = (title: string) => screen.getByRole("button", { name: (n) => n.startsWith(title) });
@@ -102,6 +104,18 @@ it("opens the next item in place, most pressing first, and folds it away where i
   fireEvent.click(screen.getByRole("button", { name: /^Next: Put the webhook secret on the server/ })); await tick();
   expect(toggle("Put the webhook secret on the server").getAttribute("aria-expanded")).toBe("true");
   expect(item("Put the webhook secret on the server").getByText(/Get the file below/)).toBeTruthy();
+});
+
+it("opens a web link from a checklist note through the phone’s external opener", async () => {
+  const list = sim().lists.get(ids.pTide)!;
+  const href = "https://example.invalid/checklist-reference";
+  sim().lists.set(ids.pTide, { ...list, notes: [
+    { note_id: "reference", from: "agent", at: Date.now(), text: `See the [setup guide](${href}).` },
+  ] });
+  const openExternal = vi.spyOn(app.platform, "openExternal").mockResolvedValue(undefined);
+  await openList();
+  fireEvent.click(screen.getByRole("link", { name: "setup guide" }));
+  expect(openExternal).toHaveBeenCalledExactlyOnceWith(href);
 });
 
 it("opens a fold without closing another, and brings the next item up where the one ticked off was", async () => {
@@ -170,8 +184,7 @@ it("takes a question under an item and shows the agent's answer there", async ()
 });
 
 it("marks agent work without tick or answer controls, and sends feedback to that exact item", async () => {
-  const route = { screen: "checklist", projectId: ids.pNotes } as const;
-  view(<ChecklistScreen route={route} />, route); await tick(); await tick();
+  await openList(ids.pNotes);
   const person = item("Review the proposed topic tags");
   expect(toggle("Review the proposed topic tags").textContent).toContain("For you");
   expect(toggle("Review the proposed topic tags").textContent).toContain("An agent waits on it");
@@ -332,9 +345,15 @@ it("opens a step's picture inside Ophio and saves it from there with one downloa
   fireEvent.click(toggle("Put the webhook secret on the server")); await tick();
   fireEvent.click(item("Put the webhook secret on the server").getByRole("button", { name: "Open" })); await tick(); await tick();
   const viewer = within(screen.getByRole("dialog", { name: "tidewater.svg" }));
-  expect(viewer.getByRole("img", { name: "tidewater.svg" }).getAttribute("src")).toBe("blob:picture");
-  fireEvent.click(viewer.getByRole("button", { name: "Show at full size" }));
-  expect(viewer.getByRole("button", { name: "Fit to the screen" })).toBeTruthy();
+  const picture = viewer.getByAltText<HTMLImageElement>("tidewater.svg");
+  expect(picture.getAttribute("src")).toBe("blob:picture");
+  const zoom = viewer.getByRole("group", { name: "Picture zoom" });
+  vi.spyOn(zoom, "getBoundingClientRect").mockReturnValue(new DOMRect(0, 0, 320, 480));
+  Object.defineProperties(picture, { naturalWidth: { value: 640 }, naturalHeight: { value: 480 } });
+  fireEvent.load(picture);
+  fireEvent.click(viewer.getByRole("button", { name: "Zoom in" }));
+  fireEvent.click(viewer.getByRole("button", { name: "Fit to the screen" }));
+  expect(viewer.getByRole("button", { name: "Zoom in" })).toBeTruthy();
   fireEvent.click(viewer.getByRole("button", { name: "Save to this phone" })); await tick();
   expect(viewer.getByText("Saved to Downloads/tidewater.svg")).toBeTruthy();
   expect(downloads.mock.calls.filter(([c, o]) => c.command === "create_download" && o?.label === "Get tidewater.svg")).toHaveLength(1);
@@ -351,6 +370,29 @@ it("opens a step's text file to read", async () => {
   fireEvent.click(item("Put the webhook secret on the server").getByRole("button", { name: "Open" })); await tick(); await tick();
   const viewer = within(screen.getByRole("dialog", { name: "tidewater.env" }));
   expect(viewer.getByText(/STRIPE_WEBHOOK_SECRET=/)).toBeTruthy();
+});
+
+it("gets the new file once an agent replaces a step's file", async () => {
+  digests();
+  const downloads = vi.spyOn(app.session, "command");
+  const got = (name: string) => downloads.mock.calls.filter(([c, o]) => c.command === "create_download" && o?.label === `Get ${name}`);
+  await openList();
+  fireEvent.click(toggle("Put the webhook secret on the server")); await tick();
+  fireEvent.click(item("Put the webhook secret on the server").getByRole("button", { name: "Save" })); await tick(); await tick();
+  expect(item("Put the webhook secret on the server").getByText("Saved to Downloads/tidewater.env")).toBeTruthy();
+  // The agent fixes the step: same step, another file.
+  const list = sim().lists.get(ids.pTide)!;
+  const step = list.sections.flatMap((s) => s.items).find((i) => i.item_id === "webhook-secret")!.steps[0]!;
+  step.file = list.theme!.logo!;
+  list.revision += 1;
+  window.__sim!.host.emit({ type: "checklist_changed", project_id: ids.pTide }, { kind: "companion" }, "observed");
+  await tick(); await tick();
+  const secret = item("Put the webhook secret on the server");
+  expect(secret.getByText("tidewater.svg")).toBeTruthy();
+  expect(secret.queryByText("Saved to Downloads/tidewater.env")).toBeNull();
+  fireEvent.click(secret.getByRole("button", { name: "Save" })); await tick(); await tick();
+  expect(got("tidewater.svg")).toHaveLength(1);
+  expect(item("Put the webhook secret on the server").getByText("Saved to Downloads/tidewater.svg")).toBeTruthy();
 });
 
 it("offers only Save for a file Ophio can't show", async () => {

@@ -16,6 +16,8 @@ use std::{
         atomic::{AtomicBool, Ordering},
     },
 };
+pub(crate) const MAX_PASTE_BYTES: usize = 65_536;
+
 type NativeResult = (Box<dyn NativeInput>, Result<(), PlatformError>);
 
 pub(crate) struct ManagedInput {
@@ -126,24 +128,25 @@ impl ManagedInput {
             };
             (native, result)
         }));
-        self.settle().await?;
-        self.effects_started = true;
-        Ok(())
+        // The clipboard may have changed, but no key or button has been
+        // injected. A definite refusal at the first paste key is still safe.
+        self.settle().await
     }
     async fn motion(&mut self, output: &Output, point: TargetPoint) -> Result<(), PlatformError> {
         let (x, y) = coordinates(output, point)?;
         self.native_call(Some(Event::Motion { x, y })).await
     }
     async fn button(&mut self, code: u32, pressed: bool) -> Result<(), PlatformError> {
-        if pressed {
-            self.buttons.insert(code);
-        }
-        self.native_call(Some(Event::Button { code, pressed }))
-            .await?;
-        if !pressed {
+        let newly_held = pressed && self.buttons.insert(code);
+        let result = self
+            .native_call(Some(Event::Button { code, pressed }))
+            .await;
+        if (!pressed && result.is_ok())
+            || (newly_held && result.as_ref().is_err_and(|error| error.is_input_refusal()))
+        {
             self.buttons.remove(&code);
         }
-        Ok(())
+        result
     }
     async fn key(&mut self, keysym: u32, pressed: bool) -> Result<(), PlatformError> {
         self.key_as(keysym, pressed, false).await
@@ -156,19 +159,22 @@ impl ManagedInput {
         pressed: bool,
         text: bool,
     ) -> Result<(), PlatformError> {
-        if pressed {
-            self.keys.insert(keysym);
-        }
-        self.native_call(Some(Event::Key {
-            keysym,
-            pressed,
-            text,
-        }))
-        .await?;
-        if !pressed {
+        let newly_held = pressed && self.keys.insert(keysym);
+        let result = self
+            .native_call(Some(Event::Key {
+                keysym,
+                pressed,
+                text,
+            }))
+            .await;
+        // Keep uncertain presses so the barrier can release them. A definite
+        // refusal on a new press did not put a key down in the first place.
+        if (!pressed && result.is_ok())
+            || (newly_held && result.as_ref().is_err_and(|error| error.is_input_refusal()))
+        {
             self.keys.remove(&keysym);
         }
-        Ok(())
+        result
     }
 }
 #[async_trait]
@@ -302,9 +308,13 @@ impl InputSink for ManagedInput {
                 }
                 InputAction::ReleaseAll => unreachable!(),
                 InputAction::Paste { text } => {
-                    if !self.keys.is_empty() || text.len() > 65_536 {
+                    if !self.keys.is_empty()
+                        || !self.buttons.is_empty()
+                        || text.len() > MAX_PASTE_BYTES
+                        || text.contains('\0')
+                    {
                         return Err(invalid(
-                            "Release held keys before pasting at most 65536 bytes",
+                            "Release held keys and buttons and use plain text up to 65536 bytes",
                         ));
                     }
                     self.clipboard(text.clone()).await?;
@@ -337,8 +347,13 @@ impl InputSink for ManagedInput {
         } else {
             result
         };
-        if result.is_err() {
-            let _ = self.release_all().await;
+        if let Err(error) = &result
+            && (!error.is_input_refusal() || !self.keys.is_empty() || !self.buttons.is_empty())
+            && self.release_all().await.is_err()
+        {
+            return Err(PlatformError::OutcomeUnknown(
+                "Held input could not be released".into(),
+            ));
         }
         result
     }

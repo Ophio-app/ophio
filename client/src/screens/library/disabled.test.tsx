@@ -16,7 +16,9 @@ import type { Query, QueryData } from "../../protocol/types";
 import Library from "./Library";
 import AgentFiles from "./AgentFiles";
 import File from "./File";
+import Folder from "./Folder";
 import { DisableControl, shownDisabled } from "./Disabled";
+import { RUNS_COMMANDS } from "./model";
 import { StartFromSheet } from "../launch/StartFrom";
 
 const SKILL = "/home/sam/.claude/skills/design-review/SKILL.md";
@@ -122,6 +124,53 @@ it("keeps a disabled file out of its kind's list and lets its own screen enable 
   expect(screen.getByRole("button", { name: "Disable in Øphio" })).toBeTruthy();
   await tick();
   expect(window.__sim!.host.disabled.has(FILE)).toBe(false);
+});
+
+it("shows a shared Antigravity hook without offering edits or file actions", async () => {
+  const rootId = ids.rootInstr;
+  const dir = ".agents/hooks";
+  const path = `${dir}/prepare.md`;
+  window.__sim!.host.files[rootId]![path] = "# Prepare";
+  const file = { screen: "file", rootId, path } as const;
+  const view = wrap(file, <File route={file} />); await tick(); await tick();
+  expect(screen.getByText(RUNS_COMMANDS)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+  view.unmount();
+
+  const folder = { screen: "folder", rootId, path: dir } as const;
+  wrap(folder, <Folder route={folder} />); await tick(); await tick();
+  expect(screen.getByRole("button", { name: /prepare.md/ })).toBeTruthy();
+  expect(within(screen.getByRole("button", { name: /prepare.md/ })).getByText("Read only")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "New file" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Actions for prepare.md" })).toBeNull();
+});
+
+it("shows files that make Git or an agent run commands as read only, saying why", async () => {
+  const rootId = ids.rootInstr;
+  const files = window.__sim!.host.files[rootId]!;
+  files[".git/config"] = "[core]\n";
+  files[".claude/hooks/notes.md"] = "# Notes";
+  files[".husky/README.md"] = "# Hooks";
+  for (const path of [".claude/hooks/notes.md", ".husky/README.md"]) {
+    const file = { screen: "file", rootId, path } as const;
+    const view = wrap(file, <File route={file} />); await tick(); await tick();
+    expect(screen.getByText(RUNS_COMMANDS)).toBeTruthy();
+    expect(screen.queryByText(/Antigravity/)).toBeNull();
+    expect(screen.queryByRole("button", { name: "Edit" })).toBeNull();
+    view.unmount();
+  }
+  const folder = { screen: "folder", rootId, path: ".git" } as const;
+  wrap(folder, <Folder route={folder} />); await tick(); await tick();
+  expect(within(screen.getByRole("button", { name: /config/ })).getByText("Read only")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "New file" })).toBeNull();
+  const library = window.__sim!.host.library;
+  expect(() => library.assertWrite(rootId, ".GIT/hooks/pre-commit")).toThrow();
+  expect(() => library.assertWrite(rootId, ".claude/settings.local.json")).toThrow();
+  // A shared home folder's SSH keys and the programs it starts at sign-in.
+  for (const path of [".ssh/authorized_keys", ".config/autostart/sync.desktop", ".config/systemd/user/backup.service", ".bashrc", ".config/fish/config.fish"])
+    expect(() => library.assertWrite(rootId, path)).toThrow();
+  expect(() => library.assertWrite(rootId, ".claude/agents/reviewer.md")).not.toThrow();
+  expect(() => library.assertWrite(rootId, ".config/nvim/notes.md")).not.toThrow();
 });
 
 it("offers nothing on a computer that can't keep things from its agents", async () => {

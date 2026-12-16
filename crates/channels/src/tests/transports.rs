@@ -358,6 +358,42 @@ async fn approval_buttons_stay_withdrawn_once_a_connector_starts_with_minimal_ex
     assert!(f.server.mock.texts().contains("Request refused (Expired)"));
 }
 #[tokio::test]
+async fn minimal_exposure_withdraws_only_its_own_connectors_buttons_and_dead_ones_go() {
+    let f = Fixture::new(ChannelKind::Discord, Exposure::Titles).await;
+    let identity = f.create().await;
+    let approval = f.hub.approval(ApprovalKind::Command);
+    let event = f.hub.event(Event::ApprovalUpserted { approval });
+    f.core
+        .notify(f.io.as_ref(), &f.route("7"), &identity, &event)
+        .await
+        .unwrap();
+    let buttons = f.server.mock.last_buttons();
+    assert_eq!(buttons.len(), 2);
+    // Telegram starts on the same state with minimal exposure, as it does
+    // whenever the owner changes a chat setting.
+    let telegram = Core::new(
+        f.hub.clone(),
+        ChannelConfig::default(),
+        f.core.store.clone(),
+        f.clock.clone(),
+        ChannelKind::Telegram,
+    );
+    telegram.withdraw_approval_controls().await.unwrap();
+    f.core.withdraw_approval_controls().await.unwrap();
+    let before = f.hub.submitted.lock().unwrap().len();
+    let mut press = f.input("allow", "");
+    press.action = Some(buttons[0].clone());
+    f.core.handle(f.io.as_ref(), &mut press).await.unwrap();
+    assert_eq!(f.hub.submitted.lock().unwrap().len(), before + 1);
+    assert!(!f.server.mock.texts().contains("Request refused"));
+    let references = || f.core.store.entries::<Value>("references");
+    assert_eq!(references().await.unwrap().len(), 1);
+    // Once a button has expired, the next start forgets it.
+    f.clock.advance(Duration::from_secs(601));
+    f.core.withdraw_approval_controls().await.unwrap();
+    assert!(references().await.unwrap().is_empty());
+}
+#[tokio::test]
 async fn both_platforms_honor_retry_after() {
     for telegram in [true, false] {
         let server = Server::new().await;
@@ -861,6 +897,37 @@ fn decoding_never_infers_group_identity_or_privileged_content() {
     let input=discord::decode(&json!({"_interaction":true,"id":"1","type":2,"channel_id":"42","member":{"user":{"id":"7"}},"data":{"name":"answer","options":[{"name":"message","value":"456"},{"name":"text","value":"Answer text"}]}}),"123").unwrap();
     assert_eq!(input.reply.as_deref(), Some("456"));
     assert_eq!(input.text, "Answer text");
+}
+
+#[test]
+fn only_forum_topics_carry_a_telegram_thread() {
+    let decode = |message: Value| {
+        telegram::decode(
+            &json!({"update_id":1,"message":message}),
+            "123",
+            "companion_bot",
+        )
+        .unwrap()
+        .thread
+    };
+    // A reply in a private chat names its reply chain, which is not a topic:
+    // sending to it fails with "message thread not found".
+    assert_eq!(
+        decode(
+            json!({"message_id":9,"message_thread_id":5,"chat":{"id":42,"type":"private"},"from":{"id":7},"reply_to_message":{"message_id":5,"chat":{"id":42}},"text":"more"})
+        ),
+        None
+    );
+    assert_eq!(
+        decode(
+            json!({"message_id":9,"message_thread_id":5,"chat":{"id":-42,"type":"supergroup"},"from":{"id":7},"reply_to_message":{"message_id":5,"chat":{"id":-42}},"text":"/new@companion_bot more"})
+        ),
+        None
+    );
+    assert_eq!(
+        decode(json!({"message_id":9,"message_thread_id":5,"is_topic_message":true,"chat":{"id":-42,"type":"supergroup","is_forum":true},"from":{"id":7},"text":"/new@companion_bot more"})).as_deref(),
+        Some("5")
+    );
 }
 
 #[test]

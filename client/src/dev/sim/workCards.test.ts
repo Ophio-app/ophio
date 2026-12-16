@@ -8,17 +8,18 @@ const hosts: SimHost[] = [];
 afterEach(() => { for (const host of hosts.splice(0)) host.dispose(); });
 const fixture = (cards = false) => { const host = new SimHost({ cards, pace: 0 }); hosts.push(host); return host; };
 let seq = 0;
-const send = (host: SimHost, body: Command) => host.command({
-  command_id: `cards-${++seq}`, issued_at: Date.now(), expires_at: null, expected_revision: null, body,
+const send = (host: SimHost, body: Command, expected_revision: number | null = null) => host.command({
+  command_id: `cards-${++seq}`, issued_at: Date.now(), expires_at: null, expected_revision, body,
 });
+const differs = "What would start differs from the suggestion you saw.";
 const access: ConversationAccess = { read: [], write: [], whole_read: false, whole_write: false, internet: true, local_network: false };
 const start = (host: SimHost, index: number, chat = ids.tCards, run = ids.rCards): Extract<Command, { command: "create_task" }> => {
   const suggestion = host.runs.find((r) => r.run_id === run)!.outcome!.report!.new_work[index]!;
   return { command: "create_task", project_id: ids.pTide, origin: { chat, run, index },
     kind: "coding", mode: suggestion.mode, title: suggestion.title, prompt: suggestion.brief, bundle: null,
-    harness: "claude_code", model: null, effort: null, target_id: null, mission: null, browser: false,
+    harness: "claude_code", model: null, effort: null, target_id: null, mission: null,
     placement: { mode: "queue", position: null, authorization: "ask_before_start" },
-    ...(suggestion.mode === "ask" ? { access } : {}),
+    ...(suggestion.mode === "ask" ? { access: { ...access, read: [ids.pTide] } } : {}),
     ...(suggestion.issue ? { github: { type: "issue", number: suggestion.issue } } : {}),
   };
 };
@@ -26,8 +27,13 @@ const start = (host: SimHost, index: number, chat = ids.tCards, run = ids.rCards
 it("only loads chat suggestions and the long model in the opt-in fixture", () => {
   const normal = fixture();
   const cards = fixture(true);
-  expect(normal.tasks.some((t) => t.task_id === ids.tCards)).toBe(false);
-  expect(cards.tasks.filter((t) => t.conversation).map((t) => t.task_id)).toEqual([ids.tCards, ids.tOneCard, ids.tSet, ids.tRunAll]);
+  expect(normal.tasks.some((t) => [ids.tCards, ids.tRepeatChat, ids.tRepeatTask].includes(t.task_id))).toBe(false);
+  expect(cards.tasks.filter((t) => t.conversation).map((t) => t.task_id)).toEqual([ids.tRepeatChat, ids.tCards, ids.tOneCard, ids.tElsewhere, ids.tSet, ids.tRunAll, ids.tScheduleNew, ids.tScheduleChange]);
+  expect(cards.tasks.find(t => t.task_id === ids.tRepeatTask)).toMatchObject({
+    conversation: false, instructions_from_person: true, repeat_offer: { asked: [expect.any(Number), expect.any(Number), expect.any(Number)] },
+  });
+  expect(cards.host.capabilities.features).toContain("cross_project_work_cards_v1");
+  expect(normal.host.capabilities.features).not.toContain("cross_project_work_cards_v1");
   expect(cards.runs.find((r) => r.run_id === ids.rCards)?.outcome?.report?.new_work).toHaveLength(3);
   expect(cards.runs.find((r) => r.run_id === ids.rOneCard)?.outcome?.report?.new_work).toHaveLength(1);
   expect(normal.harnesses.find((h) => h.kind === "codex")?.models).toHaveLength(2);
@@ -69,18 +75,62 @@ it("binds cards to their chat and prevents duplicate or altered starts", async (
   expect((await send(one, { ...start(one, 0), origin: { chat: ids.tOneCard, run: ids.rOneCard, index: 0 }, mode: w.mode, title: w.title, prompt: w.brief, access: undefined, github: { type: "new_pr" } })).status).toBe("accepted");
 });
 
+it.each([" FIELD-NOTES ", "/home/sam/Projects/field-notes/"])("starts work in the named project, not the chat or a different project (%s)", async (changes) => {
+  const host = fixture(true);
+  const suggestion = host.runs.find((r) => r.run_id === ids.rCards)!.outcome!.report!.new_work[0]!;
+  suggestion.needs = { ...suggestion.needs!, changes, read: ["garden-planner", "/home/sam/Projects/garden-planner"] };
+  const ask = start(host, 0);
+  const exact = { ...ask, project_id: ids.pNotes, access: { ...access, read: [ids.pGarden, ids.pNotes, ids.pGarden] } };
+  expect((await send(host, ask)).error?.message).toBe(differs);
+  expect((await send(host, { ...exact, project_id: ids.pGarden })).error?.message).toBe(differs);
+  expect((await send(host, { ...exact, access: { ...access, read: [ids.pNotes] } })).error?.message).toBe(differs);
+  expect((await send(host, { ...exact, access: { ...exact.access, write: [ids.pGarden] } })).error?.message).toBe(differs);
+  expect((await send(host, { ...exact, origin: { ...exact.origin!, auto: true } })).error?.code).toBe("permission_denied");
+  const accepted = await send(host, exact);
+  expect(accepted.status).toBe("accepted");
+  expect(host.tasks.find((t) => t.task_id === made(accepted))).toMatchObject({ project_id: ids.pNotes, origin: ask.origin });
+  expect(host.talk.queue(ids.pNotes).items).toContainEqual(expect.objectContaining({ task_id: made(accepted) }));
+});
+
+it("seeds a plan from a Tide chat that starts only in field-notes", async () => {
+  const host = fixture(true);
+  const plan = start(host, 0, ids.tElsewhere, ids.rElsewhere);
+  expect(plan.mode).toBe("plan");
+  expect(host.runs.find((r) => r.run_id === ids.rElsewhere)!.outcome!.report!.new_work[0]!.needs?.changes).toBe("field-notes");
+  expect((await send(host, plan)).error?.message).toBe(differs);
+  const accepted = await send(host, { ...plan, project_id: ids.pNotes });
+  expect(accepted.status).toBe("accepted");
+  expect(host.tasks.find((t) => t.task_id === made(accepted))).toMatchObject({ project_id: ids.pNotes, mode: "plan" });
+});
+
+it("refuses missing, one-off, and ambiguous targets on direct Start", async () => {
+  const host = fixture(true);
+  const w = host.runs.find((r) => r.run_id === ids.rCards)!.outcome!.report!.new_work[0]!;
+  const ask = start(host, 0);
+  for (const changes of ["missing", "Garden zine"]) {
+    w.needs = { ...w.needs!, changes };
+    expect((await send(host, { ...ask, project_id: ids.pNotes })).error?.message).toBe(differs);
+  }
+  w.needs = { ...w.needs!, changes: "/home/sam/Projects/field-notes" };
+  host.projects.find((p) => p.project_id === ids.pGarden)!.name = "/home/sam/Projects/field-notes";
+  expect((await send(host, { ...ask, project_id: ids.pNotes })).error?.message).toBe(differs);
+  // Review still permits choosing a known project when the suggestion is ambiguous.
+  expect((await send(host, { ...ask, project_id: ids.pNotes, origin: { ...ask.origin!, reviewed: true } })).status).toBe("accepted");
+});
+
 const notes = (host: SimHost, taskId: string) => host.journal.flatMap(({ event }) =>
   event.type === "timeline_appended" && event.task_id === taskId && event.item.item.kind === "note" ? [event.item.item.text] : []);
 const made = (r: Awaited<ReturnType<typeof send>>) => (r.result as { task_id: string }).task_id;
 
 it("tells the chat in one plain line when work from its card ends, as the computer does", async () => {
   const host = fixture(true);
+  const earlier = notes(host, ids.tCards).length;
   const ask = start(host, 0);
   const id = made(await send(host, { ...ask, placement: { mode: "start_now" } }));
   const run = () => host.runs.find((r) => r.task_id === id)!;
   for (let i = 0; i < 200 && !["completed", "failed", "interrupted"].includes(run()?.state ?? ""); i++) await new Promise((r) => setTimeout(r, 5));
   expect(run().state).toBe("completed");
-  expect(notes(host, ids.tCards)).toEqual([`“${ask.title}” finished.`]);
+  expect(notes(host, ids.tCards).slice(earlier)).toEqual([`“${ask.title}” finished.`]);
 });
 
 it("never lets a card's start resume a paused Next up", async () => {
@@ -141,6 +191,57 @@ it("starts an ordered set in its order, each waiting in Next up for the one befo
   const item = (task: string) => items.find((i) => i.task_id === task)!;
   for (const i of [1, 2, 3]) expect(item(made[i]!).depends_on).toEqual([item(made[i - 1]!).item_id]);
   expect(item(made[0]!).depends_on).toEqual([]);
+});
+
+/** The first two steps of a set go to separate, initially paused queues. */
+function crossProjectSet(host: SimHost) {
+  const work = host.runs.find((r) => r.run_id === ids.rSet)!.outcome!.report!.new_work;
+  const projectIds = [ids.pNotes, ids.pGarden];
+  for (const [i, id] of projectIds.entries()) {
+    work[i]!.needs = { changes: host.projects.find((p) => p.project_id === id)!.name, read: [], internet: false, local_network: false, whole_computer: false, desktop: false };
+  }
+  return (i: number): Extract<Command, { command: "create_task" }> => ({ ...start(host, i, ids.tSet, ids.rSet), project_id: projectIds[i]! });
+}
+
+it.each(["completed", "interrupted"] as const)("keeps a step in another project's queue until its predecessor is %s", async (end) => {
+  const host = fixture(true);
+  const step = crossProjectSet(host);
+  const first = await send(host, step(0));
+  expect(first.result?.kind).toBe("task_created");
+  const firstId = made(first);
+  const parent = host.talk.queue(ids.pNotes).items.find((i) => i.task_id === firstId)!;
+  expect((await send(host, { ...step(1), placement: { mode: "start_now" } })).error?.code).toBe("conflict");
+  // Resume only the successor's queue. It can take go-ahead now but still
+  // can't start while the first step is held in its own paused queue.
+  expect((await send(host, { command: "queue_resume", project_id: ids.pGarden }, host.talk.queue(ids.pGarden).revision)).status).toBe("accepted");
+  const second = await send(host, { ...step(1), placement: { mode: "queue", position: null, authorization: "auto_start" } });
+  expect(second.result?.kind).toBe("task_created");
+  const secondId = made(second);
+  const item = () => host.talk.queue(ids.pGarden).items.find((i) => i.task_id === secondId)!;
+  expect(item()).toMatchObject({ depends_on: [parent.item_id], state: { state: "blocked", reason: "Waiting for an earlier task" } });
+  const previous = host.tasks.find((t) => t.task_id === firstId)!;
+  expect((await send(host, { command: "queue_start", item_id: parent.item_id, task_revision: previous.revision }, host.talk.queue(ids.pNotes).revision)).status).toBe("accepted");
+  expect(item().state.state).toBe("blocked");
+  if (end === "interrupted") expect((await send(host, { command: "stop_task", task_id: firstId })).status).toBe("accepted");
+  const firstState = () => host.tasks.find((t) => t.task_id === firstId)?.state;
+  for (let i = 0; i < 200 && firstState() !== end; i++) await new Promise((r) => setTimeout(r, 5));
+  expect(firstState()).toBe(end);
+  expect(item().state).toMatchObject(end === "completed"
+    ? { state: "started" }
+    : { state: "blocked", reason: "An earlier task did not finish successfully" });
+});
+
+it("withdraws a foreign successor's go-ahead if its predecessor is removed", async () => {
+  const host = fixture(true);
+  const step = crossProjectSet(host);
+  const first = made(await send(host, step(0)));
+  const parent = host.talk.queue(ids.pNotes).items.find((i) => i.task_id === first)!;
+  expect((await send(host, { command: "queue_resume", project_id: ids.pGarden }, host.talk.queue(ids.pGarden).revision)).status).toBe("accepted");
+  const second = made(await send(host, { ...step(1), placement: { mode: "queue", position: null, authorization: "auto_start" } }));
+  expect((await send(host, { command: "queue_remove", item_id: parent.item_id }, host.talk.queue(ids.pNotes).revision)).status).toBe("accepted");
+  expect(host.talk.queue(ids.pGarden).items.find((i) => i.task_id === second)).toMatchObject({
+    authorization: "ask_before_start", state: { state: "blocked", reason: "A task this depends on was removed" },
+  });
 });
 
 it("won't start a set's task now while the one before is still going", async () => {

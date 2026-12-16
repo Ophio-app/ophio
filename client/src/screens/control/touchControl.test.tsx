@@ -54,25 +54,23 @@ const tap = (x: number, y: number) => {
 };
 const sent = () => send.mock.calls.map(([a]) => a);
 
-it("starts as a touchscreen: a tap moves the pointer there and a second tap clicks", () => {
+it("starts as a touchscreen: a tap clicks where it lands and a double tap double-clicks", () => {
   show();
   expect(screen.getByRole("radio", { name: "Touch" }).getAttribute("aria-checked")).toBe("true");
   expect(document.querySelector(".picture-caption")?.textContent).toMatch(/^Touch/);
+  expect(screen.getByText(/Tap to click, double-tap to double-click, hold to right-click/)).toBeTruthy();
   tap(100, 45);
-  expect(sent()).toEqual([{ action: "pointer_move", to: { x: 0.25, y: 0.2 } }]);
+  expect(sent()).toEqual([{ action: "click", button: "left", at: { x: 0.25, y: 0.2 }, count: 1 }]);
+  // A quick second tap a little off the first clicks the same pixel, so the
+  // computer sees a double click.
   clock += 150;
-  // A second tap a little off the first still clicks where the pointer is.
   tap(110, 50);
   expect(sent()[1]).toEqual({ action: "click", button: "left", at: { x: 0.25, y: 0.2 }, count: 1 });
-  // A third makes the computer see a double click.
-  clock += 150;
-  tap(100, 45);
-  expect(sent()).toHaveLength(3);
-  expect(sent()[2]).toMatchObject({ action: "click", button: "left" });
-  // A tap after a pause only moves the pointer again.
+  // A tap after a pause clicks where it lands.
   clock += 1000;
   tap(200, 90);
-  expect(sent()[3]).toEqual({ action: "pointer_move", to: { x: 0.5, y: 0.4 } });
+  expect(sent()[2]).toEqual({ action: "click", button: "left", at: { x: 0.5, y: 0.4 }, count: 1 });
+  expect(sent()).toHaveLength(3);
 });
 
 it("right-clicks the next click only after Right click is chosen", () => {
@@ -82,15 +80,11 @@ it("right-clicks the next click only after Right click is chosen", () => {
   expect(right.getAttribute("aria-pressed")).toBe("true");
   expect(screen.getByText("Touch · next click right")).toBeTruthy();
   tap(100, 45);
-  clock += 150;
-  tap(100, 45);
-  expect(sent()[1]).toEqual({ action: "click", button: "right", at: { x: 0.25, y: 0.2 }, count: 1 });
+  expect(sent()).toEqual([{ action: "click", button: "right", at: { x: 0.25, y: 0.2 }, count: 1 }]);
   expect(right.getAttribute("aria-pressed")).toBe("false");
   clock += 1000;
   tap(100, 45);
-  clock += 150;
-  tap(100, 45);
-  expect(sent()[3]).toMatchObject({ action: "click", button: "left" });
+  expect(sent()[1]).toEqual({ action: "click", button: "left", at: { x: 0.25, y: 0.2 }, count: 1 });
 });
 
 it("drags with the button held from where the finger landed to where it lifts", () => {
@@ -228,10 +222,7 @@ it("full screen works the same, and two fingers tapped together right-click betw
   render(<LivePicture full target={target} canvas={canvas} retry={() => undefined} enabled send={send}
     picture={{ at: Date.now(), revision: 1, connected: true, error: null }} />);
   tap(100, 45);
-  clock += 150;
-  tap(100, 45);
   expect(sent()).toEqual([
-    { action: "pointer_move", to: { x: 0.25, y: 0.2 } },
     { action: "click", button: "left", at: { x: 0.25, y: 0.2 }, count: 1 },
   ]);
   send.mockClear();

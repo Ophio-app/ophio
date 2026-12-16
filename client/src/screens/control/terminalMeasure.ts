@@ -21,7 +21,7 @@ export function openMeasuringText(term: Terminal, parent: HTMLElement): void {
 }
 
 /** The phone's text size as a multiple of the default. */
-export function textZoom(): number {
+function textZoom(): number {
   return (parseFloat(getComputedStyle(document.documentElement).fontSize) || 16) / 16;
 }
 

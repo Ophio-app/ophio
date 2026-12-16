@@ -135,6 +135,17 @@ it("keeps sources it couldn't inspect visible after the found ones", async () =>
   expect(screen.getByText("1 other place checked; none found")).toBeTruthy();
 });
 
+it("describes Antigravity settings as read only without claiming the agent used them", async () => {
+  vi.spyOn(app.session, "query").mockResolvedValue({
+    kind: "instructions",
+    sources: [{ ...source("Antigravity hook", "discovered"), harness: "antigravity", scope: "settings", current_revision: null }],
+  });
+  render(<Instructions route={route} />, { wrapper });
+  await advance(1000);
+  expect(screen.getByText("Found on the computer. Read only in Library.")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Open in Library" })).toBeNull();
+});
+
 it("drops “other” when nothing was found", async () => {
   vi.spyOn(app.session, "query").mockResolvedValue({
     kind: "instructions",

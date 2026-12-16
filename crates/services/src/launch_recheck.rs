@@ -68,6 +68,9 @@ impl voice_control::Authority for Recording {
             *kept = Some(launch);
         }
     }
+    fn for_agent(&self) -> bool {
+        self.inner.for_agent()
+    }
 }
 
 impl CompanionHub {

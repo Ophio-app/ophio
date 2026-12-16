@@ -12,7 +12,7 @@ import { Notice } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
 import { Age } from "../../design/Age";
 import { announce } from "../../design/Announcer";
-import { draftStart, fileKey } from "./drafts";
+import { draftStart, fileKey, type FileDraft } from "./drafts";
 import { basename, copyName, dirname, forSave, join, validName } from "./model";
 import { mergeFitsLimits } from "./save";
 import { mergeParts, resolveMerge, type Keep, type MergePart } from "./diff";
@@ -34,19 +34,20 @@ export default function Conflict({ route }: RouteProps<"conflict">) {
     store = useLibrary(),
     link = useLink(),
     roots = useRoots();
-  const draft = useStore(
-      store,
-      (s) => s.drafts[fileKey(route.rootId, route.path)],
-    ),
+  const draftKey = fileKey(route.rootId, route.path),
+    draft = useStore(store, (s) => s.drafts[draftKey]),
+    composing = useStore(store.compositions, (s) => !!s[draftKey]),
     root = roots.find((r) => r.root_id === route.rootId),
     grant = useHost((s) => s.grants?.library_write);
   const [pair, setPair] = useState<"phone" | "computer" | "both">("phone"),
     [sheet, setSheet] = useState<"copy" | "discard" | null>(null),
+    [discardTarget, setDiscardTarget] = useState<FileDraft | null>(null),
     [busy, setBusy] = useState(false),
     [error, setError] = useState<string | null>(null);
   const warn = useWarning("draft.discard");
-  const discard = () => {
-    store.removeDraft(route.rootId, route.path);
+  const discard = (expected: FileDraft | null, confirmed = false) => {
+    if (expected?.phase !== "conflict" || !store.discardDraft(route.rootId, route.path, expected)) return;
+    if (confirmed) warn.agreed();
     setSheet(null);
     ui.back();
   };
@@ -63,19 +64,19 @@ export default function Conflict({ route }: RouteProps<"conflict">) {
   );
   const overlaps = parts.filter((p) => p.kind === "overlap");
   // Choices belong to the versions they were made for.
-  const versions = `${current?.revision}:${draft?.updatedAt}`;
-  const [chosen, setChosen] = useState<{ versions: string; keep: Keep[] }>({ versions, keep: [] });
-  const keep = chosen.versions === versions ? chosen.keep : [];
+  const [chosen, setChosen] = useState<{ draft?: FileDraft; keep: Keep[] }>({ draft, keep: [] });
+  const keep = chosen.draft === draft ? chosen.keep : [];
   const merged = useMemo(() => current ? forSave(resolveMerge(parts, keep), current.newline) : "", [parts, keep, current]);
   const mergeTooLarge = !!current && !mergeFitsLimits(current, merged);
   const unresolved = overlaps.filter((_, n) => !keep[n]).length;
   const choose = (n: number, k: Keep) => {
     const next = [...keep];
     next[n] = k;
-    setChosen({ versions, keep: next });
+    setChosen({ draft, keep: next });
   };
   const merge = () => {
-    if (!draft || !current || mergeTooLarge || unresolved > 0) return;
+    if (!draft || !current || mergeTooLarge || unresolved > 0 ||
+      store.draft(route.rootId, route.path) !== draft || draft.phase !== "conflict") return;
     const byHand = keep.filter((k) => k === "hand").length;
     store.saveDraft({
       base: current,
@@ -301,7 +302,13 @@ export default function Conflict({ route }: RouteProps<"conflict">) {
             <Button variant="quiet" onClick={() => ui.back()}>
               Keep draft for later
             </Button>
-            <Button variant="stop-outline" onClick={() => warn.ask(() => setSheet("discard"), discard)}>
+            <Button variant="stop-outline" onClick={() => {
+              const confirm = () => { setDiscardTarget(draft); setSheet("discard"); };
+              warn.ask(confirm, () => {
+                if (store.editorCount(route.rootId, route.path) > 0) confirm();
+                else discard(draft);
+              });
+            }}>
               Discard my draft{warn.more}
             </Button>
           </div>
@@ -337,7 +344,8 @@ export default function Conflict({ route }: RouteProps<"conflict">) {
             <Button
               block
               variant="stop"
-              onClick={() => { warn.agreed(); discard(); }}
+              disabled={draft !== discardTarget || composing}
+              onClick={() => discard(discardTarget, true)}
             >
               Discard draft for {basename(route.path)}
             </Button>
@@ -372,9 +380,15 @@ export default function Conflict({ route }: RouteProps<"conflict">) {
             </>
           ) : (
             <p>
-              Remove the draft from this device permanently. The computer’s file stays
-              unchanged.
+              Remove the draft from this device and every open pane permanently.
+              The computer’s file stays unchanged.
             </p>
+          )}
+          {sheet === "discard" && draft !== discardTarget && (
+            <Notice tone="warn">The draft changed. Close this confirmation and review the latest version before discarding it.</Notice>
+          )}
+          {sheet === "discard" && composing && (
+            <Notice tone="warn">Wait for typing to finish before discarding this draft.</Notice>
           )}
           {sheet === "discard" && warn.check}
           {error && <Notice tone="stop">{error}</Notice>}

@@ -24,7 +24,13 @@ pub struct ControlTarget {
     pub geometry: TargetGeometry,
     pub capture: Availability,
     pub input: Availability,
+    // Input features advertised for this target. Omitted by older computers.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub features: Option<Vec<String>>,
 }
+
+pub const CONTROL_PASTE_FEATURE: &str = "paste";
 
 #[derive(
     Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS,
@@ -327,5 +333,9 @@ pub enum InputRefusal {
         /// Distinct unsupported characters; returned only to the sending device.
         characters: String,
         paste_available: bool,
+    },
+    /// A stable reason code, not native error details or input text.
+    NotApplied {
+        code: crate::ErrorCode,
     },
 }

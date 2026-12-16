@@ -99,7 +99,10 @@ it("lists a finished task under Finished, never Needs you, unread until opened, 
   expect(readTasks.length).toBeGreaterThan(1);
   for (const t of unreadTasks) expect(part("Unread").textContent).toContain(t.title);
   for (const t of readTasks) expect(part("Read").textContent).toContain(t.title);
-  for (const t of finished) expect(screen.getByRole("button", { name: `Archive ${t.title}` })).toBeTruthy();
+  // Different occurrences of the same schedule have the same task title.
+  for (const title of new Set(finished.map((t) => t.title))) {
+    expect(screen.getAllByRole("button", { name: `Archive ${title}` })).toHaveLength(finished.filter((t) => t.title === title).length);
+  }
 
   // Archiving goes ahead at once, with Undo in place of asking first.
   fireEvent.click(screen.getByRole("button", { name: `Archive ${readTasks[0]!.title}` }));

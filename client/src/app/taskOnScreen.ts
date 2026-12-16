@@ -6,6 +6,7 @@ import type { UiState, UiStore } from "./ui";
 import { useApp, useHost, useUi } from "./context";
 import { useLayoutEffect } from "react";
 import { talkAll } from "./talkScope";
+import { CHAT_GOAL_FEATURE } from "../screens/talk/goal";
 
 export function talkProject(state: HostState, chosen: string | null): Project | null {
   const recent = Object.values(state.tasks).sort((a, b) => b.updated_at - a.updated_at)[0];
@@ -26,11 +27,12 @@ export function talkTask(state: HostState, projectId: string, selected: string |
 /** What Talk's root shows: its conversations, one of them, or a task or new
  * task opened there, which Back leaves for Work, where tasks are. */
 export type TalkShows = "list" | "conversation" | "task";
-export function talkShows(state: HostState, ui: Pick<UiState, "projectId" | "taskByProject" | "taskList" | "conversing"> & Partial<Pick<UiState, "talkAll">>): TalkShows {
+export function talkShows(state: HostState, ui: Pick<UiState, "projectId" | "taskByProject" | "taskList" | "conversing"> & Partial<Pick<UiState, "talkAll" | "goalProjectId">>): TalkShows {
   const project = talkProject(state, ui.projectId);
   if (ui.taskList || !project) return "list";
   const selected = ui.taskByProject[project.project_id];
   if (selected === undefined) return !talkAll({ talkAll: ui.talkAll ?? null }, state) && talkTask(state, project.project_id, undefined) ? "conversation" : "list";
+  if (selected === null && ui.goalProjectId === project.project_id && !state.capabilities?.features.includes(CHAT_GOAL_FEATURE)) return "list";
   const task = selected === null ? undefined : state.tasks[selected];
   return (task ? task.conversation : ui.conversing) ? "conversation" : "task";
 }

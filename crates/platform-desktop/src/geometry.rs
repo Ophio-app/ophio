@@ -8,6 +8,11 @@ use protocol::control::{TargetGeometry, TargetPoint};
 pub fn invalid() -> PlatformError {
     PlatformError::Native("invalid desktop geometry or input".into())
 }
+/// An input action refused before any effect. It is a refusal, not a native
+/// failure, so the sink and the person's control lease stay usable, as on Linux.
+pub(crate) fn refused(message: &str) -> PlatformError {
+    PlatformError::Unsupported(message.into())
+}
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Monitor {
     pub name: String,
@@ -126,12 +131,13 @@ impl Layout {
             || !(0.0..=1.0).contains(&point.x)
             || !(0.0..=1.0).contains(&point.y)
         {
-            return Err(invalid());
+            return Err(refused("point outside target"));
         }
         let x = target.x + (point.x * f64::from(target.width - 1)).round() as i32;
         let y = target.y + (point.y * f64::from(target.height - 1)).round() as i32;
+        // The entire desktop's picture is black where no monitor shows.
         if !self.monitors.iter().any(|m| m.contains(x, y)) {
-            return Err(invalid());
+            return Err(refused("point is not on any monitor"));
         }
         Ok((x, y))
     }

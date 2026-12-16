@@ -11,6 +11,7 @@ import { RouteProvider } from "../../shell/Screen";
 import { stopStore } from "../control/stops";
 import Talk from "./Talk";
 import { appLock, unavailableLock } from "../../platform/lock";
+import type { Task } from "../../protocol/types";
 
 let app: App;
 const tick = (ms = 1500) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
@@ -45,6 +46,144 @@ async function begin(text = "How does the rate limiter decide when to back off?"
   await tick(4000);
   return conversation();
 }
+
+const goalWords = "Check the release instructions.\nList any missing steps.";
+const goalCheck = "Goal check: Ophio asked the agent whether the goal is done.";
+
+function enterGoal() {
+  fireEvent.click(screen.getByRole("button", { name: "New goal" }));
+  const field = screen.getByRole("textbox", { name: "What should the agent get done?" });
+  fireEvent.change(field, { target: { value: goalWords } });
+  fireEvent.click(screen.getByRole("button", { name: "Start goal" }));
+}
+
+it("only offers New goal on a computer that advertises chat goals", async () => {
+  const capabilities = app.session.state.get().capabilities!;
+  const hideGoals = () => app.session.state.set(s => ({ ...s, capabilities: {
+    ...capabilities, features: capabilities.features.filter(feature => feature !== "chat_goal_v1"),
+  } }));
+  act(hideGoals);
+  expect(screen.getByRole("button", { name: "New conversation" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "New goal" })).toBeNull();
+  act(() => app.session.state.set(s => ({ ...s, capabilities })));
+  fireEvent.click(screen.getByRole("button", { name: "New goal" }));
+  expect(screen.getByRole("textbox", { name: "What should the agent get done?" })).toBeTruthy();
+  act(hideGoals);
+  expect(screen.queryByRole("button", { name: "New goal" })).toBeNull();
+  expect(screen.queryByRole("textbox", { name: "What should the agent get done?" })).toBeNull();
+  expect(screen.getByRole("heading", { name: "Conversations" })).toBeTruthy();
+});
+
+it("keeps a goal draft separate from a regular new conversation", () => {
+  fireEvent.click(screen.getByRole("button", { name: "New goal" }));
+  fireEvent.change(composer(), { target: { value: goalWords } });
+  fireEvent.click(screen.getByRole("button", { name: /^Conversations/ }));
+  fireEvent.click(screen.getByRole("button", { name: "New conversation" }));
+  expect(composer()).toHaveProperty("value", "");
+  expect(screen.queryByRole("button", { name: "Start goal" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /^Conversations/ }));
+  fireEvent.click(screen.getByRole("button", { name: "New goal" }));
+  expect(composer()).toHaveProperty("value", goalWords);
+});
+
+it("starts a new chat with the goal flag and shows working, checking, and done", async () => {
+  const command = vi.spyOn(app.session, "command");
+  enterGoal();
+  await tick(500);
+  expect(command.mock.calls.find(([body]) => body.command === "create_task")?.[0]).toMatchObject({
+    command: "create_task", goal: true, conversation: true, prompt: goalWords,
+  });
+  const line = () => within(screen.getByLabelText("Goal"));
+  expect(line().getByText("Check the release instructions.")).toBeTruthy();
+  expect(line().queryByText("List any missing steps.")).toBeNull();
+  expect(line().getByText("Working on the goal")).toBeTruthy();
+  expect(line().getByRole("button", { name: "Stop goal" })).toBeTruthy();
+  for (let i = 0; i < 40 && !line().queryByText("Checking whether it’s done"); i++) await tick(100);
+  expect(line().getByText("Checking whether it’s done")).toBeTruthy();
+  expect(line().getByRole("button", { name: "Stop goal" })).toBeTruthy();
+  await tick(4000);
+  expect(line().getByText(/^Goal done: .+/)).toBeTruthy();
+  expect(line().queryByRole("button", { name: "Stop goal" })).toBeNull();
+  const note = screen.getByText(goalCheck);
+  expect(note.matches("p.talk-note")).toBe(true);
+  expect(note.closest(".talk-user")).toBeNull();
+
+  fireEvent.change(composer(), { target: { value: "Thanks. Tell me more about that." } });
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await tick(4000);
+  expect(command.mock.calls.find(([body]) => body.command === "resume_task")?.[0]).toMatchObject({
+    command: "resume_task", task_id: conversation().task_id, text: "Thanks. Tell me more about that.",
+  });
+});
+
+it("shows why an unable goal stopped and lets a normal message carry it on", async () => {
+  const command = vi.spyOn(app.session, "command");
+  enterGoal();
+  await tick(5000);
+  const id = conversation().task_id;
+  act(() => app.session.state.set(s => ({ ...s, tasks: { ...s.tasks, [id]: {
+    ...s.tasks[id]!, goal: { ...s.tasks[id]!.goal!, state: "unable", note: "The release checklist is missing." },
+  } } })));
+  const line = within(screen.getByLabelText("Goal"));
+  expect(line.getByText("On hold: The release checklist is missing.")).toBeTruthy();
+  expect(line.getByText("The goal carries on when you reply.")).toBeTruthy();
+  expect(line.getByRole("button", { name: "Stop goal" })).toBeTruthy();
+  fireEvent.change(composer(), { target: { value: "Use the checklist in the docs folder." } });
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await tick(4000);
+  expect(command.mock.calls.find(([body]) => body.command === "resume_task")?.[0]).toMatchObject({
+    command: "resume_task", task_id: id, text: "Use the checklist in the docs folder.",
+  });
+});
+
+it("says a goal waits for the person while its turn needs checking", async () => {
+  enterGoal();
+  await tick(500);
+  const id = conversation().task_id;
+  const set = (state: Task["state"], attention_count: number) => act(() => app.session.state.set(s => ({
+    ...s, tasks: { ...s.tasks, [id]: { ...s.tasks[id]!, state, attention_count, goal: { ...s.tasks[id]!.goal!, state: "working" } } },
+  })));
+  const line = within(screen.getByLabelText("Goal"));
+  set("reconciliation_required", 1);
+  expect(line.getByText("Waiting for you to check what happened")).toBeTruthy();
+  expect(line.queryByText("Working on the goal")).toBeNull();
+  // Cut off with nothing left running, it carries on by itself.
+  set("reconciliation_required", 0);
+  expect(line.getByText("Working on the goal")).toBeTruthy();
+});
+
+it("reacts immediately to a tap on Stop goal and keeps the computer’s confirmation", async () => {
+  enterGoal();
+  await tick(500);
+  const send = app.session.command.bind(app.session);
+  let confirm!: () => void;
+  const delay = new Promise<void>(resolve => { confirm = resolve; });
+  const command = vi.spyOn(app.session, "command").mockImplementationOnce(async (...args) => {
+    await delay;
+    return send(...args);
+  });
+  const line = within(screen.getByLabelText("Goal"));
+  fireEvent.click(line.getByRole("button", { name: "Stop goal" }));
+  expect(line.getByText("Stopping goal…")).toBeTruthy();
+  expect(line.queryByRole("button", { name: "Stop goal" })).toBeNull();
+  expect(command).toHaveBeenCalledWith({ command: "stop_task", task_id: conversation().task_id }, expect.anything());
+  confirm();
+  await tick(6000);
+  expect(line.getByText("Stopped: You stopped the goal.")).toBeTruthy();
+  expect(line.queryByRole("button", { name: "Stop goal" })).toBeNull();
+});
+
+it("restores the stop control if the computer refuses to stop the goal", async () => {
+  enterGoal();
+  await tick(500);
+  vi.spyOn(app.session, "command").mockRejectedValueOnce(new Error("Could not stop this goal."));
+  const line = within(screen.getByLabelText("Goal"));
+  fireEvent.click(line.getByRole("button", { name: "Stop goal" }));
+  expect(line.getByText("Stopping goal…")).toBeTruthy();
+  await tick(100);
+  expect(line.getByText("Working on the goal")).toBeTruthy();
+  expect(line.getByRole("button", { name: "Stop goal" })).toBeTruthy();
+});
 
 it("starts a conversation in Ask from Chat, and its first reply is in the chat (D-065)", async () => {
   // New conversation first, with no description, then the conversations.
@@ -88,6 +227,24 @@ it("keeps a reply unread while its selected conversation is in the background", 
   expect(acknowledgements()).toHaveLength(1);
 });
 
+it("marks a reply read without the tap a person's own command gives", async () => {
+  await begin();
+  const command = vi.spyOn(app.session, "command");
+  fireEvent.change(composer(), { target: { value: "Reply while the app is in the background." } });
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+  act(() => document.dispatchEvent(new Event("visibilitychange")));
+  await tick(4000);
+  const haptic = vi.fn();
+  app.platform.haptic = haptic;
+
+  visibility.mockReturnValue("visible");
+  act(() => document.dispatchEvent(new Event("visibilitychange")));
+  await tick(1500);
+  expect(command.mock.calls.filter(([c]) => c.command === "acknowledge_attention")).toHaveLength(1);
+  expect(haptic).not.toHaveBeenCalled();
+});
+
 it("does not mark a reply read behind the app lock", async () => {
   await begin();
   const command = vi.spyOn(app.session, "command");
@@ -108,7 +265,9 @@ it("switches the model for the next message without asking which agent should ge
   fireEvent.click(screen.getByRole("button", { name: /^Agent for your next message/ }));
   await tick(100);
   const sheet = screen.getByRole("dialog", { name: /Agent for your next message/ });
-  fireEvent.click(within(sheet).getByRole("button", { name: "Fable (latest)" }));
+  // Antigravity is ready too, so the model names keep their maker.
+  fireEvent.click(within(sheet).getByRole("button", { name: "All models" }));
+  fireEvent.click(within(sheet).getByRole("button", { name: "Claude Fable (latest)" }));
   fireEvent.click(within(sheet).getByRole("button", { name: "Use from the next message" }));
   await tick(100);
   fireEvent.change(composer(), { target: { value: "And what about 429s?" } });

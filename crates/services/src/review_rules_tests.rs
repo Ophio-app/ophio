@@ -297,6 +297,25 @@ async fn protected_paths_come_from_the_trusted_rules_within_their_folder() {
 }
 
 #[tokio::test]
+async fn a_folders_protected_name_with_no_slash_counts_at_any_depth_under_it() {
+    let repo = Repo::new();
+    repo.commit(&[
+        ("REVIEW.md", "Root."),
+        (
+            "app/REVIEW.md",
+            "## Protected paths\n- *.pem — certificates\n",
+        ),
+    ]);
+    let rules = repo.load(None, &["app/sub/key.pem"]).await;
+    let [(_, glob)] = &rules.protected[..] else {
+        panic!("{:?}", rules.protected)
+    };
+    assert!(glob_matches(glob, "app/sub/key.pem"), "{glob}");
+    assert!(glob_matches(glob, "app/key.pem"), "{glob}");
+    assert!(!glob_matches(glob, "other/key.pem"), "{glob}");
+}
+
+#[tokio::test]
 async fn protected_paths_come_from_every_file_that_applies_not_just_those_quoted() {
     let repo = Repo::new();
     let mut files: Vec<(String, String)> = vec![("REVIEW.md".into(), "Root.".into())];
@@ -327,7 +346,10 @@ async fn protected_paths_come_from_every_file_that_applies_not_just_those_quoted
     assert!(!rules.text.contains("pay.rs"));
     assert_eq!(
         rules.protected,
-        [("payments".to_owned(), "services/billing/pay.rs".to_owned())]
+        [(
+            "payments".to_owned(),
+            "services/billing/**/pay.rs".to_owned()
+        )]
     );
     assert_eq!(rules.unknown, None);
 }
@@ -404,7 +426,7 @@ async fn a_changed_folder_named_like_pathspec_magic_is_read_as_spelled() {
     );
     assert_eq!(
         rules.protected,
-        [("the x file".to_owned(), ":!x/a.txt".to_owned())]
+        [("the x file".to_owned(), ":!x/**/a.txt".to_owned())]
     );
 }
 
@@ -428,7 +450,7 @@ async fn a_changed_folder_with_literal_glob_characters_is_read_as_spelled() {
     );
     assert_eq!(
         rules.protected,
-        [("the x file".to_owned(), "!x/a.txt".to_owned())]
+        [("the x file".to_owned(), "!x/**/a.txt".to_owned())]
     );
     assert!(rules.text.contains("Literal bracket folder."));
     assert!(!rules.text.contains("Wrong glob-expanded folder."));

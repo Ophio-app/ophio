@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // An agent's sign-in, finished in this phone's browser: the computer starts
-// it, the person opens the provider's page here and, for Claude, pastes back
+// it, the person opens the provider's page here and, for Claude and Antigravity, pastes back
 // the code the page shows; Codex shows a code to type on the page instead.
 // Every tap shows its next step at once and steps back, with the computer's
 // words, if the computer refuses. The pasted code is a secret: it is sent
@@ -22,7 +22,7 @@ import "./signIn.css";
 /** Where ChatGPT turns on the code sign-in Codex uses. */
 const CODEX_SECURITY = "https://chatgpt.com/settings/security";
 
-export type SignInPhase =
+type SignInPhase =
   | { phase: "idle" }
   | { phase: "starting" }
   | { phase: "on_phone"; stage: OnPhoneStage }
@@ -225,7 +225,7 @@ function OpenPage({ flow, stage, then }: { flow: SignInFlowState; stage: OnPhone
   </div>;
 }
 
-/** Claude: sign in on the page, then paste the code it shows back here. */
+/** Sign in on the page, then paste the code it shows back here. */
 function PasteSteps({ flow, stage }: { flow: SignInFlowState; stage: OnPhoneStage }) {
   const { code, setCode } = flow;
   const field = useRef<HTMLInputElement>(null);

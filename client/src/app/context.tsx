@@ -14,6 +14,7 @@ import { openReport } from "../reports/request";
 import { toast } from "../design/Toast";
 import { signInForCommand, startWhenShown } from "./signInFeature";
 import { useCheckWriters } from "./checkWriters";
+import { OPEN_UPDATES, updateOf, updateRoute } from "./updates";
 import type { Route, UiState, UiStore } from "./ui";
 
 export interface App {
@@ -145,8 +146,11 @@ export function useCommand(): (body: Command, opts: RunOptions) => Promise<Comma
         // which may not be the one on screen, as for a row in All.
         // An agent that isn't signed in can be signed in again from here.
         const signIn = e instanceof CommandError && e.error.code === "account_not_ready" ? signInForCommand(body, session.state.get()) : null;
+        // One that an update would let through leads to that update.
+        const update = updateRoute(updateOf(e));
         if (opts.toastErrors !== false) toast(describeError(e, profile.name), { tone: "stop", code: e instanceof CommandError ? e.error.code : "command_error", action: signIn
           ? { label: "Sign in again", run: () => { startWhenShown(profile.profileId, signIn); ui.push({ screen: "sign_in", accountId: signIn }); } }
+          : update ? { label: OPEN_UPDATES, run: () => ui.push(update) }
           : { label: "Report", run: () => openReport({ type: "error" }, { command: body.command, profileId: profile.profileId, error: e instanceof CommandError ? e.error : { code: "command_error", message: describeError(e, profile.name) } }) } });
         return null;
       }

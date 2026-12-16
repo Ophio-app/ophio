@@ -58,14 +58,7 @@ fn absolute(path: &Path) -> io::Result<PathBuf> {
 fn open(path: &Path, directory: bool, create: bool, write: bool) -> io::Result<File> {
     let name = wide_path(path)?;
     let owner = owner_sid()?;
-    let sd = Descriptor::new(
-        &owner,
-        if directory {
-            ObjectKind::Directory
-        } else {
-            ObjectKind::File
-        },
-    )?;
+    let sd = Descriptor::new(&owner)?;
     let sa = sd.attributes();
     // SAFETY: valid NUL-terminated path and descriptor. No delete sharing pins
     // each open component against rename until validation and use complete.
@@ -106,6 +99,11 @@ fn metadata(file: &File, directory: bool) -> io::Result<BY_HANDLE_FILE_INFORMATI
     }
     Ok(info)
 }
+/// Check an open file for reparse points, directories and additional hard links.
+pub fn verify_regular_file(file: &File) -> io::Result<()> {
+    metadata(file, false).map(|_| ())
+}
+
 fn verify(file: &File, directory: bool) -> io::Result<()> {
     metadata(file, directory)?;
     verify_owner(HANDLE(file.as_raw_handle()), &owner_sid()?, SE_FILE_OBJECT)
@@ -137,7 +135,7 @@ fn parents(path: &Path, create: bool) -> io::Result<Vec<File>> {
 }
 fn create_dir(path: &Path) -> io::Result<()> {
     let name = wide_path(path)?;
-    let sd = Descriptor::new(&owner_sid()?, ObjectKind::Directory)?;
+    let sd = Descriptor::new(&owner_sid()?)?;
     let sa = sd.attributes();
     // SAFETY: descriptor and path remain live through the synchronous call.
     match unsafe { CreateDirectoryW(PCWSTR(name.as_ptr()), Some(&sa)) } {
@@ -196,7 +194,7 @@ pub fn atomic_write(path: &Path, bytes: &[u8], replace: bool) -> io::Result<()> 
     // UUID entropy is supplied by the existing protocol identity generator.
     let temp = parent.join(format!(".identity-{}.tmp", protocol::ids::HostId::new()));
     let name = wide_path(&temp)?;
-    let sd = Descriptor::new(&owner_sid()?, ObjectKind::File)?;
+    let sd = Descriptor::new(&owner_sid()?)?;
     let sa = sd.attributes();
     // SAFETY: CREATE_NEW cannot reuse an attacker-supplied temporary file.
     // Write-through makes the rename through this handle durable on return.

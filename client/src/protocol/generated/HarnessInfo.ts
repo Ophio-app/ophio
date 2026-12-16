@@ -4,8 +4,10 @@ import type { Availability } from "./Availability";
 import type { CatalogObservation } from "./CatalogObservation";
 import type { HarnessCapabilities } from "./HarnessCapabilities";
 import type { HarnessKind } from "./HarnessKind";
+import type { HelperSupport } from "./HelperSupport";
 import type { IntegrationLevel } from "./IntegrationLevel";
 import type { ModeSupport } from "./ModeSupport";
+import type { ModelIdentity } from "./ModelIdentity";
 import type { ModelOption } from "./ModelOption";
 import type { UsageLimit } from "./UsageLimit";
 
@@ -25,7 +27,15 @@ integration: IntegrationLevel, installed: Availability,
  * Signed in with the person's own account (never inferred from a token
  * file's presence alone when the native tool can report it).
  */
-account: AccountReadiness, models: Array<ModelOption>, efforts: Array<string>, capabilities: HarnessCapabilities, 
+account: AccountReadiness, models: Array<ModelOption>, 
+/**
+ * Model identity and route availability projected from this host's catalog.
+ */
+model_identities?: { [key in string]: ModelIdentity }, 
+/**
+ * Omitted by older hosts and tools that do not report their helper controls.
+ */
+helper_support?: HelperSupport, efforts: Array<string>, capabilities: HarnessCapabilities, 
 /**
  * Empty on older hosts: only Work may be assumed, if start_run is available.
  */

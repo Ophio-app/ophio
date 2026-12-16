@@ -144,7 +144,11 @@ export function useFindings(projectId: string) {
       if (!cancelled) { setText(r.text); setError(null); }
     }).catch((e: unknown) => { if (!cancelled) setError(describeError(e, profile.name)); })
       .finally(() => { if (!cancelled) setLoading(false); });
-    return () => { cancelled = true; };
+    return () => {
+      cancelled = true;
+      // An unfinished read is dropped: going offline mustn't leave it spinning.
+      setLoading(false);
+    };
   }, [session, profile.name, projectId, supported, allowed, online, states, revision]);
   return { text, findings: text ? parseFindings(text) : null, error, loading, supported, reload };
 }

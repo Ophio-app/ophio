@@ -14,6 +14,7 @@ members = [
     "crates/sandbox",
     "crates/harness-claude",
     "crates/harness-codex",
+    "crates/harness-acp",
     "crates/platform-linux",
     "crates/platform-desktop",
     "crates/platform-windows",
@@ -30,13 +31,14 @@ members = [
     "crates/accounts",
     "crates/check-runner",
     "crates/intake",
+    "crates/push",
 ]
 # The Tauri client has its own Cargo workspace under client/src-tauri so that
 # mobile targets never pull host-only dependencies.
 exclude = ["client"]
 
 [workspace.package]
-version = "0.3.0"
+version = "0.4.0"
 edition = "2024"
 rust-version = "1.92"
 license = "Apache-2.0"
@@ -44,6 +46,7 @@ publish = false
 
 [workspace.dependencies]
 protocol = { path = "crates/protocol" }
+push = { path = "crates/push" }
 domain = { path = "crates/domain" }
 ports = { path = "crates/ports" }
 accounts = { path = "crates/accounts" }
@@ -54,14 +57,10 @@ containment = { path = "crates/containment" }
 sandbox = { path = "crates/sandbox" }
 harness-claude = { path = "crates/harness-claude" }
 harness-codex = { path = "crates/harness-codex" }
-platform-linux = { path = "crates/platform-linux" }
+harness-acp = { path = "crates/harness-acp" }
 platform-desktop = { path = "crates/platform-desktop" }
-platform-windows = { path = "crates/platform-windows" }
-channels = { path = "crates/channels" }
-computer-mcp = { path = "crates/computer-mcp" }
 library = { path = "crates/library" }
 terminal = { path = "crates/terminal" }
-speech = { path = "crates/speech" }
 
 serde = { version = "1.0.229", features = ["derive"] }
 # Correctly rounded float parsing: without it, a float serde_json writes can

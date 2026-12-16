@@ -16,16 +16,17 @@ fn asks(f: &Fixture) {
     f.hub
         .write(|tx| {
             let mut infos: Vec<protocol::capability::HarnessInfo> =
-                tx.read().require("meta", "harnesses")?;
+                tx.read().require("meta", crate::CATALOG)?;
             infos[0].modes = [TaskMode::Ask, TaskMode::Plan, TaskMode::Work]
                 .into_iter()
                 .map(|mode| protocol::capability::ModeSupport {
                     mode,
                     availability: protocol::capability::Availability::Available,
                     enforcement: "Synthetic fixture restriction".into(),
+                    update: None,
                 })
                 .collect();
-            tx.put("meta", "harnesses", &infos)
+            tx.put("meta", crate::CATALOG, &infos)
         })
         .unwrap();
 }
@@ -1154,6 +1155,7 @@ async fn a_question_for_an_agent_put_away_is_answered_under_its_item() {
         .submit(
             &Caller::local_owner(),
             CommandEnvelope::new(Command::CreateTask {
+                goal: false,
                 origin: None,
                 from_chat: None,
                 github: None,
@@ -1176,6 +1178,7 @@ async fn a_question_for_an_agent_put_away_is_answered_under_its_item() {
                 place: None,
                 browser: None,
                 conversation: None,
+                continue_outside: None,
                 access: None,
                 review: None,
             }),

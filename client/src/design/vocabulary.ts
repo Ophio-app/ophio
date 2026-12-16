@@ -11,7 +11,7 @@
 export const GLOSSARY: Record<string, string> = {
   "the computer": "The person's own computer, where the agents work. Its name where the copy can say it; never the host, companion or daemon.",
   "this device": "The phone or tablet in the person's hand, as Settings groups it.",
-  agent: "Claude, Codex or another coding agent doing a task.",
+  agent: "Claude Code, Codex, Antigravity or another coding agent doing a task.",
   task: "One piece of work an agent does. Tasks lists them; a chat can carry on into one.",
   project: "A folder on the computer that agents work in. Home is the default.",
   "Needs you": "Tasks waiting on the person: a decision, an answer or a check.",

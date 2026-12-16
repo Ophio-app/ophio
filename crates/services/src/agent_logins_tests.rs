@@ -276,6 +276,7 @@ async fn a_kept_password_is_hidden_in_everything_a_run_says() {
         },
         HarnessEvent::Activity {
             key: "page".into(),
+            evidence: None,
             tool: "Bash".into(),
             summary: "curl".into(),
             status: ActivityStatus::Succeeded,
@@ -438,4 +439,30 @@ async fn a_found_page_naming_a_kept_password_however_it_writes_it_has_it_hidden(
     expected[14] = hidden;
     assert_eq!(labels().await, expected);
     f.close().await;
+}
+
+/// An edit that keeps a site, written as a full address, keeps the agent
+/// browser signed in to it.
+#[tokio::test]
+async fn an_edit_keeping_a_site_written_another_way_does_not_sign_out_of_it() {
+    let l = with_logins().await;
+    let owner = Caller::local_owner();
+    let accept = AgentLoginAction::Accept {
+        version: DISCLAIMER_VERSION,
+    };
+    assert!(done(&l.f, &owner, login(accept)).await.is_none());
+    assert!(done(&l.f, &owner, login(added())).await.is_none());
+    let login_id = view(&l.f, &owner).await.logins[0].login_id.clone();
+    let AgentLoginAction::Add { mut details, .. } = added() else {
+        unreachable!()
+    };
+    details.sites = vec!["https://www.Forum.example.com/login".into()];
+    let edit = login(AgentLoginAction::Edit { login_id, details });
+    assert!(done(&l.f, &owner, edit).await.is_none());
+    assert_eq!(
+        view(&l.f, &owner).await.logins[0].sites,
+        ["forum.example.com"]
+    );
+    assert!(ports::agent_logins::AgentLogins::owed_sign_outs(&l.logins).is_empty());
+    l.f.close().await;
 }

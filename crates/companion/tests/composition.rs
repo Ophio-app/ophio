@@ -241,6 +241,23 @@ impl Rig {
         speech_factory: Arc<dyn companion::frontdoors::SpeechFactory>,
         bus: Option<String>,
     ) -> Self {
+        Self::build_with_clock(
+            bridge,
+            config,
+            speech_factory,
+            bus,
+            Arc::new(services::testing::FakeClock::default()),
+        )
+        .await
+    }
+
+    async fn build_with_clock(
+        bridge: bool,
+        config: Config,
+        speech_factory: Arc<dyn companion::frontdoors::SpeechFactory>,
+        bus: Option<String>,
+        clock: Arc<services::testing::FakeClock>,
+    ) -> Self {
         let temp = tempfile::tempdir().unwrap();
         let paths = Paths {
             config: temp.path().join("config"),
@@ -289,7 +306,7 @@ impl Rig {
             )
             .collect(),
             executable_dir,
-            clock: Arc::new(services::testing::FakeClock::default()),
+            clock,
             claude_binary: Some(claude),
             codex_binary: Some(codex),
             desktop_factory: Some(Arc::new(SyntheticDesktop)),
@@ -505,6 +522,7 @@ impl Phone {
             .send(&ClientFrame::Subscribe(protocol::Subscribe {
                 after_seq: None,
                 account_items: false,
+                schedule_digest: false,
             }))
             .await;
         Self {
@@ -603,6 +621,7 @@ impl Phone {
     async fn task(&mut self, project_id: ProjectId, harness: HarnessKind, prompt: &str) -> TaskId {
         match self
             .effect(Command::CreateTask {
+                goal: false,
                 origin: None,
                 from_chat: None,
                 github: None,
@@ -625,6 +644,7 @@ impl Phone {
                 place: None,
                 browser: None,
                 conversation: None,
+                continue_outside: None,
                 access: None,
                 review: None,
             })
@@ -646,6 +666,7 @@ async fn real_composition_tls_claude_allow_deny_codex_terminal_library_transfer(
         .query(Query::Snapshot {
             reads_withheld: None,
             account_items: false,
+            schedule_digest: false,
         })
         .await
     else {
@@ -712,6 +733,7 @@ async fn real_composition_tls_claude_allow_deny_codex_terminal_library_transfer(
             .query(Query::Snapshot {
                 reads_withheld: None,
                 account_items: false,
+                schedule_digest: false,
             })
             .await
         else {
@@ -978,6 +1000,8 @@ async fn real_composition_tls_claude_allow_deny_codex_terminal_library_transfer(
         .effect(Command::CheckPreview {
             preview_id: preview,
             start: false,
+            shown: None,
+            warned: None,
         })
         .await;
     preview_server.await.unwrap();
@@ -1030,6 +1054,7 @@ async fn a_claude_conversation_gets_ophio_tools_while_bypassing_native_prompts()
     let project_id = phone.project(&dir).await;
     let CommandResult::TaskCreated { task_id, .. } = phone
         .effect(Command::CreateTask {
+            goal: false,
             origin: None,
             from_chat: None,
             github: None,
@@ -1052,6 +1077,7 @@ async fn a_claude_conversation_gets_ophio_tools_while_bypassing_native_prompts()
             place: None,
             browser: None,
             conversation: Some(true),
+            continue_outside: None,
             access: Some(protocol::access::ConversationAccess {
                 whole_write: true,
                 ..Default::default()
@@ -1463,6 +1489,194 @@ async fn an_enable_that_is_refused_or_fails_leaves_sharing_off() {
 }
 
 #[tokio::test]
+async fn stale_desktop_renewals_keep_phone_requests_connected_without_allowing_input() {
+    let clock = Arc::new(services::testing::FakeClock::default());
+    let mut rig = Rig::build_with_clock(
+        false,
+        Config::default(),
+        Arc::new(companion::frontdoors::LocalSpeech),
+        None,
+        clock.clone(),
+    )
+    .await;
+    rig.pair().await;
+    rig.owner(OwnerRequest::Desktop {
+        enabled: Some(true),
+    })
+    .await;
+    let mut phone = Phone::new(&rig).await;
+    let QueryData::ControlTargets { targets } = phone.query(Query::ControlTargets).await else {
+        panic!("no control targets");
+    };
+    let target = &targets[0];
+    let Some(CommandResult::LeaseGranted { lease }) = phone
+        .effect(Command::RequestHumanLease {
+            target_id: target.target_id,
+            geometry_revision: target.geometry.revision,
+        })
+        .await
+    else {
+        panic!("no desktop lease");
+    };
+
+    for (i, (lease_id, generation)) in [
+        (LeaseId::new(), lease.generation),
+        (lease.lease_id, lease.generation - 1),
+        (lease.lease_id, lease.generation),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        if i == 2 {
+            clock.advance(Duration::from_millis(u64::from(lease.renewal_window_ms)));
+        }
+        let seq = i as u64 + 1;
+        phone
+            .client
+            .send(&ClientFrame::RenewLease {
+                lease_id,
+                generation,
+            })
+            .await;
+        let query_id = QueryId::new();
+        phone
+            .client
+            .send(&ClientFrame::Query(QueryEnvelope {
+                query_id,
+                query: Query::Snapshot {
+                    reads_withheld: None,
+                    account_items: false,
+                    schedule_digest: false,
+                },
+            }))
+            .await;
+        phone
+            .client
+            .send(&ClientFrame::Input(control::InputEnvelope {
+                lease_id,
+                generation,
+                geometry_revision: target.geometry.revision,
+                seq,
+                action: control::InputAction::ReleaseAll,
+            }))
+            .await;
+        let (mut answered, mut refused) = (false, false);
+        while !answered || !refused {
+            match phone.frame().await {
+                ServerFrame::QueryResult(result) if result.query_id == query_id => {
+                    assert!(matches!(result.result, Ok(QueryData::Snapshot(_))));
+                    answered = true;
+                }
+                ServerFrame::InputAck(ack) if ack.seq == seq && ack.lease_id == lease_id => {
+                    assert_eq!(ack.outcome, control::InputOutcome::StaleLease);
+                    refused = true;
+                }
+                _ => {}
+            }
+        }
+    }
+    rig.shutdown().await;
+}
+
+#[tokio::test]
+async fn a_manual_update_child_can_be_seen_and_cancelled_from_another_terminal() {
+    let rig = Rig::new(false).await;
+    let home = rig.temp.path();
+    // These subprocesses can reach only the fixture's owner socket. The
+    // stand-in systemctl reports no active services and records every call.
+    let xdg = home.join("xdg-runtime");
+    std::fs::create_dir(&xdg).unwrap();
+    std::os::unix::fs::symlink(home, xdg.join("ophio")).unwrap();
+    let tools = home.join("tools");
+    std::fs::create_dir(&tools).unwrap();
+    let systemctl = tools.join("systemctl");
+    test_support::executable(
+        &systemctl,
+        "#!/bin/sh\nprintf '%s\\n' \"$*\" >> \"$0.log\"\nexit 1\n",
+    )
+    .unwrap();
+    let command = || {
+        let mut command = tokio::process::Command::new(env!("CARGO_BIN_EXE_ophio"));
+        command
+            .env_clear()
+            .env("HOME", home)
+            .env("PATH", &tools)
+            .env("XDG_CONFIG_HOME", home.join("xdg-config"))
+            .env("XDG_DATA_HOME", home.join("xdg-data"))
+            .env("XDG_RUNTIME_DIR", &xdg)
+            .stdin(std::process::Stdio::null())
+            .kill_on_drop(true);
+        command
+    };
+    let opt = home.join(".local/opt/ophio");
+    companion::identity::private_dir(&opt.join("staging/1-1")).unwrap();
+    let installed = br#"{"version":"1.0.0","build":"existing"}"#;
+    std::fs::write(opt.join("installed.json"), installed).unwrap();
+    std::fs::write(
+        opt.join("staging/1-1/release.json"),
+        br#"{"version":"2.0.0","build":"staged"}"#,
+    )
+    .unwrap();
+    // This is the actual child command started when the companion is manual.
+    let mut child = command()
+        .args(["install", "--apply", "1-1"])
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    let status = || async {
+        let output = command().args(["update", "--json"]).output().await.unwrap();
+        assert!(output.status.success(), "{output:?}");
+        serde_json::from_slice::<serde_json::Value>(&output.stdout).unwrap()
+    };
+    tokio::time::timeout(Duration::from_secs(15), async {
+        loop {
+            if std::fs::read_to_string(opt.join("update.log"))
+                .is_ok_and(|log| log.contains("installing once it has been for a minute"))
+            {
+                break;
+            }
+            assert!(child.try_wait().unwrap().is_none(), "updater exited early");
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the child did not enter its idle wait");
+    assert_eq!(status().await["waiting"], true);
+    let cancel = command()
+        .args(["update", "--cancel"])
+        .output()
+        .await
+        .unwrap();
+    assert!(cancel.status.success(), "{cancel:?}");
+    assert!(String::from_utf8_lossy(&cancel.stdout).contains("Cancellation requested"));
+    let child = tokio::time::timeout(Duration::from_secs(10), child.wait_with_output())
+        .await
+        .expect("the child did not stop waiting")
+        .unwrap();
+    assert!(!child.status.success(), "{child:?}");
+    assert!(
+        String::from_utf8_lossy(&child.stderr).contains("cancelled before it changed anything")
+    );
+    let after = status().await;
+    assert_eq!(after["waiting"], false);
+    assert_eq!(after["last_update"]["id"], "1-1");
+    assert_eq!(after["last_update"]["result"], "cancelled");
+    assert_eq!(
+        std::fs::read(opt.join("installed.json")).unwrap(),
+        installed
+    );
+    assert!(!opt.join("staging").exists());
+    let queries = std::fs::read_to_string(tools.join("systemctl.log")).unwrap();
+    assert!(
+        queries
+            .lines()
+            .all(|line| line.starts_with("--user is-active "))
+    );
+    rig.shutdown().await;
+}
+
+#[tokio::test]
 async fn owner_desktop_toggle_applies_live_and_private_roots_are_rejected() {
     let mut rig = Rig::new(false).await;
     rig.pair().await;
@@ -1594,6 +1808,102 @@ async fn ended(pid: &str) -> bool {
         }
         tokio::time::sleep(Duration::from_millis(10)).await;
     }
+}
+
+#[tokio::test]
+async fn a_completed_upload_replays_its_receipt_without_a_control_connection() {
+    let mut rig = Rig::new(false).await;
+    rig.pair().await;
+    let mut phone = Phone::new(&rig).await;
+    let dir = rig.project_dir("send-folder");
+    let project_id = phone.project(&dir).await;
+    let bytes = b"one upload\n";
+    let sha256 = companion::identity::fingerprint(bytes);
+    let Some(CommandResult::Transfer { transfer }) = phone
+        .effect(Command::CreateUpload {
+            evidence: None,
+            name: "notes.md".into(),
+            size: bytes.len() as u64,
+            sha256: sha256.clone(),
+            destination: TransferDestination::ProjectDir {
+                project_id,
+                dir: String::new(),
+            },
+        })
+        .await
+    else {
+        panic!("upload declaration missing");
+    };
+    drop(phone); // Only the data connection can report the outcome to this phone.
+    let transfer_id = transfer.transfer_id;
+    let mut first = rig.client(ConnectionKind::Transfer).await;
+    first
+        .send(&TransferClientFrame::Upload { transfer_id })
+        .await;
+    assert_eq!(
+        first.receive::<TransferServerFrame>().await,
+        TransferServerFrame::ResumeAt {
+            transfer_id,
+            offset: 0
+        }
+    );
+    first.binary(bytes).await;
+    first
+        .send(&TransferClientFrame::Finish { transfer_id })
+        .await;
+    drop(first); // Lose the final reply, not the request to finish.
+
+    tokio::time::timeout(Duration::from_secs(5), async {
+        loop {
+            let QueryData::Transfers { transfers } = rig
+                .runtime
+                .hub
+                .query(&services::Caller::local_owner(), Query::Transfers)
+                .await
+                .unwrap()
+            else {
+                panic!("transfer history missing");
+            };
+            if transfers
+                .iter()
+                .any(|t| t.transfer_id == transfer_id && t.state == TransferState::Completed)
+            {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect("the first upload finished");
+    let saved = dir.join("notes.md");
+    assert_eq!(std::fs::read(&saved).unwrap(), bytes);
+    // A later edit must not be replaced when the phone asks for its receipt.
+    std::fs::write(&saved, b"edited after upload\n").unwrap();
+    let mut retry = rig.client(ConnectionKind::Transfer).await;
+    retry
+        .send(&TransferClientFrame::Upload { transfer_id })
+        .await;
+    assert_eq!(
+        retry.receive::<TransferServerFrame>().await,
+        TransferServerFrame::ResumeAt {
+            transfer_id,
+            offset: bytes.len() as u64
+        }
+    );
+    retry
+        .send(&TransferClientFrame::Finish { transfer_id })
+        .await;
+    assert_eq!(
+        retry.receive::<TransferServerFrame>().await,
+        TransferServerFrame::Completed {
+            transfer_id,
+            sha256,
+            artifact_id: None
+        }
+    );
+    assert_eq!(std::fs::read(&saved).unwrap(), b"edited after upload\n");
+    assert_eq!(std::fs::read_dir(dir).unwrap().count(), 1);
+    rig.shutdown().await;
 }
 
 #[tokio::test]
@@ -2368,6 +2678,7 @@ async fn phone_holds_the_screen(runtime: &Runtime) -> TargetId {
                 Query::Snapshot {
                     reads_withheld: None,
                     account_items: false,
+                    schedule_digest: false,
                 },
             )
             .await
@@ -2817,6 +3128,7 @@ async fn a_question_alert_carries_the_question_and_takes_its_answer() {
             sign_in: false,
             new_version: false,
             agent_updates: false,
+            features: vec![],
             handled: vec![],
             types: false,
         })
@@ -2928,6 +3240,7 @@ async fn a_handled_alert_is_shared_with_every_watcher_and_kept_through_a_restart
         sign_in: false,
         new_version: false,
         agent_updates: false,
+        features: vec![],
         types,
         handled: Vec::new(),
     };

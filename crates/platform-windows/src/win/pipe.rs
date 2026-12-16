@@ -16,7 +16,7 @@ pub struct OwnerListener {
     name: String,
 }
 fn instance(name: &str, owner: &UserSid, first: bool) -> io::Result<NamedPipeServer> {
-    let sd = Descriptor::new(owner, ObjectKind::Pipe)?;
+    let sd = Descriptor::new(owner)?;
     let sa = sd.attributes();
     // SAFETY: Tokio passes this descriptor only to synchronous CreateNamedPipe.
     // The server is byte-mode, overlapped, local-only and reserves the name.
@@ -61,7 +61,17 @@ impl OwnerListener {
     }
     /// Connected stream has passed token-user verification before it is returned.
     pub async fn accept(&mut self) -> io::Result<NamedPipeServer> {
-        self.pending.connect().await?;
+        use windows::Win32::Foundation::ERROR_NO_DATA;
+        // A client that opened and closed the pending instance before this
+        // call leaves it unusable, and connect reports ERROR_NO_DATA. That is
+        // the client's doing; replace the instance and keep listening rather
+        // than ending the owner's local connection server.
+        while let Err(error) = self.pending.connect().await {
+            if error.raw_os_error() != Some(ERROR_NO_DATA.0 as i32) {
+                return Err(error);
+            }
+            self.pending = instance(&self.name, &self.owner, false)?;
+        }
         // Retain at least one pipe instance for the entire listener lifetime.
         let next = instance(&self.name, &self.owner, false)?;
         let connected = std::mem::replace(&mut self.pending, next);
@@ -162,6 +172,25 @@ mod tests {
         assert_eq!(server_process_id(&client).unwrap(), std::process::id());
         assert_eq!(client_process_id(&accepted).unwrap(), std::process::id());
         drop((held, accepted, client));
+    }
+
+    #[tokio::test]
+    async fn client_that_left_before_accept_does_not_stop_the_listener() {
+        let mut listener = fixture();
+        drop(ClientOptions::new().open(&listener.name).unwrap());
+        let name = listener.name.clone();
+        let owner = listener.owner.clone();
+        let (client, accepted) = tokio::join!(
+            async {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+                connect_to(&name, &owner).await
+            },
+            listener.accept()
+        );
+        let client = client.expect("the next client is served");
+        let accepted = accepted.expect("the closed client is skipped");
+        assert_eq!(client_process_id(&accepted).unwrap(), std::process::id());
+        drop((client, accepted));
     }
 
     #[tokio::test]

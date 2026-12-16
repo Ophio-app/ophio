@@ -52,22 +52,44 @@ class SourceAuditReview(unittest.TestCase):
              f"users = {json.dumps(users)}\nreason = \"Synthetic examples\"\n").encode(),
         )
 
-    def test_fixed_fingerprint_catches_mixed_case_substrings_in_paths_and_bytes(self) -> None:
+    def test_private_fingerprint_catches_mixed_case_substrings_in_paths_and_bytes(self) -> None:
         sentinel = b"Kestrelwood"
-        with (
-            mock.patch.object(source_candidate, "LEGACY_NAME_LENGTH", len(sentinel)),
-            mock.patch.object(source_candidate, "LEGACY_NAME_SHA256", hashlib.sha256(sentinel.lower()).hexdigest()),
-        ):
-            hits = source_candidate.inspect(
-                "notes/prefixKESTRELWOODsuffix.txt",
-                b"binary\\x00" + sentinel.upper() + b"suffix\n",
-                [],
-            )
-        self.assertEqual(
-            {item["rule"] for item in hits},
-            {"internal-codename-filename", "internal-codename-content"},
+        digest = hashlib.sha256(sentinel.lower()).hexdigest()
+        self.add_file("notes/İ-prefixKeStReLwOoDsuffix.txt", b"binary\x00prefix" + sentinel.upper() + b"suffix\n")
+        revision = commit_all(self.root)
+        self.assertEqual(source_candidate.audit(self.root), (revision, []))
+
+        (self.root / ".git/info/private-terms").write_text(
+            f"OtherPrivateTerm\n# fingerprint-sha256 {len(sentinel)} {digest}\n", encoding="utf-8-sig"
         )
-        self.assertNotIn(sentinel.decode().lower(), json.dumps(hits).lower())
+        _, hits = source_candidate.audit(self.root, require_private_terms=True)
+        self.assertEqual(hits, [
+            {"path": "notes/İ-prefix[private]suffix.txt", "line": 0, "rule": "internal-codename-filename"},
+            {"path": "notes/İ-prefix[private]suffix.txt", "line": 1, "rule": "internal-codename-content"},
+        ])
+
+    def test_reports_mask_overlapping_term_and_fingerprint_matches(self) -> None:
+        path = "notes/first-part-final.txt"
+        fingerprint = b"part-final"
+        private_file = self.root / ".git/info/private-terms"
+        private_file.write_text(
+            f"first-part\n# fingerprint-sha256 {len(fingerprint)} {hashlib.sha256(fingerprint).hexdigest()}\n",
+            encoding="utf-8",
+        )
+        policy = source_candidate.load_private_policy(self.root, required=True)
+        hits = source_candidate.inspect(path, b"", [], private=policy)
+        self.assertEqual({hit["path"] for hit in hits}, {"notes/[private].txt"})
+        self.assertEqual({hit["rule"] for hit in hits}, {"private-term", "internal-codename-filename"})
+
+    def test_direct_inspection_of_exported_files_does_not_require_git_metadata(self) -> None:
+        public = self.root / "plain-source-export"
+        public.mkdir()
+        with (
+            mock.patch.object(source_candidate, "ROOT", public),
+            mock.patch.object(source_candidate, "load_private_policy") as load,
+        ):
+            self.assertEqual(source_candidate.inspect("example.txt", b"Public fixture\n", []), [])
+        load.assert_not_called()
 
     def test_trusted_audit_fails_closed_without_private_list(self) -> None:
         self.add_file("README.md", b"Public source\n")
@@ -76,25 +98,39 @@ class SourceAuditReview(unittest.TestCase):
             source_candidate.audit(self.root, require_private_terms=True)
         self.assertEqual(source_candidate.audit(self.root)[1], [])
         private_file = self.root / ".git/info/private-terms"
-        private_file.write_text("# no terms\n", encoding="utf-8")
-        with self.assertRaisesRegex(ReleaseError, "Required private-term list"):
-            source_candidate.audit(self.root, require_private_terms=True)
+        sentinel = b"Kestrelwood"
+        digest = hashlib.sha256(sentinel.lower()).hexdigest()
+        for contents in ("# no terms\n", f"# fingerprint-sha256 {len(sentinel)} {digest}\n"):
+            private_file.write_text(contents, encoding="utf-8")
+            with self.assertRaisesRegex(ReleaseError, "Required private-term list is empty"):
+                source_candidate.audit(self.root, require_private_terms=True)
+        self.assertIsNotNone(source_candidate.load_private_policy(self.root).fingerprint)
         private_file.write_text("SyntheticUnavailableName\n", encoding="utf-8")
         self.assertEqual(source_candidate.audit(self.root, require_private_terms=True)[1], [])
+
+    def test_malformed_or_repeated_directives_fail_without_echoing_values(self) -> None:
+        private_file = self.root / ".git/info/private-terms"
+        digest = hashlib.sha256(b"kestrelwood").hexdigest()
+        directive = f"# fingerprint-sha256 11 {digest}\n"
+        for bad in ("# fingerprint-sha256", "# fingerprint-sha256 11 WrongDigest",
+                    f"# fingerprint-sha256 0 {digest}", f"# fingerprint-sha256 1025 {digest}", directive * 2):
+            private_file.write_text(f"OtherPrivateTerm\n{bad}", encoding="utf-8")
+            with self.assertRaisesRegex(ReleaseError, "^Invalid or repeated private fingerprint directive$"):
+                source_candidate.load_private_policy(self.root, required=True)
 
     def test_bom_comment_only_lists_are_empty_and_ordinary_lists_still_work(self) -> None:
         private_file = self.root / ".git/info/private-terms"
         for contents in ("﻿", "﻿# comment only\n", "﻿# one\n# two\n"):
             with self.subTest(contents=contents):
                 private_file.write_text(contents, encoding="utf-8")
-                self.assertIsNone(source_candidate.private_terms(self.root))
+                self.assertIsNone(source_candidate.load_private_policy(self.root).terms)
                 with self.assertRaisesRegex(ReleaseError, "Required private-term list is empty"):
-                    source_candidate.private_terms(self.root, required=True)
+                    source_candidate.load_private_policy(self.root, required=True)
         term = "Kestrel" + "wood"
         for contents in (f"{term}\n", f"﻿{term}\n", f"﻿# comment\n{term}\n"):
             with self.subTest(contents=contents):
                 private_file.write_text(contents, encoding="utf-8")
-                pattern = source_candidate.private_terms(self.root, required=True)
+                pattern = source_candidate.load_private_policy(self.root, required=True).terms
                 self.assertIsNotNone(pattern)
                 self.assertIsNotNone(pattern.search(term.upper()))
                 self.assertIsNone(pattern.search("OtherPublicName"))
@@ -104,7 +140,7 @@ class SourceAuditReview(unittest.TestCase):
         self.home_policy(["sam", "you", username])
         self.add_file("docs/setup.txt", source_candidate.HOME_PREFIX + username.encode() + b"/work\n")
         revision = commit_all(self.root)
-        self.assertIsNone(source_candidate.private_terms(self.root))
+        self.assertIsNone(source_candidate.load_private_policy(self.root).terms)
         actual_revision, hits = source_candidate.audit(self.root)
         self.assertEqual(actual_revision, revision)
         self.assertIn(

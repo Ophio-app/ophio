@@ -1,6 +1,6 @@
 [
   {
-    "name": "U24-1-handback",
+    "name": "handback",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -73,7 +73,7 @@
     ]
   },
   {
-    "name": "U24-2-deny",
+    "name": "deny",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -103,7 +103,7 @@
     ]
   },
   {
-    "name": "U24-3-agent-after-queue",
+    "name": "agent-after-queue",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -144,7 +144,7 @@
     ]
   },
   {
-    "name": "U24-4-removed",
+    "name": "removed",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -173,7 +173,7 @@
     ]
   },
   {
-    "name": "U24-4-offline",
+    "name": "offline",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -202,7 +202,7 @@
     ]
   },
   {
-    "name": "U24-4-reconnecting",
+    "name": "reconnecting",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -227,7 +227,7 @@
     ]
   },
   {
-    "name": "U24-5-review",
+    "name": "review",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -256,7 +256,7 @@
     ]
   },
   {
-    "name": "U24-6-annotate-source",
+    "name": "annotate-source",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -281,7 +281,7 @@
     ]
   },
   {
-    "name": "U24-7-library",
+    "name": "library",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -302,7 +302,7 @@
     ]
   },
   {
-    "name": "U24-8-blocked-work",
+    "name": "blocked-work",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -327,7 +327,7 @@
     ]
   },
   {
-    "name": "U24-9-queued-talk",
+    "name": "queued-talk",
     "width": 360,
     "height": 780,
     "scale": 1,

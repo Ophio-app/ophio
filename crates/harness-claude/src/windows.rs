@@ -47,6 +47,7 @@ pub(crate) mod tests {
     pub(crate) fn fixture() -> (tempfile::TempDir, ClaudeAdapter, RunSpec) {
         let dir = tempfile::tempdir().unwrap();
         let spec = RunSpec {
+            started_by: ports::RunStarter::Ophio,
             run_id: protocol::RunId::new(),
             task_id: protocol::TaskId::new(),
             mode: protocol::model::TaskMode::Work,
@@ -55,7 +56,9 @@ pub(crate) mod tests {
             model: None,
             effort: None,
             launch_policy: None,
+            helper_policy: None,
             resume_session: None,
+            fork_from: None,
             resume_from_mode: None,
             mission: None,
             branch: None,
@@ -70,6 +73,8 @@ pub(crate) mod tests {
                 ],
                 permission_tool: None,
                 computer_use: true,
+                helper_exposure: Default::default(),
+                proposal_exposure: Default::default(),
                 browser: false,
                 github: false,
                 checks: false,
@@ -181,7 +186,9 @@ pub(crate) mod tests {
         let (done_tx, done) = watch::channel(false);
         let (background, background_rx) = crate::background::Background::new();
         let admission = Arc::new(crate::private::Admission::default());
+        let (computer_turn, turn_rx) = watch::channel(None);
         let control = Control {
+            computer_turn: turn_rx,
             normal,
             urgent,
             done,
@@ -193,6 +200,9 @@ pub(crate) mod tests {
             container: container.clone(),
         };
         let mut actor = crate::Actor {
+            computer_turn,
+            computer: true,
+            fork: None,
             sandbox: None,
             exact_model: None,
             stdin: child.stdin.take(),

@@ -12,10 +12,12 @@ import { useFolder } from "./shared";
 export function FolderPicker({
   rootId,
   initial = "",
+  writableOnly = false,
   onChoose,
 }: {
   rootId: string;
   initial?: string;
+  writableOnly?: boolean;
   onChoose: (path: string) => void;
 }) {
   const [path, setPath] = useState(initial);
@@ -31,7 +33,7 @@ export function FolderPicker({
       {q.loading && <p role="status">Loading folders…</p>}
       <div className="group">
         {q.cached?.value.entries
-          .filter((e) => e.kind === "directory")
+          .filter((e) => e.kind === "directory" && (!writableOnly || !e.read_only))
           .map((e) => (
             <ListRow
               key={e.path}
@@ -43,7 +45,7 @@ export function FolderPicker({
           ))}
       </div>
       <Button
-        disabled={!online || !q.cached || !!q.error || q.loading}
+        disabled={!online || !q.cached || !!q.error || q.loading || (writableOnly && q.cached.value.read_only)}
         onClick={() => onChoose(path)}
       >
         Choose this folder

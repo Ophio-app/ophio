@@ -9,7 +9,7 @@ constraints remain explicit in each owning Cargo.toml.
 | async-trait | 0.1.92 | MIT OR Apache-2.0 |
 | base64 | 0.22.1 | MIT OR Apache-2.0 |
 | bytes | 1.12.1 | MIT |
-| ed25519-dalek | 2.2.0 | BSD-3-Clause |
+| ed25519-dalek | 3.0.0 | BSD-3-Clause |
 | futures-util | 0.3.34 | MIT OR Apache-2.0 |
 | http-body-util | 0.1.5 | MIT |
 | hyper | 1.11.1 | MIT |
@@ -17,8 +17,8 @@ constraints remain explicit in each owning Cargo.toml.
 | rcgen | 0.14.10 | MIT OR Apache-2.0 |
 | ring | 0.17.14 | Apache-2.0 AND ISC |
 | rustls | 0.23.45 | Apache-2.0 OR ISC OR MIT |
-| serde | 1.0.229 | MIT OR Apache-2.0 |
-| serde_json | 1.0.151 | MIT OR Apache-2.0 |
+| serde | 1.0.230 | MIT OR Apache-2.0 |
+| serde_json | 1.0.157 | MIT OR Apache-2.0 |
 | tauri | 2.12.0 | Apache-2.0 OR MIT |
 | tauri-build | 2.7.0 | Apache-2.0 OR MIT |
 | tauri-plugin | 2.7.0 | Apache-2.0 OR MIT |
@@ -30,7 +30,7 @@ constraints remain explicit in each owning Cargo.toml.
 | tokio-tungstenite | 0.29.0 | MIT |
 | tokio-util | 0.7.19 | MIT |
 | tracing | 0.1.44 | MIT |
-| url | 2.5.8 | MIT OR Apache-2.0 |
+| url | 2.5.9 | MIT OR Apache-2.0 |
 | zeroize | 1.9.0 | Apache-2.0 OR MIT |
 
 `rcgen` and `tempfile` support host tests. `tauri-build` and `tauri-plugin` are

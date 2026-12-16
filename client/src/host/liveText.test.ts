@@ -3,7 +3,7 @@
 // Streaming text arrives as deltas that are never replayed. Deltas sent while
 // the phone was not listening are gone, so a reply shown mid-stream must not
 // have later deltas spliced onto it as if nothing were missing.
-import { afterEach, beforeEach, expect, it } from "vitest";
+import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { allGrants } from "../dev/sim/host";
 import * as fx from "../dev/sim/scenario";
 import { snapshot } from "../platform/lifecycle.fixtures";
@@ -128,4 +128,15 @@ it.each([
     event: { type: "timeline_appended", task_id: task().task_id, item: { seq: 1, at: 1, run_id: "run-1", item: { kind: "agent_message", text: "Hello world, how are you", partial: false } } } };
   link.frame({ type: "event", ...reply });
   expect(liveTextForTask(session.state.get(), task().task_id)).toEqual([]);
+});
+
+it("doesn't rewrite the saved journal position for each piece of live text", () => {
+  const writes = vi.spyOn(Storage.prototype, "setItem");
+  try {
+    for (let i = 0; i < 20; i++) link.frame(delta(`word ${i} `));
+    expect(writes.mock.calls.filter(([key]) => key.startsWith("command-history."))).toHaveLength(0);
+    link.frame({ type: "event", seq: 1, at: 1, source: { kind: "companion" }, provenance: "native", event: { type: "boot_epoch_changed", boot_epoch: fx.ids.boot } });
+    expect(writes.mock.calls.filter(([key]) => key.startsWith("command-history."))).toHaveLength(1);
+    expect(JSON.parse(localStorage.getItem("command-history.live")!)).toMatchObject({ head: 1 });
+  } finally { writes.mockRestore(); }
 });

@@ -1,6 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! wlroots protocols on an explicitly supplied Wayland socket.
-use crate::native::{Driver, Event, NativeCapture, NativeInput, Output, failure};
+use crate::{
+    launch::hyprland_focused_class,
+    native::{Driver, Event, InputFence, NativeCapture, NativeInput, Output, failure},
+    windows::apps::program_path,
+};
 use async_trait::async_trait;
 use ports::desktop::{CapturedFrame, DamageRect, PixelFormat, PlatformError};
 use protocol::control::TargetGeometry;
@@ -12,8 +16,12 @@ use std::{
         fd::AsFd,
         unix::{fs::FileExt, net::UnixStream},
     },
-    path::PathBuf,
-    sync::{Arc, Mutex},
+    path::{Path, PathBuf},
+    process::Stdio,
+    sync::{
+        Arc, Mutex,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 use wayland_client::{
@@ -53,6 +61,8 @@ use wayland_protocols_wlr::{
 #[derive(Clone)]
 pub struct WaylandDriver {
     socket: PathBuf,
+    environment: Arc<BTreeMap<String, String>>,
+    paste_supported: Arc<AtomicBool>,
 }
 impl std::fmt::Debug for WaylandDriver {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -61,7 +71,26 @@ impl std::fmt::Debug for WaylandDriver {
 }
 impl WaylandDriver {
     pub fn new(socket: PathBuf) -> Self {
-        Self { socket }
+        Self {
+            socket,
+            environment: Arc::default(),
+            paste_supported: Arc::default(),
+        }
+    }
+    /// Helpers must use the companion's explicitly selected desktop session.
+    pub fn with_environment(mut self, environment: &BTreeMap<String, String>) -> Self {
+        self.environment = Arc::new(
+            [
+                "PATH",
+                "XDG_RUNTIME_DIR",
+                "HYPRLAND_INSTANCE_SIGNATURE",
+                "XDG_CURRENT_DESKTOP",
+            ]
+            .into_iter()
+            .filter_map(|key| Some((key.into(), environment.get(key)?.clone())))
+            .collect(),
+        );
+        self
     }
     /// Keysyms represented in every keyboard group. Passive Wayland clients
     /// cannot observe another client's active group, so do not guess it.
@@ -98,9 +127,29 @@ impl WaylandDriver {
 }
 #[async_trait]
 impl Driver for WaylandDriver {
+    fn paste_supported(&self) -> bool {
+        self.paste_supported.load(Ordering::Relaxed)
+    }
     async fn outputs(&self) -> Result<Vec<Output>, PlatformError> {
         let path = self.socket.clone();
-        blocking(move || Client::connect(&path)?.outputs()).await
+        let supported = self.paste_supported.clone();
+        let environment = self.environment.clone();
+        blocking(move || {
+            let mut client = Client::connect(&path)?;
+            let outputs = client.outputs()?;
+            supported.store(
+                client.state.can_copy()
+                    && program_path(&environment, "wl-copy").is_some()
+                    && (!is_hyprland(&environment)
+                        || (environment
+                            .get("HYPRLAND_INSTANCE_SIGNATURE")
+                            .is_some_and(|sig| !sig.is_empty())
+                            && program_path(&environment, "hyprctl").is_some())),
+                Ordering::Relaxed,
+            );
+            Ok(outputs)
+        })
+        .await
     }
     async fn capture(&self, output: &Output) -> Result<CapturedFrame, PlatformError> {
         let path = self.socket.clone();
@@ -128,7 +177,12 @@ impl Driver for WaylandDriver {
         })
         .await?;
         Ok(Box::new(WaylandInput {
+            can_copy: client.state.can_copy(),
+            paste_supported: self.paste_supported.clone(),
             client: Arc::new(Mutex::new(client)),
+            socket: self.socket.clone(),
+            environment: self.environment.clone(),
+            terminal: false,
         }))
     }
 }
@@ -139,9 +193,148 @@ async fn blocking<T: Send + 'static>(
 }
 struct WaylandInput {
     client: Arc<Mutex<Client>>,
+    socket: PathBuf,
+    environment: Arc<BTreeMap<String, String>>,
+    can_copy: bool,
+    paste_supported: Arc<AtomicBool>,
+    terminal: bool,
+}
+
+const CLIPBOARD_TIMEOUT: Duration = Duration::from_millis(200);
+
+fn paste_unavailable() -> PlatformError {
+    PlatformError::Unsupported("Paste is not available in this desktop session".into())
+}
+
+async fn copy_on_wayland(
+    program: &Path,
+    socket: &Path,
+    runtime_dir: Option<&String>,
+    text: &str,
+    fence: &InputFence,
+) -> Result<(), PlatformError> {
+    use tokio::io::AsyncWriteExt;
+
+    // Only the seat selection changes; this helper never injects keyboard
+    // input. A failing or timed-out helper must not send the paste shortcut.
+    let refused = || {
+        PlatformError::TemporarilyUnavailable("The computer could not prepare the clipboard".into())
+    };
+    fence.check(false)?;
+    let mut command = tokio::process::Command::new(program);
+    command
+        .args(["--type", "text/plain;charset=utf-8"])
+        .env_clear()
+        .env("WAYLAND_DISPLAY", socket)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    if let Some(runtime_dir) = runtime_dir {
+        command.env("XDG_RUNTIME_DIR", runtime_dir);
+    }
+    tokio::time::timeout(CLIPBOARD_TIMEOUT, async {
+        let mut child = command.spawn().map_err(|error| match error.kind() {
+            std::io::ErrorKind::NotFound => paste_unavailable(),
+            std::io::ErrorKind::PermissionDenied => PlatformError::PermissionMissing(
+                "The computer could not open its clipboard helper".into(),
+            ),
+            _ => refused(),
+        })?;
+        let mut stdin = child.stdin.take().ok_or_else(refused)?;
+        stdin
+            .write_all(text.as_bytes())
+            .await
+            .map_err(|_| refused())?;
+        // EOF completes the copy request. wl-copy keeps serving the clipboard
+        // after its original process reports success, until it is replaced.
+        drop(stdin);
+        if !child.wait().await.map_err(|_| refused())?.success() {
+            return Err(refused());
+        }
+        Ok(())
+    })
+    .await
+    .map_err(|_| refused())?
+}
+
+fn is_hyprland(environment: &BTreeMap<String, String>) -> bool {
+    environment.contains_key("HYPRLAND_INSTANCE_SIGNATURE")
+        || environment.get("XDG_CURRENT_DESKTOP").is_some_and(|name| {
+            name.split(':')
+                .any(|part| part.eq_ignore_ascii_case("hyprland"))
+        })
+}
+
+fn terminal_class(class: &str) -> bool {
+    let class = class.trim().to_ascii_lowercase();
+    matches!(
+        class.rsplit('.').next().unwrap_or_default(),
+        "alacritty"
+            | "kitty"
+            | "foot"
+            | "footclient"
+            | "wezterm"
+            | "ghostty"
+            | "konsole"
+            | "gnome-terminal"
+            | "gnome-terminal-server"
+            | "terminal"
+            | "ptyxis"
+            | "tilix"
+            | "xfce4-terminal"
+            | "terminator"
+            | "console"
+            | "kgx"
+    )
 }
 #[async_trait]
 impl NativeInput for WaylandInput {
+    async fn set_clipboard(&mut self, text: &str, fence: InputFence) -> Result<(), PlatformError> {
+        if text.len() > crate::input::MAX_PASTE_BYTES || text.contains('\0') {
+            return Err(PlatformError::Unsupported(
+                "Paste text is not supported".into(),
+            ));
+        }
+        fence.check(false)?;
+        if !self.can_copy || !self.paste_supported.load(Ordering::Relaxed) {
+            return Err(paste_unavailable());
+        }
+        let environment = self.environment.clone();
+        let program =
+            blocking(move || program_path(&environment, "wl-copy").ok_or_else(paste_unavailable))
+                .await?;
+        copy_on_wayland(
+            &program,
+            &self.socket,
+            self.environment.get("XDG_RUNTIME_DIR"),
+            text,
+            &fence,
+        )
+        .await?;
+        // Read last, just before the keys go, so the shortcut matches the
+        // app that will receive them.
+        self.terminal = if is_hyprland(&self.environment) {
+            let class = hyprland_focused_class(&self.environment)
+                .await
+                .ok_or_else(|| {
+                    PlatformError::TemporarilyUnavailable(
+                        "The computer could not identify the focused app".into(),
+                    )
+                })?;
+            terminal_class(&class)
+        } else {
+            false
+        };
+        Ok(())
+    }
+    async fn paste_keys(&mut self) -> Vec<u32> {
+        if self.terminal {
+            vec![0xffe3, 0xffe1, u32::from('v')]
+        } else {
+            vec![0xffe3, u32::from('v')]
+        }
+    }
     async fn barrier(&mut self) -> Result<(), PlatformError> {
         // ManagedInput has joined every blocking event call. A display sync on
         // the same connection acknowledges all preceding virtual input requests.
@@ -298,6 +491,13 @@ struct State {
     fresh: bool,
     observed_keymap: Option<String>,
     has_keyboard: bool,
+}
+impl State {
+    fn can_copy(&self) -> bool {
+        // All supported wl-copy versions understand this protocol. Do not
+        // let older helpers fall back to opening a focus-stealing window.
+        self.seat.is_some() && self.globals.contains("zwlr_data_control_manager_v1")
+    }
 }
 impl Client {
     fn connect(path: &std::path::Path) -> Result<Self, PlatformError> {

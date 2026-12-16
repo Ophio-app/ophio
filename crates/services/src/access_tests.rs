@@ -4,6 +4,10 @@ use ports::sandbox::*;
 use protocol::{access::ConversationAccess, capability::Availability};
 use std::sync::Mutex;
 
+#[cfg(target_os = "linux")]
+#[path = "access_helper_revocation_tests.rs"]
+mod helper_revocation;
+
 #[derive(Debug, Default)]
 pub(crate) struct Backend {
     pub(crate) specs: Mutex<Vec<SandboxSpec>>,
@@ -71,18 +75,20 @@ pub(crate) fn allow_ask(f: &Fixture) {
     f.hub
         .write(|tx| {
             let mut infos: Vec<protocol::capability::HarnessInfo> =
-                tx.read().require("meta", "harnesses")?;
+                tx.read().require("meta", crate::CATALOG)?;
             infos[0].modes.push(protocol::capability::ModeSupport {
                 mode: TaskMode::Ask,
                 availability: Availability::Available,
                 enforcement: "fixture".into(),
+                update: None,
             });
-            tx.put("meta", "harnesses", &infos)
+            tx.put("meta", crate::CATALOG, &infos)
         })
         .unwrap();
 }
 pub(crate) fn create(project: ProjectId, access: ConversationAccess) -> CommandEnvelope {
     CommandEnvelope::new(Command::CreateTask {
+        goal: false,
         origin: None,
         from_chat: None,
         github: None,
@@ -105,6 +111,7 @@ pub(crate) fn create(project: ProjectId, access: ConversationAccess) -> CommandE
         place: None,
         browser: None,
         conversation: Some(true),
+        continue_outside: None,
         access: Some(access),
         review: None,
     })
@@ -167,6 +174,7 @@ async fn conversation_launch_and_live_grant_use_the_same_sandbox_and_publish_blo
             spec.run_id,
             &ports::HarnessEvent::Activity {
                 key: "write".into(),
+                evidence: None,
                 tool: "shell".into(),
                 summary: "write".into(),
                 status: ActivityStatus::Failed,
@@ -1128,13 +1136,14 @@ async fn a_conversation_carried_on_as_a_task_keeps_its_access() {
     f.hub
         .write(|tx| {
             let mut infos: Vec<protocol::capability::HarnessInfo> =
-                tx.read().require("meta", "harnesses")?;
+                tx.read().require("meta", crate::CATALOG)?;
             infos[0].modes.push(protocol::capability::ModeSupport {
                 mode: TaskMode::Work,
                 availability: Availability::Available,
                 enforcement: "fixture".into(),
+                update: None,
             });
-            tx.put("meta", "harnesses", &infos)
+            tx.put("meta", crate::CATALOG, &infos)
         })
         .unwrap();
     let owner = Caller::local_owner();
@@ -1391,6 +1400,8 @@ async fn a_chat_shows_a_page_it_serves_inside_its_sandbox_while_its_turn_lasts()
         let command = CommandEnvelope::new(Command::CheckPreview {
             preview_id: previews[0].preview_id,
             start: false,
+            shown: None,
+            warned: None,
         });
         let id = command.command_id;
         f.hub.submit(&owner, command).await;
@@ -1410,6 +1421,101 @@ async fn a_chat_shows_a_page_it_serves_inside_its_sandbox_while_its_turn_lasts()
     backend.sandbox.asked.lock().unwrap().clear();
     assert_eq!(check().await, Some(false));
     assert!(backend.sandbox.asked.lock().unwrap().is_empty());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_preview_a_limited_chat_gave_or_showed_says_so_before_its_server_starts() {
+    let backend = Arc::new(Backend::default());
+    let f = Fixture::with(|b| {
+        b.sandboxes(backend.clone())
+            .preview_checker(Arc::new(Silent))
+    })
+    .await;
+    let project = f.project().await;
+    allow_ask(&f);
+    // A full-access chat's preview, with the command that starts its server.
+    let made = PreviewEndpoint {
+        preview_id: PreviewId::new(),
+        project_id: project,
+        label: "Site".into(),
+        url: "http://127.0.0.1:5179/".into(),
+        reachable: None,
+        checked_at: None,
+        automatic: false,
+        start: Some("npm run dev".into()),
+        start_sandboxed: Some(false),
+    };
+    f.hub
+        .write(|tx| tx.put("preview", made.preview_id, &made))
+        .unwrap();
+    let owner = Caller::local_owner();
+    let access = ConversationAccess {
+        read: vec![project],
+        write: vec![project],
+        ..Default::default()
+    };
+    let receipt = f.hub.submit(&owner, create(project, access)).await;
+    let Some(CommandResult::TaskCreated { task_id, .. }) = receipt.result else {
+        panic!("{receipt:?}")
+    };
+    let spec = dispatched(&f, task_id).await;
+    let bridge = spec.bridge.clone().expect("a bridge");
+    let token = (bridge.env.iter())
+        .find(|(key, _)| key == ports::bridge::RUN_TOKEN_ENV)
+        .map(|(_, token)| token.clone())
+        .unwrap();
+    let binding = ports::bridge::BridgeHandler::bind(&f.hub, &token)
+        .await
+        .expect("bridge binding");
+    let show = |url: &str, start: Option<&str>| {
+        crate::tests::shown::person(
+            &f,
+            &binding,
+            ports::bridge::PersonCall::Preview {
+                url: url.into(),
+                label: None,
+                note: None,
+                start: start.map(Into::into),
+                questions: Vec::new(),
+            },
+        )
+    };
+    let preview = |id| {
+        let p: PreviewEndpoint = f.hub.read(|r| r.require("preview", id)).unwrap();
+        (p.start, p.start_sandboxed)
+    };
+    // Shown again by the limited chat, which may have changed the files its
+    // command runs: the same command, now marked as from a held agent.
+    show("http://127.0.0.1:5179/", None).await.unwrap();
+    assert_eq!(
+        preview(made.preview_id),
+        (Some("npm run dev".into()), Some(true))
+    );
+    // Given another command by it, the preview is marked the same way.
+    show("http://127.0.0.1:5179/", Some("sh ./serve"))
+        .await
+        .unwrap();
+    assert_eq!(
+        preview(made.preview_id),
+        (Some("sh ./serve".into()), Some(true))
+    );
+    // And so is one it shows first.
+    show("http://127.0.0.1:5180/", Some("npx vite --port 5180"))
+        .await
+        .unwrap();
+    let previews: Vec<PreviewEndpoint> = f.hub.read(|r| r.list("preview")).unwrap();
+    let new = previews
+        .iter()
+        .find(|p| p.preview_id != made.preview_id)
+        .unwrap();
+    assert_eq!(new.start_sandboxed, Some(true));
+    // One without a command has nothing to start, so nothing to say.
+    show("http://127.0.0.1:5181/", None).await.unwrap();
+    let previews: Vec<PreviewEndpoint> = f.hub.read(|r| r.list("preview")).unwrap();
+    let bare = previews.iter().find(|p| p.url.contains("5181")).unwrap();
+    assert_eq!((bare.start.as_ref(), bare.start_sandboxed), (None, None));
+    finish(&f, task_id, spec.run_id).await;
     f.close().await;
 }
 
@@ -1547,13 +1653,14 @@ async fn ask_and_plan_tasks_outside_a_chat_still_refuse_allow() {
     f.hub
         .write(|tx| {
             let mut infos: Vec<protocol::capability::HarnessInfo> =
-                tx.read().require("meta", "harnesses")?;
+                tx.read().require("meta", crate::CATALOG)?;
             infos[0].modes.push(protocol::capability::ModeSupport {
                 mode: TaskMode::Plan,
                 availability: Availability::Available,
                 enforcement: "fixture".into(),
+                update: None,
             });
-            tx.put("meta", "harnesses", &infos)
+            tx.put("meta", crate::CATALOG, &infos)
         })
         .unwrap();
     for mode in [TaskMode::Ask, TaskMode::Plan] {

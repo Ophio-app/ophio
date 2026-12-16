@@ -12,7 +12,7 @@ import { PRODUCT_NAME } from "../../brand";
 import type { AgentCopy, HarnessKind } from "../../protocol/types";
 import { AGENT_UPDATE_POLICY_FEATURE, useAgentUpdates } from "./useAgentUpdates";
 
-const NAMES: Partial<Record<HarnessKind, string>> = { claude_code: "Claude Code", codex: "Codex" };
+const NAMES: Partial<Record<HarnessKind, string>> = { claude_code: "Claude Code", codex: "Codex", antigravity: "Antigravity" };
 
 /** Keep older computers on their existing, two-way setting. Settings passes
  * its own `control` and the agents that have a card there, so each of those
@@ -85,7 +85,7 @@ function AgentUpdatePolicy({ control, inCards }: { control: AgentUpdateControl; 
   const ownProblem = problem && !inCards.includes(problem.about as HarnessKind) ? problem.text : null;
   const ownFinished = finished && !inCards.includes(finished.about as HarnessKind) ? finished.text : null;
   return <article className="settings-card settings-stack agent-updates" aria-label="Agent updates" id="agent-updates">
-    <div><h3>Agent updates</h3><p className="settings-meta">For Claude Code and Codex on {profile.name}.</p></div>
+    <div><h3>Agent updates</h3><p className="settings-meta">For the agent apps {PRODUCT_NAME} can update on {profile.name}.</p></div>
     <fieldset className="agent-updates__choices" disabled={!allowed}>
       <legend className="visually-hidden">Agent update setting</legend>
       {MODES.map(choice => <label key={choice.value} className="agent-updates__choice">

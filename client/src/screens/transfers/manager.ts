@@ -3,7 +3,7 @@ import { commandResult } from "../../host/commandResult";
 import type { App } from "../../app/context";
 import { describeError } from "../../app/context";
 import type { Platform, TransferEvent, TransferLink } from "../../host/link";
-import type { HostSession } from "../../host/session";
+import { CommandError, OutcomeUnknownError, type HostSession } from "../../host/session";
 import {
   download,
   upload,
@@ -13,6 +13,7 @@ import {
 import type {
   DownloadSource,
   TransferDestination,
+  TransferPublication,
   TransferRecord,
   UploadCollision,
 } from "../../protocol/types";
@@ -30,6 +31,7 @@ export type JobPhase =
   | "completed"
   | "failed"
   | "unknown"
+  | "reconciliation_required"
   | "cancelled";
 export interface TransferJob {
   id: string;
@@ -46,6 +48,8 @@ export interface TransferJob {
   source: DownloadSource | null;
   artifactId: string | null;
   hostPath: string | null;
+  /** Where an unconfirmed upload may have arrived, even when the host is offline. */
+  publication?: TransferPublication | null;
   error: string | null;
   storageError: string | null;
   resumable: boolean;
@@ -60,6 +64,14 @@ export interface TransferJob {
   interrupted?: boolean;
   /** The person started it over as a new transfer, so it reads as history. */
   retried?: boolean;
+}
+const finishedUpload = (job: TransferJob) =>
+  job.direction === "upload" && job.phase === "completed";
+export function transferPhase(job?: TransferJob, record?: TransferRecord) {
+  if (job?.phase === "completed" || job?.phase === "cancelled") return job.phase;
+  return record?.state.state === "reconciliation_required"
+    ? "reconciliation_required"
+    : job?.phase ?? record?.state.state ?? "unknown";
 }
 interface ManagerState {
   jobs: Record<string, TransferJob>;
@@ -96,6 +108,7 @@ function load(key: string): { jobs: Record<string, TransferJob>; recovered: bool
           "completed",
           "failed",
           "unknown",
+          "reconciliation_required",
           "cancelled",
         ].includes(value.phase) ||
         (value.transferId !== null &&
@@ -108,6 +121,8 @@ function load(key: string): { jobs: Record<string, TransferJob>; recovered: bool
       if (j.savedAs !== undefined && typeof j.savedAs !== "string")
         j.savedAs = null;
       if (j.retried !== undefined && j.retried !== true) delete j.retried;
+      if (j.publication && (typeof j.publication.root !== "string" || typeof j.publication.path !== "string"))
+        delete j.publication;
       if (j.declaration !== undefined && typeof j.declaration !== "string")
         delete j.declaration;
       // After the app closed, continuing is the person's choice again.
@@ -146,10 +161,16 @@ const RESUME_MAX_MS = 60_000;
  * confirmed offset. Publish and save progress at most four times a second. */
 const PROGRESS_MS = 250;
 type Progress = Pick<TransferJob, "transferred" | "size" | "phase" | "updatedAt">;
+function uncertainCommand(error: unknown) {
+  return error instanceof OutcomeUnknownError ||
+    (error instanceof CommandError && error.error.code === "outcome_unknown");
+}
 /** Owns transfers beyond any screen's lifetime. Resuming is an explicit action,
  * except for an upload its connection interrupted. */
 export class TransferManager extends Store<ManagerState> {
   private runners = new Map<string, Runner>();
+  private cancelling = new Set<string>();
+  private history = new Map<string, TransferRecord>();
   private memory = new Map<string, Blob>();
   private key: string;
   /** The saved history couldn't be read and has not been read since. */
@@ -173,6 +194,8 @@ export class TransferManager extends Store<ManagerState> {
     super({ jobs, storageError, storageRecovery });
     this.key = key;
     this.unread = storageError !== null;
+    // Earlier versions kept every sent file's bytes after it arrived.
+    this.release(Object.values(jobs).filter(finishedUpload).map((j) => j.id));
     this.watch();
   }
   bind(app: Pick<App, "platform" | "profile" | "session">) {
@@ -184,6 +207,15 @@ export class TransferManager extends Store<ManagerState> {
   private watch() {
     if (this.watching?.session === this.app.session) return;
     this.watching?.stop();
+    this.history.clear();
+    const session = this.app.session;
+    let live = session.state.get().transfers;
+    const offState = session.state.subscribe(() => {
+      const next = session.state.get().transfers;
+      if (next === live) return;
+      live = next;
+      this.reconcile();
+    });
     const resume = () => {
       // Each return to the foreground or new connection starts the waits over.
       this.wait = RESUME_FIRST_MS;
@@ -191,7 +223,10 @@ export class TransferManager extends Store<ManagerState> {
     };
     // Coming back is also a chance to read history that couldn't be read.
     const back = () => {
-      if (this.unread) this.persist(this.takeProgress());
+      if (this.unread) {
+        this.persist(this.takeProgress());
+        this.reconcile();
+      }
       resume();
     };
     const visibility = () => {
@@ -204,14 +239,16 @@ export class TransferManager extends Store<ManagerState> {
     document.addEventListener("visibilitychange", visibility);
     window.addEventListener("pagehide", flush);
     this.watching = {
-      session: this.app.session,
+      session,
       stop: () => {
+        offState();
         offLink();
         offForeground?.();
         document.removeEventListener("visibilitychange", visibility);
         window.removeEventListener("pagehide", flush);
       },
     };
+    this.reconcile();
     resume();
   }
   private canResume() {
@@ -232,32 +269,63 @@ export class TransferManager extends Store<ManagerState> {
     this.retry = setTimeout(() => this.resumeInterrupted(), this.wait);
     this.wait = Math.min(this.wait * 2, RESUME_MAX_MS);
   }
-  /** A computer-confirmed upload can finish even if its side-link receipt was lost. */
+  /** History is a fallback for records not yet seen on the live connection. */
   observe(records: readonly TransferRecord[]) {
-    for (const job of Object.values(this.get().jobs)) {
-      if (job.direction !== "upload" || !job.transferId) continue;
-      const record = records.find((r) => r.transfer_id === job.transferId);
-      // Publication may or may not have happened. It cannot be resumed, and
-      // the person checks the computer before clearing it.
-      if (record?.state.state === "reconciliation_required") {
-        if (job.resumable || job.error)
-          this.patch(job.id, { resumable: false, error: null });
-        continue;
-      }
-      if (!record || record.state.state !== "completed") continue;
-      if (job.sha256 && record.sha256 !== job.sha256) continue;
-      if (job.phase === "completed" && job.hostPath === record.host_path)
-        continue;
-      this.patch(job.id, {
-        phase: "completed",
-        hostPath: record.host_path,
-        sha256: record.sha256,
-        transferred: record.size,
-        size: record.size,
-        resumable: false,
-        error: null,
-      });
+    for (const record of records) {
+      if ((this.history.get(record.transfer_id)?.updated_at ?? -Infinity) <= record.updated_at)
+        this.history.set(record.transfer_id, record);
     }
+    this.reconcile();
+  }
+  private reconcile() {
+    for (const id of Object.keys(this.get().jobs)) this.reconcileJob(id);
+    if (this.retry !== undefined && !Object.values(this.get().jobs).some(
+      (job) => job.interrupted && job.phase === "paused" && job.resumable,
+    )) {
+      clearTimeout(this.retry);
+      this.retry = undefined;
+    }
+  }
+  /** Report whether the host has closed this upload to further bytes. */
+  private reconcileJob(id: string): boolean {
+    const job = this.get().jobs[id];
+    if (!job || job.direction !== "upload") return false;
+    const { transferId } = job;
+    const live = transferId ? this.app.session.state.get().transfers[transferId] : undefined;
+    const history = transferId ? this.history.get(transferId) : undefined;
+    const record = live && (!history || live.updated_at >= history.updated_at) ? live : history;
+    const matching = record?.transfer_id === transferId && record?.direction === "phone_to_host" &&
+      record.size === job.size && (!job.sha256 || record.sha256 === job.sha256);
+    const state = matching ? record.state.state : undefined;
+    if (job.phase === "cancelled") return true;
+    let patch: Partial<TransferJob> | undefined;
+    if (state === "completed" && record && job.sha256 && record.sha256 === job.sha256 &&
+        record.transferred === record.size &&
+        (job.phase !== "completed" || job.hostPath !== record.host_path)) {
+      patch = {
+        phase: "completed", hostPath: record.host_path,
+        transferred: record.size, error: null,
+      };
+    } else if (job.phase === "completed") return true;
+    else if (state === "cancelled") {
+      patch = { phase: "cancelled", publication: record?.publication ?? job.publication, error: null };
+    } else if (state === "reconciliation_required") {
+      const publication = record?.publication ?? job.publication;
+      if (job.phase === "reconciliation_required" && publication?.root === job.publication?.root &&
+          publication?.path === job.publication?.path) return true;
+      patch = { phase: "reconciliation_required", publication, error: null };
+    } else if (job.phase === "reconciliation_required") return true;
+    else if (record?.state.state === "failed" && state === "failed") {
+      if (job.phase !== "failed" || job.error !== record.state.reason)
+        patch = { phase: "failed", error: record.state.reason };
+      else return true;
+    }
+    if (!patch) return false;
+    this.patch(id, { ...patch, resumable: false, interrupted: false });
+    this.runners.get(id)?.close?.();
+    if (patch.phase === "completed" && job.phase !== "completed")
+      announce(`${job.name} arrived and its bytes were verified.`);
+    return true;
   }
   private progress(id: string, transferred: number, size: number) {
     const job = this.get().jobs[id];
@@ -295,10 +363,9 @@ export class TransferManager extends Store<ManagerState> {
     const jobs = this.takeProgress();
     const current = jobs[id];
     if (!current) return;
-    this.persist({
-      ...jobs,
-      [id]: { ...current, ...patch, updatedAt: Date.now() },
-    });
+    const next = { ...current, ...patch, updatedAt: Date.now() };
+    this.persist({ ...jobs, [id]: next });
+    if (finishedUpload(next) && !finishedUpload(current)) this.release([id]);
   }
   private persist(jobs: Record<string, TransferJob>) {
     let storageRecovery = this.get().storageRecovery;
@@ -325,6 +392,17 @@ export class TransferManager extends Store<ManagerState> {
   }
   private blobKey(id: string) {
     return `${this.app.profile.profileId}:${id}`;
+  }
+  /** Drops bytes nothing reads again. A file the computer has verified is
+   * never sent again from this job: Send again is only for failed or
+   * cancelled uploads. Downloads keep theirs for Save to device. */
+  private release(ids: string[]) {
+    if (!ids.length) return;
+    for (const id of ids) this.memory.delete(id);
+    const keys = ids.map((id) => this.blobKey(id));
+    void Promise.resolve()
+      .then(() => transferBytes.removeMany(keys))
+      .catch(() => undefined);
   }
   private async put(id: string, blob: Blob) {
     this.memory.set(id, blob);
@@ -399,7 +477,10 @@ export class TransferManager extends Store<ManagerState> {
   }
   pause(id: string) {
     const runner = this.runners.get(id);
-    if (!runner) return;
+    if (!runner) {
+      if (this.get().jobs[id]?.interrupted) this.patch(id, { interrupted: false });
+      return;
+    }
     runner.paused = true;
     this.flushProgress();
     runner.close?.();
@@ -410,7 +491,7 @@ export class TransferManager extends Store<ManagerState> {
       this.run(id);
   }
   private run(id: string, prepared: Promise<void> = Promise.resolve()) {
-    if (this.runners.has(id)) return;
+    if (this.runners.has(id) || this.cancelling.has(id) || this.reconcileJob(id)) return;
     const runner: Runner = { paused: false, promise: Promise.resolve() };
     this.runners.set(id, runner);
     runner.promise = prepared
@@ -466,7 +547,7 @@ export class TransferManager extends Store<ManagerState> {
   }
   private async execute(id: string, runner: Runner) {
     const job = this.get().jobs[id];
-    if (!job) return;
+    if (!job || this.reconcileJob(id)) return;
     this.patch(id, { phase: "preparing", error: null });
     const ctx = {
       session: this.app.session,
@@ -495,6 +576,7 @@ export class TransferManager extends Store<ManagerState> {
             "The original bytes are missing from this device. Select the file again to start a new transfer.",
           );
         const hash = job.sha256 ?? (await sha256Hex(blob));
+        if (this.reconcileJob(id)) return;
         this.patch(id, { sha256: hash });
         if (runner.paused) {
           this.patch(id, {
@@ -526,11 +608,11 @@ export class TransferManager extends Store<ManagerState> {
           );
           const declaration = await commandResult(ctx.session, receipt);
           if (declaration?.kind !== "transfer")
-            throw new Error(
-              "The computer hasn’t confirmed the transfer declaration.",
-            );
+            throw new TransferError("The computer hasn’t confirmed the transfer declaration.", null, true);
           transferId = declaration.transfer.transfer_id;
           this.patch(id, { transferId, name: declaration.transfer.name });
+          if (this.reconcileJob(id)) return;
+          if (runner.paused) throw new TransferError("Paused", transferId, true);
         }
         const result = await upload(ctx, {
           name: job.name,
@@ -540,9 +622,20 @@ export class TransferManager extends Store<ManagerState> {
           label: `Send ${job.name}`,
           ...(transferId ? { transferId } : { commandId }),
           onProgress,
-          onDeclared: (transferId) =>
-            this.patch(id, { transferId, phase: "sending" }),
+          onDeclared: (transferId) => {
+            this.patch(id, { transferId });
+            if (this.reconcileJob(id) || runner.paused)
+              throw new TransferError("Stopped before sending", transferId, true);
+            this.patch(id, { phase: "sending" });
+          },
         });
+        if (this.reconcileJob(id)) {
+          const latest = this.get().jobs[id];
+          if (latest?.phase === "completed" && latest.transferId === result.transferId &&
+              latest.sha256 === result.sha256 && result.artifactId && latest.artifactId !== result.artifactId)
+            this.patch(id, { artifactId: result.artifactId });
+          return;
+        }
         this.patch(id, {
           phase: "completed",
           sha256: result.sha256,
@@ -586,25 +679,30 @@ export class TransferManager extends Store<ManagerState> {
       }
       announce(`${job.name} arrived and its bytes were verified.`);
     } catch (e) {
+      if (e instanceof TransferError && e.transferId && !this.get().jobs[id]?.transferId)
+        this.patch(id, { transferId: e.transferId });
+      if (this.reconcileJob(id)) return;
       if (e instanceof TransferError) {
         if (job.direction === "download" && e.partial)
           await this.put(id, e.partial);
         this.patch(id, {
-          phase: e.resumable ? "paused" : "failed",
-          transferId: e.transferId,
+          phase: e.resumable ? "paused" : e.unconfirmed ? "unknown" : "failed",
           resumable: e.resumable,
           interrupted: job.direction === "upload" && e.resumable && !runner.paused,
-          error: runner.paused ? null : e.message,
+          error: e.unconfirmed
+            ? "The computer hasn’t confirmed whether the file arrived. Check its destination before sending again."
+            : runner.paused ? null : e.message,
         });
       } else {
         const now = this.get().jobs[id];
+        const ambiguous = !this.app.session.online || uncertainCommand(e);
         // Repeating a persisted declaration cannot declare a second transfer.
-        const redeclare = !!now?.declaration && !now.transferId;
+        const redeclare = ambiguous && !!now?.declaration && !now.transferId;
         this.patch(id, {
-          phase: !this.app.session.online ? (redeclare ? "paused" : "unknown") : "failed",
-          resumable: !this.app.session.online && redeclare,
-          interrupted: !this.app.session.online && redeclare && !runner.paused,
-          error: !this.app.session.online
+          phase: ambiguous ? (redeclare ? "paused" : "unknown") : "failed",
+          resumable: redeclare,
+          interrupted: redeclare && !runner.paused,
+          error: ambiguous
             ? redeclare
               ? "The computer hasn’t confirmed this transfer. Continue checks it without sending it twice."
               : "The computer hasn’t confirmed this transfer. Check history before sending again."
@@ -621,42 +719,60 @@ export class TransferManager extends Store<ManagerState> {
     }
   }
   async cancel(id: string): Promise<void> {
-    // A cancelled upload never continues by itself, even while this runs.
-    this.patch(id, { interrupted: false });
-    const runner = this.runners.get(id);
-    if (runner) {
-      runner.paused = true;
-      runner.close?.();
-      await runner.promise;
+    if (this.cancelling.has(id)) return;
+    this.cancelling.add(id);
+    try {
+      // Disable automatic and manual continuation until cancellation settles.
+      this.patch(id, { interrupted: false });
+      const runner = this.runners.get(id);
+      if (runner) {
+        runner.paused = true;
+        runner.close?.();
+        await runner.promise;
+      }
+      this.reconcileJob(id);
+      const job = this.get().jobs[id];
+      if (!job || job.phase === "cancelled") return;
+      if (job.phase === "completed")
+        throw new Error(
+          "This transfer already finished. Its file was kept. Remove it on the computer if needed.",
+        );
+      if (job.transferId) {
+        try {
+          const receipt = await this.app.session.command(
+            { command: "cancel_transfer", transfer_id: job.transferId },
+            { label: `Cancel ${job.name}` },
+          );
+          await commandResult(this.app.session, receipt);
+        } catch (error) {
+          this.reconcileJob(id);
+          const phase = this.get().jobs[id]?.phase;
+          if (phase === "cancelled") return;
+          // An unconfirmed cancellation might have stopped the transfer.
+          // Never continue bytes or start it over on that assumption.
+          if (phase !== "completed" && phase !== "reconciliation_required" &&
+              (!this.app.session.online || uncertainCommand(error)))
+            this.patch(id, {
+              phase: "unknown", resumable: false, interrupted: false,
+              error: "Cancellation hasn’t been confirmed. Check transfer history before sending again.",
+            });
+          throw error;
+        }
+      } else if (job.phase === "unknown" || (job.declaration && job.phase !== "failed")) {
+        const error = "The computer hasn’t confirmed whether this transfer was created. Check its history first.";
+        this.patch(id, { phase: "unknown", resumable: false, error });
+        throw new Error(error);
+      }
+      this.reconcileJob(id);
+      if (this.get().jobs[id]?.phase === "completed")
+        throw new Error(
+          "The file finished arriving before cancellation. It remains on the computer.",
+        );
+      this.patch(id, { phase: "cancelled", resumable: false, interrupted: false, error: null });
+      announce(job.phase === "reconciliation_required" ? `Cleared ${job.name}.` : `Cancelled ${job.name}.`);
+    } finally {
+      this.cancelling.delete(id);
     }
-    this.observe(Object.values(this.app.session.state.get().transfers));
-    const job = this.get().jobs[id];
-    if (!job) return;
-    const checked =
-      !!job.transferId &&
-      this.app.session.state.get().transfers[job.transferId]?.state.state ===
-        "reconciliation_required";
-    if (job.phase === "completed")
-      throw new Error(
-        "This transfer already finished. Its file was kept. Remove it on the computer if needed.",
-      );
-    if (job.transferId) {
-      const receipt = await this.app.session.command(
-        { command: "cancel_transfer", transfer_id: job.transferId },
-        { label: `Cancel ${job.name}` },
-      );
-      await commandResult(this.app.session, receipt);
-    } else if (job.phase === "unknown")
-      throw new Error(
-        "The computer hasn’t confirmed whether this transfer was created. Check its history first.",
-      );
-    this.observe(Object.values(this.app.session.state.get().transfers));
-    if (this.get().jobs[id]?.phase === "completed")
-      throw new Error(
-        "The file finished arriving before cancellation. It remains on the computer.",
-      );
-    this.patch(id, { phase: "cancelled", resumable: false, error: null });
-    announce(checked ? `Cleared ${job.name}.` : `Cancelled ${job.name}.`);
   }
 }
 const managers = new Map<string, TransferManager>();

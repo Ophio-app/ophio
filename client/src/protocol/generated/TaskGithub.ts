@@ -5,6 +5,7 @@ import type { LaunchChoice } from "./LaunchChoice";
 import type { PrReview } from "./PrReview";
 import type { PrStage } from "./PrStage";
 import type { PrSummary } from "./PrSummary";
+import type { ScheduledBranch } from "./ScheduledBranch";
 import type { WhenGreen } from "./WhenGreen";
 
 /**
@@ -73,4 +74,9 @@ approval?: ApprovalNeed,
  * once it is green or waits for them. Unset, the project's setting
  * decides.
  */
-when_green?: WhenGreen, };
+when_green?: WhenGreen, 
+/**
+ * A scheduled run's branch, which stays on this computer: Øphio
+ * pushes nothing of it.
+ */
+scheduled?: ScheduledBranch, };

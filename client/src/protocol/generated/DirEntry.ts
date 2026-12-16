@@ -6,7 +6,11 @@ export type DirEntry = { name: string,
 /**
  * Dotfile or native hidden attribute.
  */
-hidden: boolean, path: string, kind: EntryKind, size: number, modified_at: Timestamp | null, 
+hidden: boolean, path: string, kind: EntryKind, 
+/**
+ * Native settings cannot be changed even in a shared writable root.
+ */
+read_only?: boolean, size: number, modified_at: Timestamp | null, 
 /**
  * Frontmatter `name`/`description` if a Markdown file declares them.
  */

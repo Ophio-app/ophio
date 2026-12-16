@@ -24,10 +24,9 @@ pub enum Decision {
 /// What to say when nothing can tell which window keys or text would reach.
 pub const UNKNOWN_FOCUS: &str = "Øphio can’t tell which window has focus here, so it won’t send keys or text by voice. Use the remote keyboard, or open an app by voice";
 /// What to say when a finished command needs several steps.
-pub const SEVERAL_STEPS: &str =
-    "This needs several steps. Say one step at a time, such as “open the browser”";
+pub const SEVERAL_STEPS: &str = "This needs several steps. Say one step at a time.";
 /// What to say when a finished command matched no action.
-pub const UNCLEAR: &str = "Not sure what to do. Try “open the browser”, “press Super Enter”, “type hello”, “scroll down” or “click Sign in”";
+pub const UNCLEAR: &str = "Not sure what to do. Try “go to Google”, “press Super Enter”, “type hello”, “scroll down” or “click Sign in”";
 const SAY_TEXT: &str =
     "Say the words after “type”, such as “type hello”. The text is copied exactly";
 const SAY_ADDRESS: &str = "Say the address, such as “go to example.com”";
@@ -57,7 +56,21 @@ pub fn evaluate(
     if !final_segment && a.complete.score < COMPLETE && silence < SILENCE {
         return Decision::Wait;
     }
-    let mut kind = match a.intent.choice.as_str() {
+    // These explicit, single web commands mean the same thing even when Jev
+    // mistakes the site's name for an app or the search for a multi-step task.
+    // An app's own name ("Google Chrome", "Maps") still means the app.
+    let app_named = names_app(text, snapshot);
+    let short_web_command = (!app_named)
+        .then(|| named_site(text).or_else(|| search_address(text)))
+        .flatten();
+    let intent = if short_web_command.is_some()
+        && matches!(a.intent.choice.as_str(), "navigate" | "launch" | "task")
+    {
+        "navigate"
+    } else {
+        a.intent.choice.as_str()
+    };
+    let mut kind = match intent {
         "click" => VoiceActionKind::Click,
         "type" => VoiceActionKind::Type,
         "scroll" => VoiceActionKind::Scroll,
@@ -87,13 +100,13 @@ pub fn evaluate(
     }
     // "Open youtube.com" is an address, and "open Telegram" an app,
     // whichever of the two Jev picked.
-    let address = address(text);
+    let address = short_web_command.or_else(|| (!app_named).then(|| address(text)).flatten());
     if kind == VoiceActionKind::Launch && address.is_some() {
         kind = VoiceActionKind::Navigate;
     }
     if kind == VoiceActionKind::Navigate
         && address.is_none()
-        && snapshot.apps.is_ok()
+        && (snapshot.apps.is_ok() || !snapshot.windows().is_empty())
         && apps::launch_phrase(text).is_some()
     {
         kind = VoiceActionKind::Launch;
@@ -119,7 +132,7 @@ pub fn evaluate(
             Some(phrase) => Some(phrase),
             None => {
                 return Decision::Refuse(
-                    "Say which app to open, such as “open the browser” or “open a terminal”".into(),
+                    "Say which app to open, such as “open a terminal”.".into(),
                 );
             }
         },
@@ -166,18 +179,35 @@ pub fn evaluate(
         },
         previous_tab: text.to_lowercase().contains("previous"),
         app: None,
+        window_id: if kind == VoiceActionKind::Navigate {
+            snapshot.browser_window().map(|w| w.window_id.clone())
+        } else {
+            None
+        },
     };
     if kind == VoiceActionKind::Launch {
+        let phrase = action.literal.as_deref().unwrap_or("");
+        if !apps::wants_new(text) {
+            let open = if apps::role(phrase) == Some(apps::AppRole::Browser) {
+                snapshot.browser_window()
+            } else {
+                snapshot
+                    .windows()
+                    .iter()
+                    .find(|w| apps::window_named(&w.app, phrase))
+            };
+            if let Some(window) = open {
+                action.window_id = Some(window.window_id.clone());
+                return check_action(action, a, false, snapshot);
+            }
+        }
         let apps = match &snapshot.apps {
             Ok(apps) => apps,
             Err(reason) => return Decision::Refuse(reason.clone()),
         };
-        return match apps::resolve(action.literal.as_deref().unwrap_or(""), apps) {
+        return match apps::resolve(phrase, apps) {
             Resolution::One(app) => {
-                action.app = Some(VoiceApp {
-                    id: app.id,
-                    name: app.name,
-                });
+                select_app(&mut action, &app, snapshot, text);
                 check_action(action, a, false, snapshot)
             }
             Resolution::Several(apps) => Decision::Choose(
@@ -239,6 +269,27 @@ pub fn evaluate(
         return Decision::Choose(choices, action);
     }
     check_action(action, a, false, snapshot)
+}
+/// Apply the installed-app choice without launching a second copy unless asked.
+pub(crate) fn select_app(
+    action: &mut VoiceAction,
+    app: &apps::LaunchApp,
+    snapshot: &Snapshot,
+    text: &str,
+) {
+    if !apps::wants_new(text)
+        && let Some(window) = snapshot
+            .windows()
+            .iter()
+            .find(|w| apps::matches_window(app, &w.app))
+    {
+        action.window_id = Some(window.window_id.clone());
+    } else {
+        action.app = Some(VoiceApp {
+            id: app.id.clone(),
+            name: app.name.clone(),
+        });
+    }
 }
 /// Why a click can't be aimed, and what still works.
 fn unreadable(snapshot: &Snapshot) -> String {
@@ -337,7 +388,6 @@ pub fn check_action(
 fn lead(text: &str) -> &str {
     let mut text = text.trim();
     loop {
-        let lower = text.to_lowercase();
         let Some(word) = [
             "please ",
             "can you ",
@@ -354,16 +404,23 @@ fn lead(text: &str) -> &str {
             "jev, ",
         ]
         .iter()
-        .find(|w| lower.starts_with(**w)) else {
+        .find(|w| starts_with_ascii(text, w)) else {
             return text;
         };
         text = text[word.len()..].trim_start();
     }
 }
+/// Whether `text` begins with the ASCII `prefix`, ignoring ASCII case only,
+/// so the prefix's length is also its length in `text`. Full Unicode
+/// lowercasing can change byte lengths (the Kelvin sign U+212A becomes "k"),
+/// which once cut a payload in the wrong place or inside a character.
+fn starts_with_ascii(text: &str, prefix: &str) -> bool {
+    text.get(..prefix.len())
+        .is_some_and(|head| head.eq_ignore_ascii_case(prefix))
+}
 fn span(text: &str, prefixes: &[&str]) -> Option<String> {
     let text = lead(text);
-    let lower = text.to_lowercase();
-    let prefix = prefixes.iter().find(|p| lower.starts_with(**p))?;
+    let prefix = prefixes.iter().find(|p| starts_with_ascii(text, p))?;
     let payload = text.get(prefix.len()..)?;
     let payload = if let Some(quoted) = payload.strip_prefix('"') {
         let end = quoted.find('"')?;
@@ -387,9 +444,63 @@ const DOMAINS: &[&str] = &[
     "shop", "wiki", "uk", "us", "ca", "de", "fr", "eu", "au", "nz", "in", "jp", "nl", "se", "no",
     "es", "it", "pl", "br", "mx", "ch", "at", "be", "dk", "fi", "ie", "kr", "cn", "studio",
 ];
+fn named_site(text: &str) -> Option<String> {
+    let command = lead(text)
+        .trim_end_matches(['.', '!', '?'])
+        .trim_end()
+        .to_ascii_lowercase();
+    let site = ["go to ", "navigate to ", "open ", "visit ", "take me to "]
+        .iter()
+        .find_map(|prefix| command.strip_prefix(prefix))
+        .unwrap_or(&command)
+        .trim()
+        .trim_matches(['"', '“', '”']);
+    Some(
+        match site {
+            "google" => "https://www.google.com",
+            "youtube" | "you tube" => "https://www.youtube.com",
+            "gmail" | "g mail" => "https://mail.google.com",
+            "github" | "git hub" => "https://github.com",
+            "wikipedia" => "https://www.wikipedia.org",
+            "reddit" => "https://www.reddit.com",
+            "amazon" => "https://www.amazon.com",
+            "netflix" => "https://www.netflix.com",
+            "maps" | "google maps" => "https://maps.google.com",
+            _ => return None,
+        }
+        .to_owned(),
+    )
+}
+/// Whether what follows "open" is exactly the name of an installed app or
+/// of an open window's app.
+fn names_app(text: &str, snapshot: &Snapshot) -> bool {
+    let Some(phrase) = apps::launch_phrase(text) else {
+        return false;
+    };
+    snapshot.apps.as_ref().is_ok_and(|apps| {
+        apps.iter()
+            .any(|a| a.listed && apps::normalize(&a.name) == phrase)
+    }) || snapshot
+        .windows()
+        .iter()
+        .any(|w| apps::window_named(&w.app, &phrase))
+}
+fn search_address(text: &str) -> Option<String> {
+    let query = span(text, &["search for ", "google ", "look up "])?;
+    let query = query.trim();
+    if query.is_empty() {
+        return None;
+    }
+    let mut url = url::Url::parse("https://www.google.com/search").ok()?;
+    url.query_pairs_mut().append_pair("q", query);
+    Some(url.into())
+}
 /// The web address a command names, copied from it: an http or https URL,
 /// or a domain such as "example.com" or "example dot com", opened over https.
 pub fn address(text: &str) -> Option<String> {
+    if let Some(url) = named_site(text) {
+        return Some(url);
+    }
     let spoken = text.replace(" dot ", ".").replace(" Dot ", ".");
     for word in spoken.split_whitespace() {
         let word = word
@@ -398,14 +509,16 @@ pub fn address(text: &str) -> Option<String> {
         if word.contains('@') || word.is_empty() {
             continue;
         }
-        let lower = word.to_lowercase();
-        if lower.starts_with("https://") || lower.starts_with("http://") {
+        if starts_with_ascii(word, "https://") || starts_with_ascii(word, "http://") {
             if word.len() > "https://".len() {
                 return Some(word.to_owned());
             }
             continue;
         }
-        let (host, path) = lower.split_once('/').unwrap_or((&lower, ""));
+        // Split the word as said and lowercase only an ASCII host, so the
+        // path is copied whole from the original.
+        let (host, path) = word.split_once('/').unwrap_or((word, ""));
+        let host = host.to_ascii_lowercase();
         let labels: Vec<&str> = host.split('.').collect();
         let good = labels.len() >= 2
             && labels.iter().all(|l| {
@@ -418,7 +531,7 @@ pub fn address(text: &str) -> Option<String> {
             return Some(if path.is_empty() {
                 format!("https://{host}")
             } else {
-                format!("https://{host}/{}", &word[host.len() + 1..])
+                format!("https://{host}/{path}")
             });
         }
     }
@@ -465,6 +578,7 @@ pub fn describe(a: &VoiceAction) -> String {
                 .as_deref()
                 .map_or("the key".into(), keys::describe)
         ),
+        VoiceActionKind::Launch if a.window_id.is_some() => "Switch to the open window".into(),
         VoiceActionKind::Launch => match &a.app {
             Some(app) => format!("Open {}", app.name),
             None => format!("Open “{}”", a.literal.as_deref().unwrap_or("the app")),

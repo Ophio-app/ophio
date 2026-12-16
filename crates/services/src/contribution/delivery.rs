@@ -16,7 +16,7 @@ fn packet(raw: &str, now: u64) -> Result<validate::Packet, Code> {
         return Err(Code::Malformed);
     }
     validate::lifetime(&p, now)?;
-    // CH-060 emits a fresh ten-minute packet on each new Open/Resume.
+    // The sender emits a fresh ten-minute packet on each new Open/Resume.
     if p.expires_at - p.issued_at > 600 {
         return Err(Code::InvalidLifetime);
     }

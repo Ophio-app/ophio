@@ -11,14 +11,13 @@
 //! question, so it expires instead, as a login does.
 
 use crate::{CompanionHub, api::Caller, error, followups::Followup};
-use ports::{MessageRef, PromptInput};
 use protocol::{
-    ApprovalId, CommandId, ErrorCode, Event, ProtocolError,
+    ApprovalId, ErrorCode, Event, ProtocolError,
     capability::HarnessKind,
-    command::{ApprovalDecision, MessageDelivery},
+    command::ApprovalDecision,
     model::{
-        Approval, ApprovalAction, ApprovalDelivery, ApprovalKind, ApprovalState, Run, RunState,
-        Task, TaskState, TimelineBody, TimelineItem,
+        Approval, ApprovalAction, ApprovalDelivery, ApprovalKind, ApprovalState, DeliveryState,
+        Run, RunState, Task, TaskState, TimelineBody, TimelineItem,
     },
     time::Timestamp,
 };
@@ -47,6 +46,40 @@ pub(crate) const GUIDANCE: &str = "Nobody has answered yet, and Ophio doesn't le
 /// What the agent is told in place of an answer to a private question,
 /// which can't be answered later.
 pub(crate) const PRIVATE_GUIDANCE: &str = "Nobody has answered this private question, and it can't be answered after this. Don't ask again in this turn. Finish everything that doesn't depend on it, then end your turn with a short summary that says exactly what you still need, so the person can give it when you ask again.";
+
+/// Ending the approval wait and handing over guidance are separate outcomes.
+#[derive(Clone, Copy)]
+pub(crate) enum ApprovalHandoff {
+    Refused,
+    DenialUnconfirmed,
+    Declined { guidance: Option<DeliveryState> },
+}
+
+impl ApprovalHandoff {
+    pub(crate) fn may_have_declined(self) -> bool {
+        !matches!(self, Self::Refused)
+    }
+
+    fn carry_on_note(self) -> &'static str {
+        match self {
+            Self::Declined {
+                guidance: Some(DeliveryState::QueuedForBoundary),
+            } => {
+                "Ophio declined the request for now and queued a message asking the agent to carry on without it."
+            }
+            Self::Declined { guidance: Some(_) } => {
+                "Ophio told the agent to carry on without it and end its turn."
+            }
+            Self::Declined { guidance: None } => {
+                "Ophio declined the request for now but could not confirm that any instructions reached the agent."
+            }
+            Self::DenialUnconfirmed => {
+                "Ophio could not confirm that the agent received the denial."
+            }
+            Self::Refused => unreachable!("a refused denial leaves the request waiting"),
+        }
+    }
+}
 
 /// What may be answered after its agent has moved on, a request for more
 /// access included. A login, a code, a post on GitHub and the computer
@@ -310,7 +343,7 @@ pub(crate) fn note(
             seq: 0,
             at: now,
             run_id: Some(a.run_id),
-            item: TimelineBody::Note { text },
+            item: TimelineBody::Note { text, update: None },
         },
     })?;
     Ok(())
@@ -377,13 +410,21 @@ impl CompanionHub {
             reason: Some(guidance.into()),
         };
         let wait = self.inner.waits.lock().await.remove(&id);
-        let handed = match wait {
-            Some(wait) => wait.send(deny).is_ok(),
+        let handoff = match wait {
+            Some(wait) => {
+                if wait.send(deny).is_ok() {
+                    ApprovalHandoff::Declined {
+                        guidance: Some(DeliveryState::NativeDelivered),
+                    }
+                } else {
+                    ApprovalHandoff::Refused
+                }
+            }
             // A bridge request whose wait has gone is closed by the bridge.
             None if self
                 .read(|r| Ok(r.get::<bool>("bridge_approval", id)?.unwrap_or(false)))? =>
             {
-                false
+                ApprovalHandoff::Refused
             }
             None => {
                 self.decline_natively(a.run_id, &a.native_request_id, guidance)
@@ -391,10 +432,11 @@ impl CompanionHub {
             }
         };
         let carried = self.write(|tx| {
-            if !handed {
+            if !handoff.may_have_declined() {
                 tx.delete(CARRIED_ON, id)?;
                 return Ok(false);
             }
+            let handoff_note = handoff.carry_on_note();
             if private {
                 tx.delete(CARRIED_ON, id)?;
                 let mut stored: Approval = tx.read().require("approval", id)?;
@@ -412,7 +454,7 @@ impl CompanionHub {
                     a,
                     now,
                     format!(
-                        "Nobody answered the private question “{}” in {} minutes, so it expired and Ophio told the agent to carry on without it. It asks again if it still needs the answer.",
+                        "Nobody answered the private question “{}” in {} minutes, so it expired. {handoff_note} The agent must ask again if it still needs the answer.",
                         a.title,
                         CARRY_ON_AFTER.as_secs() / 60
                     ),
@@ -425,7 +467,7 @@ impl CompanionHub {
                 a,
                 now,
                 format!(
-                    "Nobody answered “{}” in {} minutes, so Ophio told the agent to carry on without it and end its turn. Answering still reaches it.",
+                    "Nobody answered “{}” in {} minutes. {handoff_note} Answering still reaches it.",
                     a.title,
                     CARRY_ON_AFTER.as_secs() / 60
                 ),
@@ -436,16 +478,16 @@ impl CompanionHub {
     }
 
     /// Declines `run_id`'s own request `native_request_id`, which drops any
-    /// reason, and tells the agent `why` in its turn. Whether it may have
-    /// reached the agent.
+    /// reason, then tries to tell the agent `why` separately. A confirmed
+    /// denial still ends the wait even if the guidance could not be sent.
     pub(crate) async fn decline_natively(
         &self,
         run_id: protocol::RunId,
         native_request_id: &str,
         why: &str,
-    ) -> bool {
+    ) -> ApprovalHandoff {
         let Some(control) = self.inner.runs.lock().await.get(&run_id).cloned() else {
-            return false;
+            return ApprovalHandoff::Refused;
         };
         let deny = ApprovalDecision::Deny {
             reason: Some(why.into()),
@@ -456,24 +498,13 @@ impl CompanionHub {
         )
         .await;
         match declined {
-            Ok(Ok(())) => {}
+            Ok(Ok(())) => ApprovalHandoff::Declined {
+                guidance: self.send_run_reminder(run_id, why).await,
+            },
             // It may have reached the agent; it is not asked again.
-            Err(_) => return true,
-            Ok(Err(_)) => return false,
+            Err(_) => ApprovalHandoff::DenialUnconfirmed,
+            Ok(Err(_)) => ApprovalHandoff::Refused,
         }
-        let _ = tokio::time::timeout(
-            Duration::from_secs(5),
-            control.send_message(
-                MessageRef(CommandId::new()),
-                PromptInput {
-                    text: why.into(),
-                    images: Vec::new(),
-                },
-                MessageDelivery::Steer,
-            ),
-        )
-        .await;
-        true
     }
 
     /// Records the answer to a request its agent went on without, and sends

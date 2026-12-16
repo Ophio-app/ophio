@@ -260,12 +260,14 @@ impl Http {
                 }
             }
             if !(200..300).contains(&code) {
-                // Idempotent edits may be replayed after a local crash.
+                // Edits and deletions may be replayed after a lost response.
                 if self.telegram
                     && code == 400
-                    && value["description"]
-                        .as_str()
-                        .is_some_and(|s| s.contains("message is not modified"))
+                    && value["description"].as_str().is_some_and(|s| match path {
+                        "editMessageText" => s.contains("message is not modified"),
+                        "deleteMessage" => s.contains("message to delete not found"),
+                        _ => false,
+                    })
                 {
                     return Ok(Value::Null);
                 }

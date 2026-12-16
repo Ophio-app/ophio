@@ -6,13 +6,14 @@ import type { HostState } from "../state/projection";
 import type { UiStore } from "../app/ui";
 import { Store } from "../state/store";
 import { appLock } from "./lock";
-import { SIGN_IN_ON_PHONE_FEATURE } from "../app/signInFeature";
+import { SIGN_IN_ON_PHONE_FEATURE, shortService } from "../app/signInFeature";
 import { reportPlatformError } from "./errors";
 import { backgroundAlerts } from "./alerts";
 import { alertsFor, bundlesFor, itemTopic, notificationSettings } from "./notificationSettings";
 import { ALERT_TYPES, ALERT_TYPES_FEATURE, alertTypeOf, tierFor, typeInfo } from "./alertTypes";
 import { deviceTiers } from "./deviceTiers";
 import { PRODUCT_NAME } from "../brand";
+import { SCHEDULE_DIGEST_FEATURE } from "../host/requestPolicy";
 
 export type NotificationDetail = "minimal" | "task_title";
 const KEY = "notification-detail";
@@ -79,17 +80,24 @@ export interface ReportRoute { kind: "report"; profileId: string; reportId: stri
 export interface SignInRoute { kind: "sign_in"; profileId: string; accountId: string }
 export interface NewVersionRoute { kind: "new_version"; profileId: string }
 export interface AgentUpdateRoute { kind: "agent_updates"; profileId: string }
-export type OpenRoute = AttentionRoute | AppUpdateRoute | NewVersionRoute | AgentUpdateRoute | NeedsYouRoute | ReportRoute | SignInRoute;
+export interface ScheduleDigestRoute { kind: "schedule_digest"; profileId: string; attentionId: string }
+/** The quiet note that alerts are paused, as a computer can't be reached:
+ * leads to the notification settings, with each computer's connection. */
+export interface AlertsPausedRoute { kind: "alerts_paused"; profileId: string }
+export type OpenRoute = AttentionRoute | ScheduleDigestRoute | AppUpdateRoute | NewVersionRoute | AgentUpdateRoute | NeedsYouRoute | ReportRoute | SignInRoute | AlertsPausedRoute;
 const named = (v: unknown): v is string => typeof v === "string" && !!v && v.length <= 256;
 /** Where a notification leads: an attention item, a project's Needs you,
  * Versions for an update, a problem report or an agent's sign-in. */
 export function parseOpenRoute(value: unknown): OpenRoute | null {
   if (value && typeof value === "object") {
     const r = value as Record<string, unknown>;
+    if (r.kind === "schedule_digest" && named(r.profileId) && named(r.attentionId))
+      return { kind: "schedule_digest", profileId: r.profileId, attentionId: r.attentionId };
     if (r.kind === "report" && named(r.profileId) && named(r.reportId)) return { kind: "report", profileId: r.profileId, reportId: r.reportId };
     if (r.kind === "sign_in" && named(r.profileId) && named(r.accountId)) return { kind: "sign_in", profileId: r.profileId, accountId: r.accountId };
     if (r.kind === "new_version" && named(r.profileId)) return { kind: "new_version", profileId: r.profileId };
     if (r.kind === "agent_updates" && named(r.profileId)) return { kind: "agent_updates", profileId: r.profileId };
+    if (r.kind === "alerts_paused" && named(r.profileId)) return { kind: "alerts_paused", profileId: r.profileId };
     if (r.kind === "app_update" && named(r.profileId))
       return { kind: "app_update", profileId: r.profileId };
     if (r.kind === "needs_you" && named(r.profileId) && named(r.projectId))
@@ -123,13 +131,11 @@ export function foldedNotification(
     route: { kind: "needs_you", profileId: computer.profileId, projectId: project.project_id } satisfies NeedsYouRoute,
   };
 }
-/** Short names, as the background watcher names an agent that isn't signed in. */
-const SIGN_IN_SERVICES: Record<string, string> = { claude: "Claude", codex: "Codex" };
 /** The alert for an agent that isn't signed in on the computer, as the
  * background watcher raises it. */
 export function signInNotification(item: AttentionItem, computer: { profileId: string; name: string }): LocalNotification | null {
   if (!item.account_id || item.task_id || item.resolved_at !== null) return null;
-  const service = SIGN_IN_SERVICES[item.account_id] ?? "An agent";
+  const service = shortService(item.account_id, "An agent");
   return {
     id: `${computer.profileId}/${item.attention_id}`,
     title: `${service} isn’t signed in on ${computer.name}`.slice(0, 256),
@@ -139,7 +145,7 @@ export function signInNotification(item: AttentionItem, computer: { profileId: s
   };
 }
 /** As the background watcher names them, so an alert both raise reads the same. */
-const AGENTS: Record<HarnessKind, string> = { claude_code: "Claude Code", codex: "Codex", hermes: "Hermes", open_claw: "OpenClaw", pi: "Pi" };
+const AGENTS: Record<HarnessKind, string> = { claude_code: "Claude Code", codex: "Codex", antigravity: "Antigravity", hermes: "Hermes", open_claw: "OpenClaw", pi: "Pi" };
 function alertKind(kind: AttentionItem["kind"], harness: HarnessKind): { category: "needs_you" | "finished"; title: string } | null {
   switch (kind) {
     case "question": return { category: "needs_you", title: `Question from ${AGENTS[harness] ?? "the agent"}` };
@@ -162,6 +168,10 @@ export function notificationFor(
   choice?: Choice,
 ): LocalNotification | null {
   const typed = choice ? { alertType: choice.type, want: choice.tier, ...(choice.tier === "silent" ? { silent: true } : {}) } : {};
+  if (item.schedule_digest && !item.task_id) return state.capabilities?.features.includes(SCHEDULE_DIGEST_FEATURE) && item.resolved_at === null
+    ? { id: `${computer.profileId}/${item.attention_id}`, title: item.title.trim().slice(0, 256) || "Morning schedule digest",
+      body: [computer.name, item.body?.trim() || "Tap to see overnight results."].join(" · ").slice(0, 2048),
+      category: "finished", route: { kind: "schedule_digest", profileId: computer.profileId, attentionId: item.attention_id } satisfies ScheduleDigestRoute, ...typed } : null;
   if (item.agent_update && !item.task_id) {
     if (item.resolved_at !== null || !state.capabilities?.features.includes("agent_update_policy_v1")) return null;
     const name = AGENTS[item.agent_update.harness] ?? "An agent";
@@ -210,6 +220,12 @@ export interface Choice { type: AlertType; tier: Exclude<Tier, "off"> }
  */
 export function choose(item: AttentionItem, state: HostState, settings: NotificationSettings, device: { tier(type: AlertType): Tier }): Choice | null {
   const task = item.task_id ? state.tasks[item.task_id] : undefined;
+  if (item.schedule_digest && !item.task_id) {
+    if (!state.capabilities?.features.includes(SCHEDULE_DIGEST_FEATURE)) return null;
+    const tier = device.tier("schedule_digest");
+    return tier === "off" ? null : { type: "schedule_digest", tier };
+  }
+  if (digestDefers(item, state)) return null;
   if (item.agent_update && !state.capabilities?.features.includes("agent_update_policy_v1")) return null;
   if (item.new_version && !item.task_id && !state.capabilities?.features.includes("release_check_v1")) return null;
   const type = alertTypeOf(item, !!task?.conversation);
@@ -226,6 +242,14 @@ export function choose(item: AttentionItem, state: HostState, settings: Notifica
   const project = task && typed ? settings.projects.find((p) => p.project_id === task.project_id) : undefined;
   const tier = tierFor(type, device.tier(type), project, !!task?.notify_done);
   return tier === "off" ? null : { type, tier };
+}
+
+/** Deferred results remain visible in Tasks, but do not get their own notification. */
+function digestDefers(item: AttentionItem, state: HostState): boolean {
+  return !!item.schedule_digest_deferred && !!item.task_id && !item.approval_id
+    && !state.tasks[item.task_id]?.notify_done
+    && (item.kind === "completed" || item.kind === "failure")
+    && !!state.capabilities?.features.includes(SCHEDULE_DIGEST_FEATURE);
 }
 
 /** Tasks and conversations open on the screen, by computer: their alerts
@@ -248,6 +272,31 @@ export function viewingTask(profileId: string, taskId: string): () => void {
 /** Whether the screen shows a computer's work, and so its alerts. */
 export interface Viewed { get(): boolean; subscribe(listener: () => void): () => void }
 const ALWAYS_VIEWED: Viewed = { get: () => true, subscribe: () => () => {} };
+
+interface DigestPosts { pending: Set<string>; shown: Set<string>; remember(id: string): void }
+const digestPostsByProfile = new Map<string, DigestPosts>();
+
+/** The app may replace a computer's watcher while the phone is still posting. */
+function appDigestPosts(profileId: string): DigestPosts {
+  const existing = digestPostsByProfile.get(profileId);
+  if (existing) return existing;
+  const key = `shown-schedule-digests.${profileId}`;
+  const shown = new Set<string>();
+  try {
+    const stored: unknown = JSON.parse(localStorage.getItem(key) ?? "[]");
+    if (Array.isArray(stored)) for (const id of stored.slice(-64)) if (named(id)) shown.add(id);
+  } catch { /* The in-memory record still covers this visit. */ }
+  const posts: DigestPosts = {
+    pending: new Set(), shown,
+    remember(id) {
+      shown.add(id);
+      try { localStorage.setItem(key, JSON.stringify([...shown].slice(-64))); }
+      catch { /* The in-memory record still covers this visit. */ }
+    },
+  };
+  digestPostsByProfile.set(profileId, posts);
+  return posts;
+}
 
 /** Snapshot is a baseline, not a burst of new notifications. Updates and replay
  * of an existing identity never notify twice, including when seen in foreground.
@@ -285,14 +334,20 @@ export function watchAttention(
   const putAway = new Set<string>();
   // Declared before show: posting can finish after a handling update.
   const cleared = new Set<string>();
-  const show = (notification: LocalNotification, name: string, cancel: string[] = []) => {
+  const show = (notification: LocalNotification, name: string, cancel: string[] = [], settled?: (posted: boolean) => void) => {
     void (async () => {
       try {
         // Cleared first, so a note shown again alerts again.
         if (cancel.length) await platform.cancelNotifications?.(cancel).catch(() => {});
         // Where the watcher keeps a record, it records this as raised,
         // and refuses once Android's shade has no room.
-        await platform.notify?.(notification);
+        let posted = false;
+        try {
+          await platform.notify?.(notification);
+          posted = true;
+        } finally {
+          settled?.(posted);
+        }
         const id = notification.id.slice(session.profileId.length + 1);
         if (cleared.has(id) || (id.startsWith("project:") && !folded.has(id.slice("project:".length))))
           await platform.cancelNotifications?.([notification.id]);
@@ -306,6 +361,10 @@ export function watchAttention(
   // Kept by id for good: a resolved item is never reopened under its id;
   // one raised again comes as a new item.
   const seen = new Set<string>();
+  const digestPosts = watcher ? undefined : appDigestPosts(session.profileId);
+  // Skipped digests aren't news. Retry an attempted one on foreground return,
+  // not on every state update while the phone might still refuse it.
+  const digestAttempts = new Map<string, "skipped" | "attempted">();
   // Told to the watcher as shown on the screen.
   const reported = new Set<string>();
   // Every item of a record already walked has been seen; most updates, such
@@ -313,13 +372,24 @@ export function watchAttention(
   // coming into view, or unlocking, walks it again to report what it shows.
   let walked: HostState["attention"] | null = null;
   let walkedResolved: HostState["resolvedAttention"] | null = null;
+  let retryOnCatchUp = false;
   const changed = (again = false) => {
     const state = session.state.get();
-    if (!state.caughtUp || (!again && state.attention === walked && state.resolvedAttention === walkedResolved)) return;
+    if (!state.caughtUp || (!again && !retryOnCatchUp && state.attention === walked && state.resolvedAttention === walkedResolved)) return;
+    const retryDigests = retryOnCatchUp;
+    retryOnCatchUp = false;
     walked = state.attention;
     walkedResolved = state.resolvedAttention;
     const initial = !primed;
     primed = true;
+    const items = Object.values(state.attention);
+    let latestDigest: AttentionItem | undefined;
+    if (digestPosts && (initial || retryDigests)) {
+      for (const item of items) {
+        if (item.schedule_digest && !item.task_id && (!latestDigest || item.created_at > latestDigest.created_at
+          || (item.created_at === latestDigest.created_at && item.attention_id > latestDigest.attention_id))) latestDigest = item;
+      }
+    }
     // The lock screen hides the app's own: only what it shows unlocked counts.
     const visible = showing && document.visibilityState !== "hidden" && !lock.get().locked;
     const answered: string[] = [];
@@ -359,7 +429,7 @@ export function watchAttention(
       }
     }
     for (const id of Object.keys(state.resolvedAttention)) answer(id);
-    for (const item of Object.values(state.attention)) {
+    for (const item of items) {
       if (item.resolved_at !== null) { answer(item.attention_id); continue; }
       if (item.alert_handled_at) {
         // Cancel even after a restart or while posting is still in flight.
@@ -368,6 +438,9 @@ export function watchAttention(
         clear(item.attention_id);
         continue;
       }
+      // A finished summary reports its own run opening. Home and unrelated
+      // receipts must not clear a result that is still waiting for the digest.
+      if (digestDefers(item, state)) continue;
       if (item.task_id && open?.has(item.task_id)) {
         // Open on the screen: seen, so it leaves the shade and is never raised.
         seen.add(item.attention_id);
@@ -378,29 +451,55 @@ export function watchAttention(
         clear(item.attention_id);
         continue;
       }
+      if (digestPosts && item.schedule_digest && !item.task_id) {
+        const id = item.attention_id;
+        const attempt = digestAttempts.get(id);
+        if (seen.has(id) || digestPosts.shown.has(id) || attempt === "skipped") continue;
+        // Don't replay older mornings, on first connection or when retrying.
+        if (attempt === "attempted" && (!retryDigests || item !== latestDigest)) continue;
+        if ((initial && item !== latestDigest) || item.quiet) {
+          digestAttempts.set(id, "skipped");
+          continue;
+        }
+        const choice = choose(item, state, settings.current(), tiers);
+        const notification = choice && notificationFor(item, state, here, "minimal", choice);
+        if (!notification) {
+          digestAttempts.set(id, "skipped");
+          continue;
+        }
+        digestAttempts.set(id, "attempted");
+        if (digestPosts.pending.has(id)) continue;
+        digestPosts.pending.add(id);
+        show(notification, notification.title, [], posted => {
+          if (posted) {
+            seen.add(id);
+            digestPosts.remember(id);
+          }
+          digestPosts.pending.delete(id);
+        });
+        continue;
+      }
       // On screen the app shows it, and tells the watcher, which would
       // otherwise raise it once the app leaves the screen.
-      // A new version's notice is on no list, so being on screen isn't
-      // seeing it: only Settings › Versions counts. While the app shows
-      // this computer, the watcher leaves alerts to the app, so the app
-      // raises this one itself.
-      const newVersion = !!item.new_version && !item.task_id;
+      // Being on this computer's home isn't seeing its version notice or
+      // its schedule digest. While the watcher leaves this computer to the
+      // app, the app raises these notices itself.
+      const computerNotice = !item.task_id && (!!item.new_version || !!item.schedule_digest);
       // A reply is only seen in its exact conversation (handled above),
       // not merely because this computer's Home or another chat is open.
       const reply = alertTypeOf(item, !!(item.task_id && state.tasks[item.task_id]?.conversation)) === "reply";
-      const appShows = visible && !newVersion && !reply;
+      const appShows = visible && !computerNotice && !reply;
       if (appShows && !reported.has(item.attention_id)) {
         reported.add(item.attention_id);
         shown.push(item.attention_id);
       }
       if (seen.has(item.attention_id)) continue;
       seen.add(item.attention_id);
-      // Part of something that alerts once, as a whole, or already handled
-      // on one of the person's devices: seen, never raised.
-      if (appShows || initial || item.quiet || item.alert_handled_at) continue;
+      // The snapshot is not news (the app-only digest is handled above).
+      if (appShows || initial || item.quiet) continue;
       // While on screen, the watcher leaves this computer to the app,
       // including replies outside the conversation currently open.
-      if (watcher?.covers(session.profileId) && !(visible && (newVersion || reply))) continue;
+      if (watcher?.covers(session.profileId) && !(visible && (computerNotice || reply))) continue;
       const choice = choose(item, state, settings.current(), tiers);
       if (!choice) continue;
       if (!item.task_id) {
@@ -481,7 +580,11 @@ export function watchAttention(
     locked = lock.get().locked;
     changed(true);
   });
-  const onVisibility = () => changed(true);
+  const onVisibility = () => {
+    // If the connection is catching up, retry against the next complete state.
+    retryOnCatchUp = !!digestPosts && document.visibilityState === "visible";
+    changed(true);
+  };
   document.addEventListener("visibilitychange", onVisibility);
   const offViewed = viewed.subscribe(() => {
     if (viewed.get() === showing) return;

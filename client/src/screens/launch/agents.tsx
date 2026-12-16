@@ -25,6 +25,7 @@ import { effortLabel } from "../talk/intent";
 import { listedDisabled, useDisabled } from "../../app/disabled";
 import { Checking, DisableControl } from "../library/Disabled";
 import "./launch.css";
+import { updateAction } from "../../app/updates";
 
 export interface Agents {
   /** Everything the computer lists, before any search. */
@@ -152,7 +153,7 @@ export function useAgents(): Agents {
     ),
     none: {
       agent: `Agents are Markdown files with a name, a description and instructions, kept in Claude Code’s agents folders or Øphio’s own on ${profile.name}.`,
-      skill: `Skills are folders with a SKILL.md, in Claude Code’s or Codex’s skills folders on ${profile.name}.`,
+      skill: `Skills are folders with a SKILL.md, in an agent app’s skills folder on ${profile.name}.`,
     },
     sheets: (
       <>
@@ -169,7 +170,7 @@ export function useAgents(): Agents {
  * an outcome it can't confirm, is said in a toast.
  */
 function useSettled() {
-  const { session, profile } = useApp();
+  const { session, profile, ui } = useApp();
   return async <K extends CommandResult["kind"]>(receipt: CommandReceipt | null, kind: K): Promise<Extract<CommandResult, { kind: K }> | null> => {
     if (!receipt) return null;
     try {
@@ -177,7 +178,7 @@ function useSettled() {
       if (result?.kind === kind) return result as Extract<CommandResult, { kind: K }>;
       toast(`${profile.name} hasn’t said what it made. Check Library before trying again.`, { tone: "stop" });
     } catch (e) {
-      toast(describeError(e, profile.name), { tone: "stop" });
+      toast(describeError(e, profile.name), { tone: "stop", action: updateAction(e, ui) });
     }
     return null;
   };
@@ -232,8 +233,8 @@ function EntrySheet({ entry, onClose, harnesses, canEdit, onStart, onChanged }: 
           title={`Øphio has a newer version of this ${noun}`}
           action={
             <>
-              <Button size="sm" disabled={!canEdit} pending={pending === "keep"} onClick={() => void choose(true)}>Keep mine</Button>
-              <Button size="sm" variant="secondary" disabled={!canEdit} pending={pending === "new"} onClick={() => void choose(false)}>Use the new version</Button>
+              <Button size="sm" disabled={!canEdit || !!pending} pending={pending === "keep"} onClick={() => void choose(true)}>Keep mine</Button>
+              <Button size="sm" variant="secondary" disabled={!canEdit || !!pending} pending={pending === "new"} onClick={() => void choose(false)}>Use the new version</Button>
             </>
           }
         >

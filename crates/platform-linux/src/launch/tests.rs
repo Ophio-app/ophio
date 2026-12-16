@@ -11,6 +11,16 @@ impl Authority for Allow {
         Ok(())
     }
 }
+/// Authority that allows an agent's launch.
+struct ForAgent;
+impl Authority for ForAgent {
+    fn check(&self) -> Result<(), Error> {
+        Ok(())
+    }
+    fn for_agent(&self) -> bool {
+        true
+    }
+}
 struct Ended;
 impl Authority for Ended {
     fn check(&self) -> Result<(), Error> {
@@ -205,6 +215,79 @@ fn super_return_reads_from_hyprland_binds() {
     assert!(hyprland_bind("[]").is_none());
     assert!(hyprland_bind("not json").is_none());
 }
+#[test]
+fn super_return_skips_opaque_lua_binds_and_uses_a_reported_command() {
+    // Captured Super+Return row from the isolated Hyprland Lua session.
+    let captured = r#"{
+        "locked":false,"mouse":false,"release":false,"repeat":false,"longPress":false,
+        "non_consuming":false,"auto_consuming":false,"has_description":false,
+        "modmask":64,"submap":"","submap_universal":"false","key":"Return","keycode":0,
+        "catch_all":false,"description":"","allow_input_capture":false,
+        "dispatcher":"HL.Dispatcher(exec_cmd)","arg":"6"
+    }"#;
+    let reported = hyprland_bind(&format!("[{captured}]"));
+    assert!(reported.is_none());
+    // This matches what the lab bind launches. No opaque Lua callback is run.
+    assert_eq!(one("terminal", &fixture().catalog(reported)), "Alacritty");
+
+    // If the command is available as text, only the exact dispatcher is accepted.
+    let binds = format!(
+        r#"[{captured},
+        {{"modmask":64,"key":"Return","dispatcher":"exec","arg":"  "}},
+        {{"modmask":64,"key":"Return","dispatcher":"exec"}},
+        {{"modmask":64,"key":"Return","dispatcher":"exec","arg":"/"}},
+        {{"modmask":64,"key":"Return","dispatcher":"HL.Dispatcher(exec_cmd)","arg":"  "}},
+        {{"modmask":64,"key":"Return","dispatcher":"HL.Dispatcher(exec_cmd_fake)","arg":"foot"}},
+        {{"modmask":64,"key":"Return","dispatcher":"HL.Dispatcher(exec_cmd)fake","arg":"foot"}},
+        {{"modmask":64,"key":"Return","dispatcher":"HL.Dispatcher(window.close)","arg":"foot"}},
+        {{"modmask":64,"key":"Return","dispatcher":"exec_cmd","arg":"foot"}},
+        {{"modmask":64,"key":"Return","dispatcher":"HL.Dispatcher(exec_cmd)","arg":"uwsm app -- /usr/bin/KITTY"}}]"#
+    );
+    let words = hyprland_bind(&binds).unwrap();
+    assert_eq!(words, ["uwsm", "app", "--", "kitty"]);
+    assert_eq!(one("terminal", &fixture().catalog(Some(words))), "kitty");
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn focused_class_uses_the_supplied_hyprland_instance_and_times_out() {
+    use std::os::unix::fs::PermissionsExt;
+    let bin = tempfile::tempdir().unwrap();
+    let hyprctl = bin.path().join("hyprctl");
+    std::fs::write(
+        &hyprctl,
+        r#"#!/bin/sh
+[ "$#" = 4 ] && [ "$1" = -i ] && [ "$2" = "$HYPRLAND_INSTANCE_SIGNATURE" ] &&
+    [ "$3" = -j ] && [ "$4" = activewindow ] && [ "$XDG_RUNTIME_DIR" = /example/run ] || exit 1
+case "$2" in
+    fixture) printf '%s\n' '{"class":"org.example.Terminal","initialClass":"other"}' ;;
+    empty) printf '%s\n' '{"class":" ","initialClass":"other"}' ;;
+    slow) exec /bin/sleep 5 ;;
+esac
+"#,
+    )
+    .unwrap();
+    std::fs::set_permissions(&hyprctl, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut environment = BTreeMap::from([
+        ("PATH".into(), bin.path().to_str().unwrap().into()),
+        ("XDG_RUNTIME_DIR".into(), "/example/run".into()),
+        ("HYPRLAND_INSTANCE_SIGNATURE".into(), "fixture".into()),
+    ]);
+    assert_eq!(
+        hyprland_focused_class(&environment).await.as_deref(),
+        Some("org.example.Terminal")
+    );
+    environment.insert("HYPRLAND_INSTANCE_SIGNATURE".into(), "empty".into());
+    assert_eq!(hyprland_focused_class(&environment).await, None);
+    environment.insert("HYPRLAND_INSTANCE_SIGNATURE".into(), "slow".into());
+    assert_eq!(
+        tokio::time::timeout(Duration::from_secs(1), hyprland_focused_class(&environment))
+            .await
+            .expect("the helper should time out before the test guard"),
+        None
+    );
+}
+
 /// A stand-in `gio` and `systemd-run` record what they were asked; nothing
 /// opens on the screen.
 #[cfg(unix)]
@@ -235,6 +318,11 @@ async fn an_app_opens_through_gio_in_its_own_scope_and_only_by_its_listed_id() {
     environment.insert(
         "XDG_RUNTIME_DIR".into(),
         runtime.to_string_lossy().into_owned(),
+    );
+    entry(
+        &f._root.path().join("share/applications"),
+        "nvim.desktop",
+        "Name=Neovim\nExec=nvim %F\nTerminal=true\nCategories=Utility;TextEditor;",
     );
     let launcher = LinuxLauncher::new(environment, f.roots.clone());
     let apps = launcher.apps().await.unwrap();
@@ -286,6 +374,42 @@ async fn an_app_opens_through_gio_in_its_own_scope_and_only_by_its_listed_id() {
         assert!(launcher.open_url(url, &Allow).await.is_err());
     }
     assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 4);
+    // An agent's launch is named apart, so what runs in it is the agent's.
+    let Resolution::One(app) = resolve("firefox", &apps) else {
+        panic!()
+    };
+    let chosen = VoiceApp {
+        id: app.id.clone(),
+        name: app.name.clone(),
+    };
+    launcher.launch(&chosen, &ForAgent).await.unwrap();
+    let lines: Vec<String> = std::fs::read_to_string(&log)
+        .unwrap()
+        .lines()
+        .map(str::to_owned)
+        .collect();
+    let unit = lines[4]
+        .split_whitespace()
+        .find_map(|arg| arg.strip_prefix("--unit="))
+        .unwrap();
+    assert!(unit.starts_with("app-ophioagent-firefox-"), "{unit}");
+    assert!(ports::agent_app_scope(unit), "{unit}");
+    // An app the desktop opens in a terminal is a terminal to an agent,
+    // and opens only for the person.
+    let Resolution::One(app) = resolve("neovim", &apps) else {
+        panic!()
+    };
+    let chosen = VoiceApp {
+        id: app.id.clone(),
+        name: app.name.clone(),
+    };
+    let Err(Error::OpenRefused(why)) = launcher.launch(&chosen, &ForAgent).await else {
+        panic!("an agent opened a terminal app");
+    };
+    assert!(why.contains("runs in a terminal"), "{why}");
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 6);
+    launcher.launch(&chosen, &Allow).await.unwrap();
+    assert_eq!(std::fs::read_to_string(&log).unwrap().lines().count(), 8);
 }
 /// The real computer's own app list and defaults, read only. Run by hand on
 /// a desktop: `cargo test -p platform-linux -- --ignored real_desktop`.
@@ -495,10 +619,12 @@ async fn a_launch_that_hangs_is_stopped_before_its_outcome_is_reported() {
         ),
         (
             "systemctl",
-            // The killed scope is gone afterwards.
+            // The killed scope is gone afterwards. Asked while the helper
+            // still runs, systemd could see a scope it hasn't started yet.
             format!(
-                "printf '%s\\n' \"systemctl $*\" >> '{}'\n[ \"$2\" = is-active ] && echo inactive && exit 3\nexit 0",
-                log.display()
+                "printf '%s\\n' \"systemctl $*\" >> '{log}'\nread helper < '{pid}'\n[ -d /proc/$helper ] && echo 'the helper still ran' >> '{log}'\n[ \"$2\" = is-active ] && echo inactive && exit 3\nexit 0",
+                log = log.display(),
+                pid = pid.display(),
             ),
         ),
     ];
@@ -554,6 +680,7 @@ async fn a_launch_that_hangs_is_stopped_before_its_outcome_is_reported() {
             .any(|l| l == format!("systemctl --user kill --signal=SIGKILL {unit}")),
         "{lines}"
     );
+    assert!(!lines.contains("the helper still ran"), "{lines}");
 }
 /// Authority is the last thing checked, after the app list and the
 /// session's environment are read: once it has ended, nothing starts.
@@ -1047,6 +1174,67 @@ async fn entries_that_cannot_be_read_in_time_refuse_the_launch() {
     );
     assert!(waited < Duration::from_secs(2), "{waited:?}");
     assert!(!log.exists());
+}
+/// Reading the app list is bounded as well, for voice control and the
+/// window list alike: a stuck entry makes it unavailable, not hung.
+#[cfg(unix)]
+#[tokio::test]
+async fn an_app_list_that_cannot_be_read_in_time_is_unavailable() {
+    use ports::windows::WindowActions;
+    use std::os::unix::fs::PermissionsExt;
+    let f = fixture();
+    let bin = f._root.path().join("bin");
+    std::fs::create_dir_all(&bin).unwrap();
+    let gio = bin.join("gio");
+    std::fs::write(
+        &gio,
+        "#!/bin/sh
+",
+    )
+    .unwrap();
+    std::fs::set_permissions(&gio, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let mut environment = f.environment.clone();
+    environment.insert("PATH".into(), bin.to_string_lossy().into_owned());
+    let stuck = f._root.path().join("share/applications/stuck.desktop");
+    rustix::fs::mknodat(
+        rustix::fs::CWD,
+        &stuck,
+        rustix::fs::FileType::Fifo,
+        rustix::fs::Mode::from_raw_mode(0o600),
+        0,
+    )
+    .unwrap();
+    let launcher = LinuxLauncher::new(environment.clone(), f.roots.clone());
+    let windows = crate::windows::LinuxWindows::from_environment(
+        &environment,
+        std::sync::Arc::new(ports::SystemClock),
+    );
+    let began = std::time::Instant::now();
+    let (listed, catalog) = tokio::join!(
+        tokio::time::timeout(APP_LIST * 2, launcher.apps()),
+        tokio::time::timeout(APP_LIST * 2, windows.catalog(""))
+    );
+    let waited = began.elapsed();
+    // Lets the abandoned reads finish.
+    for _ in 0..2 {
+        use std::os::unix::fs::OpenOptionsExt;
+        drop(
+            std::fs::OpenOptions::new()
+                .write(true)
+                .custom_flags(libc::O_NONBLOCK)
+                .open(&stuck),
+        );
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    assert!(
+        matches!(&listed, Ok(Err(Error::Unavailable(m))) if m.contains("too long")),
+        "{listed:?}"
+    );
+    assert!(
+        matches!(&catalog, Ok(Err(PlatformError::TemporarilyUnavailable(m))) if m.contains("too long")),
+        "{catalog:?}"
+    );
+    assert!(waited < APP_LIST * 2, "{waited:?}");
 }
 /// Finding the programs a launch runs, and the home folder it starts in,
 /// is bounded too: on a stuck file system the launch is refused in time as

@@ -51,7 +51,7 @@ import type {
   Command,
   Task,
 } from "../../protocol/types";
-import { StopTask as NamedStopTask, StopStatus, useStopIntent } from "../control/StopTask";
+import { StopTask, StopStatus, useStopIntent } from "../control/StopTask";
 import { attentionGroups, resultLabel } from "./attention";
 import { useLocalText } from "./local";
 import { harnessLabel, latestRun, modelLabel } from "./logic";
@@ -145,7 +145,7 @@ export function useOpenTask() {
     } else ui.push({ screen: "receipt", taskId: task.task_id, taskEntry: true });
   };
 }
-export function taskIcon(task: Task, reason: string | null) {
+function taskIcon(task: Task, reason: string | null) {
   return task.conversation && !reason
     ? MessagesSquare
     : task.state === "archived"
@@ -162,7 +162,7 @@ export function taskIcon(task: Task, reason: string | null) {
 }
 /** Where an item is, in All's lists: its computer, isolated so no name can
  * turn the text beside it around, and its project. */
-export function WhereLine({ projectId }: { projectId: string | undefined }) {
+function WhereLine({ projectId }: { projectId: string | undefined }) {
   const { profile } = useApp();
   const project = useHost((s) => (projectId ? s.projects[projectId]?.name : undefined));
   return <span className="work-row-line work-row-where"><bdi className="all-projects__computer">{profile.name}</bdi>{project ? <> · {project}</> : null}</span>;
@@ -302,13 +302,9 @@ export function useUnconfirmedCommand(match: (command: Command, pending: Pending
     Object.values(all).some((c) => match(c.body, c) && inDoubt(session, online, c)),
   );
 }
-export function StopTask({ task, describedBy }: { task: Task; label?: string; describedBy?: string }) {
-  return <NamedStopTask task={task} describedBy={describedBy} />;
-}
-/** A project's open items, or its results not yet looked at, approvals
- * first, as the attention list shows them. */
 /** What a project, or with `null` every project, lists under Needs you, or
- * with `review` under To look at. */
+ * with `review` under To look at, approvals first, as the attention list
+ * shows them. */
 export function listedAttention(s: HostState, projectId: string | null, review = false): AttentionItem[] {
   return (projectId === null ? listedEverywhere(s, review) : (review ? reviewAttention(s) : openAttention(s))
     .filter((a) => !!a.task_id && s.tasks[a.task_id]?.project_id === projectId))
@@ -454,10 +450,6 @@ export function SeenRow({ ids, className, as: Tag = "div", children }: { ids: re
 /** The computer sends a device without the approvals grant no approval records. */
 export const APPROVALS_NOT_GRANTED = "This device was not granted approvals, so it can’t show or answer this request. Answer it on the computer or from a device that can.";
 
-export function errorText(error: unknown, name: string) {
-  return describeError(error, name);
-}
-
 /**
  * What a card needs to answer one approval, wherever it appears: the reason
  * or answer kept on the device until the computer accepts it, and decisions
@@ -539,6 +531,19 @@ export function useApprovalDecision(approval: Approval) {
     match,
   };
 }
+/** A decision shown where the work is, in a transcript or a chat report. */
+export function InlineApprovalDecision({ approval, agent, focusFallback }: { approval: Approval; agent: string; focusFallback?: () => HTMLElement | null }) {
+  const { profile } = useApp();
+  const canDecide = useHost((s) => s.grants?.approvals ?? false);
+  const { card, saved } = useApprovalDecision(approval);
+  return (
+    <>
+      <ApprovalCard approval={approval} agent={agent} myDeviceId={profile.deviceId} canDecide={canDecide} focusFallback={focusFallback} {...card} />
+      {!saved && <UnsavedAnswer />}
+    </>
+  );
+}
+
 /** Said once a decision is sent: what it means for the work. */
 const DECIDED: Record<Exclude<ApprovalDecision["decision"], "deny">, string> = {
   allow: "Allowed.",

@@ -350,6 +350,7 @@ impl FsLibrary {
                 return Err(LibraryError::Conflict);
             }
             let destination = copy_path.as_deref().unwrap_or(&record.path);
+            core.check_editable(&root, destination)?;
             let (parent, name) = root.parent(destination)?;
             root.verify_parent(destination, &parent)?;
             let needs_copy = if copy_path.is_none() {

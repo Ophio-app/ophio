@@ -18,7 +18,7 @@ async fn ask_and_plan_admission_do_not_require_an_installed_permission_bridge() 
     // retain refresh_catalog's start_run capability exactly as published.
     hub.write(|tx| {
         let mut infos: Vec<protocol::capability::HarnessInfo> =
-            tx.read().require("meta", "harnesses")?;
+            tx.read().require("meta", crate::CATALOG)?;
         infos[0]
             .modes
             .extend([TaskMode::Ask, TaskMode::Plan].into_iter().map(|mode| {
@@ -26,9 +26,10 @@ async fn ask_and_plan_admission_do_not_require_an_installed_permission_bridge() 
                     mode,
                     availability: protocol::capability::Availability::Available,
                     enforcement: "Synthetic read-only fixture".into(),
+                    update: None,
                 }
             }));
-        tx.put("meta", "harnesses", &infos)
+        tx.put("meta", crate::CATALOG, &infos)
     })
     .unwrap();
     let owner = Caller::local_owner();
@@ -52,6 +53,7 @@ async fn ask_and_plan_admission_do_not_require_an_installed_permission_bridge() 
             hub.submit(
                 &owner,
                 CommandEnvelope::new(Command::CreateTask {
+                    goal: false,
                     origin: None,
                     from_chat: None,
                     github: None,
@@ -74,6 +76,7 @@ async fn ask_and_plan_admission_do_not_require_an_installed_permission_bridge() 
                     place: None,
                     browser: None,
                     conversation: None,
+                    continue_outside: None,
                     access: None,
                     review: None,
                 }),
@@ -85,6 +88,7 @@ async fn ask_and_plan_admission_do_not_require_an_installed_permission_bridge() 
         .submit(
             &owner,
             CommandEnvelope::new(Command::CreateTask {
+                goal: false,
                 origin: None,
                 from_chat: None,
                 github: None,
@@ -107,6 +111,7 @@ async fn ask_and_plan_admission_do_not_require_an_installed_permission_bridge() 
                 place: None,
                 browser: None,
                 conversation: None,
+                continue_outside: None,
                 access: None,
                 review: None,
             }),

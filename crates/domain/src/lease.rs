@@ -1,41 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
-use protocol::{BootEpoch, control::*};
+use protocol::control::*;
 
-#[derive(Debug, Clone)]
-pub struct Fence {
-    pub lease: LeaseView,
-    pub geometry_revision: u64,
-    pub last_seq: u64,
-    pub deadline_ms: u64,
-}
-impl Fence {
-    pub fn admit(
-        &mut self,
-        input: &InputEnvelope,
-        epoch: BootEpoch,
-        now_ms: u64,
-    ) -> Result<(), InputOutcome> {
-        if self.lease.state != LeaseState::Active
-            || self.lease.boot_epoch != epoch
-            || input.lease_id != self.lease.lease_id
-            || input.generation != self.lease.generation
-            || now_ms >= self.deadline_ms
-        {
-            return Err(InputOutcome::StaleLease);
-        }
-        if input.geometry_revision != self.geometry_revision {
-            return Err(InputOutcome::StaleGeometry);
-        }
-        if input.seq <= self.last_seq {
-            return Err(InputOutcome::OutOfOrder);
-        }
-        if !valid_action(&input.action) {
-            return Err(InputOutcome::Failed);
-        }
-        self.last_seq = input.seq;
-        Ok(())
-    }
-}
 pub fn private_ready(view: &PrivateStepView) -> bool {
     view.input_stopped == CoverageFact::Acknowledged
         && view.managed_screenshots_stopped == CoverageFact::Acknowledged
@@ -74,54 +39,9 @@ pub fn valid_action(action: &InputAction) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use protocol::{DeviceId, LeaseId, TargetId, time::Timestamp};
+    use protocol::time::Timestamp;
     #[test]
-    fn all_fences_and_private_coverage_are_independent() {
-        let epoch = BootEpoch::new();
-        let mut fence = Fence {
-            lease: LeaseView {
-                lease_id: LeaseId::new(),
-                target_id: TargetId::new(),
-                owner: LeaseOwner::Human {
-                    device_id: DeviceId::new(),
-                },
-                generation: 7,
-                boot_epoch: epoch,
-                state: LeaseState::Active,
-                granted_at: Timestamp(0),
-                renewal_window_ms: 3000,
-            },
-            geometry_revision: 2,
-            last_seq: 0,
-            deadline_ms: 3000,
-        };
-        let mut input = InputEnvelope {
-            lease_id: fence.lease.lease_id,
-            generation: 7,
-            geometry_revision: 2,
-            seq: 1,
-            action: InputAction::ReleaseAll,
-        };
-        assert_eq!(
-            fence.admit(&input, BootEpoch::new(), 0),
-            Err(InputOutcome::StaleLease)
-        );
-        input.generation = 6;
-        assert_eq!(fence.admit(&input, epoch, 0), Err(InputOutcome::StaleLease));
-        input.generation = 7;
-        input.geometry_revision = 1;
-        assert_eq!(
-            fence.admit(&input, epoch, 0),
-            Err(InputOutcome::StaleGeometry)
-        );
-        input.geometry_revision = 2;
-        assert_eq!(fence.admit(&input, epoch, 0), Ok(()));
-        assert_eq!(fence.admit(&input, epoch, 0), Err(InputOutcome::OutOfOrder));
-        input.seq = 2;
-        assert_eq!(
-            fence.admit(&input, epoch, 3000),
-            Err(InputOutcome::StaleLease)
-        );
+    fn private_coverage_needs_every_fact_acknowledged() {
         let mut private = PrivateStepView {
             requested_at: Timestamp(0),
             input_stopped: CoverageFact::Acknowledged,

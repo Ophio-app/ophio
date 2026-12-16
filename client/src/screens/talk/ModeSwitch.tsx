@@ -11,7 +11,7 @@ import type { TaskMode } from "../../protocol/types";
 import { modeLabel } from "./ModePicker";
 
 /** The launch flags work starts with, as the agent sheet names them. */
-export function launchName(a: Pick<AgentChoice, "harness" | "launchPolicy">): string {
+function launchName(a: Pick<AgentChoice, "harness" | "launchPolicy">): string {
   const choice = a.launchPolicy ? launchChoices(a.harness).find(c => c.value === a.launchPolicy) : undefined;
   return choice ? `“${choice.label}”` : "the agent’s own permission settings";
 }

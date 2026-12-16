@@ -39,13 +39,6 @@ process adoption remains available for unlimited Jobs; the retained limited-Job
 implementation refuses adoption because Windows does not charge allocations
 made before assignment.
 
-Trusted native launchers can borrow `Container::creation_job` for the
-`PROC_THREAD_ATTRIBUTE_JOB_LIST` creation-time attribute. They must keep the
-borrow alive through creation, verify membership before resuming, and terminate
-the owned child on any failure. The Job handle must never enter the child's
-inherited-handle list. Unsupported creation-time assignment must refuse rather
-than falling back to post-creation assignment or a different Job.
-
 ## Tests
 
 `cargo test --locked -p containment --lib` includes portable CPU conversion and

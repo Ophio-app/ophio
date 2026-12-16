@@ -11,4 +11,8 @@ after_seq: number | null,
  * isn't signed in, `AttentionItem::account_id`). An older client, which
  * would count them without showing them, isn't sent them.
  */
-account_items?: boolean, };
+account_items?: boolean, 
+/**
+ * The client can open a morning schedule digest.
+ */
+schedule_digest?: boolean, };

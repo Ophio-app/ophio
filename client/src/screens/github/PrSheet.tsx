@@ -12,6 +12,7 @@
 import { useState, type ReactNode } from "react";
 import { ExternalLink, GitMerge, GitPullRequest, GitPullRequestDraft } from "lucide-react";
 import { useApp, useHost, useLink } from "../../app/context";
+import { PRODUCT_NAME } from "../../brand";
 import {
   CHECK_WORDS, METHOD_WORDS, STAGE_WORDS, choiceOf, draftGithubTask, prWords, taskPr, useGithubPr, useGithubSupported,
 } from "../../app/github";
@@ -19,7 +20,7 @@ import { announce } from "../../design/Announcer";
 import { Button } from "../../design/Button";
 import { Pill, type Tone } from "../../design/Chip";
 import { ListRow, Section } from "../../design/ListRow";
-import { Markdown } from "../../design/Markdown";
+import { ExternalMarkdown } from "../../app/Markdown";
 import { Notice } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
 import { toast } from "../../design/Toast";
@@ -151,7 +152,7 @@ export function PrSheet({ open, onClose, projectId, number, task, item, children
           </p>
         )}
         {pr && isOpen && owner?.github?.stage === "merging" && (
-          <Notice tone="info" title="Waiting to merge">Øphio tests it with {pr.base_branch} and the other pull requests waiting, and merges them once nothing in this project is running or waiting in Next up.</Notice>
+          <Notice tone="info" title="Waiting to merge">{PRODUCT_NAME} tests it with {pr.base_branch} and the other pull requests waiting, and merges them once nothing in this project is running or waiting in Next up.</Notice>
         )}
         {pr && isOpen && owner && <TaskWhenGreen task={owner} />}
         {pr && isOpen && !pr.summary.draft && !pr.mergeable && (
@@ -177,7 +178,7 @@ export function PrSheet({ open, onClose, projectId, number, task, item, children
         )}
         {pr && pr.body.trim() && (
           <Section title="Description">
-            <div className="github-pr__body"><Markdown text={pr.body} onLink={openUrl} /></div>
+            <div className="github-pr__body"><ExternalMarkdown text={pr.body} /></div>
           </Section>
         )}
         {loading && pr && <p className="settings-meta" role="status">Checking GitHub…</p>}

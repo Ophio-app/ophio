@@ -397,7 +397,7 @@ async fn chat_starts_read_only_while_standalone_or_task_checks_keep_the_project(
             assert!(!run.holds_writer);
             assert_eq!(r.require::<Project>("project", project)?.active_writer, Some(crate::check_execution::job_writer(job_id)));
             assert_eq!(r.require::<QueueView>("queue", project)?.writer, Some(crate::check_execution::job_writer(job_id)));
-            assert!(r.timeline(task_id, None, 100)?.0.iter().any(|item| matches!(&item.item, TimelineBody::Note { text } if text.contains("checking this project"))));
+            assert!(r.timeline(task_id, None, 100)?.0.iter().any(|item| matches!(&item.item, TimelineBody::Note { text, .. } if text.contains("checking this project"))));
             Ok(())
         }).unwrap();
         let reach = sandbox.specs.lock().unwrap().last().unwrap().reach.clone();

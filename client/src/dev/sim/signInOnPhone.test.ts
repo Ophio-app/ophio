@@ -12,10 +12,10 @@ const signIn = (account_id: string) => host.accounts.act({ action: "sign_in", ac
 const submit = (code: string) => host.accounts.act({ action: "submit_sign_in_code", account_id: host.accounts.view.sign_in?.account_id ?? "claude", started_at: host.accounts.view.sign_in?.started_at ?? 0, code });
 const open = () => host.attention.filter(a => a.account_id && a.resolved_at === null);
 
-it("advertises the feature and marks only Claude and Codex as phone sign-in", () => {
+it("advertises phone sign-in for Claude, Codex, and Antigravity", () => {
   expect(host.host.capabilities.features).toContain("sign_in_on_phone_v1");
   const flags = host.accounts.view.accounts.filter(a => a.phone_sign_in).map(a => a.account_id);
-  expect(flags).toEqual(["claude", "codex"]);
+  expect(flags).toEqual(["claude", "codex", "antigravity"]);
   expect(() => signIn("github")).toThrow(/can't be signed in on the phone/);
 });
 

@@ -40,6 +40,14 @@ export const transferBytes = {
     transaction("readwrite", (store) => store.delete(key)).then(
       () => undefined,
     ),
+  removeMany: async (keys: string[]) => {
+    if (!keys.length) return;
+    await transaction("readwrite", (store) => {
+      let last = store.delete(keys[0]!);
+      for (const key of keys.slice(1)) last = store.delete(key);
+      return last;
+    });
+  },
   /** Copy bytes to a new pairing; retain originals if another store cannot move. */
   move: (from: string, to: string) =>
     transaction("readwrite", (store) => {

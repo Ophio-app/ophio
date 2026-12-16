@@ -186,17 +186,19 @@ fn every_file_agents_are_given_is_reached_and_nothing_beside_them() {
             .unwrap_or_default()
     };
     let slug = slug(computer.project.to_str().unwrap());
+    // Only the Markdown files in a folder are reached: not a skill's
+    // script beside its SKILL.md.
     assert_eq!(
         only(&computer.claude),
         [
             "CLAUDE.md".to_owned(),
-            "agents".into(),
-            "plugins/cache/tools/1.0/skills".into(),
-            format!("projects/{slug}/memory"),
-            "skills".into(),
+            "agents/reviewer.md".into(),
+            "plugins/cache/tools/1.0/skills/lint/SKILL.md".into(),
+            format!("projects/{slug}/memory/MEMORY.md"),
+            "skills/notes/SKILL.md".into(),
         ]
     );
-    assert_eq!(only(&computer.codex), ["AGENTS.md", "skills"]);
+    assert_eq!(only(&computer.codex), ["AGENTS.md", "skills/plan/SKILL.md"]);
     // Linked skills and agents are reached where they are kept, and only
     // their Markdown files.
     assert_eq!(
@@ -207,7 +209,7 @@ fn every_file_agents_are_given_is_reached_and_nothing_beside_them() {
     assert_eq!(
         only(&computer.project),
         [
-            ".claude/commands",
+            ".claude/commands/ship.md",
             "AGENTS.md",
             "CLAUDE.md",
             "api/AGENTS.md"
@@ -291,6 +293,69 @@ fn every_file_agents_are_given_is_reached_and_nothing_beside_them() {
     assert!(!memory.everywhere);
 }
 
+/// A skill folder can hold scripts it runs and keys it reads. Library
+/// reaches its Markdown, which agents are given, and nothing beside it, so
+/// a device allowed to edit Library can't change what a skill runs.
+#[cfg(unix)]
+#[test]
+fn a_skills_scripts_and_secrets_are_not_reached_through_library() {
+    let computer = Computer::new();
+    for home in [&computer.claude, &computer.codex] {
+        let skill = home.join("skills").join("s");
+        write(&skill.join("SKILL.md"), "---\ndescription: Runs\n---\n");
+        write(&skill.join("reference").join("usage.md"), "");
+        write(&skill.join(".env"), "TOKEN=x\n");
+        write(&skill.join("run.sh"), "#!/bin/sh\n");
+        write(&skill.join("scripts").join("helper.py"), "");
+    }
+    write(
+        &computer.claude.join("agents").join("tools.json"),
+        "{\"mcpServers\":{}}",
+    );
+    let dirs = computer.dirs();
+    let found = find(&dirs, &[], Some(&computer.base));
+    let roots = library_roots(&roots(&found, &[], &[]));
+    for home in [&computer.claude, &computer.codex] {
+        let skill = home.join("skills").join("s");
+        for reached in ["SKILL.md", "reference/usage.md"] {
+            let at = crate::launchers::library_file(&skill.join(reached), &roots)
+                .unwrap_or_else(|| panic!("not reached: {reached} in {home:?}"));
+            assert_eq!(
+                at.path,
+                format!("skills/s/{reached}"),
+                "{reached} in {home:?}"
+            );
+        }
+        for kept in [".env", "run.sh", "scripts/helper.py", "scripts"] {
+            assert!(
+                crate::launchers::library_file(&skill.join(kept), &roots).is_none(),
+                "{kept} in {home:?} is reached"
+            );
+        }
+        // Nor can a new file be made beside them.
+        assert!(crate::launchers::library_file(&skill.join("new.sh"), &roots).is_none());
+    }
+    assert!(
+        crate::launchers::library_file(&computer.claude.join("agents/tools.json"), &roots)
+            .is_none()
+    );
+    let (files, _) = list(&found.places, &roots, &dirs, &[]);
+    let shown: Vec<&str> = files
+        .iter()
+        .filter(|f| f.group == AgentFileGroup::Skills)
+        .map(|f| f.shown.as_str())
+        .collect();
+    assert!(shown.iter().all(|f| f.ends_with(".md")), "{shown:?}");
+    for listed in ["s/SKILL.md", "s/reference/usage.md"] {
+        // Once for Claude Code, once for Codex.
+        assert_eq!(
+            shown.iter().filter(|f| **f == listed).count(),
+            2,
+            "{shown:?}"
+        );
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn memory_for_a_folder_that_is_not_a_project_names_the_folder() {
@@ -347,4 +412,85 @@ fn a_fallback_file_codex_is_set_to_read_is_an_agent_file() {
     .unwrap();
     assert_eq!(codex_fallbacks(Some(&codex)), ["NOTES.md"]);
     assert!(codex_fallbacks(None).is_empty());
+}
+
+#[cfg(unix)]
+#[test]
+fn antigravity_lists_known_files_without_granting_nearby_secrets() {
+    use HarnessKind::Antigravity;
+    let computer = Computer::new();
+    let home = computer.base.join(".gemini");
+    let project = computer.project();
+    let repo = computer.project.parent().unwrap();
+    std::fs::create_dir_all(repo.join(".git")).unwrap();
+    let expected = [
+        (home.join("GEMINI.md"), Instructions),
+        (home.join("AGENTS.md"), Instructions),
+        (home.join("config/AGENTS.md"), Instructions),
+        (home.join("config/rules/general.md"), Rules),
+        (home.join("config/skills/example/SKILL.md"), Skills),
+        (home.join("config/agents/helper.md"), Agents),
+        (
+            home.join("antigravity-cli/builtin/skills/bundled/SKILL.md"),
+            Skills,
+        ),
+        (repo.join("GEMINI.md"), Instructions),
+        (computer.project.join("api/GEMINI.md"), Instructions),
+    ];
+    use AgentFileGroup::*;
+    for (path, _) in &expected {
+        write(path, "settings or instructions");
+    }
+    let private = [
+        home.join("config/skills.json"),
+        home.join("config/plugins.json"),
+        home.join("config/rules.json"),
+        home.join("config/agents.json"),
+        home.join("config/hooks.json"),
+        home.join("config/hooks/start.md"),
+        home.join("config/config.json"),
+        home.join("config/projects/example.json"),
+        home.join("config/mcp_config.json"),
+        home.join("antigravity-cli/settings.json"),
+        computer.project.join("api/_agents/hooks.json"),
+        computer.project.join("api/_agents/hooks/nested/start.md"),
+        computer
+            .project
+            .join(".agents/plugins/team/.antigravity-plugin/plugin.json"),
+        home.join("oauth_creds.json"),
+        home.join("config/not-settings.json"),
+        home.join("config/skills/example/secrets.json"),
+        home.join("antigravity-cli/conversations/private.md"),
+        computer.project.join(".agents/plugins/team/private.json"),
+    ];
+    for path in &private {
+        write(path, "not granted");
+    }
+    let dirs = computer.dirs();
+    let found = find(&dirs, &[project], Some(&computer.base));
+    let roots = library_roots(&roots(&found, &[], &[]));
+    let (files, truncated) = list(&found.places, &roots, &dirs, &[]);
+    assert!(!truncated);
+    for (path, group) in expected {
+        let file = files
+            .iter()
+            .find(|file| Path::new(&file.host_path) == path)
+            .unwrap_or_else(|| panic!("not listed: {path:?}"));
+        assert_eq!(file.group, group);
+        assert_eq!(file.harness, Some(Antigravity));
+        assert!(matches!(
+            file.disable,
+            Some(protocol::disabled::Disable::Can {
+                disabled: false,
+                ..
+            })
+        ));
+    }
+    for path in &private {
+        assert!(!files.iter().any(|f| Path::new(&f.host_path) == path));
+        assert!(
+            crate::launchers::library_file(path, &roots).is_none(),
+            "granted {path:?}"
+        );
+    }
 }

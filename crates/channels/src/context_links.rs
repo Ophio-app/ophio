@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Object references contain identity only. Opening one requires local unlock,
 //! a paired computer, a fresh access check and a separate navigation confirmation.
-use protocol::{ApprovalId, AttentionId, HostId, LibraryRootId, TaskId};
+use protocol::{ApprovalId, AttentionId, HostId, TaskId};
 
 pub const OBJECT_LINK_PREFIX: &str = "ophio-object://open/v1/";
+pub(crate) const ITEM_LINK_LABEL: &str = "\nItem link (copy into the app’s Settings):\n";
 
 pub fn task(host: HostId, task: TaskId) -> String {
     format!("{OBJECT_LINK_PREFIX}{host}/task/{task}")
@@ -14,34 +15,8 @@ pub fn approval(host: HostId, approval: ApprovalId) -> String {
 pub fn attention(host: HostId, attention: AttentionId) -> String {
     format!("{OBJECT_LINK_PREFIX}{host}/attention/{attention}")
 }
-pub fn file(host: HostId, root: LibraryRootId, path: &str) -> Option<String> {
-    if path.is_empty()
-        || path.len() > 2048
-        || path
-            .chars()
-            .any(|c| c.is_control() || matches!(c, '\\' | ':'))
-        || path.split('/').any(|p| matches!(p, "" | "." | ".."))
-    {
-        return None;
-    }
-    let mut encoded = String::new();
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for b in path.bytes() {
-        if b.is_ascii_alphanumeric() || b"-._~".contains(&b) {
-            encoded.push(char::from(b));
-        } else {
-            encoded.push('%');
-            encoded.push(char::from(HEX[usize::from(b >> 4)]));
-            encoded.push(char::from(HEX[usize::from(b & 15)]));
-        }
-    }
-    Some(format!(
-        "{OBJECT_LINK_PREFIX}{host}/file/{root}?path={encoded}"
-    ))
-}
-
 pub(crate) fn append(text: &mut String, link: &str) {
-    text.push_str("\nItem link (copy into the app’s Settings):\n");
+    text.push_str(ITEM_LINK_LABEL);
     text.push_str(link);
 }
 
@@ -86,15 +61,24 @@ mod tests {
         assert!(!link.contains("token"));
     }
     #[test]
-    fn all_object_kinds_and_safe_file_paths() {
+    fn a_link_that_fits_alone_stays_whole_and_an_oversized_link_still_splits() {
+        let link = task(HostId::new(), TaskId::new());
+        let mut text = "Before the link".to_owned();
+        append(&mut text, &link);
+        let limit = link.len();
+        let parts = crate::split_message(&text, limit);
+        assert_eq!(parts.last(), Some(&link));
+        assert_eq!(parts.concat(), text);
+
+        let parts = crate::split_message(&text, limit - 1);
+        assert!(parts.iter().all(|part| part.encode_utf16().count() < limit));
+        assert_eq!(parts.concat(), text);
+    }
+
+    #[test]
+    fn all_object_kinds() {
         let host = HostId::new();
         assert!(approval(host, ApprovalId::new()).contains("/approval/"));
         assert!(attention(host, AttentionId::new()).contains("/attention/"));
-        let root = LibraryRootId::new();
-        let link = file(host, root, "notes/one & two.md").unwrap();
-        assert!(link.ends_with("?path=notes%2Fone%20%26%20two.md"));
-        for path in ["", "../secret", "/absolute", "a//b", "a\\b", "C:/a", "a\0b"] {
-            assert!(file(host, root, path).is_none());
-        }
     }
 }

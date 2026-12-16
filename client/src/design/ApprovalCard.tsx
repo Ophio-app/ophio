@@ -314,6 +314,10 @@ export function ApprovalCard({ approval: a, agent, myDeviceId, canDecide, draft,
           headline; a question is already the agent speaking, so only a list
           that opens its task names who asked. */}
       {!a.access_request && (!isQuestion || onOpenTask) && who}
+      {/* Who is really asking, when it isn't what the person set: Claude Code
+          asks about a few requests itself with its prompts off. Read first,
+          so the computer's own notes below aren't taken for the reason. */}
+      {glance && a.why_asked && <p className="approval__asker">{a.why_asked}</p>}
       {glance ? (
         facts.length ? <FactsLine facts={glanceFacts} clamp={longFacts} />
           // A computer from before it worked out what a request does: the

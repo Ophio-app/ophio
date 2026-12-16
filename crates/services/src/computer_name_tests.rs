@@ -13,6 +13,7 @@ async fn snapshot_host(f: &Fixture, caller: &Caller) -> HostInfo {
             Query::Snapshot {
                 reads_withheld: None,
                 account_items: false,
+                schedule_digest: false,
             },
         )
         .await

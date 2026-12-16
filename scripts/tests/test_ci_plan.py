@@ -137,6 +137,23 @@ class CiPlanTests(unittest.TestCase):
     def test_client_file_rust_reads_runs_both(self):
         self.assertEqual(self.after_passed("client/src/brand.ts"), ordered(RUST, CLIENT, ALWAYS))
 
+    def test_a_failed_search_stops_the_plan_instead_of_skipping_stages(self):
+        # A git grep that errors (not one that finds nothing) once read as "no
+        # couplings", so a client file the Rust code reads skipped Rust stages.
+        real = shutil.which("git")
+        tools = self.root.parent / f"{self.root.name}-bin"
+        tools.mkdir()
+        self.addCleanup(shutil.rmtree, tools)
+        fake = tools / "git"
+        fake.write_text(f'#!/bin/sh\n[ "$1" = grep ] && exit 128\nexec "{real}" "$@"\n', encoding="utf-8")
+        fake.chmod(0o755)
+        self.mark_head()
+        self.change("client/src/brand.ts")
+        self.env["PATH"] = f"{tools}{os.pathsep}{self.env['PATH']}"
+        with self.assertRaises(subprocess.CalledProcessError) as raised:
+            self.run_plan("--marks", str(self.marks))
+        self.assertNotIn("stages=", raised.exception.stdout)
+
     def test_rust_fixture_client_reads_runs_both(self):
         self.assertEqual(self.after_passed("crates/ports/test-fixtures/frames.json"),
                          ordered(RUST, CLIENT, ALWAYS))

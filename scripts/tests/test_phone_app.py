@@ -14,7 +14,7 @@ from unittest import mock
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import release_common
-from release_common import ReleaseError, apk_signers, phone_app, release_certificate
+from release_common import ReleaseError, apk_signers, phone_app_bytes, release_certificate
 from tests.apk_fixture import V2, V3, V31, app, certificate_digest, name_release_certificate, prefixed, signed_app, signer
 
 
@@ -58,6 +58,7 @@ class SignerTests(unittest.TestCase):
         release, other = certificate_digest(b"release"), certificate_digest(b"other")
         self.assertEqual(apk_signers(data), [release, release, other])
 
+    @mock.patch.dict(os.environ, {"OPHIO_PERSONAL_SIGNING": "0"})
     def test_the_release_certificate_is_the_companion_s(self):
         source = (release_common.ROOT / "crates/companion/src/phone/mod.rs").read_text(encoding="utf-8")
         self.assertIn(f'"{release_certificate()}"', source)
@@ -75,13 +76,14 @@ class PhoneAppTests(unittest.TestCase):
         patch.start()
         self.addCleanup(patch.stop)
         os.environ.pop("OPHIO_PERSONAL_SIGNING", None)
+        os.environ["OPHIO_PERSONAL_CERT_SHA256"] = certificate_digest(b"personal development")
 
     def named(self, path: Path | str | None):
         environment = {} if path is None else {"OPHIO_PHONE_APK": str(path)}
         with mock.patch.dict(os.environ, environment):
             if path is None:
                 os.environ.pop("OPHIO_PHONE_APK", None)
-            return phone_app(self.root)
+            return phone_app_bytes(self.root)
 
     def test_is_carried_only_when_named(self):
         self.assertIsNone(self.named(None))
@@ -89,7 +91,7 @@ class PhoneAppTests(unittest.TestCase):
 
     def test_carries_only_an_app_the_release_key_signed(self):
         self.app.write_bytes(signed_app(b"release"))
-        self.assertEqual(self.named(self.app), self.app)
+        self.assertEqual(self.named(self.app), self.app.read_bytes())
         self.app.write_bytes(signed_app(b"a test key"))
         with self.assertRaisesRegex(ReleaseError, re.escape(certificate_digest(b"a test key"))):
             self.named(self.app)
@@ -103,7 +105,7 @@ class PhoneAppTests(unittest.TestCase):
         with self.assertRaisesRegex(ReleaseError, "set OPHIO_PERSONAL_SIGNING=1"):
             self.named(self.app)
         with mock.patch.dict(os.environ, {"OPHIO_PERSONAL_SIGNING": "1"}):
-            self.assertEqual(self.named(self.app), self.app)
+            self.assertEqual(self.named(self.app), self.app.read_bytes())
             self.app.write_bytes(signed_app(b"release"))
             with self.assertRaisesRegex(ReleaseError, "not Øphio's release key"):
                 self.named(self.app)

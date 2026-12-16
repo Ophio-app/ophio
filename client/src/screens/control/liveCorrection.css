@@ -1,0 +1,57 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.live-correction {
+  max-width: var(--content-max);
+  margin: 0 auto var(--s2);
+  min-width: 0;
+}
+.live-correction__row {
+  display: flex;
+  gap: var(--s1);
+  align-items: end;
+}
+.live-correction__row > .field { flex: 1; min-width: 0; }
+.live-correction__row .field__input { padding: var(--s2) var(--s3); }
+.live-correction > .fine { padding: var(--s1) var(--s2) 0; overflow-wrap: anywhere; }
+.live-correction > .fine:empty { display: none; }
+
+/* Size the picture to the space left *after* the keyboard, draft and safety
+   rail. A taller draft scrolls inside the field, never over Take over. */
+@container pane (max-height: 560px) {
+  .pane .agent-screen:has(.live-correction) > .screen__body {
+    min-height: 0;
+    container-type: size;
+  }
+  .agent-screen:has(.live-correction) .screen__inner { padding-top: 0; }
+  .agent-screen:has(.live-correction) .live-picture { order: -2; gap: var(--s1); }
+  .agent-screen:has(.live-correction) .live-picture .picture-surface {
+    width: auto;
+    height: clamp(40px, calc(100cqh - 1.5rem), 200px);
+    max-width: 100%;
+    align-self: center;
+  }
+  .pane.app-narrow .agent-screen:has(.live-correction) .bar__titles { flex: 1; order: 0; padding: 0 var(--s1); }
+  .pane.app-narrow .agent-screen:has(.live-correction) .bar__subtitle { white-space: nowrap; }
+}
+@container pane (max-width: 559px) and (max-height: 460px) {
+  .live-correction__row .field__input { max-height: calc(2lh + 2 * var(--s2) + 2px); }
+  .agent-screen:has(.live-correction) .control-footer { padding-block: var(--s1); }
+  .live-correction { margin-bottom: var(--s1); }
+}
+@container pane (max-width: 559px) and (max-height: 410px) {
+  /* In the shortest panes let Record, Done and Cancel temporarily occupy
+     the field's row. The draft is still there to review before sending. */
+  .live-correction__row:has([aria-pressed="true"]) { display: none; }
+}
+@container pane (max-width: 559px) and (max-height: 375px) {
+  .live-correction__row .field__input { max-height: var(--target); }
+}
+@container pane (orientation: landscape) and (min-width: 560px) {
+  .agent-screen:has(.live-correction) {
+    display: grid;
+    grid-template: "head safety" auto "body safety" minmax(0, 1fr) / minmax(0, 1fr) minmax(292px, 36%);
+  }
+  .agent-screen:has(.live-correction) > .bar { grid-area: head; }
+  .agent-screen:has(.live-correction) > .screen__body { grid-area: body; }
+  .agent-screen:has(.live-correction) > .screen__footer { grid-area: safety; overflow-y: auto; }
+  .agent-screen:has(.live-correction) .safety-actions { flex-direction: row; }
+}

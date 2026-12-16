@@ -413,6 +413,30 @@ async fn authentication_rejects_unsigned_bad_key_signature_skew_and_replay() {
 }
 
 #[tokio::test]
+async fn storage_failures_are_not_counted_as_replays_or_bad_requests() {
+    let server = Server::start(generous()).await;
+    let db = rusqlite::Connection::open(&server.db).unwrap();
+    db.execute_batch("DROP TABLE bans").unwrap();
+    assert_eq!(
+        server
+            .send(
+                &key(50),
+                PATH_STATUS,
+                &StatusRequest {
+                    report_ids: vec![],
+                    since: None,
+                },
+            )
+            .await
+            .status(),
+        StatusCode::INTERNAL_SERVER_ERROR
+    );
+    let rejections = server.admin.counters().await.unwrap().rejections;
+    assert_eq!(rejections.get("server_error"), Some(&1), "{rejections:?}");
+    assert_eq!(rejections.get("replay"), None, "{rejections:?}");
+}
+
+#[tokio::test]
 async fn body_limits_and_status_count_are_enforced() {
     let server = Server::start(generous()).await;
     for (path, size) in [
@@ -961,6 +985,50 @@ async fn trusted_proxy_accepts_only_one_valid_forwarded_ip() {
             .headers_mut()
             .insert("x-forwarded-for", ip.parse().unwrap());
         assert_eq!(server.http.execute(request).await.unwrap().status(), wanted);
+    }
+}
+
+#[tokio::test]
+async fn new_ipv6_addresses_in_one_slash_64_do_not_reset_the_address_limit() {
+    let config = Config {
+        trusted_proxy: Some("127.0.0.1".parse().unwrap()),
+        reports_per_ip: Bucket {
+            capacity: 1,
+            refill_seconds: 3600,
+        },
+        ..generous()
+    };
+    let server = Server::start(config).await;
+    for (n, (ip, wanted)) in [
+        ("2001:db8:5:6::1", StatusCode::OK),
+        ("2001:db8:5:6::2", StatusCode::TOO_MANY_REQUESTS),
+        ("2001:db8:5:7::1", StatusCode::OK),
+        ("192.0.2.5", StatusCode::OK),
+        ("::ffff:192.0.2.5", StatusCode::TOO_MANY_REQUESTS),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // A fresh key and report each time, as someone dodging limits would send.
+        let mut request = server.signed_at(
+            &key(40 + n as u8),
+            Method::POST,
+            PATH_SUBMIT,
+            serde_json::to_vec(&IntakeSubmission {
+                bundle: bundle(),
+                sender: ReportSide::Phone,
+            })
+            .unwrap(),
+            now(),
+        );
+        request
+            .headers_mut()
+            .insert("x-forwarded-for", ip.parse().unwrap());
+        assert_eq!(
+            server.http.execute(request).await.unwrap().status(),
+            wanted,
+            "{ip}"
+        );
     }
 }
 

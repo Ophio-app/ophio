@@ -17,7 +17,7 @@ const NO_PAGES: PreviewEndpoint[] = [];
 
 /** The pictures and videos agents showed in the project's tasks, newest
  * first: those the computer listed, and those shown since. */
-export function projectShown(s: HostState, projectId: string, listed: ReadonlySet<string>): ArtifactMeta[] {
+function projectShown(s: HostState, projectId: string, listed: ReadonlySet<string>): ArtifactMeta[] {
   return Object.values(s.artifacts)
     .filter((a) => /^(image|video)\//.test(a.media_type) && (listed.has(a.artifact_id) ||
       !!a.links?.some((l) => l.role === "shown" && s.tasks[l.task_id]?.project_id === projectId)))

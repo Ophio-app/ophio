@@ -1,8 +1,73 @@
 // SPDX-License-Identifier: Apache-2.0
-use ports::HarnessEvent;
+use ports::{ActivityEvidence, HarnessError, HarnessEvent};
 use protocol::model::{ActivityStatus, ChildState, TaskMode, UsageSummary};
 use serde_json::Value;
 use std::collections::HashMap;
+
+/// Claude acknowledges a fork with the new session ID in its root init frame.
+/// Check raw frames before any event (especially `SessionStarted`) is emitted.
+pub(crate) struct ForkSession {
+    source: String,
+    confirmed: Option<String>,
+}
+
+impl ForkSession {
+    pub(crate) fn new(source: String) -> Self {
+        Self {
+            source,
+            confirmed: None,
+        }
+    }
+
+    pub(crate) fn confirmed(&self) -> bool {
+        self.confirmed.is_some()
+    }
+
+    pub(crate) fn observe(&mut self, frame: &Value) -> Result<(), HarnessError> {
+        if frame["parent_tool_use_id"]
+            .as_str()
+            .is_some_and(|id| !id.is_empty())
+        {
+            return Ok(());
+        }
+        let id = frame["session_id"]
+            .as_str()
+            .filter(|id| !id.trim().is_empty());
+        if let Some(id) = id {
+            if same_session(id, &self.source) {
+                return Err(HarnessError::Protocol(
+                    "Claude Code reported the original session instead of a copy.".into(),
+                ));
+            }
+            if self
+                .confirmed
+                .as_deref()
+                .is_some_and(|confirmed| !same_session(id, confirmed))
+            {
+                return Err(HarnessError::Protocol(
+                    "Claude Code changed the identity of the copied session.".into(),
+                ));
+            }
+        }
+        if frame["type"] == "system" && frame["subtype"] == "init" {
+            let id = id.ok_or_else(unconfirmed_fork)?;
+            self.confirmed = Some(id.into());
+        }
+        if frame["type"] == "result" && frame["subtype"] == "success" && !self.confirmed() {
+            return Err(unconfirmed_fork());
+        }
+        Ok(())
+    }
+}
+
+fn same_session(left: &str, right: &str) -> bool {
+    left.eq_ignore_ascii_case(right)
+        || matches!((uuid::Uuid::try_parse(left), uuid::Uuid::try_parse(right)), (Ok(left), Ok(right)) if left == right)
+}
+
+fn unconfirmed_fork() -> HarnessError {
+    HarnessError::Protocol("Claude Code did not report a new session for the copy.".into())
+}
 
 #[derive(Default)]
 pub(crate) struct StreamState {
@@ -246,6 +311,13 @@ impl StreamState {
                             } else {
                                 Some(block["input"].to_string())
                             },
+                            evidence: block["input"]["command"]
+                                .as_str()
+                                .filter(|_| tool == "Bash")
+                                .map(|command| ActivityEvidence {
+                                    command: Some(command.to_owned()),
+                                    ..Default::default()
+                                }),
                         });
                         if matches!(tool.as_str(), "Task" | "Agent") {
                             let label: String = block["input"]["description"]
@@ -276,6 +348,15 @@ impl StreamState {
                             continue;
                         }
                         let failed = block["is_error"] == true;
+                        let evidence = failed.then(|| {
+                            let text = crate::results::raw_text_of(&block["content"]);
+                            let not_executed = crate::results::pre_tool_hook_stopped(&text, failed);
+                            ActivityEvidence {
+                                command: None,
+                                output: (!not_executed && !text.is_empty()).then_some(text),
+                                not_executed,
+                            }
+                        });
                         out.push(HarnessEvent::Activity {
                             key: key.clone(),
                             tool: tool.clone(),
@@ -286,6 +367,7 @@ impl StreamState {
                                 ActivityStatus::Succeeded
                             },
                             detail: Some(block["content"].to_string()),
+                            evidence,
                         });
                         if matches!(tool.as_str(), "Task" | "Agent") {
                             let label = self
@@ -315,6 +397,17 @@ impl StreamState {
                     if sign_in_gone(value, value["result"].as_str().unwrap_or_default()) {
                         self.signed_out(&mut out);
                     }
+                }
+                let keys: Vec<_> = value["permission_denials"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .filter_map(|denial| denial["tool_use_id"].as_str())
+                    .filter(|key| !key.is_empty())
+                    .map(str::to_owned)
+                    .collect();
+                if !keys.is_empty() {
+                    out.push(HarnessEvent::ActivitiesNotExecuted { keys });
                 }
                 out.push(HarnessEvent::Results {
                     outcome: self.results.outcome(),
@@ -354,6 +447,7 @@ impl StreamState {
                     summary: tool,
                     status: ActivityStatus::Running,
                     detail: None,
+                    evidence: None,
                 })
             }
             "rate_limit_event" => self.rate_limit(&value["rate_limit_info"], &mut out),
@@ -648,6 +742,66 @@ mod quiet_lines {
         );
         assert!(limited(json!({"type":"rate_limit_event","rate_limit_info":{"status":"rejected","rateLimitType":"five_hour","overageStatus":"allowed"}})).is_empty());
         assert!(limited(json!({"type":"rate_limit_event","rate_limit_info":{"status":"allowed_warning","rateLimitType":"five_hour"}})).is_empty());
+    }
+
+    #[test]
+    fn bash_start_keeps_the_exact_command_separate_from_other_inputs() {
+        let mut stream = StreamState::new(TaskMode::Work);
+        let command = "cd app\ncargo test";
+        let events = stream.parse(&json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"shell","name":"Bash","input":{"command":command,"description":"Check app"}},
+            {"type":"tool_use","id":"other","name":"Other","input":{"command":"id"}}
+        ]}}));
+        assert!(matches!(
+            events.as_slice(),
+            [HarnessEvent::Activity { key: shell, evidence: Some(evidence), .. },
+             HarnessEvent::Activity { key: other, evidence: None, .. }, ..]
+             if shell == "shell" && other == "other" && evidence.command.as_deref() == Some(command)
+        ));
+    }
+
+    #[test]
+    fn tool_result_error_flags_set_activity_status_for_the_original_call() {
+        let mut stream = StreamState::new(TaskMode::Work);
+        stream.parse(&json!({"type":"assistant","message":{"content":[
+            {"type":"tool_use","id":"read-1","name":"Read","input":{"file_path":"draft.txt"}},
+            {"type":"tool_use","id":"read-2","name":"Read","input":{"file_path":"notes.txt"}}
+        ]}}));
+        let error = json!([{"type":"text","text":"File does not exist"}]);
+        let events = stream.parse(&json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"read-1","is_error":true,"content":error},
+            {"type":"tool_result","tool_use_id":"read-2","is_error":false,"content":"error log"}
+        ]}}));
+        assert!(matches!(
+            events.as_slice(),
+            [HarnessEvent::Activity { key: failed, tool, status: ActivityStatus::Failed, detail: Some(detail), evidence: Some(evidence), .. },
+             HarnessEvent::Activity { key: succeeded, status: ActivityStatus::Succeeded, .. }, ..]
+                if failed == "read-1" && tool == "Read" && detail == &error.to_string() && succeeded == "read-2"
+                    && evidence.output.as_deref() == Some("File does not exist")
+        ));
+    }
+
+    #[test]
+    fn hook_errors_and_late_native_permission_denials_do_not_mean_a_tool_ran() {
+        let mut stream = StreamState::new(TaskMode::Work);
+        let events = stream.parse(&json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"hook-blocked","is_error":true,"content":"PreToolUse:Bash hook error: no"}
+        ]}}));
+        assert!(matches!(
+            events.as_slice(),
+            [HarnessEvent::Activity { evidence: Some(evidence), .. }, HarnessEvent::Results { .. }]
+                if evidence.not_executed && evidence.output.is_none()
+        ));
+        let events = stream.parse(
+            &json!({"type":"result","subtype":"success","permission_denials":[
+                {"tool_use_id":"native-denial"}, {"tool_use_id":""}, {}
+            ]}),
+        );
+        assert!(matches!(
+            events.as_slice(),
+            [HarnessEvent::ActivitiesNotExecuted { keys }, HarnessEvent::Results { .. }, HarnessEvent::TurnCompleted { .. }]
+                if keys == &["native-denial"]
+        ));
     }
 
     #[test]

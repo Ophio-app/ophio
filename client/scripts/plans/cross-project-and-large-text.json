@@ -1,6 +1,6 @@
 [
   {
-    "name": "U21-1-other-project",
+    "name": "other-project",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -29,7 +29,7 @@
     ]
   },
   {
-    "name": "U21-2-restart-approval",
+    "name": "restart-approval",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -86,7 +86,7 @@
     ]
   },
   {
-    "name": "U21-3-review-refused-200",
+    "name": "review-refused-200",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -128,7 +128,7 @@
     ]
   },
   {
-    "name": "U21-5-effort-round-trip",
+    "name": "effort-round-trip",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -173,7 +173,7 @@
     ]
   },
   {
-    "name": "U21-8-library-folder-200",
+    "name": "library-folder-200",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -194,7 +194,7 @@
     ]
   },
   {
-    "name": "U21-8-library-file-200",
+    "name": "library-file-200",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -211,7 +211,7 @@
     ]
   },
   {
-    "name": "U21-10-talk-header-200",
+    "name": "talk-header-200",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -232,7 +232,7 @@
     ]
   },
   {
-    "name": "U21-10-annotate-typing-200",
+    "name": "annotate-typing-200",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -270,7 +270,7 @@
     ]
   },
   {
-    "name": "U21-10-preview-delivery-confirmed",
+    "name": "preview-delivery-confirmed",
     "width": 1280,
     "height": 800,
     "scale": 1,

@@ -1,6 +1,6 @@
 [
   {
-    "name": "U37-1-question",
+    "name": "question",
     "steps": [
       [
         "eval",
@@ -89,7 +89,7 @@
     ]
   },
   {
-    "name": "U37-1-question-dark",
+    "name": "question-dark",
     "dark": true,
     "steps": [
       [
@@ -179,7 +179,7 @@
     ]
   },
   {
-    "name": "U37-1-question-large",
+    "name": "question-large",
     "width": 360,
     "height": 780,
     "text": 2,
@@ -313,7 +313,7 @@
     ]
   },
   {
-    "name": "U37-1-question-tablet",
+    "name": "question-tablet",
     "width": 1280,
     "height": 800,
     "steps": [
@@ -404,7 +404,7 @@
     ]
   },
   {
-    "name": "U37-1-question-landscape",
+    "name": "question-landscape",
     "width": 844,
     "height": 390,
     "dark": true,
@@ -496,7 +496,7 @@
     ]
   },
   {
-    "name": "U37-23-receipt",
+    "name": "receipt",
     "steps": [
       [
         "eval",
@@ -541,7 +541,7 @@
     ]
   },
   {
-    "name": "U37-23-receipt-dark",
+    "name": "receipt-dark",
     "dark": true,
     "steps": [
       [
@@ -587,7 +587,7 @@
     ]
   },
   {
-    "name": "U37-23-receipt-large",
+    "name": "receipt-large",
     "width": 360,
     "height": 780,
     "dark": true,
@@ -636,7 +636,7 @@
     ]
   },
   {
-    "name": "U37-23-receipt-tablet",
+    "name": "receipt-tablet",
     "width": 1280,
     "height": 800,
     "steps": [
@@ -683,7 +683,7 @@
     ]
   },
   {
-    "name": "U37-23-receipt-landscape",
+    "name": "receipt-landscape",
     "width": 844,
     "height": 390,
     "dark": true,

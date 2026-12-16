@@ -12,4 +12,4 @@ label: string,
 /**
  * Backend-native identity (output name, window address). Opaque.
  */
-native_ref: string, geometry: TargetGeometry, capture: Availability, input: Availability, };
+native_ref: string, geometry: TargetGeometry, capture: Availability, input: Availability, features?: Array<string>, };

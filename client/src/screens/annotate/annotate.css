@@ -59,11 +59,9 @@
   gap: var(--s2);
   padding: var(--s1) 2px var(--s2);
 }
-.an-source {
+.an-source-card {
   display: flex;
-  align-items: center;
-  gap: var(--s2);
-  padding: var(--s2);
+  align-items: stretch;
   /* Gives a little so one source and "Add source" fit a phone's width. */
   flex: 0 1 13rem;
   min-width: min(10rem, calc(70 * var(--pane-vw, 1vw)));
@@ -71,13 +69,29 @@
   border: 1px solid var(--line);
   border-radius: var(--r-md);
   background: var(--surface);
-  text-align: left;
 }
-.an-source.is-selected {
+.an-source-card.is-selected {
   border-color: var(--accent);
   box-shadow: inset 0 0 0 1px var(--accent);
 }
-.an-source img,
+.an-source {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  flex: 1;
+  min-width: 0;
+  padding: var(--s2);
+  border-radius: var(--r-md);
+  text-align: left;
+}
+.an-source__preview {
+  flex: none;
+  align-self: center;
+  margin-block: var(--s2);
+  margin-inline-start: var(--s2);
+  border-radius: var(--r-sm);
+}
+.an-source__still,
 .an-source > svg {
   width: 3.5rem;
   height: 3rem;
@@ -86,7 +100,7 @@
 }
 /* The whole picture, framed: a cropped middle of a light page reads as blank
    on the card's own light surface. */
-.an-source img {
+.an-source__still {
   object-fit: contain;
   background: var(--surface-sunken);
   outline: 1px solid var(--line);
@@ -167,25 +181,6 @@
 }
 .an-card.is-selected {
   border-color: var(--accent);
-}
-.an-comment--unresolved {
-  border-color: var(--warn);
-}
-.an-comment__body {
-  display: grid;
-  gap: var(--s2);
-  text-align: left;
-  width: 100%;
-  min-height: var(--target);
-  overflow-wrap: anywhere;
-}
-.an-comment__targets {
-  color: var(--accent-text);
-  font-size: var(--text-sm);
-  font-weight: 650;
-}
-.an-comment--unresolved .an-comment__targets {
-  color: var(--warn-text);
 }
 .an-marks,
 .an-steps {
@@ -273,7 +268,11 @@
   margin: 0;
   min-width: 0;
 }
-.an-reviewed-image img {
+.an-reviewed-image .an-reviewed-image__preview {
+  display: block;
+  width: 100%;
+}
+.an-reviewed-image .an-reviewed-image__still {
   display: block;
   width: 100%;
   max-height: 240px;
@@ -295,9 +294,11 @@
   overflow-wrap: anywhere;
 }
 
-/* At enlarged text, give the origin the card's full width below the image. */
+/* Stack the thumbnail above its text on narrow panes and keep Add source in view. */
+:is(:root:not(:has(.pane)), .pane).app-narrow .an-source-card { flex-direction: column; }
 :is(:root:not(:has(.pane)), .pane).app-narrow .an-source { flex-direction: column; align-items: stretch; }
-:is(:root:not(:has(.pane)), .pane).app-narrow .an-source img { width: 100%; }
+:is(:root:not(:has(.pane)), .pane).app-narrow .an-source__preview { align-self: stretch; margin: var(--s2) var(--s2) 0; }
+:is(:root:not(:has(.pane)), .pane).app-narrow .an-source__still { width: 100%; }
 :is(:root:not(:has(.pane)), .pane).app-narrow .an-source__text { width: 100%; }
 :is(:root:not(:has(.pane)), .pane).app-narrow .an-source__text > span { overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 
@@ -453,9 +454,6 @@
 .an-draft__text > span {
   color: var(--glass-quiet);
   font-size: var(--text-xs);
-}
-.an-draft__warn {
-  color: #ffcf7a;
 }
 .an-draft > svg {
   flex: none;

@@ -6,6 +6,8 @@ import type {
 } from "../../protocol/types";
 import { Store } from "../../state/store";
 import { readSavedJson, UnpreservedJson, type StorageLike } from "../../state/savedJson";
+import { mergeMarkersLeft, mergeParts, resolveMerge } from "./diff";
+import { lf } from "./model";
 export type { StorageLike } from "../../state/savedJson";
 
 export const fileKey = (rootId: string, path: string) =>
@@ -22,6 +24,8 @@ export interface FileDraft {
    * earlier draft of the same file is not applied to this one. */
   startedAt?: number;
   saveAttemptAt?: number;
+  /** If more edits arrived after Send, the text actually sent to the computer. */
+  submittedText?: string;
   phase: "draft" | "sending" | "unknown" | "conflict";
   recoveryId?: string;
   current?: FileContent | null;
@@ -131,6 +135,7 @@ function load(storage: StorageLike, key: string): LibraryState {
           updatedAt: d.updatedAt,
           ...(typeof d.startedAt === "number" ? { startedAt: d.startedAt } : {}),
           ...(typeof d.saveAttemptAt === "number" ? { saveAttemptAt: d.saveAttemptAt } : {}),
+          ...(typeof d.submittedText === "string" ? { submittedText: d.submittedText } : {}),
           phase:
             d.phase === "sending"
               ? "unknown"
@@ -238,6 +243,9 @@ function load(storage: StorageLike, key: string): LibraryState {
 export class LibraryStore extends Store<LibraryState> {
   readonly key: string;
   private readonly loadError: string | null;
+  private readonly editors = new Map<string, number>();
+  /** Input still held by a keyboard, not part of the saved draft yet. */
+  readonly compositions = new Store<Record<string, number>>({});
   constructor(
     profileId: string,
     private storage: StorageLike = localStorage,
@@ -285,6 +293,60 @@ export class LibraryStore extends Store<LibraryState> {
   draft(rootId: string, path: string): FileDraft | null {
     return this.get().drafts[fileKey(rootId, path)] ?? null;
   }
+  editorCount(rootId: string, path: string): number {
+    return this.editors.get(fileKey(rootId, path)) ?? 0;
+  }
+  attachEditor(rootId: string, path: string): () => void {
+    const key = fileKey(rootId, path);
+    this.editors.set(key, this.editorCount(rootId, path) + 1);
+    return () => {
+      const count = this.editorCount(rootId, path);
+      if (count <= 1) this.editors.delete(key);
+      else this.editors.set(key, count - 1);
+    };
+  }
+  updateComposition(rootId: string, path: string, delta: 1 | -1) {
+    const key = fileKey(rootId, path);
+    this.compositions.set((counts) => {
+      const n = (counts[key] ?? 0) + delta;
+      const next = { ...counts };
+      if (n > 0) next[key] = n;
+      else delete next[key];
+      return next;
+    });
+  }
+  /** Apply what the editor changed, not an old pane's whole document. An IME
+   * or a queued input can still be editing the previous text when a sibling
+   * publishes. Keep both versions of any overlap and block saving its markers. */
+  editDraft(snapshot: FileDraft, previous: string, text: string): void {
+    const { root_id, path } = snapshot.base;
+    let draft = this.draft(root_id, path);
+    if (!draft && snapshot.startedAt !== undefined) {
+      // A confirmed move can carry an open draft to a new path.
+      draft = Object.values(this.get().drafts).find((d) =>
+        d.base.root_id === root_id && d.startedAt === snapshot.startedAt,
+      ) ?? null;
+    }
+    if (!draft) {
+      // A save can finish just before a queued keystroke is delivered. Use
+      // the saved revision as the new base instead of dropping that input.
+      const base = this.get().files[fileKey(root_id, path)]?.value ?? snapshot.base;
+      draft = { base, text: lf(base.text), phase: "draft", startedAt: draftStart(), updatedAt: Date.now() };
+    }
+    const current = lf(draft.text);
+    if (text === current) return;
+    const merged = current === previous ? text : resolveMerge(mergeParts(previous, text, current), [], "panes");
+    if (merged === current) return;
+    this.saveDraft({
+      ...draft,
+      text: merged,
+      updatedAt: Date.now(),
+      ...((draft.phase === "sending" || draft.phase === "unknown") && {
+        submittedText: draft.submittedText ?? draft.text,
+      }),
+      ...(draft.mergeMarkers && { mergeMarkers: mergeMarkersLeft(merged, draft.base.text, true) }),
+    });
+  }
   saveDraft(draft: FileDraft): void {
     this.change((s) => ({
       ...s,
@@ -302,17 +364,19 @@ export class LibraryStore extends Store<LibraryState> {
     });
   }
   /** Discard local text without erasing evidence of an unconfirmed remote save. */
-  discardDraft(rootId: string, path: string): void {
+  discardDraft(rootId: string, path: string, expected?: FileDraft): boolean {
+    const key = fileKey(rootId, path), draft = this.draft(rootId, path);
+    if (!draft || (expected && draft !== expected) || draft.phase === "sending" ||
+        this.compositions.get()[key]) return false;
     this.change((s) => {
-      const key = fileKey(rootId, path), draft = s.drafts[key];
-      if (draft?.phase === "sending") return s;
       const drafts = { ...s.drafts }, uncheckedSaves = { ...s.uncheckedSaves };
-      if (draft?.phase === "unknown") uncheckedSaves[key] = {
+      if (draft.phase === "unknown") uncheckedSaves[key] = {
         rootId, path, at: draft.updatedAt, recoveryId: draft.recoveryId, movedTo: draft.movedTo,
       };
       delete drafts[key];
       return { ...s, drafts, uncheckedSaves };
     });
+    return true;
   }
   checkedSave(rootId: string, path: string): void {
     this.change((s) => {

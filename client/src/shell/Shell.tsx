@@ -29,6 +29,7 @@ import { AlertsSetup } from "./AlertsSetup";
 import { LoginUseNotices } from "./LoginUseNotices";
 import { Notice } from "../design/Notice";
 import { Button } from "../design/Button";
+import { DiagnosticsBoundary } from "../diagnostics/crashes";
 
 const TAB_LABEL: Record<Tab, string> = { talk: "Chat", control: "Control", work: "Tasks", library: "Library", todo: "To-Do" };
 
@@ -119,7 +120,7 @@ export function Shell() {
                   return (
                     <Kept key={`${i}:${JSON.stringify(route)}`} className="route" shown={top} refocus heading={i > 0}>
                       <RouteProvider value={{ tab: t, route, depth: i, active: onTab && top && (pane?.visible ?? true) }}>
-                        <ColdStartOffline route={route}><RouteView route={route} /></ColdStartOffline>
+                        <ScreenBoundary><ColdStartOffline route={route}><RouteView route={route} /></ColdStartOffline></ScreenBoundary>
                       </RouteProvider>
                     </Kept>
                   );
@@ -216,7 +217,7 @@ function Kept({
     }
     if (!heading) return;
     const focusTitle = () => {
-      const title = el.querySelector<HTMLElement>(".bar__title, .screen__title");
+      const title = el.querySelector<HTMLElement>(".bar__title");
       if (!title) return;
       title.tabIndex = -1;
       title.focus({ preventScroll: true });
@@ -277,4 +278,16 @@ function useFirstOpen(): void {
   useEffect(() => {
     if (ready) ui.openFirst(needsYou);
   }, [ready, needsYou, ui]);
+}
+
+/** One screen that fails to draw, or to load, shows the crash screen in its
+ * own place: the tabs and the other screens stay, and it can be left. */
+function ScreenBoundary({ children }: { children: ReactNode }) {
+  const { ui, session } = useApp();
+  const canBack = useUi(() => ui.canGoBack(talkShows(session.state.get(), ui.get())));
+  return (
+    <DiagnosticsBoundary screen back={canBack ? () => ui.back(talkShows(session.state.get(), ui.get())) : null}>
+      {children}
+    </DiagnosticsBoundary>
+  );
 }

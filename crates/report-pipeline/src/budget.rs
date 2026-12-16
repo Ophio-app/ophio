@@ -229,21 +229,6 @@ impl Budget {
         )?;
         Ok(())
     }
-    pub fn ban_reason(&self, reporter: &str) -> Result<Option<String>> {
-        Ok(self
-            .db
-            .query_row(
-                "SELECT reason FROM pipeline_bans WHERE reporter=?1",
-                [reporter],
-                |r| r.get(0),
-            )
-            .optional()?)
-    }
-    pub fn unban(&self, reporter: &str) -> Result<()> {
-        self.db
-            .execute("DELETE FROM pipeline_bans WHERE reporter=?1", [reporter])?;
-        Ok(())
-    }
     /// Call before every stage; an allowed decision has already reserved its
     /// maximum model usage and charged attempts, CI, releases and reporter runs.
     pub fn check(

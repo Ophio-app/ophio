@@ -114,17 +114,18 @@ export async function pendingPreviews(
 export async function nativePreview(
   profileId: string,
   previewId: string,
-  path: string,
+  sourceUrl: string,
   changed: (state: PreviewState) => void,
   taskId?: string | null,
   ask?: PreviewAsk,
 ): Promise<PreviewHandle> {
+  const source = new URL(sourceUrl);
   const events = new Channel<PreviewState>();
   events.onmessage = changed;
   const id = await invoke<string>("preview_open", {
     profileId,
     previewId,
-    path,
+    path: source.pathname + source.search,
     events,
   });
   return {
@@ -134,6 +135,7 @@ export async function nativePreview(
         id,
         profileId,
         previewId,
+        sourceUrl,
         taskId: taskId ?? null,
         questions: ask?.questions.length ? ask.questions : null,
         answers: ask?.questions.length ? ask.answers : null,

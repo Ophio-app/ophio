@@ -38,7 +38,7 @@ try {
   assert.equal(parsed.expiresAt, 750);
   assert.equal(request.handoffJson, handoffJson);
   assert.equal(JSON.parse(parsed.packetJson).handoffSha256, await digest(encode(request.handoffJson)));
-  assert.ok(url.length < 1200, "ordinary CH-060 packet/reference should fit the QR budget");
+  assert.ok(url.length < 1200, "a compact packet and handoff URL should fit the QR code budget");
   session.invalidate();
   await assert.rejects(buildImport(session, key, encode(handoffJson), 150), { code: "freshness_unknown" });
   console.log(`PASS: Clankerhub buildImport → Ophio link parser; exact packet and handoff bytes, freshness refusal; ${url.length}-byte QR link for ${encode(handoffJson).length}-byte handoff.`);

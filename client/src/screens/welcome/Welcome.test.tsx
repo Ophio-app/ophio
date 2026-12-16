@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { useState } from "react";
 import { afterEach, expect, it, vi } from "vitest";
+import { LiveRegions } from "../../design/Announcer";
 import type { HostProfile, Platform } from "../../host/link";
 import type { PairingOffer } from "../../protocol/types";
 import { Welcome } from "./Welcome";
@@ -10,6 +11,8 @@ import { ONE_LINE_INSTALL } from "./companionDownload";
 // tracking would otherwise measure after this file's document is gone.
 vi.mock("../../shell/keyboard", () => ({ useKeyboardOpen: () => false, useCrampedLayout: () => false }));
 afterEach(cleanup);
+
+const callbacks = { onPaired: async () => {}, onContinue: () => {} };
 
 it.each([false, true])("two system Backs traverse confirmation and connect (adding computer: %s)", async (adding) => {
   localStorage.clear();
@@ -22,7 +25,7 @@ it.each([false, true])("two system Backs traverse confirmation and connect (addi
   // Cancelling closes pairing, as App does.
   function Pairing() {
     const [pairing, setPairing] = useState(true);
-    return pairing && <Welcome platform={platform} onPaired={() => {}}
+    return pairing && <Welcome platform={platform} {...callbacks}
       onCancel={adding ? () => { cancel(); setPairing(false); } : undefined} />;
   }
   render(<Pairing />);
@@ -42,7 +45,7 @@ it.each([false, true])("two system Backs traverse confirmation and connect (addi
 it("names only the computers this release supports", () => {
   localStorage.clear();
   const platform = { parsePairingLink: () => ({ problem: "not-pairing" }) } as unknown as Platform;
-  render(<Welcome platform={platform} onPaired={() => {}} />);
+  render(<Welcome platform={platform} {...callbacks} />);
   expect(screen.getByText("Runs on Linux, Windows and Mac computers")).toBeTruthy();
   expect(screen.queryByText("Runs on Linux computers")).toBeNull();
   expect(screen.getByText(/Extract the archive for your computer and follow INSTALL.md/)).toBeTruthy();
@@ -52,7 +55,7 @@ it("system back steps back through pairing instead of leaving the app", () => {
   localStorage.clear();
   Element.prototype.scrollTo ??= () => {};
   const platform = { parsePairingLink: () => ({ problem: "not-pairing" }) } as unknown as Platform;
-  render(<Welcome platform={platform} onPaired={() => {}} />);
+  render(<Welcome platform={platform} {...callbacks} />);
   fireEvent.click(screen.getByRole("button", { name: "Pair a computer" }));
   expect(screen.getByRole("heading", { name: "Pair with your computer" })).toBeTruthy();
   expect(screen.getByText("Install Øphio on your computer")).toBeTruthy();
@@ -77,7 +80,7 @@ it("warns by host identity even when its displayed name changed, and pairs again
     addresses: profile.addresses, pairing_secret: "fixture", expires_at: Date.now() + 60_000, protocol: { major: 1, minor: 0 } };
   const pair = vi.fn(async () => { throw new Error("stop here"); });
   const platform = { profiles: async () => [profile], pair, parsePairingLink: () => ({ offer }) } as unknown as Platform;
-  render(<Welcome platform={platform} onPaired={() => {}} onCancel={() => {}} />);
+  render(<Welcome platform={platform} {...callbacks} onCancel={() => {}} />);
   fireEvent.change(screen.getByLabelText("Pairing link"), { target: { value: "fixture" } });
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Continue" })); });
   expect(screen.getByText(`Already paired with Desk since ${new Date(profile.pairedAt).toLocaleDateString()}`)).toBeTruthy();
@@ -107,7 +110,7 @@ it("says the device is full before it asks the computer to enroll it", async () 
     pairedAt: 1, certSha256: "00".repeat(32), deviceId: "phone", addresses: ["127.0.0.1"] }));
   const pair = vi.fn();
   const platform = { profiles: async () => profiles, pair, parsePairingLink: () => ({ offer: liveOffer() }) } as unknown as Platform;
-  render(<Welcome platform={platform} onPaired={() => {}} onCancel={() => {}} />);
+  render(<Welcome platform={platform} {...callbacks} onCancel={() => {}} />);
   fireEvent.change(screen.getByLabelText("Pairing link"), { target: { value: "fixture" } });
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Continue" })); });
   expect(screen.getByText("This phone already remembers 32 computers")).toBeTruthy();
@@ -123,7 +126,7 @@ it("pairs again with one of 32 computers in place of its earlier pairing", async
     name: `Computer ${n}`, pairedAt: 1, certSha256: "00".repeat(32), deviceId: "phone", addresses: ["127.0.0.1"] }));
   const pair = vi.fn(async () => { throw new Error("stop here"); });
   const platform = { profiles: async () => profiles, pair, parsePairingLink: () => ({ offer: liveOffer() }) } as unknown as Platform;
-  render(<Welcome platform={platform} onPaired={() => {}} onCancel={() => {}} />);
+  render(<Welcome platform={platform} {...callbacks} onCancel={() => {}} />);
   fireEvent.change(screen.getByLabelText("Pairing link"), { target: { value: "fixture" } });
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Continue" })); });
   expect(screen.queryByText(/already remembers 32 computers/)).toBeNull();
@@ -135,7 +138,7 @@ it("pairs again with one of 32 computers in place of its earlier pairing", async
 it("shows the one-line installers on the pairing page of builds that link to the official download page", () => {
   localStorage.clear();
   vi.stubEnv("VITE_OPHIO_DOWNLOAD_URL", "https://ophio.app/download/");
-  render(<Welcome platform={{ parsePairingLink: () => ({ problem: "not-pairing" }) } as unknown as Platform} onPaired={() => {}} />);
+  render(<Welcome platform={{ parsePairingLink: () => ({ problem: "not-pairing" }) } as unknown as Platform} {...callbacks} />);
   fireEvent.click(screen.getByRole("button", { name: "Pair a computer" }));
   expect(screen.getByText(ONE_LINE_INSTALL.unix)).toBeTruthy();
   expect(screen.getByText(ONE_LINE_INSTALL.windows)).toBeTruthy();
@@ -150,7 +153,7 @@ it.each(["", "https://downloads.example.test/ophio"])("offers configured acquisi
   const openExternal = vi.fn(async () => {});
   const shareText = vi.fn(async (_text: string) => "shared" as const);
   const platform = { openExternal, shareText } as unknown as Platform;
-  render(<Welcome platform={platform} onPaired={() => {}} />);
+  render(<Welcome platform={platform} {...callbacks} />);
   fireEvent.click(screen.getByText("Get Øphio for your computer"));
   expect(screen.getByRole("button", { name: "Send these steps to your computer" })).toBeTruthy();
   if (url) {
@@ -173,7 +176,7 @@ it.each(["", "https://downloads.example.test/ophio"])("offers configured acquisi
 
 it("takes a pasted link as it is, without keyboard suggestions or corrections", () => {
   localStorage.clear();
-  render(<Welcome platform={{ parsePairingLink: () => ({ problem: "not-pairing" }) } as unknown as Platform} onPaired={() => {}} onCancel={() => {}} />);
+  render(<Welcome platform={{ parsePairingLink: () => ({ problem: "not-pairing" }) } as unknown as Platform} {...callbacks} onCancel={() => {}} />);
   const field = screen.getByLabelText("Pairing link");
   expect(field.getAttribute("autocomplete")).toBe("off");
   expect(field.getAttribute("autocorrect")).toBe("off");
@@ -193,7 +196,7 @@ it.each([
 ])("says why a pasted link was refused and what to do (%o)", async (parsed, title, next) => {
   localStorage.clear();
   const platform = { parsePairingLink: () => parsed, scanPairingCode: async () => null } as unknown as Platform;
-  render(<Welcome platform={platform} onPaired={() => {}} onCancel={() => {}} />);
+  render(<Welcome platform={platform} {...callbacks} onCancel={() => {}} />);
   fireEvent.click(screen.getByRole("button", { name: "Paste the link instead" }));
   fireEvent.change(screen.getByLabelText("Pairing link"), { target: { value: "fixture" } });
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Continue" })); });
@@ -207,7 +210,7 @@ it.each([
 ])("says why a scanned code was refused and what to do (%o)", async (parsed, title, next) => {
   localStorage.clear();
   const platform = { parsePairingLink: () => parsed, scanPairingCode: async () => "fixture" } as unknown as Platform;
-  render(<Welcome platform={platform} onPaired={() => {}} onCancel={() => {}} />);
+  render(<Welcome platform={platform} {...callbacks} onCancel={() => {}} />);
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Scan the code" })); });
   expect(screen.getByRole("alert").textContent).toBe(`${title}${next}Report`);
 });
@@ -218,7 +221,7 @@ it("brings the reason into view each time a link is refused", async () => {
   Element.prototype.scrollIntoView = scrolled;
   try {
     const platform = { parsePairingLink: () => ({ problem: "incomplete" }) } as unknown as Platform;
-    render(<Welcome platform={platform} onPaired={() => {}} onCancel={() => {}} />);
+    render(<Welcome platform={platform} {...callbacks} onCancel={() => {}} />);
     fireEvent.change(screen.getByLabelText("Pairing link"), { target: { value: "fixture" } });
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Continue" })); });
     await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Continue" })); });
@@ -236,7 +239,7 @@ it("puts the focus in the link field and brings it into view when the person cho
   Element.prototype.scrollIntoView = scrolled;
   try {
     const platform = { parsePairingLink: () => ({ problem: "incomplete" }), scanPairingCode: async () => null } as unknown as Platform;
-    render(<Welcome platform={platform} onPaired={() => {}} onCancel={() => {}} />);
+    render(<Welcome platform={platform} {...callbacks} onCancel={() => {}} />);
     expect(scrolled).not.toHaveBeenCalled();
     fireEvent.click(screen.getByRole("button", { name: "Paste the link instead" }));
     const field = screen.getByLabelText("Pairing link");
@@ -251,14 +254,14 @@ it("puts the focus in the link field and brings it into view when the person cho
 
 it("leaves the focus alone when the field is shown because this device can't scan", () => {
   localStorage.clear();
-  render(<Welcome platform={{ parsePairingLink: () => ({ problem: "incomplete" }) } as unknown as Platform} onPaired={() => {}} onCancel={() => {}} />);
+  render(<Welcome platform={{ parsePairingLink: () => ({ problem: "incomplete" }) } as unknown as Platform} {...callbacks} onCancel={() => {}} />);
   expect(document.activeElement).not.toBe(screen.getByLabelText("Pairing link"));
 });
 
 it("offers only copying again when this device can't scan", async () => {
   localStorage.clear();
   const platform = { parsePairingLink: () => ({ problem: "incomplete" }) } as unknown as Platform;
-  render(<Welcome platform={platform} onPaired={() => {}} onCancel={() => {}} />);
+  render(<Welcome platform={platform} {...callbacks} onCancel={() => {}} />);
   fireEvent.change(screen.getByLabelText("Pairing link"), { target: { value: "fixture" } });
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Continue" })); });
   expect(screen.getByRole("alert").textContent).toBe("That pairing link is incompleteCopy it again from ophio pair on the computer.Report");
@@ -271,7 +274,7 @@ async function confirmWith(appInfo: Platform["appInfo"]) {
   localStorage.clear();
   const pair = vi.fn(async () => { throw new Error("stop here"); });
   const platform = { profiles: async () => [], pair, appInfo, parsePairingLink: () => ({ offer: liveOffer() }) } as unknown as Platform;
-  render(<Welcome platform={platform} onPaired={() => {}} onCancel={() => {}} />);
+  render(<Welcome platform={platform} {...callbacks} onCancel={() => {}} />);
   fireEvent.change(screen.getByLabelText("Pairing link"), { target: { value: "fixture" } });
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Continue" })); });
   const field = screen.getByLabelText<HTMLInputElement>("Name this phone");
@@ -332,10 +335,10 @@ function heldPairing({ reached = true } = {}) {
   return { platform, pair, cancelPairing, answer: () => answer! };
 }
 
-async function askToPair(platform: Platform, onPaired = () => {}) {
+async function askToPair(platform: Platform) {
   localStorage.clear();
   Element.prototype.scrollTo ??= () => {};
-  render(<Welcome platform={platform} onPaired={onPaired} onCancel={() => {}} />);
+  render(<Welcome platform={platform} {...callbacks} onCancel={() => {}} />);
   fireEvent.change(screen.getByLabelText("Pairing link"), { target: { value: "fixture" } });
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Continue" })); });
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Pair" })); });
@@ -418,12 +421,12 @@ it("opens the confirmation from a link setup sent, says so, and keeps setup's al
   localStorage.clear();
   Element.prototype.scrollTo ??= () => {};
   const link = { url: "fixture" };
-  const view = render(<Welcome platform={platform} link={link} onPaired={() => {}} />);
+  const view = render(<Welcome platform={platform} link={link} {...callbacks} />);
   await act(async () => {});
   expect(screen.getByRole("heading", { name: "Pair with Desk?" })).toBeTruthy();
   expect(screen.getByText("A link opened this pairing")).toBeTruthy();
   // The same link, drawn again, is not taken twice.
-  view.rerender(<Welcome platform={platform} link={link} onPaired={() => {}} />);
+  view.rerender(<Welcome platform={platform} link={link} {...callbacks} />);
   expect(parsePairingLink).toHaveBeenCalledOnce();
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Pair" })); });
   expect(localStorage.getItem("alerts.preset")).toBeNull();
@@ -437,4 +440,172 @@ it("does not say a link opened a pairing the person pasted", async () => {
   const { pair } = await confirmWith(info());
   expect(pair).not.toHaveBeenCalled();
   expect(screen.queryByText("A link opened this pairing")).toBeNull();
+});
+
+async function localPairing({ needed = true, outcome = "denied", alternate = false, skipped = false, pairingError }: {
+  needed?: boolean; outcome?: Awaited<ReturnType<NonNullable<Platform["requestLocalNetwork"]>>>;
+  alternate?: boolean; skipped?: boolean; pairingError?: Error;
+} = {}) {
+  localStorage.clear();
+  if (skipped) localStorage.setItem("local-network.skipped", "yes");
+  let foreground: (() => void) | undefined;
+  let promptState: Awaited<ReturnType<NonNullable<Platform["localNetworkPromptState"]>>> = "promptable";
+  const offer = { ...liveOffer(), addresses: alternate ? ["192.168.0.2:7443", "100.64.0.2:7443"] : ["192.168.0.2:7443"] };
+  const localNetworkNeeded = vi.fn(async () => needed);
+  const localNetworkPromptState = vi.fn(async () => promptState);
+  const requestLocalNetwork = vi.fn(async () => {
+    if (outcome === "granted") needed = false;
+    if (outcome === "denied") promptState = "blocked";
+    return outcome;
+  });
+  const openLocalNetworkSettings = vi.fn(async () => {});
+  const pair = vi.fn(async (_offer: PairingOffer, _name: string, _replace: boolean, waiting: (code: string) => void) => {
+    if (pairingError) throw pairingError;
+    if (needed && !alternate) throw Object.assign(new Error("Permission needed"), { detail: { reason: "local_network_permission" } });
+    waiting("042917");
+    return await new Promise<never>(() => {});
+  });
+  const platform = { profiles: async () => [], pair, cancelPairing: async () => {},
+    parsePairingLink: () => ({ offer }), localNetworkNeeded, localNetworkPromptState, requestLocalNetwork, openLocalNetworkSettings,
+    onForeground: (listener: () => void) => { foreground = listener; return () => { foreground = undefined; }; },
+  } as unknown as Platform;
+  const { container } = render(<><LiveRegions /><Welcome platform={platform} {...callbacks} onCancel={() => {}} /></>);
+  fireEvent.change(screen.getByLabelText("Pairing link"), { target: { value: "fixture" } });
+  const tap = async (name: string) => { await act(async () => { fireEvent.click(screen.getByRole("button", { name })); }); };
+  await tap("Continue");
+  return { tap, pair, localNetworkNeeded, localNetworkPromptState, requestLocalNetwork, openLocalNetworkSettings, offer,
+    live: () => container.querySelector('[aria-live="polite"]')?.firstElementChild,
+    resume: async (granted: boolean) => { needed = !granted; await act(async () => { foreground?.(); }); } };
+}
+
+it("explains local network access in its own announced step before asking Android or dialing", async () => {
+  const { tap, pair, localNetworkNeeded, requestLocalNetwork, offer, live } = await localPairing({ outcome: "granted" });
+  await tap("Pair");
+  expect(localNetworkNeeded).toHaveBeenCalledExactlyOnceWith(offer.addresses);
+  const panel = within(screen.getByRole("region", { name: "Connect over your local network?" }));
+  expect(document.activeElement).toBe(panel.getByRole("heading"));
+  expect(panel.getByText(/Android asks for local network access/)).toBeTruthy();
+  expect(live()?.textContent).toContain("Android asks for local network access");
+  expect(panel.getByRole("button", { name: "Allow local network access" }).closest(".welcome__actions")).toBeNull();
+  expect(panel.getByRole("button", { name: "Continue without access" })).toBeTruthy();
+  expect(screen.queryByLabelText("Name this phone")).toBeNull();
+  expect(requestLocalNetwork).not.toHaveBeenCalled();
+  expect(pair).not.toHaveBeenCalled();
+  await tap("Allow local network access");
+  expect(requestLocalNetwork).toHaveBeenCalledOnce();
+  expect(pair).toHaveBeenCalledOnce();
+  expect(screen.getByRole("heading", { name: /Check the code on/ })).toBeTruthy();
+});
+
+it("continues to the native pairing attempt for Tailscale without asking Android", async () => {
+  const { tap, pair, requestLocalNetwork } = await localPairing({ alternate: true });
+  await tap("Pair");
+  await tap("Continue without access");
+  expect(requestLocalNetwork).not.toHaveBeenCalled();
+  expect(pair).toHaveBeenCalledOnce();
+  expect(screen.getByRole("heading", { name: /Check the code on/ })).toBeTruthy();
+});
+
+it("still pairs through an eligible Tailscale address after Android denies the permission", async () => {
+  const { tap, pair, requestLocalNetwork } = await localPairing({ alternate: true });
+  await tap("Pair");
+  await tap("Allow local network access");
+  expect(requestLocalNetwork).toHaveBeenCalledOnce();
+  expect(pair).toHaveBeenCalledOnce();
+  expect(screen.getByRole("heading", { name: /Check the code on/ })).toBeTruthy();
+});
+
+it("reannounces the blocked Settings notice after Retry without dialing or requesting again", async () => {
+  const { tap, pair, requestLocalNetwork, localNetworkPromptState, openLocalNetworkSettings, live, resume } = await localPairing();
+  await tap("Pair");
+  await tap("Allow local network access");
+  const panel = within(screen.getByRole("region", { name: "Local network access is off" }));
+  const heading = panel.getByRole("heading");
+  const retry = panel.getByRole("button", { name: "Retry pairing" });
+  expect(retry.closest(".welcome__actions")).toBeNull();
+  expect(panel.getByText(/In Android Settings, open Permissions/)).toBeTruthy();
+  const first = live();
+  expect(first?.textContent).toContain("In Android Settings, open Permissions");
+  expect(document.activeElement).toBe(heading);
+  expect(pair).toHaveBeenCalledOnce();
+  retry.focus();
+  await tap("Retry pairing");
+  expect(localNetworkPromptState).toHaveBeenCalledTimes(2);
+  expect(document.activeElement).toBe(heading);
+  expect(live()).not.toBe(first);
+  expect(live()?.textContent).toBe(first?.textContent);
+  expect(pair).toHaveBeenCalledOnce();
+  await tap("Open Android Settings");
+  expect(openLocalNetworkSettings).toHaveBeenCalledOnce();
+  await resume(false);
+  expect(pair).toHaveBeenCalledOnce();
+  await tap("Open Android Settings");
+  await resume(true);
+  expect(requestLocalNetwork).toHaveBeenCalledOnce();
+  expect(pair).toHaveBeenCalledTimes(2);
+  expect(screen.getByRole("heading", { name: /Check the code on/ })).toBeTruthy();
+});
+
+it("offers the explanation again after Android failed to show the dialog", async () => {
+  const { tap, pair, requestLocalNetwork } = await localPairing({ outcome: "not_shown" });
+  await tap("Pair");
+  await tap("Allow local network access");
+  expect(screen.getByRole("region", { name: "Android didn’t show a permission prompt" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Open Android Settings" })).toBeNull();
+  expect(localStorage.getItem("local-network.skipped")).toBeNull();
+  expect(pair).not.toHaveBeenCalled();
+  await tap("Retry pairing");
+  expect(screen.getByRole("region", { name: "Connect over your local network?" })).toBeTruthy();
+  expect(requestLocalNetwork).toHaveBeenCalledOnce();
+  await tap("Allow local network access");
+  expect(requestLocalNetwork).toHaveBeenCalledTimes(2);
+  expect(pair).not.toHaveBeenCalled();
+});
+
+it("respects an earlier app-wide skip, then lets an explicit Retry offer access again", async () => {
+  const { tap, pair, requestLocalNetwork, localNetworkNeeded } = await localPairing({ skipped: true, outcome: "granted" });
+  await tap("Pair");
+  expect(localNetworkNeeded).not.toHaveBeenCalled();
+  expect(requestLocalNetwork).not.toHaveBeenCalled();
+  expect(pair).toHaveBeenCalledOnce();
+  await tap("Retry pairing");
+  expect(screen.getByRole("region", { name: "Connect over your local network?" })).toBeTruthy();
+  expect(pair).toHaveBeenCalledOnce();
+  await tap("Allow local network access");
+  expect(requestLocalNetwork).toHaveBeenCalledOnce();
+  expect(pair).toHaveBeenCalledTimes(2);
+});
+
+it.each([false, true])("shows the expired screen after a clock jump (permission request open: %s)", async asking => {
+  const { tap, pair, requestLocalNetwork, offer, resume } = await localPairing({ outcome: "granted" });
+  await tap("Pair");
+  let answer: (outcome: "granted") => void = () => {};
+  requestLocalNetwork.mockImplementationOnce(() => new Promise(resolve => { answer = resolve; }));
+  if (asking) await tap("Allow local network access");
+  const clock = vi.spyOn(Date, "now").mockReturnValue(offer.expires_at + 100);
+  try {
+    if (asking) await act(async () => { answer("granted"); });
+    else await resume(false);
+    expect(screen.getByRole("heading", { name: "The code expired" })).toBeTruthy();
+    expect(screen.getByRole("button", { name: "Use a new code" })).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Allow local network access" })).toBeNull();
+    expect(pair).not.toHaveBeenCalled();
+  } finally { clock.mockRestore(); }
+});
+
+it("keeps the native wording when a route other than Wi-Fi was tried but did not answer", async () => {
+  const message = "Couldn’t connect over Tailscale. Check Tailscale or allow local network access for Wi-Fi.";
+  const pairingError = Object.assign(new Error(message), { detail: { reason: "local_network_alternate_unreachable" } });
+  const { tap } = await localPairing({ skipped: true, pairingError });
+  await tap("Pair");
+  expect(screen.getByRole("alert").textContent).toContain(message);
+  expect(screen.queryByRole("region", { name: "Local network access is off" })).toBeNull();
+});
+
+it("pairs without an explanation if the platform says access is not needed", async () => {
+  const { tap, pair, requestLocalNetwork } = await localPairing({ needed: false });
+  await tap("Pair");
+  expect(requestLocalNetwork).not.toHaveBeenCalled();
+  expect(pair).toHaveBeenCalledOnce();
+  expect(screen.queryByRole("region", { name: "Connect over your local network?" })).toBeNull();
 });

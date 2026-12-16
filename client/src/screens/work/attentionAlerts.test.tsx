@@ -434,3 +434,11 @@ it("opening an item's own screen counts it as handled", async () => {
   open({ screen: "attention", attentionId: ids.atReady }); await advance();
   expect(handledIds()).toContain(ids.atReady);
 });
+
+it("opening a finished task's receipt clears its result without the tap a person's own command gives", async () => {
+  const haptic = vi.fn();
+  app.platform.haptic = haptic;
+  open({ screen: "receipt", taskId: ids.tHeaders }); await advance();
+  expect(Object.values(app.session.commands.get()).map(c => c.body)).toContainEqual({ command: "acknowledge_attention", attention_id: ids.atReady });
+  expect(haptic).not.toHaveBeenCalled();
+});

@@ -443,6 +443,11 @@ button.talk-user__file::after {
 .talk-note--receipt {
   color: var(--ink-2);
 }
+/* A refusal an update would fix: its words, then Open updates under them. */
+.talk-note--update {
+  flex-direction: column;
+  align-items: center;
+}
 .talk-note--confirmed svg {
   color: var(--ok-text);
 }
@@ -642,6 +647,9 @@ button.talk-user__file::after {
 
 .composer {
   display: grid;
+  /* The width of a status line must never set the width of the message row. */
+  grid-template-columns: minmax(0, 1fr);
+  overflow-wrap: anywhere;
   gap: var(--s2);
   padding: var(--s2) max(var(--gutter), var(--safe-right)) var(--s3) max(var(--gutter), var(--safe-left));
   background: var(--bg);
@@ -1003,14 +1011,23 @@ button.talk-user__file::after {
   color: var(--ink-3);
   text-wrap: pretty;
 }
+.composer__reason {
+  margin: 0;
+  overflow-wrap: anywhere;
+}
+.composer__reason.is-clamped {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
+.composer__reason-toggle {
+  font-size: var(--text-xs);
+}
 
 /* ---- Agent sheet ------------------------------------------------------------- */
 
-.talk-agents__version {
-  font-weight: 450;
-  font-size: var(--text-sm);
-  color: var(--ink-3);
-}
 .talk-agents__off .row__title {
   color: var(--ink-2);
 }
@@ -1311,6 +1328,15 @@ button.talk-user__file::after {
   color: var(--ink-2);
   text-wrap: pretty;
 }
+/* Open updates, when a mode is off until the agent is updated. */
+.modes__update {
+  padding: var(--s2) var(--s3) var(--s3);
+  box-shadow: inset 0 1px 0 var(--line);
+}
+.modes__why + .modes__update {
+  padding-top: 0;
+  box-shadow: none;
+}
 .mode.is-off .mode__icon,
 .mode.is-off .mode__name {
   color: var(--ink-3);
@@ -1365,6 +1391,8 @@ button.talk-user__file::after {
   background: var(--bg);
   border-top: 1px solid var(--line);
 }
+/* Open updates, under a refusal an update would fix, at its own width. */
+.review-foot__update { justify-self: start; }
 .review-foot__progress,
 .review-foot__why {
   display: flex;
@@ -1400,8 +1428,7 @@ button.talk-user__file::after {
 :is(:root:not(:has(.pane)), .pane).kb-open .talk .screen__body {
   min-height: 5rem;
 }
-/* While the composer says why it can't send, that line shows in full and the
-   conversation keeps two lines. */
+/* Leave room for the send status as well as a couple of conversation lines. */
 :is(:root:not(:has(.pane)), .pane).app-tight .talk:has(.composer__hint) .screen__body {
   min-height: 3rem;
 }
@@ -1411,7 +1438,7 @@ button.talk-user__file::after {
    scrolls with the conversation, stays with the summary instead of being
    placed against the route. */
 .composer__connection summary { position: relative; min-height: var(--target); align-content: center; }
-.composer__connection p { color: var(--ink-2); }
+.composer__connection p { color: var(--ink-2); overflow-wrap: anywhere; }
 /* Typing on a phone, as in a chat app, the choices above the field step aside
    for the words; Message tools in the bar keeps them in reach. Where the
    message goes, what goes with it, and stopping the turn stay in view. */
@@ -1465,7 +1492,7 @@ button.talk-user__file::after {
     min-height: 0;
   }
   /* What Continue waits for keeps one line; Open shows its full name. */
-  :is(:root:not(:has(.pane)), .pane).app-cramped .composer__blocker > p {
+  :is(:root:not(:has(.pane)), .pane).app-cramped .composer__blocker .composer__reason.is-clamped {
     -webkit-line-clamp: 1;
     line-clamp: 1;
   }
@@ -1505,8 +1532,8 @@ button.talk-user__file::after {
    read in full. */
 .composer__blocker { display: grid; grid-template-columns: minmax(0, 1fr) auto; align-items: center; gap: var(--s3); font-size: var(--text-md); }
 /* Nothing typed can go anywhere yet: said as an error. Waiting in Next up isn't one. */
-.composer__blocker:not(.is-queued) > p { color: var(--error-text); font-weight: 650; }
-.composer__blocker > p { margin: 0; line-height: 1.3; overflow-wrap: break-word; display: -webkit-box; -webkit-box-orient: vertical; -webkit-line-clamp: 2; line-clamp: 2; overflow: hidden; }
+.composer__blocker:not(.is-queued) .composer__reason { color: var(--error-text); font-weight: 650; }
+.composer__blocker .composer__reason { line-height: 1.3; }
 .composer__blocker-actions { display: flex; flex-wrap: wrap; justify-content: end; gap: var(--s1); }
 
 .review__optional-fields { display: grid; gap: var(--s3); }
@@ -1521,7 +1548,6 @@ button.talk-user__file::after {
 
 .composer__queue.is-paused { display: grid; grid-template-columns: minmax(0, 1fr); }
 .composer__queue.is-paused .btn { justify-self: start; }
-.composer__queue-reason { margin: 0; overflow-wrap: break-word; }
 .composer__carry { margin-bottom: var(--s3); }
 
 :is(:root:not(:has(.pane)), .pane).app-tight .talk .composer { padding-block: var(--s1); gap: var(--s1); }
@@ -1641,10 +1667,56 @@ button.talk-user__file::after {
   font-size: var(--text-md);
 }
 
+/* Results from the tasks a chat started, attached to its reply. */
+.task-report {
+  display: grid;
+  gap: var(--s2);
+  margin-block: var(--s3) var(--s2);
+  overflow-wrap: anywhere;
+}
+.task-report > h2 {
+  font-size: var(--text-sm);
+  font-weight: 650;
+  color: var(--ink-2);
+}
+.task-report__list {
+  display: grid;
+  gap: var(--s2);
+  padding: 0;
+  list-style: none;
+}
+.task-report .receipt-outcome,
+.task-report__brief {
+  display: grid;
+  gap: var(--s2);
+  padding: var(--s3);
+}
+.task-report .receipt-outcome__title,
+.task-report__line h3 {
+  font-size: var(--text-md);
+  font-weight: 650;
+}
+.task-report__status {
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.task-report__brief--needs-look { border-inline-start: 4px solid var(--warn); }
+.task-report__line {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+}
+.task-report__line > div { min-width: 0; flex: 1 1 10rem; }
+
 .into-task {
   display: grid;
+  grid-template-columns: minmax(0, 1fr);
   gap: var(--s3);
   min-width: 0;
+  overflow-wrap: anywhere;
 }
 /* A list's note when it has nothing to show. */
 .talk-muted {

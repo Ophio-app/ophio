@@ -20,48 +20,28 @@ fn main() {
         "cargo:rustc-env=OPHIO_COMPILED_PERSONAL_SIGNING={}",
         u8::from(personal)
     );
-    if personal {
-        println!("cargo:rustc-cfg=ophio_personal_signing");
-    }
-    println!("cargo:rerun-if-env-changed=OPHIO_SOURCE_COMMIT");
-    let commit = env::var("OPHIO_SOURCE_COMMIT").ok().or_else(|| {
-        let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR")?).join("../..");
-        println!("cargo:rerun-if-changed={}", root.join("crates").display());
-        println!(
-            "cargo:rerun-if-changed={}",
-            root.join("Cargo.lock").display()
+    // Never pass a development fingerprint to a public build.
+    let pin = if personal {
+        println!("cargo:rerun-if-env-changed=OPHIO_PERSONAL_CERT_SHA256");
+        let pin = env::var("OPHIO_PERSONAL_CERT_SHA256").unwrap_or_default();
+        assert!(
+            pin.len() == 64 && pin.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')),
+            "OPHIO_PERSONAL_CERT_SHA256 must be 64 lowercase hex characters"
         );
-        for part in ["HEAD", "refs/heads"] {
-            let path = Command::new("git")
-                .args(["rev-parse", "--git-path", part])
-                .output()
-                .ok()?;
-            println!(
-                "cargo:rerun-if-changed={}",
-                String::from_utf8_lossy(&path.stdout).trim()
-            );
-        }
-        let status = Command::new("git")
-            .args(["status", "--porcelain", "--untracked-files=no"])
-            .output()
-            .ok()?;
-        if !status.status.success() || !status.stdout.is_empty() {
-            return None;
-        }
-        let output = Command::new("git")
-            .args(["rev-parse", "--verify", "HEAD"])
-            .output()
-            .ok()?;
-        output
-            .status
-            .success()
-            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
-    });
-    if let Some(commit) =
-        commit.filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
-    {
-        println!("cargo:rustc-env=OPHIO_SOURCE_COMMIT={commit}");
-    }
+        println!("cargo:rustc-cfg=ophio_personal_signing");
+        pin
+    } else {
+        String::new()
+    };
+    println!("cargo:rustc-env=OPHIO_COMPILED_PERSONAL_CERT_SHA256={pin}");
+    println!("cargo:rerun-if-env-changed=OPHIO_SOURCE_COMMIT");
+    // Only the private report workflow needs a Git revision. Explicitly
+    // shadow the inherited variable even for a public build in a clean clone.
+    let commit = if public { None } else { source_commit() };
+    let commit = commit
+        .filter(|s| matches!(s.len(), 40 | 64) && s.bytes().all(|b| b.is_ascii_hexdigit()))
+        .unwrap_or_default();
+    println!("cargo:rustc-env=OPHIO_SOURCE_COMMIT={commit}");
     if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return;
     }
@@ -128,4 +108,40 @@ fn windres() -> OsString {
         }
     }
     name.into()
+}
+
+fn source_commit() -> Option<String> {
+    env::var("OPHIO_SOURCE_COMMIT").ok().or_else(|| {
+        let root = PathBuf::from(env::var_os("CARGO_MANIFEST_DIR")?).join("../..");
+        println!("cargo:rerun-if-changed={}", root.join("crates").display());
+        println!(
+            "cargo:rerun-if-changed={}",
+            root.join("Cargo.lock").display()
+        );
+        for part in ["HEAD", "refs/heads"] {
+            let path = Command::new("git")
+                .args(["rev-parse", "--git-path", part])
+                .output()
+                .ok()?;
+            println!(
+                "cargo:rerun-if-changed={}",
+                String::from_utf8_lossy(&path.stdout).trim()
+            );
+        }
+        let status = Command::new("git")
+            .args(["status", "--porcelain", "--untracked-files=no"])
+            .output()
+            .ok()?;
+        if !status.status.success() || !status.stdout.is_empty() {
+            return None;
+        }
+        let output = Command::new("git")
+            .args(["rev-parse", "--verify", "HEAD"])
+            .output()
+            .ok()?;
+        output
+            .status
+            .success()
+            .then(|| String::from_utf8_lossy(&output.stdout).trim().to_owned())
+    })
 }

@@ -3,6 +3,7 @@
 mod config;
 pub mod context_links;
 mod core;
+mod delivery;
 mod discord;
 mod http;
 mod recovery;

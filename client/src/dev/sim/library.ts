@@ -55,10 +55,54 @@ export class SimLibrary {
     const message = this.errors.get(rootId);
     if (message) throw { code: "permission_denied", message };
   }
-  assertWrite(rootId: string) {
+  isNativeSetting(rootId: string, path: string): boolean {
+    const root = this.host.roots.find((r) => r.root_id === rootId);
+    if (!root) return false;
+    const full = (path ? `${root.host_path}/${path}` : root.host_path).toLowerCase();
+    const gemini = "/home/sam/.gemini";
+    if (full === `${gemini}/antigravity-cli/settings.json` ||
+        full === `${gemini}/config/config.json` ||
+        /^\/home\/sam\/\.gemini\/config\/projects\/[^/]*\.json$/.test(full)) return true;
+    const parts = full.split("/");
+    return parts.some((part, i) => {
+      const customization = /^([._]agents?)$/.test(part) ||
+        parts.slice(0, i + 1).join("/") === `${gemini}/config`;
+      const entry = parts[i + 1] ?? "";
+      return customization && (entry === "hooks" ||
+        (i + 2 === parts.length && /^(skills|plugins|rules|agents|hooks|mcp_config)\.json$/.test(entry)));
+    });
+  }
+  /** Read only in Library: Antigravity's settings, and files that make Git or
+   * an agent run commands (the computer's `ports::library::protected`, without
+   * its case folding, bare repositories or `core.hooksPath` folders). */
+  isReadOnly(rootId: string, path: string): boolean {
+    if (this.isNativeSetting(rootId, path)) return true;
+    const root = this.host.roots.find((r) => r.root_id === rootId);
+    if (!root) return false;
+    const parts = (path ? `${root.host_path}/${path}` : root.host_path).toLowerCase().split("/");
+    return parts.some((part, i) => {
+      const next = parts[i + 1];
+      const last = i + 2 === parts.length;
+      return [".git", ".husky", ".githooks", ".vscode", ".claude-plugin", ".ssh"].includes(part) ||
+        [".envrc", ".mcp.json", ".claude.json", ".gitconfig", ".pre-commit-config.yaml", "hooks.json", "gemini-extension.json",
+          ".profile", ".bashrc", ".bash_profile", ".bash_login", ".bash_logout", ".zshenv", ".zshrc", ".zprofile", ".zlogin",
+          ".zlogout", ".xprofile", ".xinitrc", ".xsessionrc"].includes(part) ||
+        (next !== undefined && (
+          (part === ".claude" && (next === "hooks" || (last && /^settings.*\.json$/.test(next)))) ||
+          (part === ".codex" && (next === "rules" || (last && /\.(toml|json)$/.test(next)))) ||
+          (part === ".gemini" && (next === "policies" || (last && next === "settings.json"))) ||
+          (part === ".cursor" && last && next.endsWith(".json")) ||
+          (part === ".config" && ["git", "autostart", "systemd", "fish", "environment.d"].includes(next)) ||
+          (part === "library" && next === "launchagents") ||
+          (part === "start menu" && next === "programs") ||
+          (["powershell", "windowspowershell"].includes(part) && last && next.endsWith("profile.ps1"))));
+    });
+  }
+  assertWrite(rootId: string, ...paths: string[]) {
     this.assertRead(rootId);
-    if (!this.host.roots.find((r) => r.root_id === rootId)?.writable)
-      throw { code: "permission_denied", message: "This folder is read only." };
+    if (!this.host.roots.find((r) => r.root_id === rootId)?.writable ||
+        paths.some((path) => this.isReadOnly(rootId, path)))
+      throw { code: "permission_denied", message: "This location is read only." };
   }
   async editOnComputer(
     rootId: string,

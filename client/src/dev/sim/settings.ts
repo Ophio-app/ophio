@@ -5,7 +5,6 @@ import type {
   CommandResult,
   DeviceRecord,
   Grants,
-  HarnessInfo,
   PendingChannelLink,
   PreviewEndpoint,
   Query,
@@ -125,39 +124,6 @@ export function settingsFixtures(
       },
     ],
   };
-}
-export function settingsHarnesses(base: HarnessInfo[]): HarnessInfo[] {
-  const example = base[0];
-  if (!example) return base;
-  return [
-    ...base,
-    {
-      ...example,
-      kind: "hermes",
-      display_name: "Hermes",
-      native_version: null,
-      integration: "not_integrated",
-      installed: {
-        state: "unknown",
-        reason: "Installation hasn’t been checked.",
-      },
-      account: {
-        state: "signed_out",
-        remedy: "Open Hermes on the computer and complete its native sign-in.",
-      },
-      models: [],
-      efforts: [],
-      capabilities: Object.fromEntries(
-        Object.keys(example.capabilities).map((k) => [
-          k,
-          {
-            state: "unsupported",
-            reason: "This agent is not connected to the app.",
-          },
-        ]),
-      ) as HarnessInfo["capabilities"],
-    },
-  ];
 }
 /** The pending link behind a code, as the computer checks it before approval. */
 function pendingLink(host: SimHost, code: string): PendingChannelLink {
@@ -335,6 +301,20 @@ export function settingsCommand(
       const preview = host.previews.find((p) => p.preview_id === c.preview_id);
       if (!preview)
         throw { code: "not_found", message: "That preview was removed." };
+      // As the computer does: only the command, and the warning, the
+      // person saw are started.
+      if (
+        c.command === "check_preview" &&
+        c.start &&
+        c.shown !== undefined &&
+        (c.shown !== preview.start ||
+          (c.warned !== undefined &&
+            c.warned !== (preview.start_sandboxed !== false)))
+      )
+        throw {
+          code: "conflict",
+          message: "The command that starts this preview changed after you saw it. Look at the new one before starting it.",
+        };
       host.previews =
         c.command === "remove_preview"
           ? host.previews.filter((p) => p.preview_id !== c.preview_id)

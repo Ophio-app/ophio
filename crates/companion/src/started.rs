@@ -1,8 +1,45 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Which local programs this companion started, from what the operating system
-//! reports about them rather than anything they say. Coding agents, the
-//! programs they run and the shells opened for a device all run as the owner's
+//! Which local programs this companion or a peer coding agent started. Coding
+//! agents, their programs and shells opened for a device can run as the owner's
 //! user, so the user id alone cannot tell them from the owner's own terminal.
+
+// Outside agents only get the person-only guard. Ophio's own programs
+// also use the filtered run commands, queries and events.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Origin {
+    Remote,
+    Owner,
+    Started,
+    /// A program in an app Ophio opened for an agent on the person's screen,
+    /// such as a terminal inside an editor, for as long as that app runs.
+    #[cfg(target_os = "linux")]
+    AgentApp,
+    #[cfg(unix)]
+    PeerAgent,
+}
+
+impl Origin {
+    pub(crate) fn is_local(self) -> bool {
+        self != Self::Remote
+    }
+
+    /// Started by Ophio, as an app opened for an agent counts too.
+    pub(crate) fn is_started(self) -> bool {
+        match self {
+            Self::Started => true,
+            #[cfg(target_os = "linux")]
+            Self::AgentApp => true,
+            _ => false,
+        }
+    }
+
+    pub(crate) fn needs_person_only_guard(self) -> bool {
+        !matches!(self, Self::Remote | Self::Owner)
+    }
+}
+
+#[cfg(unix)]
+mod peers;
 
 #[cfg(unix)]
 pub use unix::Started;
@@ -11,6 +48,7 @@ pub use windows::Started;
 
 #[cfg(unix)]
 mod unix {
+    use super::{Origin, peers};
     use std::io;
 
     /// Longest parent chain followed before a program counts as started here.
@@ -60,17 +98,55 @@ mod unix {
             })
         }
 
-        /// Whether `pid` is a program the companion started or one of theirs.
-        /// A program whose lineage cannot be read counts as started.
-        pub fn includes(&self, pid: u32) -> bool {
+        /// Classify the socket peer using the running process tree. As before,
+        /// a program whose lineage cannot be read counts as started here.
+        pub(crate) fn origin(&self, pid: Option<u32>) -> Origin {
+            let Some(pid) = pid else {
+                return Origin::Started;
+            };
             if pid == self.companion {
-                return false;
+                return Origin::Owner;
             }
             #[cfg(target_os = "linux")]
-            if cgroup(pid).is_ok_and(|peer| self.started_group(&peer)) {
-                return true;
+            if let Ok(peer) = cgroup(pid) {
+                if agent_app(&peer) {
+                    return Origin::AgentApp;
+                }
+                if self.started_group(&peer) {
+                    return Origin::Started;
+                }
             }
-            self.descends(pid).unwrap_or(true)
+            let mut lineage = Vec::new();
+            let mut current = pid;
+            for _ in 0..MAX_ANCESTORS {
+                let Ok(parent) = parent(current) else {
+                    return Origin::Started;
+                };
+                if parent == self.companion {
+                    return Origin::Started;
+                }
+                if current > 1 {
+                    lineage.push(current);
+                }
+                if parent <= 1 {
+                    // An ancestor we can't inspect counts as the person's own.
+                    // Same-user programs such as an SSH session's helper can
+                    // hide their executable, and refusing those would lock the
+                    // person out of their own terminal. It costs nothing in
+                    // strength: an agent that wants past this check can already
+                    // detach from its own process tree.
+                    return if lineage
+                        .into_iter()
+                        .any(|pid| peers::is_agent(pid).unwrap_or(false))
+                    {
+                        Origin::PeerAgent
+                    } else {
+                        Origin::Owner
+                    };
+                }
+                current = parent;
+            }
+            Origin::Started
         }
 
         /// Whether a program in cgroup `peer` was started here, by its group
@@ -91,21 +167,14 @@ mod unix {
                     .split('/')
                     .any(|name| ports::run_cgroup_companion(name).is_some())
         }
+    }
 
-        fn descends(&self, pid: u32) -> io::Result<bool> {
-            let mut current = pid;
-            for _ in 0..MAX_ANCESTORS {
-                let parent = parent(current)?;
-                if parent == self.companion {
-                    return Ok(true);
-                }
-                if parent <= 1 {
-                    return Ok(false);
-                }
-                current = parent;
-            }
-            Ok(true)
-        }
+    /// Whether cgroup `peer` is the scope of an app opened for an agent on
+    /// the person's screen, which sits beside their own apps, or below it.
+    /// What runs there keeps it however it detaches, until the app ends.
+    #[cfg(target_os = "linux")]
+    fn agent_app(peer: &str) -> bool {
+        peer.split('/').any(ports::agent_app_scope)
     }
 
     #[cfg(target_os = "linux")]
@@ -224,15 +293,56 @@ mod unix {
             )
             .unwrap();
             let grandchild = Sleeper(line.trim().parse().unwrap());
-            let result = (started.includes(shell.id()), started.includes(grandchild.0));
+            let result = (
+                started.origin(Some(shell.id())).is_started(),
+                started.origin(Some(grandchild.0)).is_started(),
+            );
             drop(grandchild);
             shell.wait().unwrap();
             assert_eq!(result, (true, true));
-            assert!(!started.includes(std::process::id()));
+            assert!(!started.origin(Some(std::process::id())).is_started());
             let parent = rustix::process::getppid().unwrap().as_raw_nonzero().get();
-            assert!(!started.includes(parent.unsigned_abs()));
+            assert!(!started.origin(Some(parent.unsigned_abs())).is_started());
             // A program that is gone counts as started.
-            assert!(started.includes(u32::MAX));
+            assert!(started.origin(Some(u32::MAX)).is_started());
+        }
+
+        #[test]
+        fn an_outside_agents_child_only_gets_the_person_guard() {
+            use std::os::unix::process::CommandExt;
+            // A fake agent name, with a real descendant and no model calls.
+            let mut shell = containment::inherit::spawn(
+                Command::new("/bin/sh")
+                    .arg0("claude")
+                    .args(["-c", "sleep 30 </dev/null >/dev/null 2>&1 & echo $!; wait"])
+                    .stdout(Stdio::piped()),
+            )
+            .unwrap();
+            let mut line = String::new();
+            std::io::BufRead::read_line(
+                &mut std::io::BufReader::new(shell.stdout.take().unwrap()),
+                &mut line,
+            )
+            .unwrap();
+            let child = Sleeper(line.trim().parse().unwrap());
+            let outside = Started {
+                companion: u32::MAX,
+                cgroup: None,
+            };
+            let peer = outside.origin(Some(child.0));
+            let own = Started::claim().unwrap().origin(Some(child.0));
+            drop(child);
+            shell.wait().unwrap();
+            assert_eq!(peer, Origin::PeerAgent);
+            assert!(peer.needs_person_only_guard());
+            assert!(!peer.is_started());
+            assert_eq!(own, Origin::Started);
+            assert!(own.needs_person_only_guard());
+            assert!(own.is_started());
+            assert_eq!(outside.origin(None), Origin::Started);
+            assert_eq!(outside.origin(Some(u32::MAX - 1)), Origin::Started);
+            assert!(!Origin::Owner.needs_person_only_guard());
+            assert!(!Origin::Remote.needs_person_only_guard());
         }
 
         #[cfg(target_os = "linux")]
@@ -248,8 +358,8 @@ mod unix {
                 cgroup: None,
                 ..own.clone()
             };
-            assert!(own.includes(sleeper.0));
-            assert!(!shared.includes(sleeper.0));
+            assert!(own.origin(Some(sleeper.0)).is_started());
+            assert!(!shared.origin(Some(sleeper.0)).is_started());
         }
 
         #[test]
@@ -258,7 +368,7 @@ mod unix {
             // companion has lost the parent that shared its group.
             let companion = Sleeper::detached();
             let started = Started::of(companion.0).unwrap();
-            assert!(!started.includes(std::process::id()));
+            assert!(!started.origin(Some(std::process::id())).is_started());
         }
 
         #[cfg(target_os = "linux")]
@@ -285,6 +395,12 @@ mod unix {
                 assert!(!started.started_group("/user.slice/ophio-run-x-0"));
                 assert!(!started.started_group("/user.slice/ophio-run-1-2-3"));
                 assert!(!started.started_group("/user.slice/my-ophio-run-1-2"));
+                // An app opened for an agent, and what it starts; never one
+                // the person opened.
+                let apps = "/user.slice/user-1000.slice/user@1000.service/app.slice";
+                assert!(agent_app(&format!("{apps}/app-ophioagent-code-0a1b.scope")));
+                assert!(!agent_app(&format!("{apps}/app-ophio-code-0a1b.scope")));
+                assert!(!started.started_group(&format!("{apps}/app-ophio-code-0a1b.scope")));
             }
             assert!(!shell.started_group("/app.slice/ophio.service"));
             assert!(service.started_group("/app.slice/ophio.service"));
@@ -313,6 +429,7 @@ mod unix {
 
 #[cfg(windows)]
 mod windows {
+    use super::Origin;
     use std::{io, sync::Arc};
 
     /// Every program the companion starts after [`Started::claim`] inherits its
@@ -326,8 +443,19 @@ mod windows {
 
         /// Whether `pid` is a program the companion started or one of theirs.
         /// A program that cannot be inspected counts as started.
-        pub fn includes(&self, pid: u32) -> bool {
+        fn includes(&self, pid: u32) -> bool {
             pid != std::process::id() && self.0.includes(pid).unwrap_or(true)
+        }
+
+        pub(crate) fn origin(&self, pid: Option<u32>) -> Origin {
+            // Native Windows still uses the companion's job. Windows reports
+            // creator PIDs, which can already be stale or reused. A peer check
+            // there needs creation-time validation and command-line inspection.
+            if pid.is_none_or(|pid| self.includes(pid)) {
+                Origin::Started
+            } else {
+                Origin::Owner
+            }
         }
     }
 }

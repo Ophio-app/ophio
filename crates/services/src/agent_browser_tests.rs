@@ -241,6 +241,7 @@ async fn bound(f: &Fixture, browser: Option<bool>) -> (TaskId, BridgeBinding) {
         .submit(
             &Caller::local_owner(),
             CommandEnvelope::new(Command::CreateTask {
+                goal: false,
                 origin: None,
                 from_chat: None,
                 github: None,
@@ -263,6 +264,7 @@ async fn bound(f: &Fixture, browser: Option<bool>) -> (TaskId, BridgeBinding) {
                 place: None,
                 browser,
                 conversation: None,
+                continue_outside: None,
                 access: None,
                 review: None,
             }),

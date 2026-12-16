@@ -394,7 +394,7 @@ mod linux {
             for (path, (.., executable)) in &m.files {
                 let expected_mode: u32 = if *executable { 0o100755 } else { 0o100644 };
                 if entries.get(path).is_none_or(|e| {
-                    pack::hex(&e[40..60]) != m.object_ids[path]
+                    m.object_ids.get(path) != Some(&pack::hex(&e[40..60]))
                         || e[24..28] != expected_mode.to_be_bytes()
                 }) {
                     changed.insert(path.clone());

@@ -936,6 +936,28 @@ async fn shutdown_is_success_even_during_preflight() {
 }
 
 #[tokio::test]
+async fn a_spent_discord_session_allowance_does_not_post_commands_again() {
+    let f = Fixture::new(ChannelKind::Discord, Exposure::Minimal).await;
+    f.server.mock.script(
+        "/gateway/bot",
+        vec![(
+            200,
+            json!({"session_start_limit":{"remaining":0,"reset_after":3_600_000}}),
+        )],
+    );
+    let endpoints = Endpoints {
+        discord_api: f.server.base.clone(),
+        ..Endpoints::default()
+    };
+    let token = Arc::new(BotToken::new("123:synthetic".into()).unwrap());
+    let result = discord::run(f.core, endpoints, token, CancellationToken::new(), &|_| {}).await;
+    assert!(matches!(result, Err(Error::Http(429))));
+    let requests = f.server.mock.requests();
+    assert!(requests.iter().any(|(p, _, _)| p == "/gateway/bot"));
+    assert!(!requests.iter().any(|(p, _, _)| p.ends_with("/commands")));
+}
+
+#[tokio::test]
 async fn corrupt_channel_store_is_not_converted_to_a_chat_reply() {
     let f = Fixture::new(ChannelKind::Telegram, Exposure::Minimal).await;
     f.hub.link(f.kind, "7", "42");

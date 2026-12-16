@@ -18,26 +18,53 @@ const KEY: &str = "agent_updates";
 // A separate transactional record shares the plain reminder budget across agents.
 const NUDGE_KEY: &str = "agent_update_nudge";
 
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, Deserialize)]
 struct Stored {
-    #[serde(flatten, serialize_with = "rollback_view")]
+    #[serde(flatten)]
     view: AgentUpdatesView,
     #[serde(default)]
     tried_at: Option<Timestamp>,
     #[serde(default)]
     notices: Vec<Notices>,
 }
-// Storage and the phone's compatibility projection have different meanings:
-// 0.2.0's stored false removes managed copies, while every current mode keeps
-// them. Leave the wire view unchanged (true only for Automatic). A rollback
-// necessarily resumes automatic updates because 0.2.0 has no keep-only mode.
-fn rollback_view<S: serde::Serializer>(
-    view: &AgentUpdatesView,
-    serializer: S,
-) -> Result<S::Ok, S::Error> {
-    let mut legacy = view.clone();
-    legacy.enabled = true;
-    legacy.serialize(serializer)
+
+// Storage and the phone's projection differ: 0.2.0's stored false removes
+// managed copies, while every current mode keeps them. Older companions also
+// cannot read Antigravity inside either legacy array. Write its state outside
+// those arrays; the current companion restores it before serving the phone.
+impl Serialize for Stored {
+    fn serialize<S: serde::Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        #[derive(Serialize)]
+        struct Projected<'a> {
+            #[serde(flatten)]
+            view: AgentUpdatesView,
+            tried_at: Option<Timestamp>,
+            notices: Vec<&'a Notices>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            antigravity_copy: Option<AgentCopy>,
+            #[serde(skip_serializing_if = "Option::is_none")]
+            antigravity_notices: Option<&'a Notices>,
+        }
+        let mut view = self.view.clone();
+        view.enabled = true;
+        let antigravity_copy = view
+            .agents
+            .iter()
+            .position(|copy| copy.harness == HarnessKind::Antigravity)
+            .map(|index| view.agents.remove(index));
+        let (antigravity, notices): (Vec<_>, Vec<_>) = self
+            .notices
+            .iter()
+            .partition(|notices| notices.harness == HarnessKind::Antigravity);
+        Projected {
+            view,
+            tried_at: self.tried_at,
+            notices,
+            antigravity_copy,
+            antigravity_notices: antigravity.into_iter().next(),
+        }
+        .serialize(serializer)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -76,12 +103,23 @@ fn load(r: &store::Read<'_>) -> store::Result<Stored> {
             "notify"
         });
     }
+    let object = value.as_object_mut().expect("checked above");
+    let antigravity_copy = object
+        .remove("antigravity_copy")
+        .and_then(|v| serde_json::from_value::<AgentCopy>(v).ok())
+        .filter(|copy| copy.harness == HarnessKind::Antigravity);
+    let antigravity_notices = object
+        .remove("antigravity_notices")
+        .and_then(|v| serde_json::from_value::<Notices>(v).ok())
+        .filter(|notices| notices.harness == HarnessKind::Antigravity);
     let mut stored: Stored = serde_json::from_value(value).unwrap_or_else(|_| {
         tracing::warn!(
             "Agent update settings cannot be read; using Notify without automatic installs"
         );
         Stored::default()
     });
+    stored.view.agents.extend(antigravity_copy);
+    stored.notices.extend(antigravity_notices);
     stored.view.enabled = stored.view.mode == AgentUpdateMode::Automatic;
     for copy in &mut stored.view.agents {
         if copy.version.is_some() {
@@ -118,12 +156,9 @@ impl CompanionHub {
         view.supported = self.agent_copies_supported();
         view.checking = self.inner.agent_checks.load(Ordering::SeqCst) > 0;
         let infos: Vec<HarnessInfo> = self
-            .read(|r| r.get("meta", "harnesses"))?
+            .read(|r| r.get("meta", crate::CATALOG))?
             .unwrap_or_default();
-        for info in infos
-            .iter()
-            .filter(|i| matches!(i.kind, HarnessKind::ClaudeCode | HarnessKind::Codex))
-        {
+        for info in infos.iter().filter(|i| manages_updates(i.kind)) {
             if !view.agents.iter().any(|a| a.harness == info.kind) {
                 view.agents.push(AgentCopy {
                     harness: info.kind,
@@ -209,13 +244,14 @@ impl CompanionHub {
             .into());
         }
         if let Some(kind) = harness {
-            if !matches!(kind, HarnessKind::ClaudeCode | HarnessKind::Codex) {
+            if !manages_updates(kind) {
                 return Err(
                     error(ErrorCode::Unsupported, "Ophio cannot update this agent.").into(),
                 );
             }
             let stored = load(&tx.read())?;
-            let infos: Vec<HarnessInfo> = tx.read().get("meta", "harnesses")?.unwrap_or_default();
+            let infos: Vec<HarnessInfo> =
+                tx.read().get("meta", crate::CATALOG)?.unwrap_or_default();
             if !stored
                 .view
                 .agents
@@ -256,7 +292,7 @@ impl CompanionHub {
                 let _one = hub.inner.agent_updates.lock().await;
                 let now = hub.inner.clock.now();
                 let stored = hub.read(load)?;
-                let before_infos: Vec<HarnessInfo> = hub.read(|r| r.get("meta", "harnesses"))?.unwrap_or_default();
+                let before_infos: Vec<HarnessInfo> = hub.read(|r| r.get("meta", crate::CATALOG))?.unwrap_or_default();
                 if matches!(request, Request::Scheduled) && !scheduled_due(&stored, now) { return Ok(()); }
                 // Persist before asking, so restarting does not create a check loop.
                 hub.write(|tx| { let mut s = load(&tx.read())?; s.tried_at = Some(now); tx.put("meta", KEY, &s) })?;
@@ -272,7 +308,7 @@ impl CompanionHub {
                 let now = hub.inner.clock.now();
                 hub.write(|tx| {
                     let mut saved = load(&tx.read())?;
-                    let infos: Vec<HarnessInfo> = tx.read().get("meta", "harnesses")?.unwrap_or_default();
+                    let infos: Vec<HarnessInfo> = tx.read().get("meta", crate::CATALOG)?.unwrap_or_default();
                     for state in states {
                         let old = saved.view.agents.iter().find(|a| a.harness == state.harness).cloned();
                         let info = infos.iter().find(|i| i.kind == state.harness);
@@ -520,10 +556,17 @@ fn model_names(ids: &[String]) -> String {
         .collect::<Vec<_>>()
         .join(", ")
 }
+fn manages_updates(harness: HarnessKind) -> bool {
+    matches!(
+        harness,
+        HarnessKind::ClaudeCode | HarnessKind::Codex | HarnessKind::Antigravity
+    )
+}
 fn name(harness: HarnessKind) -> &'static str {
     match harness {
         HarnessKind::ClaudeCode => "Claude Code",
         HarnessKind::Codex => "Codex",
+        HarnessKind::Antigravity => "Antigravity",
         _ => "this agent",
     }
 }
@@ -590,6 +633,8 @@ fn notice(
         alert: None,
         alert_handled_at: None,
         new_version: None,
+        schedule_digest: false,
+        schedule_digest_deferred: false,
         agent_update: Some(agent_update),
     };
     let id = item.attention_id;
@@ -650,7 +695,7 @@ mod tests {
     fn items(db: &mut store::Store) -> Vec<AttentionItem> {
         db.read(|r| r.list("attention")).unwrap()
     }
-    // Faithfully reproduced storage readers from 755d609d:
+    // Storage readers matching version 0.2.0:
     // crates/protocol/src/agent_updates.rs (AgentUpdatesView and AgentCopy).
     // Unknown fields are ignored, and every view field is required.
     #[derive(Default, Serialize, Deserialize)]
@@ -663,10 +708,16 @@ mod tests {
     }
     #[derive(Serialize, Deserialize)]
     struct Release020Copy {
-        harness: HarnessKind,
+        harness: LegacyHarness,
         version: Option<String>,
         checked_at: Option<Timestamp>,
         problem: Option<String>,
+    }
+    #[derive(Debug, PartialEq, Serialize, Deserialize)]
+    #[serde(rename_all = "snake_case")]
+    enum LegacyHarness {
+        ClaudeCode,
+        Codex,
     }
     fn stored_bytes(db: &Db) -> Vec<u8> {
         // Read the exact JSON text written by tx.put, without reserializing it.
@@ -703,7 +754,7 @@ mod tests {
                 .unwrap();
             let bytes = stored_bytes(&db);
             let old: Release020View = serde_json::from_slice(&bytes).unwrap();
-            // 755d609d services/src/agent_updates.rs passes precisely this bool
+            // Version 0.2.0 passes precisely this bool
             // to updater.apply; companion/src/agent_updates.rs::agent removes
             // CURRENT and prunes the copies when it is false.
             assert!(old.enabled, "{mode:?} must not ask 0.2.0 to remove copies");
@@ -731,6 +782,53 @@ mod tests {
             assert_eq!(db.read(load).unwrap().view.mode, AgentUpdateMode::Notify);
         }
     }
+    #[test]
+    fn antigravity_update_state_preserves_the_legacy_agents_and_the_current_policy() {
+        #[derive(Deserialize)]
+        struct PreviousNotice {
+            harness: LegacyHarness,
+        }
+        #[derive(Deserialize)]
+        struct PreviousState {
+            #[serde(flatten)]
+            view: Release020View,
+            notices: Vec<PreviousNotice>,
+        }
+        let mut db = db();
+        let mut claude = copy();
+        claude.version = Some("2.0.0".into());
+        let mut antigravity = claude.clone();
+        antigravity.harness = HarnessKind::Antigravity;
+        antigravity.version = Some("1.5.13".into());
+        let mut antigravity_notices = notices();
+        antigravity_notices.harness = HarnessKind::Antigravity;
+        antigravity_notices.told.push("earlier notice".into());
+        let saved = Stored {
+            view: AgentUpdatesView {
+                mode: AgentUpdateMode::Never,
+                agents: vec![antigravity, claude],
+                ..AgentUpdatesView::default()
+            },
+            notices: vec![antigravity_notices, notices()],
+            ..Stored::default()
+        };
+        db.write(Timestamp(0), |tx| tx.put("meta", KEY, &saved))
+            .unwrap();
+        let old: PreviousState = serde_json::from_slice(&stored_bytes(&db)).unwrap();
+        assert!(old.view.enabled);
+        assert_eq!(old.view.agents.len(), 1);
+        assert_eq!(old.view.agents[0].harness, LegacyHarness::ClaudeCode);
+        assert_eq!(old.notices.len(), 1);
+        assert_eq!(old.notices[0].harness, LegacyHarness::ClaudeCode);
+        let fresh = db.read(load).unwrap();
+        assert!(!fresh.view.enabled);
+        assert_eq!(fresh.view.mode, AgentUpdateMode::Never);
+        assert_eq!(fresh.view.agents.len(), 2);
+        assert_eq!(fresh.view.agents[1].harness, HarnessKind::Antigravity);
+        assert_eq!(fresh.view.agents[1].version.as_deref(), Some("1.5.13"));
+        assert_eq!(fresh.notices[1].told, ["earlier notice"]);
+    }
+
     #[test]
     fn rollback_020_default_and_legacy_migrations_write_safe_bytes() {
         let mut db = db();

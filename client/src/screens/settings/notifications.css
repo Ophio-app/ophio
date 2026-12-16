@@ -173,6 +173,25 @@
 }
 .notif-computers__row--warn .notif-computers__state { color: var(--warn-text); }
 
+.notif-away-toggle:has(input:disabled) {
+  color: var(--ink-3);
+}
+.notif-away-apps.settings-stack {
+  gap: 0;
+}
+.notif-away-computer {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s1) var(--s2);
+  overflow-wrap: anywhere;
+}
+.notif-away-computer + .notif-away-computer {
+  border-top: 1px solid var(--line);
+  padding-top: var(--s2);
+}
+
 .notif-computer + .notif-computer {
   margin-top: var(--s4);
 }

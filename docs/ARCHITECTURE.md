@@ -390,7 +390,10 @@ Watching is read-only by default. Managed input requires a lease:
   watches the target; once it lapses, the run's next input action waits up to
   10 minutes for the person to resume it, then is refused with a fresh
   observation required;
-- a companion restart changes the boot epoch and voids all leases.
+- a companion restart voids every lease from the previous run. The desktop
+  notification names only holders from the current run. Local Stop releases
+  all screens before updating that notification: it disappears once control
+  is released, but stays visible if a current lease's release is unconfirmed.
 
 Model observation (screenshots delivered to an agent) is a separate lifecycle
 from input. A *private step* stops agent input and managed screenshots, reports
@@ -473,8 +476,11 @@ agent.
 
 A limited chat also runs in a sandbox (`crates/sandbox`: bubblewrap on Linux,
 the Mac's own sandbox on a Mac; Windows has none), with its own copy of the
-agent's settings folder in the conversation's `state/native`. Only the
-provider credential file is shared to write. The person's instructions and
+agent's settings folder in the conversation's `state/native`. On Linux the
+provider sign-in is a copy of the agent's own part of the person's file, kept
+in step with it while the run lasts; a renewal goes back only once it is
+checked to renew the same sign-in. On a Mac the provider credential file is
+shared to write. The person's instructions and
 skills come from a short allowlist (`crates/sandbox/src/setup.rs`) and are
 shared read-only. Each one is resolved through at most one link, refused if it
 reaches anything private or broad, checked without reading its contents and

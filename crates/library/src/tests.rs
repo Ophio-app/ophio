@@ -236,6 +236,41 @@ async fn search_deadline_also_bounds_reading_a_folder() {
 }
 
 #[tokio::test]
+async fn search_skips_gits_own_folder_in_any_letter_case() {
+    let temp = tempfile::tempdir().unwrap();
+    let root = temp.path().join("root");
+    for folder in [".git", ".GIT", ".Git", "docs"] {
+        fs::create_dir_all(root.join(folder)).unwrap();
+        fs::write(root.join(folder).join("notes.md"), "needle").unwrap();
+    }
+    let library = FsLibrary::new(
+        LibraryConfig::new(temp.path().join("data"), temp.path().join("home")),
+        Arc::new(TestClock {
+            now: Timestamp(42),
+            instant: std::time::Instant::now(),
+        }),
+    )
+    .unwrap();
+    let id = LibraryRootId::new();
+    library
+        .set_roots(vec![RootSpec {
+            root_id: id,
+            path: root,
+            label: String::new(),
+            kind: RootKind::Project,
+            writable: true,
+            project_id: None,
+            harness: None,
+            only: None,
+        }])
+        .await
+        .unwrap();
+    let hits = library.search(Some(id), "needle", 100).await.unwrap();
+    let paths: Vec<&str> = hits.iter().map(|hit| hit.path.as_str()).collect();
+    assert_eq!(paths, ["docs/notes.md"]);
+}
+
+#[tokio::test]
 async fn recovery_review_is_revision_checked_and_cleanup_is_root_bound() {
     use protocol::library::RecoveryVersion;
     let temp = tempfile::tempdir().unwrap();

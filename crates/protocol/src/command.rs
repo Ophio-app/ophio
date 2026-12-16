@@ -236,6 +236,13 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         conversation: Option<bool>,
+        /// An outside conversation on the computer this conversation carries
+        /// on as a copy, in the same folder. Needs `conversation`, and
+        /// `harness` must be the outside conversation's agent. Advertised as
+        /// `outside_conversations_v1`.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        continue_outside: Option<crate::outside::ContinueOutside>,
         /// What a conversation's agent may read, change and reach. Omission
         /// is its own project, read-only, and the internet. Advertised as
         /// `conversation_access_v1`.
@@ -263,8 +270,17 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         review: Option<crate::review::ReviewRole>,
+        /// A conversation started as a goal: `prompt` is the goal, and the
+        /// agent works on it until it says it is done or can't go on.
+        /// Needs `conversation`. Advertised as `chat_goal_v1`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        goal: bool,
     },
-    /// Send a follow-up or steering message to a task.
+    /// Send a follow-up or steering message to a task. A chat whose reply has
+    /// ended takes a `NextTurn` message too: held while helpers the reply
+    /// started still run, and started at once when none do. Advertised as
+    /// `chat_reply_held_v1`.
     SendMessage {
         task_id: TaskId,
         text: String,
@@ -583,6 +599,22 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
         start: bool,
+        /// With `start`, the command the person was shown. The server is
+        /// started only while the preview's command is still this one, so an
+        /// agent that changes it after they read it can't have its new one
+        /// run. Older phones leave it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        shown: Option<String>,
+        /// With `shown`, whether the phone also warned the person that an
+        /// agent in a limited chat may have given that command, or that the
+        /// computer didn't record whether one did. The server is started only
+        /// while that warning is still the one due, so an agent that shows
+        /// the page again from a limited chat after they read it can't have
+        /// the same command run without it. Older phones leave it out.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        warned: Option<bool>,
     },
 
     // --- Devices and chat identities -----------------------------------
@@ -715,13 +747,32 @@ pub enum Command {
     },
     /// How the person likes agents to work with them, in every task from the
     /// next run on. Advertised as `agent_preferences_v1`.
+    SetModelToolRule {
+        rule: crate::model_tools::ModelToolRule,
+    },
     SetAgentPreferences {
         questions: bool,
+    },
+    /// Save the person’s answer, without changing anything on GitHub.
+    AnswerStarPrompt {
+        answer: crate::star_prompt::StarPromptAnswer,
     },
     /// The launch flags work starts with when nobody chose them, replacing
     /// every earlier default. Advertised as `launch_defaults_v1`.
     SetLaunchDefaults {
         defaults: Vec<crate::agent_preferences::LaunchDefault>,
+    },
+    /// Whether Øphio offers to schedule what the person keeps asking for
+    /// (`AgentPreferences.repeat_offers`). Advertised as
+    /// `repeat_offers_v1`; takes the preferences' revision as the expected one.
+    SetRepeatOffers {
+        on: bool,
+    },
+    /// Whether a chat's agent reports back on the work the chat started
+    /// once it finishes (`AgentPreferences.chat_reports`). Advertised as
+    /// `chat_reports_v1`; takes the preferences' revision as the expected one.
+    SetChatReports {
+        on: bool,
     },
     /// "Tell me when it's done" for one task, on or off: its finish,
     /// failure or reply alerts on every phone. Advertised as
@@ -742,6 +793,15 @@ pub enum Command {
         #[serde(default, skip_serializing_if = "std::ops::Not::not")]
         #[ts(as = "Option<bool>", optional)]
         types: bool,
+    },
+    /// Choose when the computer groups scheduled results (`schedule_digest_v1`).
+    SetScheduleDigestSettings {
+        settings: crate::schedules::ScheduleDigestSettings,
+    },
+    /// This exact scheduled run's Receipt was displayed to the person.
+    MarkScheduleRunOpened {
+        task_id: TaskId,
+        run_id: RunId,
     },
     // --- Checklist ------------------------------------------------------
     /// Tick a step of a checklist item off, or the whole item, or untick it.
@@ -876,6 +936,30 @@ pub enum Command {
     /// Manage the computer's accounts. Advertised as `accounts_v1`.
     Account {
         action: crate::accounts::AccountAction,
+    },
+    /// Make, change, pause, delete or run a scheduled task. Advertised as
+    /// `schedules_v1`.
+    Schedule {
+        action: crate::schedules::ScheduleAction,
+    },
+    /// Start a read-only chat about a scheduled run without changing the schedule.
+    /// Answered with [`CommandResult::TaskCreated`]. Advertised as
+    /// `scheduled_summary_chat_v1`.
+    ReplyToScheduledRun {
+        task_id: TaskId,
+        run_id: RunId,
+        text: String,
+    },
+    /// Customize a built-in scheduled-task template, or make a new one of
+    /// the person's own. Advertised as `schedule_templates_v1`.
+    ScheduleTemplate {
+        action: crate::schedule_templates::TemplateAction,
+    },
+    /// Approve selected cleanup candidates from a completed scheduled run.
+    /// Advertised as `cleanup_actions_v1`.
+    ApproveCleanup {
+        run_id: RunId,
+        candidate_ids: Vec<String>,
     },
     /// Manage the computer's agent logins. Advertised as `agent_logins_v1`.
     AgentLogin {
@@ -1050,6 +1134,20 @@ pub enum ReceiptStatus {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[ts(export)]
 pub enum CommandResult {
+    ScheduleSaved {
+        schedule_id: crate::ScheduleId,
+    },
+    /// Run now was accepted, but the start is waiting for Clean-up.
+    ScheduleStartWaiting {
+        message: String,
+    },
+    /// The person's own template file, made or kept. `file` is where
+    /// Library opens it, absent when the templates folder isn't in Library.
+    TemplateFileMade {
+        template_id: String,
+        host_path: String,
+        file: Option<crate::launchers::CatalogFile>,
+    },
     ChecksSaved {
         approved: crate::checks::ProjectChecks,
         job_id: Option<CheckJobId>,
@@ -1242,6 +1340,41 @@ impl CommandEnvelope {
 mod compatibility_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn scheduled_run_reply_has_a_standalone_wire_command() {
+        let task_id = TaskId::new();
+        let run_id = RunId::new();
+        let command = Command::ReplyToScheduledRun {
+            task_id,
+            run_id,
+            text: "What changed?".into(),
+        };
+        let wire = json!({
+            "command": "reply_to_scheduled_run",
+            "task_id": task_id,
+            "run_id": run_id,
+            "text": "What changed?",
+        });
+        assert_eq!(serde_json::to_value(&command).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Command>(wire).unwrap(), command);
+    }
+
+    #[test]
+    fn cleanup_approval_names_the_run_and_selected_candidates_on_the_wire() {
+        let run_id = RunId::new();
+        let command = Command::ApproveCleanup {
+            run_id,
+            candidate_ids: vec!["cleanup-build".into(), "cleanup-old-worktree".into()],
+        };
+        let wire = json!({
+            "command": "approve_cleanup",
+            "run_id": run_id,
+            "candidate_ids": ["cleanup-build", "cleanup-old-worktree"],
+        });
+        assert_eq!(serde_json::to_value(&command).unwrap(), wire);
+        assert_eq!(serde_json::from_value::<Command>(wire).unwrap(), command);
+    }
 
     #[test]
     fn a_relative_deadline_is_optional_and_set_on_the_hosts_clock() {

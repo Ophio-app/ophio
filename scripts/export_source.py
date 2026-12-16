@@ -19,7 +19,7 @@ from release_common import ROOT, ReleaseError
 from source_candidate import (
     audit_archive,
     is_workflow,
-    private_terms,
+    load_private_policy,
     redact,
     resolve_revision,
     verify_archive_commit,
@@ -92,7 +92,7 @@ def export(root: Path, revision: str, destination: Path, receipt: Path) -> dict:
         raise ReleaseError("The private receipt must be outside the exported tree")
     if receipt.exists():
         raise ReleaseError("The receipt must be a new file")
-    private = private_terms(root, required=True)
+    private = load_private_policy(root, required=True)
     with tempfile.TemporaryDirectory(prefix="source-export-") as scratch:
         archive_path = Path(scratch) / "source.tar"
         committed = write_archive(root, revision, archive_path)
@@ -157,7 +157,7 @@ def export(root: Path, revision: str, destination: Path, receipt: Path) -> dict:
                     "audit_tool_sha256": file_sha256(Path(__file__).with_name("source_candidate.py")),
                     "export_tool_sha256": file_sha256(Path(__file__)),
                     "inventory_sha256": hashlib.sha256(json_bytes(inventory)).hexdigest(),
-                    "private_terms_checked": private is not None,
+                    "private_terms_checked": private.terms is not None,
                     "audit_findings": [],
                     "omitted_workflows": sorted(path for path in committed if is_workflow(path)),
                     "root_mode": "0700",

@@ -1475,7 +1475,7 @@ impl<H: Host, U: Ui> Flow<'_, H, U> {
         let mut choices = Vec::new();
         if view.supported {
             blocks.push(text(
-                "Øphio can keep its own copies of Claude Code and Codex and update the copies from Anthropic and OpenAI as new versions come out. The versions installed on this computer stay as they are. The copies take up to about 1.5 GB of disk space.",
+                "Øphio can keep its own copies of Claude Code, Codex and Antigravity and update the copies from Anthropic, OpenAI and Google as new versions come out. The versions installed on this computer stay as they are. The copies take up to about 2 GB of disk space.",
             ));
             choices.push(
                 Choice::new('a', "automatic", "Update automatically")
@@ -2124,7 +2124,7 @@ impl<H: Host, U: Ui> Flow<'_, H, U> {
                 "Øphio can tell your phone when an agent needs you or a task ends, even while the app is closed.",
             ),
             text(
-                "Nothing stays in the status bar while it waits. For alerts after you swipe the app away, the phone asks to let Øphio run without battery limits.",
+                "Nothing stays in the status bar while it waits, unless a computer is out of reach. For alerts after you swipe the app away, the phone asks to let Øphio run without battery limits.",
             ),
         ];
         let choices = vec![
@@ -2393,7 +2393,7 @@ impl<H: Host, U: Ui> Flow<'_, H, U> {
                     .recommended()
                     .detail("Right for your own phone, which you keep locked."),
                 Choice::new('e', "everyday", "Everyday").detail(
-                    "Run and answer agent tasks, watch the desktop and read the Library. Nothing that controls this computer or changes who has access.",
+                    "Run and answer agent tasks, watch the desktop and read the Library. Tasks can give agents full access to this computer.",
                 ),
                 Choice::new('c', "choose", "Choose each"),
                 Choice::new('k', "keep", "Keep it as it is"),
@@ -2460,8 +2460,8 @@ impl<H: Host, U: Ui> Flow<'_, H, U> {
             ),
             (
                 "tasks",
-                "Run agent tasks",
-                "Start, continue and stop them",
+                "Run tasks (can give full access)",
+                "Agents can run commands as you",
                 g.tasks,
             ),
             (

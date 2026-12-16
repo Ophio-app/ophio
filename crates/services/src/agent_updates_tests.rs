@@ -7,9 +7,19 @@ use std::sync::Mutex;
 /// Copies that answer at once, noting each setting they were brought in line with.
 #[derive(Debug, Default)]
 struct Copies {
+    antigravity: bool,
     asked: Mutex<Vec<bool>>,
     checks: std::sync::atomic::AtomicUsize,
     managed: std::sync::atomic::AtomicBool,
+}
+impl Copies {
+    fn kind(&self) -> HarnessKind {
+        if self.antigravity {
+            HarnessKind::Antigravity
+        } else {
+            HarnessKind::ClaudeCode
+        }
+    }
 }
 #[async_trait::async_trait]
 impl AgentUpdater for Copies {
@@ -20,7 +30,7 @@ impl AgentUpdater for Copies {
         self.asked.lock().unwrap().push(keep);
         self.managed.store(keep, Ordering::SeqCst);
         vec![CopyState {
-            harness: HarnessKind::ClaudeCode,
+            harness: self.kind(),
             version: keep.then(|| "2.0.0".into()),
             latest_version: Some("2.0.0".into()),
             update_supported: true,
@@ -32,7 +42,7 @@ impl AgentUpdater for Copies {
     async fn check(&self) -> Vec<CopyState> {
         self.checks.fetch_add(1, Ordering::SeqCst);
         vec![CopyState {
-            harness: HarnessKind::ClaudeCode,
+            harness: self.kind(),
             version: self.managed.load(Ordering::SeqCst).then(|| "2.0.0".into()),
             latest_version: Some("2.0.0".into()),
             update_supported: true,
@@ -42,7 +52,7 @@ impl AgentUpdater for Copies {
         }]
     }
     async fn update(&self, harness: HarnessKind) -> Vec<CopyState> {
-        assert_eq!(harness, HarnessKind::ClaudeCode);
+        assert_eq!(harness, self.kind());
         self.apply(true).await
     }
     fn program(&self, _: HarnessKind) -> Option<(PathBuf, Vec<(String, String)>)> {
@@ -156,6 +166,41 @@ async fn changing_the_setting_starts_a_check() {
         copies.asked.lock().unwrap().iter().all(|keep| *keep),
         "Never retains the working copy"
     );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn installed_antigravity_is_shown_and_accepts_a_manual_update() {
+    use ports::HarnessAdapter;
+    let copies = Arc::new(Copies {
+        antigravity: true,
+        ..Copies::default()
+    });
+    let f = Fixture::with(move |b| b.agent_updater(copies)).await;
+    let kind = HarnessKind::Antigravity;
+    let mut info = FakeHarness::of_kind(kind).probe().await;
+    info.native_version = Some("1.5.13\n".into());
+    f.hub
+        .write(|tx| tx.put("meta", crate::CATALOG, &vec![info]))
+        .unwrap();
+    let before = view(&f).await;
+    assert_eq!(before.agents[0].harness, kind);
+    assert_eq!(
+        before.agents[0].installed_version.as_deref(),
+        Some("1.5.13")
+    );
+    assert!(!before.agents[0].managed);
+    let receipt = f
+        .hub
+        .submit(
+            &Caller::local_owner(),
+            CommandEnvelope::new(Command::UpdateAgent { harness: kind }),
+        )
+        .await;
+    assert_eq!(receipt.error, None);
+    let after = settled(&f, Some("2.0.0")).await;
+    assert_eq!(after.agents[0].harness, kind);
+    assert!(after.agents[0].managed);
     f.close().await;
 }
 
@@ -398,6 +443,8 @@ async fn agent_news_is_taskless_and_handled_on_every_device() {
         alert: None,
         alert_handled_at: None,
         new_version: None,
+        schedule_digest: false,
+        schedule_digest_deferred: false,
         agent_update: Some(AgentUpdateNotice {
             harness: HarnessKind::Codex,
             kind: AgentUpdateNoticeKind::NewModelsAvailable,
@@ -544,6 +591,8 @@ async fn runs_welcome_questions_until_the_person_turns_them_off() {
         AgentPreferences {
             questions: false,
             launch_defaults: Vec::new(),
+            repeat_offers: true,
+            chat_reports: true,
             revision: 1
         }
     );

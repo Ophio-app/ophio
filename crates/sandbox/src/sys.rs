@@ -6,6 +6,11 @@ mod linux;
 #[cfg(target_os = "linux")]
 pub use linux::*;
 #[cfg(target_os = "linux")]
+#[path = "sys_sockets.rs"]
+mod sockets;
+#[cfg(target_os = "linux")]
+pub use sockets::*;
+#[cfg(target_os = "linux")]
 use std::os::unix::net::UnixListener;
 use std::{
     ffi::CString,
@@ -29,6 +34,13 @@ fn owned(fd: i32) -> io::Result<OwnedFd> {
         // SAFETY: successful open/openat yields a fresh owned descriptor.
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
+}
+/// A new file in memory, with no name anywhere, gone once every descriptor
+/// to it closes; `name` is only what `/proc` shows for it.
+#[cfg(target_os = "linux")]
+pub fn memory_file(name: &std::ffi::CStr) -> io::Result<File> {
+    // SAFETY: a nul-terminated name and valid flags.
+    owned(unsafe { libc::memfd_create(name.as_ptr(), libc::MFD_CLOEXEC) }).map(File::from)
 }
 fn directory(path: &Path, create: bool) -> io::Result<OwnedFd> {
     if !path.is_absolute() {
@@ -155,6 +167,34 @@ pub fn replace_history(
     path: &Path,
     write: impl FnOnce(&mut File) -> io::Result<()>,
 ) -> io::Result<()> {
+    replace_history_if(path, write, || Ok(true)).map(drop)
+}
+
+/// Check whether to publish after the replacement is complete and on disk.
+pub fn replace_history_if(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    publish: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    stage_history(path, write, publish, false)
+}
+
+/// Publish a complete new transcript, never replacing a file that appeared
+/// after the caller's last collision check.
+pub fn create_history_if(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    publish: impl FnOnce() -> io::Result<bool>,
+) -> io::Result<bool> {
+    stage_history(path, write, publish, true)
+}
+
+fn stage_history(
+    path: &Path,
+    write: impl FnOnce(&mut File) -> io::Result<()>,
+    publish: impl FnOnce() -> io::Result<bool>,
+    exclusive: bool,
+) -> io::Result<bool> {
     static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let dir = path.parent().ok_or_else(|| io::Error::other("no parent"))?;
     let parent = directory(dir, false)?;
@@ -206,27 +246,55 @@ pub fn replace_history(
     };
     let published = write(&mut file)
         .and_then(|()| file.sync_all())
-        .and_then(|()| {
+        .and_then(|()| publish())
+        .and_then(|publish| {
+            if !publish {
+                return Ok(false);
+            }
             let name = CString::new(name).map_err(io::Error::other)?;
-            // SAFETY: live directory fd and nul-terminated names in it.
+            let fd = parent.as_raw_fd();
+            // SAFETY: live directory fd and nul-terminated component names.
             let result = unsafe {
-                libc::renameat(
-                    parent.as_raw_fd(),
-                    staging.as_ptr(),
-                    parent.as_raw_fd(),
-                    name.as_ptr(),
-                )
+                if !exclusive {
+                    libc::renameat(fd, staging.as_ptr(), fd, name.as_ptr()) == 0
+                } else {
+                    #[cfg(target_os = "linux")]
+                    {
+                        libc::syscall(
+                            libc::SYS_renameat2,
+                            fd,
+                            staging.as_ptr(),
+                            fd,
+                            name.as_ptr(),
+                            libc::RENAME_NOREPLACE,
+                        ) == 0
+                    }
+                    #[cfg(target_os = "macos")]
+                    {
+                        libc::renameatx_np(
+                            fd,
+                            staging.as_ptr(),
+                            fd,
+                            name.as_ptr(),
+                            libc::RENAME_EXCL,
+                        ) == 0
+                    }
+                }
             };
-            if result < 0 {
-                Err(io::Error::last_os_error())
+            if result {
+                return Ok(true);
+            }
+            let error = io::Error::last_os_error();
+            if exclusive && error.kind() == io::ErrorKind::AlreadyExists {
+                Ok(false)
             } else {
-                Ok(())
+                Err(error)
             }
         });
-    if let Err(e) = published {
+    if !matches!(published, Ok(true)) {
         // SAFETY: live directory fd and nul-terminated name.
         unsafe { libc::unlinkat(parent.as_raw_fd(), staging.as_ptr(), 0) };
-        return Err(e);
+        return published;
     }
     // The transcript is in place now. Some filesystems can't sync a directory.
     // SAFETY: live directory descriptor.
@@ -236,7 +304,7 @@ pub fn replace_history(
             return Err(e);
         }
     }
-    Ok(())
+    Ok(true)
 }
 #[cfg(test)]
 thread_local! {
@@ -418,4 +486,38 @@ pub fn rename_at(parent: &File, from: &std::ffi::OsStr, to: &std::ffi::OsStr) ->
     let fd = parent.as_raw_fd();
     // SAFETY: live directory fd and nul-terminated names.
     done(unsafe { libc::renameat(fd, from.as_ptr(), fd, to.as_ptr()) })
+}
+/// The account's own home folder, as the system names it.
+#[cfg(target_os = "linux")]
+pub fn account_home() -> Option<std::path::PathBuf> {
+    use std::os::unix::ffi::OsStrExt;
+    // SAFETY: getuid has no preconditions.
+    let uid = unsafe { libc::getuid() };
+    let mut size = 1024;
+    loop {
+        let mut buffer = vec![0 as libc::c_char; size];
+        // SAFETY: an all-zero passwd is valid: its pointers are null.
+        let mut entry: libc::passwd = unsafe { std::mem::zeroed() };
+        let mut found = std::ptr::null_mut();
+        // SAFETY: the buffer and its length are this call's own.
+        let status = unsafe {
+            libc::getpwuid_r(
+                uid,
+                &mut entry,
+                buffer.as_mut_ptr(),
+                buffer.len(),
+                &mut found,
+            )
+        };
+        if status == libc::ERANGE && size < 1 << 20 {
+            size *= 2;
+            continue;
+        }
+        if status != 0 || found.is_null() || entry.pw_dir.is_null() {
+            return None;
+        }
+        // SAFETY: getpwuid_r filled `entry` with strings inside `buffer`.
+        let dir = unsafe { std::ffi::CStr::from_ptr(entry.pw_dir) };
+        return Some(std::ffi::OsStr::from_bytes(dir.to_bytes()).into());
+    }
 }

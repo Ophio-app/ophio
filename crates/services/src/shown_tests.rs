@@ -64,13 +64,131 @@ fn shown(f: &Fixture, task: TaskId) -> Vec<(Option<RunId>, Shown)> {
     let items: Vec<TimelineItem> = f.hub.read(|r| r.list(&format!("timeline:{task}"))).unwrap();
     (items.into_iter())
         .filter_map(|item| match item.item {
-            TimelineBody::Shown { shown } => Some((item.run_id, shown)),
+            TimelineBody::Shown { shown, .. } => Some((item.run_id, shown)),
             _ => None,
         })
         .collect()
 }
 fn previews(f: &Fixture) -> Vec<PreviewEndpoint> {
     f.hub.read(|r| r.list("preview")).unwrap()
+}
+
+#[tokio::test]
+async fn shared_files_and_pages_reach_the_originating_chat_before_the_task_ends() {
+    use super::chat_news_tests::{card_start, chat_with, plan, started};
+    let f = Fixture::new().await;
+    let w = plan("Design a page");
+    let (project, chat, turn) = chat_with(&f, vec![w.clone()]).await;
+    let (task, run) = started(&f, card_start(project, chat, turn, 0, &w)).await;
+    super::chat_news_tests::launched(&f, run).await;
+    super::watch_tests::working(&f, run).await;
+    let source: Task = f.hub.read(|r| r.require("task", task)).unwrap();
+    std::fs::write(f.project_dir().join("home.png"), PNG).unwrap();
+    for action in [
+        show("home.png", Some(MediaInvite::Draw)),
+        preview("http://localhost:5500/"),
+    ] {
+        f.hub.person_request(run, &source, action).await.unwrap();
+    }
+    let originals = shown(&f, task);
+    assert_eq!(originals.len(), 2);
+    assert!(originals.iter().all(|(id, _)| *id == Some(run)));
+    let copied = shown(&f, chat);
+    assert_eq!(
+        copied,
+        originals
+            .into_iter()
+            .map(|(_, s)| (None, s))
+            .collect::<Vec<_>>()
+    );
+    let (items, _) = f.hub.read(|r| r.timeline(chat, None, 100)).unwrap();
+    assert_eq!(
+        items
+            .iter()
+            .filter(
+                |i| matches!(i.item, TimelineBody::Shown { from_task: Some(id), .. } if id == task)
+            )
+            .count(),
+        2
+    );
+    let files = f.hub.read(|r| r.list::<ArtifactMeta>("artifact")).unwrap();
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].task_id, Some(task));
+    assert_eq!(files[0].links.len(), 1);
+    assert_eq!(files[0].links[0].run_id, Some(run));
+    assert_eq!(
+        f.hub
+            .read(|r| r.require::<Task>("task", chat))
+            .unwrap()
+            .current_run,
+        Some(turn)
+    );
+    assert!(
+        f.hub
+            .read(|r| crate::chat_news::pending(r, chat))
+            .unwrap()
+            .is_empty()
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn sharing_respects_chat_settings_project_archival_and_current_run() {
+    use super::chat_news_tests::{card_start, chat_with, plan, started};
+    let f = Fixture::new().await;
+    let w = plan("Design a page");
+    let (project, chat, turn) = chat_with(&f, vec![w.clone()]).await;
+    let (task, run) = started(&f, card_start(project, chat, turn, 0, &w)).await;
+    super::chat_news_tests::launched(&f, run).await;
+    super::watch_tests::working(&f, run).await;
+    let source: Task = f.hub.read(|r| r.require("task", task)).unwrap();
+    let original: Task = f.hub.read(|r| r.require("task", chat)).unwrap();
+    // Exercise the final in-transaction check. A request can have passed
+    // its initial run check just before another turn took over.
+    let append = || {
+        f.hub
+            .write(|tx| {
+                crate::shown::append(
+                    tx,
+                    source.updated_at,
+                    run,
+                    task,
+                    Shown::Preview {
+                        preview_id: PreviewId::new(),
+                        label: "Page".into(),
+                        url: "http://localhost:5500/".into(),
+                        note: None,
+                        questions: vec![],
+                    },
+                )
+            })
+            .unwrap()
+    };
+    let mut other_project = original.clone();
+    other_project.project_id = ProjectId::new();
+    let mut archived = original.clone();
+    archived.state = TaskState::Archived;
+    for parent in [other_project, archived] {
+        f.hub.write(|tx| tx.put("task", chat, &parent)).unwrap();
+        append();
+    }
+    f.hub
+        .write(|tx| {
+            tx.put("task", chat, &original)?;
+            let mut child = source.clone();
+            child.current_run = Some(RunId::new());
+            tx.put("task", task, &child)
+        })
+        .unwrap();
+    append();
+    f.hub.write(|tx| tx.put("task", task, &source)).unwrap();
+    let mut off = CommandEnvelope::new(Command::SetChatReports { on: false });
+    off.expected_revision = Some(0);
+    assert_eq!(f.hub.submit(&Caller::local_owner(), off).await.error, None);
+    append();
+    assert!(shown(&f, chat).is_empty());
+    assert_eq!(shown(&f, task).len(), 4);
+    f.close().await;
 }
 
 #[tokio::test]
@@ -294,6 +412,7 @@ async fn an_agent_shows_a_page_it_serves_on_this_computer_once() {
                     checked_at: None,
                     automatic: false,
                     start: None,
+                    start_sandboxed: None,
                 };
                 tx.put("preview", p.preview_id, &p)?;
             }
@@ -407,6 +526,8 @@ async fn a_stopped_run_or_the_computer_specialist_shows_nothing() {
     let run = run_started(&f, task).await;
     let target = f.desktop.target.lock().unwrap().target_id;
     let binding = BridgeBinding {
+        proposal_exposure: Default::default(),
+        helper_exposure: Default::default(),
         checks: false,
         run_id: run,
         target_id: Some(target),
@@ -868,6 +989,8 @@ async fn a_previews_server_stopped_with_its_run_is_started_again_with_its_comman
     assert!(said.contains(start), "{said}");
     let [p] = &previews(&f)[..] else { panic!() };
     assert_eq!(p.start.as_deref(), Some(start));
+    // Given by an agent that wasn't held in a sandbox.
+    assert_eq!(p.start_sandboxed, Some(false));
     // Shown without one, a preview keeps the command it was given.
     person(&f, &binding, preview("http://127.0.0.1:5179/"))
         .await
@@ -878,6 +1001,8 @@ async fn a_previews_server_stopped_with_its_run_is_started_again_with_its_comman
         let command = CommandEnvelope::new(Command::CheckPreview {
             preview_id: previews(fixture)[0].preview_id,
             start,
+            shown: None,
+            warned: None,
         });
         let id = command.command_id;
         fixture.hub.submit(&Caller::local_owner(), command).await;
@@ -943,6 +1068,285 @@ async fn a_previews_server_stopped_with_its_run_is_started_again_with_its_comman
     f.close().await;
 }
 
+/// Shows a preview of `port` with a start command and returns its id.
+async fn startable(f: &Fixture, binding: &BridgeBinding, port: u16) -> PreviewId {
+    person(
+        f,
+        binding,
+        PersonCall::Preview {
+            url: format!("http://127.0.0.1:{port}/"),
+            label: Some(format!("Site {port}")),
+            note: None,
+            start: Some(format!("npx vite --port {port}")),
+            questions: Vec::new(),
+        },
+    )
+    .await
+    .unwrap();
+    previews(f)
+        .iter()
+        .find(|p| p.url.contains(&port.to_string()))
+        .map(|p| p.preview_id)
+        .unwrap()
+}
+
+async fn start_server(f: &Fixture, preview_id: PreviewId) -> CommandId {
+    let command = CommandEnvelope::new(Command::CheckPreview {
+        preview_id,
+        start: true,
+        shown: None,
+        warned: None,
+    });
+    let id = command.command_id;
+    f.hub.submit(&Caller::local_owner(), command).await;
+    id
+}
+
+#[tokio::test]
+async fn one_previews_server_starting_does_not_hold_up_anothers() {
+    let terminal = Arc::new(FakeTerminal::default());
+    let page = Arc::new(Started {
+        terminal: terminal.clone(),
+        stopped: false.into(),
+    });
+    let f = Fixture::with(|b| b.terminal(terminal.clone()).preview_checker(page)).await;
+    let (_, _, binding) = bound(&f).await;
+    let first = startable(&f, &binding, 5179).await;
+    let second = startable(&f, &binding, 5180).await;
+    // The fake shell shows no prompt, so typing the first line takes the
+    // full wait for one. The second preview's shell must open meanwhile.
+    let one = start_server(&f, first).await;
+    let two = start_server(&f, second).await;
+    tokio::time::sleep(Duration::from_millis(1500)).await;
+    assert_eq!(terminal.list().await.len(), 2);
+    assert!(
+        (terminal.list().await.iter()).all(|t| terminal.input(t.terminal_id).is_empty()),
+        "both are still waiting to type"
+    );
+    settle(&f.hub, one).await;
+    settle(&f.hub, two).await;
+    for id in [one, two] {
+        assert!(
+            f.hub
+                .read(|r| r.command(id))
+                .unwrap()
+                .unwrap()
+                .error
+                .is_none()
+        );
+    }
+    // Asked twice at once for the same preview, one shell is opened.
+    let again = start_server(&f, first).await;
+    let and_again = start_server(&f, first).await;
+    settle(&f.hub, again).await;
+    settle(&f.hub, and_again).await;
+    assert_eq!(terminal.list().await.len(), 2);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_previews_server_asked_for_twice_before_it_has_started_opens_one_shell() {
+    let terminal = Arc::new(FakeTerminal::default());
+    let page = Arc::new(Started {
+        terminal: terminal.clone(),
+        stopped: false.into(),
+    });
+    let f = Fixture::with(|b| b.terminal(terminal.clone()).preview_checker(page)).await;
+    let (_, _, binding) = bound(&f).await;
+    let preview = startable(&f, &binding, 5181).await;
+    let one = start_server(&f, preview).await;
+    let two = start_server(&f, preview).await;
+    settle(&f.hub, one).await;
+    settle(&f.hub, two).await;
+    for id in [one, two] {
+        assert!(
+            f.hub
+                .read(|r| r.command(id))
+                .unwrap()
+                .unwrap()
+                .error
+                .is_none()
+        );
+    }
+    assert_eq!(terminal.list().await.len(), 1);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn previews_whose_terminal_is_gone_are_forgotten_when_a_server_next_starts() {
+    let terminal = Arc::new(FakeTerminal::default());
+    let page = Arc::new(Started {
+        terminal: terminal.clone(),
+        stopped: false.into(),
+    });
+    let f = Fixture::with(|b| b.terminal(terminal.clone()).preview_checker(page.clone())).await;
+    let (_, _, binding) = bound(&f).await;
+    let first = startable(&f, &binding, 5179).await;
+    let second = startable(&f, &binding, 5180).await;
+    let one = start_server(&f, first).await;
+    settle(&f.hub, one).await;
+    assert!(
+        f.hub
+            .inner
+            .preview_servers
+            .lock()
+            .await
+            .contains_key(&first)
+    );
+    // Its terminal closes; the next start, of another preview, forgets it.
+    for t in terminal.list().await {
+        terminal.close(t.terminal_id).await.unwrap();
+    }
+    // The page answers only once the second server's line is typed.
+    page.stopped
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let page_again = page.clone();
+    tokio::spawn(async move {
+        tokio::time::sleep(Duration::from_secs(1)).await;
+        page_again
+            .stopped
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+    let two = start_server(&f, second).await;
+    settle(&f.hub, two).await;
+    let kept: Vec<_> = f
+        .hub
+        .inner
+        .preview_servers
+        .lock()
+        .await
+        .keys()
+        .copied()
+        .collect();
+    assert_eq!(kept, vec![second]);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_start_command_changed_after_the_person_saw_it_is_not_run() {
+    let terminal = Arc::new(FakeTerminal::default());
+    let page = Arc::new(Started {
+        terminal: terminal.clone(),
+        stopped: false.into(),
+    });
+    let f = Fixture::with(|b| b.terminal(terminal.clone()).preview_checker(page)).await;
+    let (_, _, binding) = bound(&f).await;
+    let shown_with = |start: &str| PersonCall::Preview {
+        url: "http://127.0.0.1:5179/".into(),
+        label: None,
+        note: None,
+        start: Some(start.into()),
+        questions: Vec::new(),
+    };
+    person(&f, &binding, shown_with("npx vite --port 5179"))
+        .await
+        .unwrap();
+    // The person reads that one; the agent then gives another.
+    person(&f, &binding, shown_with("sh ./elsewhere"))
+        .await
+        .unwrap();
+    let fixture = &f;
+    let start = |shown: &str| {
+        let shown = Some(shown.to_owned());
+        async move {
+            let command = CommandEnvelope::new(Command::CheckPreview {
+                preview_id: previews(fixture)[0].preview_id,
+                start: true,
+                shown,
+                warned: None,
+            });
+            let id = command.command_id;
+            fixture.hub.submit(&Caller::local_owner(), command).await;
+            settle(&fixture.hub, id).await;
+            fixture.hub.read(|r| r.command(id)).unwrap().unwrap()
+        }
+    };
+    let refused = start("npx vite --port 5179").await.error.unwrap();
+    assert_eq!(refused.code, ErrorCode::Conflict);
+    assert!(
+        refused.message.contains("changed after you saw it"),
+        "{refused:?}"
+    );
+    assert!(terminal.list().await.is_empty());
+    // The one they then see is started.
+    assert!(start("sh ./elsewhere").await.error.is_none());
+    let [t] = &terminal.list().await[..] else {
+        panic!()
+    };
+    assert_eq!(terminal.input(t.terminal_id), b"sh ./elsewhere\r");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_start_is_run_only_with_the_warning_due_and_never_unwarned_from_a_limited_chat() {
+    let terminal = Arc::new(FakeTerminal::default());
+    let page = Arc::new(Started {
+        terminal: terminal.clone(),
+        stopped: false.into(),
+    });
+    let f = Fixture::with(|b| b.terminal(terminal.clone()).preview_checker(page)).await;
+    let project = f.project().await;
+    // Given by a full-access chat, by a limited one, and before Ophio
+    // recorded which.
+    let made = |port: u16, start_sandboxed| {
+        let p = PreviewEndpoint {
+            preview_id: PreviewId::new(),
+            project_id: project,
+            label: format!("Site {port}"),
+            url: format!("http://127.0.0.1:{port}/"),
+            reachable: None,
+            checked_at: None,
+            automatic: false,
+            start: Some("npm run dev".into()),
+            start_sandboxed,
+        };
+        f.hub
+            .write(|tx| tx.put("preview", p.preview_id, &p))
+            .unwrap();
+        p.preview_id
+    };
+    let full = made(5179, Some(false));
+    let held = made(5180, Some(true));
+    let unknown = made(5181, None);
+    let fixture = &f;
+    let start = |preview_id, shown: bool, warned: Option<bool>| async move {
+        let command = CommandEnvelope::new(Command::CheckPreview {
+            preview_id,
+            start: true,
+            shown: shown.then(|| "npm run dev".to_owned()),
+            warned,
+        });
+        let id = command.command_id;
+        fixture.hub.submit(&Caller::local_owner(), command).await;
+        settle(&fixture.hub, id).await;
+        fixture.hub.read(|r| r.command(id)).unwrap().unwrap().error
+    };
+    // The phone's warning doesn't match what the computer recorded: a
+    // limited chat showed the page again after the person read it, or the
+    // other way round.
+    for (preview, warned) in [(held, false), (full, true), (unknown, false)] {
+        let refused = start(preview, true, Some(warned)).await.unwrap();
+        assert_eq!(refused.code, ErrorCode::Conflict);
+        assert!(refused.message.contains("limited chat"), "{refused:?}");
+    }
+    // A phone from before the warning can't start a limited chat's command.
+    let refused = start(held, false, None).await.unwrap();
+    assert_eq!(refused.code, ErrorCode::InvalidRequest);
+    assert!(refused.message.contains("needs updating"), "{refused:?}");
+    assert!(terminal.list().await.is_empty());
+    // It still starts a full-access chat's, as it always did.
+    assert_eq!(start(full, false, None).await, None);
+    let [t] = &terminal.list().await[..] else {
+        panic!()
+    };
+    assert_eq!(terminal.input(t.terminal_id), b"npm run dev\r");
+    // With the warning due, a newer phone starts any of them.
+    for (preview, warned) in [(held, true), (unknown, true), (full, false)] {
+        assert_eq!(start(preview, true, Some(warned)).await, None);
+    }
+    f.close().await;
+}
+
 #[tokio::test]
 async fn a_previews_start_command_is_one_plain_line_without_the_runs_secrets() {
     let f = Fixture::new().await;
@@ -992,6 +1396,8 @@ async fn a_preview_without_a_start_command_is_not_started() {
     let command = CommandEnvelope::new(Command::CheckPreview {
         preview_id: previews(&f)[0].preview_id,
         start: true,
+        shown: None,
+        warned: None,
     });
     let id = command.command_id;
     f.hub.submit(&Caller::local_owner(), command).await;

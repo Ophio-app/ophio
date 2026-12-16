@@ -507,9 +507,12 @@ impl<B: Backend, E: Events> Tui<B, E> {
             KeyCode::Char('u') if control => text.clear(),
             KeyCode::Char('w') if control => {
                 let kept = text.trim_end().len();
+                // After the space, however many bytes it takes, such as a
+                // pasted no-break space.
                 let word = text[..kept]
-                    .rfind(char::is_whitespace)
-                    .map_or(0, |at| at + 1);
+                    .char_indices()
+                    .rfind(|(_, c)| c.is_whitespace())
+                    .map_or(0, |(at, c)| at + c.len_utf8());
                 text.truncate(word);
             }
             KeyCode::Char(c)

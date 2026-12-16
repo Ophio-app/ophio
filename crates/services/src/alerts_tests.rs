@@ -21,6 +21,8 @@ fn attention(task_id: TaskId, kind: AttentionKind, at: i64, resolved: bool) -> A
         account_id: None,
         alert: None,
         alert_handled_at: None,
+        schedule_digest: false,
+        schedule_digest_deferred: false,
         agent_update: None,
         new_version: None,
     }
@@ -202,6 +204,7 @@ async fn a_waiting_question_comes_with_its_words_and_choices_when_the_phone_can_
     };
     let approval = |questions: Vec<ApprovalQuestion>, detail: Option<&str>| Approval {
         headline: None,
+        why_asked: None,
         facts: Vec::new(),
         approval_id: ApprovalId::new(),
         run_id: RunId::new(),
@@ -209,7 +212,7 @@ async fn a_waiting_question_comes_with_its_words_and_choices_when_the_phone_can_
         project_id,
         native_request_id: "native".into(),
         kind: ApprovalKind::Question,
-        title: "Create a private clankerhub repo?".into(),
+        title: "Create a private sample-project repo?".into(),
         detail: detail.map(Into::into),
         detail_lines: vec![],
         questions,
@@ -249,7 +252,7 @@ async fn a_waiting_question_comes_with_its_words_and_choices_when_the_phone_can_
     // One question: its words, its choices, and what to answer it by.
     let one = approval(
         vec![asked(
-            "Create a private clankerhub repo?",
+            "Create a private sample-project repo?",
             vec![option("Yes, private"), option("Not yet")],
         )],
         None,
@@ -259,8 +262,8 @@ async fn a_waiting_question_comes_with_its_words_and_choices_when_the_phone_can_
         Some(AlertQuestion {
             approval_id: one.approval_id,
             revision: 3,
-            text: "Create a private clankerhub repo?".into(),
-            asked: Some("Create a private clankerhub repo?".into()),
+            text: "Create a private sample-project repo?".into(),
+            asked: Some("Create a private sample-project repo?".into()),
             choices: vec!["Yes, private".into(), "Not yet".into()],
         })
     );
@@ -290,7 +293,7 @@ async fn a_waiting_question_comes_with_its_words_and_choices_when_the_phone_can_
     assert_eq!(words.asked, None);
     let bare = approval(vec![], None);
     let words = alert_of(&bare, &device).await.question.unwrap();
-    assert_eq!(words.text, "Create a private clankerhub repo?");
+    assert_eq!(words.text, "Create a private sample-project repo?");
     let long = approval(vec![], Some(&"y".repeat(5000)));
     let words = alert_of(&long, &device).await.question.unwrap();
     assert_eq!(

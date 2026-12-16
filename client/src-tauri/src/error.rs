@@ -16,6 +16,18 @@ pub enum Error {
     /// The computer is reached over Tailscale and this phone is not on it.
     #[error("This phone isn’t connected to Tailscale. Turn Tailscale on to reach the computer.")]
     NoTailscale,
+    #[error(
+        "Local network access is off, and this phone isn’t connected to Tailscale. Allow Nearby devices in Android Settings or turn on Tailscale to reach the computer."
+    )]
+    NoTailscaleWithLocalNetworkOff,
+    #[error(
+        "Local network access is off, and Øphio couldn’t reach the computer another way. Allow Nearby devices in Android Settings or check the computer’s other connection."
+    )]
+    AlternateUnreachableWithLocalNetworkOff,
+    #[error(
+        "Android is blocking Øphio from reaching this computer over Wi-Fi. Allow Nearby devices in Android Settings."
+    )]
+    LocalNetworkPermission,
     #[error("The connection closed before the computer confirmed the operation.")]
     Closed,
     #[error("The computer did not answer in time.")]
@@ -66,9 +78,13 @@ impl Error {
     pub fn code(&self) -> ErrorCode {
         match self {
             Self::CertificateMismatch | Self::Unauthenticated => ErrorCode::Unauthenticated,
-            Self::Unreachable | Self::NoTailscale | Self::Closed | Self::Busy => {
-                ErrorCode::TemporarilyUnavailable
-            }
+            Self::Unreachable
+            | Self::NoTailscale
+            | Self::NoTailscaleWithLocalNetworkOff
+            | Self::AlternateUnreachableWithLocalNetworkOff
+            | Self::Closed
+            | Self::Busy => ErrorCode::TemporarilyUnavailable,
+            Self::LocalNetworkPermission => ErrorCode::PermissionDenied,
             Self::Timeout => ErrorCode::Expired,
             Self::NotPaired => ErrorCode::NotFound,
             Self::Incompatible => ErrorCode::IncompatibleVersion,
@@ -87,6 +103,7 @@ impl Error {
     pub fn failure(&self) -> Option<&'static str> {
         match self {
             Self::NotPaired => Some("not_paired"),
+            Self::LocalNetworkPermission => Some("local_network_permission"),
             Self::Unauthenticated | Self::Key => Some("unauthenticated"),
             Self::Incompatible => Some("incompatible_version"),
             Self::Remote(e) if e.code == ErrorCode::Unauthenticated => Some("revoked"),
@@ -104,8 +121,15 @@ impl Serialize for Error {
     ) -> std::result::Result<S::Ok, S::Error> {
         // A refusal from the computer keeps its code and says why on its own,
         // without the code's name in front of its words.
+        let reason = match self {
+            Self::NoTailscaleWithLocalNetworkOff
+            | Self::AlternateUnreachableWithLocalNetworkOff => {
+                Some("local_network_alternate_unreachable")
+            }
+            _ => self.failure(),
+        };
         ProtocolError::new(self.code(), self.connection_message())
-            .with_detail(serde_json::json!({ "reason": self.failure() }))
+            .with_detail(serde_json::json!({ "reason": reason }))
             .serialize(serializer)
     }
 }

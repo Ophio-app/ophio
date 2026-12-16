@@ -113,6 +113,7 @@ impl Fixture {
                 Query::Snapshot {
                     reads_withheld: Some(true),
                     account_items: false,
+                    schedule_digest: false,
                 },
             )
             .await

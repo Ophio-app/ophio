@@ -9,6 +9,7 @@ use super::{Note, Posted, Shade};
 use crate::{
     error::{Error, Result},
     keys::KeyVault,
+    network::RouteScope,
 };
 use async_trait::async_trait;
 use jni::{
@@ -17,6 +18,7 @@ use jni::{
     sys::{JNI_FALSE, JNI_TRUE, jboolean, jstring},
 };
 use std::{
+    net::IpAddr,
     path::PathBuf,
     sync::{Arc, OnceLock},
 };
@@ -62,6 +64,62 @@ fn call<T>(f: impl FnOnce(&mut JNIEnv, &GlobalRef) -> jni::errors::Result<T>) ->
     .map_err(|e| Error::Native(e.to_string()))
 }
 
+/// Register the application-context bridge before any foreground or alert dial.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_ophio_device_AlertWatcher_initLocalNetwork(
+    mut env: JNIEnv,
+    class: JClass,
+) {
+    if let Err(error) = attach(&mut env, &class) {
+        tracing::warn!(%error, "Android local network permission check could not start");
+    }
+}
+
+/// Read the live permission for every attempt; this path never prompts.
+pub(crate) fn local_network_allowed() -> bool {
+    match call(|env, class| {
+        env.call_static_method(class, "localNetworkAllowed", "()Z", &[])?
+            .z()
+    }) {
+        Ok(allowed) => allowed,
+        Err(error) => {
+            tracing::warn!(%error, "Android local network permission could not be checked");
+            false
+        }
+    }
+}
+
+/// Ask Android which network would carry this address, without sending anything.
+pub(crate) fn local_network_route(ip: IpAddr) -> RouteScope {
+    let v4;
+    let v6;
+    let bytes: &[u8] = match ip {
+        IpAddr::V4(ip) => {
+            v4 = ip.octets();
+            &v4
+        }
+        IpAddr::V6(ip) => {
+            v6 = ip.octets();
+            &v6
+        }
+    };
+    let result = call(|env, class| {
+        let address = env.byte_array_from_slice(bytes)?;
+        env.call_static_method(
+            class,
+            "localNetworkRoute",
+            "([B)I",
+            &[JValue::Object(&address)],
+        )?
+        .i()
+    });
+    match result {
+        Ok(1) => RouteScope::Exempt,
+        Ok(2) => RouteScope::LocalSubnet,
+        _ => RouteScope::Unknown,
+    }
+}
+
 /// Snapshot clears before waiting for the ledger, as the plugin path did.
 pub async fn post_from_app(note: Note, fold: Option<super::AppFold>) -> Result<()> {
     let since = Android.clears();
@@ -78,6 +136,12 @@ pub async fn clear_from_app(tags: Vec<String>) -> Result<()> {
     tokio::task::spawn_blocking(move || super::clear_from_app_with(&Android, &tags))
         .await
         .map_err(|_| Error::Native("Android could not clear the notifications.".into()))?
+}
+
+pub async fn set_paused_notice(on: bool) -> Result<()> {
+    tokio::task::spawn_blocking(move || super::set_paused_notice(on, Some(&Android)))
+        .await
+        .map_err(|_| Error::Native("Android could not change the notification.".into()))?
 }
 
 pub async fn handle_from_app(profile: String, ids: Vec<protocol::AttentionId>) -> Result<()> {
@@ -161,6 +225,67 @@ impl Shade for Android {
             )?
             .v()
         });
+    }
+}
+
+/// The UnifiedPush connector, in Kotlin: one registration for each
+/// computer, by profile id.
+struct PushKeys;
+impl super::push::PushVault for PushKeys {
+    fn available(&self) -> bool {
+        call(|env, class| {
+            env.call_static_method(class, "pushAvailable", "()Z", &[])?
+                .z()
+        })
+        .unwrap_or(false)
+    }
+    fn registration(&self, id: &str) -> Option<super::push::Registration> {
+        let json = call(|env, class| {
+            let id = env.new_string(id)?;
+            let found = env
+                .call_static_method(
+                    class,
+                    "pushRegistration",
+                    "(Ljava/lang/String;)Ljava/lang/String;",
+                    &[JValue::Object(&id)],
+                )?
+                .l()?;
+            if found.is_null() {
+                return Ok(None);
+            }
+            let json: String = env.get_string(&JString::from(found))?.into();
+            Ok(Some(Zeroizing::new(json)))
+        })
+        .ok()??;
+        serde_json::from_str(&json).ok()
+    }
+    fn register(&self, id: &str, vapid: &str) {
+        let _ = call(|env, class| {
+            let id = env.new_string(id)?;
+            let vapid = env.new_string(vapid)?;
+            env.call_static_method(
+                class,
+                "pushRegister",
+                "(Ljava/lang/String;Ljava/lang/String;)V",
+                &[JValue::Object(&id), JValue::Object(&vapid)],
+            )?
+            .v()
+        });
+    }
+    fn forget(&self, id: &str) {
+        let _ = call(|env, class| {
+            let id = env.new_string(id)?;
+            env.call_static_method(
+                class,
+                "pushForget",
+                "(Ljava/lang/String;)V",
+                &[JValue::Object(&id)],
+            )?
+            .v()
+        });
+    }
+    fn off(&self) {
+        let _ = call(|env, class| env.call_static_method(class, "pushOff", "()V", &[])?.v());
     }
 }
 
@@ -250,6 +375,7 @@ pub extern "system" fn Java_app_ophio_device_AlertWatcher_start<'local>(
         attach(&mut env, &class)?;
         let dir: String = env.get_string(&data_dir).map_err(native)?.into();
         let cleared: String = env.get_string(&cleared).map_err(native)?.into();
+        super::push::use_vault(Arc::new(PushKeys));
         super::start(
             &PathBuf::from(dir),
             &cleared,
@@ -322,6 +448,49 @@ pub extern "system" fn Java_app_ophio_device_AlertWatcher_dismissed<'local>(
     if let Err(error) = done {
         tracing::warn!(%error, "alerts: a dismissed alert was not recorded");
     }
+}
+
+/// `AlertWatcher.pushed(dataDir, instance, content)`: an alert pushed for
+/// the computer `instance` came, unlocked by the push library. Android may
+/// start the app's process just to deliver it; the watcher need not run.
+/// True if it was for this phone and new. Kotlin calls it off the main
+/// thread, and wipes `content` after.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_ophio_device_AlertWatcher_pushed<'local>(
+    mut env: JNIEnv<'local>,
+    class: JClass<'local>,
+    data_dir: JString<'local>,
+    instance: JString<'local>,
+    content: JByteArray<'local>,
+) -> jboolean {
+    let taken = (|| -> Result<bool> {
+        let native = |e: jni::errors::Error| Error::Native(e.to_string());
+        attach(&mut env, &class)?;
+        let dir: String = env.get_string(&data_dir).map_err(native)?.into();
+        let instance: String = env.get_string(&instance).map_err(native)?.into();
+        if content.is_null() || env.get_array_length(&content).map_err(native)? > 4096 {
+            return Ok(false);
+        }
+        let content = Zeroizing::new(env.convert_byte_array(&content).map_err(native)?);
+        super::push::use_vault(Arc::new(PushKeys));
+        super::push::pushed(&PathBuf::from(dir), &instance, &content, &Android)
+    })();
+    match taken {
+        Ok(true) => JNI_TRUE,
+        Ok(false) => JNI_FALSE,
+        Err(error) => {
+            tracing::warn!(%error, "alerts: a pushed alert was not taken");
+            JNI_FALSE
+        }
+    }
+}
+
+/// `AlertWatcher.pushChanged()`: the push app answered, or "Alerts when
+/// away" changed on Android's side. Each computer's connection starts again,
+/// so it is offered the new address, or told it went.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_ophio_device_AlertWatcher_pushChanged(_: JNIEnv, _: JClass) {
+    super::nudge();
 }
 
 /// `AlertWatcher.types()`: every notification type, as JSON, with the

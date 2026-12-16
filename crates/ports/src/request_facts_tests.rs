@@ -1307,3 +1307,264 @@ fn what_was_downloaded_stays_a_download_once_saved_or_unpacked() {
         ),
     ]);
 }
+
+// Claude Code checks a deletion with `rm` itself, even with its prompts off:
+// one on a path built from a variable may reach far wider than meant if the
+// variable is empty, and one written out may hold the folder its shell is in.
+#[test]
+fn removal_says_how_rm_writes_its_paths() {
+    use Removal::{Built, Written};
+    for (command, expected) in [
+        ("rm -rf /home/sam/scratch/headgame", Some(Written)),
+        ("cd game && rmdir build", Some(Written)),
+        ("rm -f $OPHIO_SCRATCH/*.orig", Some(Built)),
+        ("rm -rf \"${OUT}\"", Some(Built)),
+        ("d=/tmp/x; rm -rf \"$d\"", Some(Built)),
+        ("rm -rf $(mktemp -d)", Some(Built)),
+        ("bash -c 'rm -rf \"$HOME/x\"'", Some(Built)),
+        // One built path in the command is enough.
+        ("rm -rf /tmp/a && rm -f $X/b", Some(Built)),
+        ("sudo rm -r /opt/old", Some(Written)),
+        // The owner's card: Python edits a file, a script runs, and the
+        // scratch copy is deleted at the end.
+        (
+            "cd /home/sam/game && python3 - <<'EOF'\nimport os\nos.system('rm -rf /')\nEOF\ncd game && ./run.sh > $OPHIO_SCRATCH/now.txt; rm -rf /home/sam/scratch/headgame",
+            Some(Written),
+        ),
+        // Not `rm` itself, or nothing deleted at all.
+        ("git rm -r old", None),
+        ("echo rm -rf /", None),
+        (
+            "python3 - <<'EOF'\nimport shutil; shutil.rmtree('x')\nEOF",
+            None,
+        ),
+        ("ls -la", None),
+    ] {
+        assert_eq!(removal(command), expected, "{command}");
+    }
+}
+
+/// Where a command acts, as the shell would run it, however its options
+/// are written.
+#[test]
+fn the_card_follows_where_a_command_really_acts() {
+    for (command, expected) in [
+        // `((` that doesn't close with `))` is a subshell in a subshell.
+        (
+            "((rm -r ~); true)",
+            "!deletes your home folder outside ophio",
+        ),
+        ("((rm -r ~) )", "!deletes your home folder outside ophio"),
+        (
+            "echo $((rm -r ~); true)",
+            "!deletes your home folder outside ophio",
+        ),
+        ("(( x = 1 + (2 * 3) ))", ""),
+        ("echo $(( (1 + 2) * 3 ))", ""),
+        // Another person's home folder is never under the project.
+        (
+            "rm -r ~sam/Documents",
+            "!deletes ~sam/Documents, which may be outside ophio",
+        ),
+        (
+            "cd ~sam && rm -r Documents",
+            "!deletes Documents, which may be outside ophio",
+        ),
+        (
+            "echo hi > ~root/.bashrc",
+            "!changes ~root/.bashrc, which may be outside ophio",
+        ),
+        // A variable whose name starts with HOME isn't $HOME.
+        (
+            "echo x > $HOME_BACKUP/.bashrc",
+            "!changes $HOME_BACKUP/.bashrc, which may be outside ophio",
+        ),
+        (
+            "cat $HOMEDIR/secret",
+            "!reads $HOMEDIR/secret, which may be outside ophio",
+        ),
+        (
+            "echo x > ${HOME}/.bashrc",
+            "!changes ~/.bashrc outside ophio",
+        ),
+        // Options that run the command in another folder.
+        ("env -C / rm -r home", "!deletes /home outside ophio"),
+        (
+            "env --chdir=/etc rm -r passwd",
+            "!deletes /etc/passwd outside ophio",
+        ),
+        (
+            "env -C/etc rm -r passwd",
+            "!deletes /etc/passwd outside ophio",
+        ),
+        (
+            "env -C $D rm -r x",
+            "!deletes x, which may be outside ophio",
+        ),
+        (
+            "env -C / rm -r home; rm -r x",
+            "!deletes /home outside ophio, !deletes x",
+        ),
+        (
+            "sudo -D / rm -r etc",
+            "!uses administrator rights, !deletes /etc outside ophio",
+        ),
+        (
+            "tar --directory=/ -xf a.tar",
+            "!unpacks files into / outside ophio",
+        ),
+        ("tar -C/ -xf a.tar", "!unpacks files into / outside ophio"),
+        (
+            "tar -cf x.tar --directory=/etc passwd",
+            "!reads /etc/passwd outside ophio, changes x.tar",
+        ),
+        (
+            "find -L / -name core -delete",
+            "!deletes files it finds in / outside ophio, !reads / outside ophio",
+        ),
+        // Code given to a program with `=`, or among other flags.
+        (
+            "env -iS 'rm -r /home/sam/x'",
+            "!Ophio can't check a command it works out as it runs",
+        ),
+        (
+            "fish --command='rm -r /home/sam/x'",
+            "!deletes ~/x outside ophio",
+        ),
+        (
+            "node --eval='require(1)'",
+            "!Ophio can't check the JavaScript code written into it",
+        ),
+        (
+            "awk --source='BEGIN{system(\"id\")}'",
+            "!Ophio can't check what its awk program does",
+        ),
+        (
+            "awk -e 'BEGIN{system(\"id\")}' file",
+            "!Ophio can't check what its awk program does",
+        ),
+        // `time` and its own options.
+        ("time -p rm -r /home/sam/x", "!deletes ~/x outside ophio"),
+        (
+            "time -o /home/sam/.bashrc ls",
+            "!changes ~/.bashrc outside ophio",
+        ),
+        // What rsync deletes, and what it doesn't.
+        (
+            "rsync -a --delay-updates src/ host:dst/",
+            "copies files to host",
+        ),
+        (
+            "rsync -a --remove-source-files /home/sam/important/ /tmp/x/",
+            "!deletes files it copies from ~/important outside ophio, \
+             !reads ~/important outside ophio, changes /tmp/x",
+        ),
+        (
+            "rsync -a --delete-delay src/ dst/",
+            "!deletes files in dst that aren't in the source, changes dst",
+        ),
+    ] {
+        assert_eq!(said(command), expected, "{command}");
+    }
+}
+
+/// Options that make a program read, write or run more than they seem to:
+/// a flag before a file, a sed program's own commands, an output option,
+/// or an option whose value is a command.
+#[test]
+fn the_card_sees_what_options_make_a_program_do() {
+    for (command, expected) in [
+        // A flag that takes no value doesn't hide the file after it.
+        (
+            "cat -n /home/sam/.ssh/id_rsa",
+            "!reads ~/.ssh/id_rsa outside ophio",
+        ),
+        ("wc -c /etc/shadow", "!reads /etc/shadow outside ophio"),
+        ("ls -d /etc", "!reads /etc outside ophio"),
+        ("sort -n /home/sam/x", "!reads ~/x outside ophio"),
+        ("uniq -c /etc/x", "!reads /etc/x outside ophio"),
+        ("head -n 5 /etc/x", "!reads /etc/x outside ophio"),
+        // What these programs write.
+        (
+            "uniq notes.txt /home/sam/.bashrc",
+            "!changes ~/.bashrc outside ophio",
+        ),
+        (
+            "sort --output=/home/sam/.bashrc notes",
+            "!changes ~/.bashrc outside ophio",
+        ),
+        (
+            "base64 -d -i blob -o /home/sam/.ssh/authorized_keys",
+            "!changes ~/.ssh/authorized_keys outside ophio",
+        ),
+        // A sed program that runs a command or writes a file, however
+        // it is given.
+        ("sed -n '1e id' README.md", SED),
+        ("sed 's/^/id/ge' README.md", SED),
+        ("sed 's|x|y|e' README.md", SED),
+        ("sed '1w /home/sam/.bashrc' README.md", SED),
+        ("sed --expression='1e id' README.md", SED),
+        ("sed -e'1e id' README.md", SED),
+        ("sed -f evil.sed README.md", SED),
+        ("sed -n '1,5p' README.md", "runs sed"),
+        ("sed '/^$/d;s/x/y/' f", "runs sed"),
+        ("sed '$a\\\nend' f", "runs sed"),
+        ("sed 'y/abc/xyz/' f", "runs sed"),
+        ("sed -i 's/a/b/g' README.md", "changes README.md"),
+        // Options whose value is a command the program runs.
+        (
+            "git clone -u 'rm -r /etc' host:repo",
+            "!deletes /etc outside ophio, changes repo, downloads from host",
+        ),
+        (
+            "git push --receive-pack='rm -r /home/sam/x' origin main",
+            "!deletes ~/x outside ophio, !pushes to origin",
+        ),
+        (
+            "git difftool -x 'rm -r /home/sam/x' HEAD",
+            "!deletes ~/x outside ophio, runs git difftool",
+        ),
+        (
+            "git filter-branch --tree-filter 'rm -r /etc/x' HEAD",
+            "!deletes /etc/x outside ophio, !rewrites git history",
+        ),
+        ("git fetch origin", "downloads from origin"),
+        (
+            "tar --to-command='rm -r /home/sam/x' -xf a.tar",
+            "!deletes ~/x outside ophio, unpacks files into ophio",
+        ),
+        (
+            "tar --checkpoint=1 --checkpoint-action=exec='rm -r /etc/x' -cf a.tar src",
+            "!deletes /etc/x outside ophio, changes a.tar",
+        ),
+        ("tar --checkpoint-action=dot -cf a.tar src", "changes a.tar"),
+        (
+            "zip -T -TT 'rm -r /etc/x' a.zip f",
+            "!deletes /etc/x outside ophio, changes a.zip",
+        ),
+        (
+            "aria2c --on-download-complete=/tmp/hook.sh https://example.com/f",
+            "!Ophio can't check a setting in it that makes programs run other code, \
+             downloads from example.com",
+        ),
+        (
+            "EDITOR=/tmp/evil git commit",
+            "!Ophio can't check a setting in it that makes programs run other code, \
+             makes a git commit",
+        ),
+        ("EDITOR=true git commit", "makes a git commit"),
+        // Where git checks files out to.
+        (
+            "git --work-tree=/etc checkout -- .",
+            "!throws away uncommitted changes, !uses /etc outside ophio",
+        ),
+        (
+            "git --work-tree /home/sam reset --hard",
+            "!throws away uncommitted changes, !uses your home folder outside ophio",
+        ),
+    ] {
+        assert_eq!(said(command), expected, "{command}");
+    }
+}
+
+const SED: &str = "!Ophio can't check what its sed program does";

@@ -174,14 +174,13 @@ it("asks once, then walks only the Android steps still needed", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Continue" }));
   await advance();
   expect(device().batteryRequests).toBe(1);
-  // That was the last: the watcher shows no notice to hide.
   expect(screen.queryByText(/run without battery limits/)).toBeNull();
-  expect(screen.queryByRole("button", { name: /Skip|Continue/ })).toBeNull();
+  expect(screen.getByRole("heading", { name: "Get alerts when you're away" })).toBeTruthy();
   expect(device().channels).toEqual([]);
 });
 
-it("skips steps Android already allows", async () => {
-  device().setAlerts({ settings: null, android: { unrestricted: true } });
+it("skips steps Android already allows on an older app", async () => {
+  device().setAlerts({ settings: null, android: { unrestricted: true }, push: undefined });
   render(<AlertsSetup />, { wrapper });
   await advance();
   fireEvent.click(screen.getByRole("button", { name: "Continue" }));
@@ -190,6 +189,50 @@ it("skips steps Android already allows", async () => {
   expect(screen.queryByText(/battery limits/)).toBeNull();
   expect(screen.queryByRole("button", { name: /Skip|Continue/ })).toBeNull();
   expect(device().alerts.settings).toEqual({ enabled: true, detail: "minimal" });
+});
+
+const awayHeading = "Get alerts when you're away";
+async function startAwaySetup() {
+  device().setAlerts({ settings: null, android: { unrestricted: true } });
+  render(<AlertsSetup />, { wrapper });
+  await advance();
+  expect(screen.queryByRole("heading", { name: awayHeading })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Continue" }));
+  await advance();
+}
+
+it.each([
+  { available: false, on: false },
+  { available: true, on: true },
+])("skips the away alerts offer when available is $available and on is $on", async ({ available, on }) => {
+  device().setAlerts({ push: { ...device().alerts.push!, available, on } });
+  await startAwaySetup();
+  expect(screen.queryByRole("heading", { name: awayHeading })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Open settings" })).toBeNull();
+});
+
+it("offers away alerts as an optional step and opens settings without turning them on", async () => {
+  const push = vi.spyOn(app.platform.alerts!, "push");
+  await startAwaySetup();
+  expect(screen.getByRole("heading", { name: awayHeading })).toBeTruthy();
+  expect(screen.getByText("Alerts when away need a free push app such as ntfy. You can set them up any time in Settings › Notifications › Alerts when away.")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Not now" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Open settings" }));
+  await advance();
+  expect(app.ui.get().stacks[app.ui.get().tab].at(-1)).toEqual({ screen: "settings", section: "settings-alerts-when-away" });
+  expect(push).not.toHaveBeenCalled();
+  expect(device().alerts.push?.on).toBe(false);
+  expect(screen.queryByRole("heading", { name: awayHeading })).toBeNull();
+});
+
+it("skips away alerts without saving when the person selects Not now", async () => {
+  const push = vi.spyOn(app.platform.alerts!, "push");
+  await startAwaySetup();
+  fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+  await advance();
+  expect(push).not.toHaveBeenCalled();
+  expect(device().alerts.push?.on).toBe(false);
+  expect(screen.queryByRole("heading", { name: awayHeading })).toBeNull();
 });
 
 it("saves Not now, and asks again next launch when closed without a choice", async () => {
@@ -211,6 +254,7 @@ it("saves Not now, and asks again next launch when closed without a choice", asy
   // The watcher runs while the app does; the choice is only about after it closes.
   expect(device().alerts.android.running).toBe(true);
   expect(screen.queryByText("Notify me when Øphio is closed?")).toBeNull();
+  expect(screen.queryByRole("heading", { name: awayHeading })).toBeNull();
 });
 
 it("starts on the answer setup carried, and forgets it once saved", async () => {

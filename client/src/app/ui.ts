@@ -4,7 +4,7 @@
 // at and what they have typed but not sent. Persisted per computer so a
 // restart returns to the same place. Nothing here is host truth.
 
-import type { AgentFileGroup, Command, ConversationAccess, HarnessKind, MessageDelivery, QueueAuthorization, TaskBranch, TaskMode } from "../protocol/types";
+import type { AgentFileGroup, Command, ConversationAccess, HarnessKind, MessageDelivery, QueueAuthorization, TaskBranch, TaskMode, UpdateNeeded } from "../protocol/types";
 import { followRoutes } from "../diagnostics/instrumentation";
 import { uuidv7 } from "../protocol/ids";
 import { Store } from "../state/store";
@@ -28,11 +28,13 @@ export type HandBackRoute = { targetId: string; runId: string };
 /** One destination inside a tab. Screen names are logical, not URLs. */
 export type Route =
   | { screen: "talk" }
+  | { screen: "outside_chats"; projectId?: string }
+  | { screen: "carry_on"; harness: HarnessKind; nativeSession: string }
   /** Review what will be sent before Start/Send. */
   | { screen: "review"; projectId: string; taskId: string | null; intent?: ReviewIntent; queueItemId?: string; plan?: { text: string; runId: string; number: number; latest: boolean }; handBack?: HandBackRoute }
-  /** Full-screen annotation of a phone-local draft. `intent` is how
-   * the screen it was opened from was set to send it, which its Review keeps. */
-  | { screen: "annotate"; annotationId: string; intent?: ReviewIntent; handBack?: HandBackRoute }
+  /** Full-screen annotation of a phone-local draft. `intent` is how the
+   * opening screen meant to send it; `sendFromComposer` indicates no Review. */
+  | { screen: "annotate"; annotationId: string; intent?: ReviewIntent; sendFromComposer?: boolean; handBack?: HandBackRoute }
   | { screen: "control" }
   | { screen: "desktop"; targetId: string }
   | { screen: "computer_use"; taskId: string }
@@ -41,12 +43,17 @@ export type Route =
   | { screen: "system" }
   | { screen: "work" }
   | { screen: "agents" }
-  | { screen: "receipt"; taskId: string; runId?: string; section?: "changes"; /** The task opened on its result; following it in Chat replaces this view. */ taskEntry?: boolean }
+  | { screen: "receipt"; taskId: string; runId?: string; fromSchedule?: boolean; section?: "changes"; /** The task opened on its result; following it in Chat replaces this view. */ taskEntry?: boolean }
   | { screen: "next_up" }
+  | { screen: "schedules" }
+  | { screen: "schedule_digest"; attentionId: string }
+  | { screen: "schedule_detail"; scheduleId: string }
+  | { screen: "schedule_editor"; scheduleId?: string; fromTaskId?: string; projectId?: string; templateId?: string; /** A new schedule a chat suggested: its card's place. */ suggestion?: { chat: string; run: string; index: number } }
   | { screen: "inbox" }
   | { screen: "attention"; attentionId: string }
   | { screen: "needs_you"; projectId: string }
-  | { screen: "library"; part?: "checks" }
+  | { screen: "library"; part?: "checks" | "templates" }
+  | { screen: "model_tools"; model?: { harness: HarnessKind; id: string } }
   | { screen: "folder"; rootId: string; path: string }
   /** Library's agent files of one kind, wherever they are kept. */
   | { screen: "agent_files"; group: AgentFileGroup }
@@ -88,11 +95,11 @@ export type Route =
 /** Home tab for an outside destination. In-app navigation keeps its existing stack. */
 export function homeTab(route: Route): Tab {
   switch (route.screen) {
-    case "talk": case "review": case "annotate": case "voice": return "talk";
+    case "talk": case "outside_chats": case "carry_on": case "review": case "annotate": case "voice": return "talk";
     case "control": case "desktop": case "computer_use": case "terminal": case "system": case "computer_use_review": case "windows": return "control";
-    case "library": case "folder": case "agent_files": case "file": case "conflict": case "recently_deleted": case "instructions": case "reusable": case "library_recovery": case "transfers": return "library";
+    case "library": case "model_tools": case "folder": case "agent_files": case "file": case "conflict": case "recently_deleted": case "instructions": case "reusable": case "library_recovery": case "transfers": return "library";
     case "todo": case "checklist": return "todo";
-    case "work": case "agents": case "receipt": case "next_up": case "inbox": case "attention": case "needs_you": case "connections": case "settings": case "accounts": case "agent_logins": case "sign_in": case "stages": case "github": case "github_list": case "github_new": case "findings": case "findings_new": case "contribution": case "contribution_rules": return "work";
+    case "work": case "agents": case "receipt": case "next_up": case "schedules": case "schedule_digest": case "schedule_detail": case "schedule_editor": case "inbox": case "attention": case "needs_you": case "connections": case "settings": case "accounts": case "agent_logins": case "sign_in": case "stages": case "github": case "github_list": case "github_new": case "findings": case "findings_new": case "contribution": case "contribution_rules": return "work";
   }
 }
 
@@ -113,13 +120,19 @@ export const ROOT: Record<Tab, Route> = {
 /** Every screen this version has. A saved stack can hold one it doesn't: a
  * newer version's, after rolling back, or one since retired. */
 const SCREENS: Record<Route["screen"], true> = {
-  talk: true, review: true, annotate: true, control: true, desktop: true, computer_use: true, terminal: true,
-  system: true, work: true, agents: true, receipt: true, next_up: true, inbox: true, attention: true,
-  needs_you: true, library: true, folder: true, agent_files: true, file: true, conflict: true, transfers: true,
+  talk: true, outside_chats: true, carry_on: true, review: true, annotate: true, control: true, desktop: true, computer_use: true, terminal: true,
+  system: true, work: true, agents: true, receipt: true, next_up: true, schedules: true, schedule_digest: true, schedule_detail: true, schedule_editor: true, inbox: true, attention: true,
+  needs_you: true, library: true, model_tools: true, folder: true, agent_files: true, file: true, conflict: true, transfers: true,
   connections: true, recently_deleted: true, instructions: true, reusable: true, computer_use_review: true,
   settings: true, accounts: true, agent_logins: true, sign_in: true, voice: true, windows: true, library_recovery: true,
   stages: true, github: true, github_new: true, github_list: true, contribution: true, contribution_rules: true,
   findings: true, findings_new: true, checklist: true, todo: true,
+};
+
+/** Every kind of agent file this version can show. A newer version's saved
+ * Agent files screen can name one it doesn't. */
+const AGENT_FILE_GROUPS: Record<AgentFileGroup, true> = {
+  instructions: true, agents: true, skills: true, commands: true, rules: true, memory: true,
 };
 
 /** Text the person typed and has not sent, bound to where it was typed. */
@@ -234,6 +247,8 @@ export interface SendAttempt {
    * other request. Once that run is over, sending it would start a new one. */
   delivery?: MessageDelivery;
   detail: string;
+  /** The update that would let a refused send through, when the computer named one. */
+  update?: UpdateNeeded;
   /** What was sent, so a later confirmation clears only that text. */
   text: string;
   /** A one-turn question that changes nothing, such as Summarize. Its text
@@ -293,6 +308,8 @@ export interface UiState {
   taskList: boolean;
   /** With no task chosen, Talk starts a conversation rather than a task. */
   conversing: boolean;
+  /** A new goal draft belongs only to the project it was opened for. */
+  goalProjectId: string | null;
   drafts: Record<string, Draft>;
   savedDrafts: Record<string, Draft[]>;
   /** Per project, the issue being written in New issue. */
@@ -316,6 +333,7 @@ const initial: UiState = {
   taskByProject: {},
   taskList: false,
   conversing: false,
+  goalProjectId: null,
   drafts: {},
   savedDrafts: {},
   issueDrafts: {},
@@ -356,7 +374,8 @@ function load(key: string): { state: UiState; recovered: boolean } {
   // All tasks had a screen of its own until Work's Open, Finished and
   // Archived took it in. Neither old destination belongs on another tab, and
   // nor does a screen this version doesn't have.
-  const kept = (r: Route) => typeof r?.screen === "string" && r.screen !== "checklist" && Object.hasOwn(SCREENS, r.screen);
+  const kept = (r: Route) => typeof r?.screen === "string" && r.screen !== "checklist" && Object.hasOwn(SCREENS, r.screen)
+    && (r.screen !== "agent_files" || (typeof r.group === "string" && Object.hasOwn(AGENT_FILE_GROUPS, r.group)));
   const removed = {} as Record<Tab, Route[]>;
   s.stacks = Object.fromEntries(TABS.map((tab) => {
     const stack = Array.isArray(s.stacks?.[tab]) ? s.stacks[tab] : [];
@@ -425,7 +444,7 @@ function leave(s: UiState): UiState | null {
   if (!r.task) return null;
   // Another task in Talk: show it again, as it was.
   const { projectId, taskId } = r.task;
-  return { ...s, stacks: { ...stacks, talk: [ROOT.talk] }, returns, projectId, taskByProject: { ...s.taskByProject, [projectId]: taskId }, taskList: false, conversing: false };
+  return { ...s, stacks: { ...stacks, talk: [ROOT.talk] }, returns, projectId, taskByProject: { ...s.taskByProject, [projectId]: taskId }, taskList: false, conversing: false, goalProjectId: null };
 }
 
 const listTasks = (s: UiState): UiState =>
@@ -436,7 +455,7 @@ function choose(s: UiState, projectId: string, taskId: string | null): UiState {
   const changed = s.projectId !== projectId || s.taskByProject[projectId] !== taskId;
   const mismatched = s.stacks.talk.some((r) =>
     ("taskId" in r && r.taskId !== taskId) || ("projectId" in r && r.projectId !== projectId));
-  return { ...s, projectId, taskByProject: { ...s.taskByProject, [projectId]: taskId }, taskList: false, conversing: false,
+  return { ...s, projectId, taskByProject: { ...s.taskByProject, [projectId]: taskId }, taskList: false, conversing: false, goalProjectId: null,
     stacks: changed || mismatched ? { ...s.stacks, talk: [ROOT.talk] } : s.stacks };
 }
 
@@ -482,6 +501,9 @@ export class UiStore extends Store<UiState> {
   #created = new Map<string, number>();
   #forgotten = false;
   #hide = () => this.#flush();
+  /** Android may end an app in the background without a pagehide, so a
+   * pending save is written as soon as the app is hidden. */
+  #hidden = () => { if (document.visibilityState === "hidden" && this.#timer) this.#flush(); };
 
   constructor(profileId: string, shared?: UiStore, side?: string) {
     const key = shared ? `ui.${profileId}.side.${side}` : `ui.${profileId}`;
@@ -513,6 +535,7 @@ export class UiStore extends Store<UiState> {
     this.subscribe(() => this.#persist());
     followRoutes(this);
     window.addEventListener("pagehide", this.#hide);
+    document.addEventListener("visibilitychange", this.#hidden);
   }
 
   /** The single owner of this computer's drafts and send bookkeeping. */
@@ -671,6 +694,7 @@ export class UiStore extends Store<UiState> {
     this.#shared.#views.delete(this);
     this.#forgotten = true;
     window.removeEventListener("pagehide", this.#hide);
+    document.removeEventListener("visibilitychange", this.#hidden);
   }
 
   /** Stops keeping this computer's interface on the device once it is forgotten. */
@@ -679,6 +703,7 @@ export class UiStore extends Store<UiState> {
     this.#forgotten = true;
     this.#flush();
     window.removeEventListener("pagehide", this.#hide);
+    document.removeEventListener("visibilitychange", this.#hidden);
     localStorage.removeItem(this.#key);
   }
 
@@ -919,8 +944,15 @@ export class UiStore extends Store<UiState> {
     this.set((s) => ({ ...choose(s, projectId, null), tab: "talk", conversing: true, returns: without(s.returns, "talk") }));
   }
 
-  /** Open a task in Talk from wherever the person is; Back from it returns there. */
-  openTask(projectId: string, taskId: string | null): void {
+  /** Start writing a new chat with a goal, never in an existing chat. */
+  newGoal(projectId: string): void {
+    this.set((s) => ({ ...choose(s, projectId, null), tab: "talk", conversing: true, goalProjectId: projectId, returns: without(s.returns, "talk") }));
+  }
+
+  /** Open a task in Talk from wherever the person is; Back from it returns there.
+   * A just-created task may not have arrived in the computer's state yet. */
+  openTask(projectId: string, taskId: string | null, created = false): void {
+    if (created && taskId !== null) this.#created.set(taskId, Date.now());
     this.set((s) => {
       const stack = s.stacks[s.tab], entry = stack.at(-1);
       // A task opened on its result and then followed in Chat is still one
@@ -946,7 +978,7 @@ export class UiStore extends Store<UiState> {
     this.#created.set(taskId, Date.now());
     this.set((s) => {
       // A conversation just sent stays one while it arrives.
-      const next = { ...choose(s, projectId, taskId), conversing: s.conversing };
+      const next = { ...choose(s, projectId, taskId), conversing: s.conversing, goalProjectId: s.goalProjectId };
       const r = s.returns.talk;
       return { ...next, returns: r ? { ...s.returns, talk: { ...r, depth: next.stacks.talk.length } } : s.returns };
     });

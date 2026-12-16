@@ -264,7 +264,14 @@ impl WindowActions for LinuxWindows {
                     .contains(&query)
             })
             .collect::<Vec<_>>();
-        let entries = apps::discover(&self.roots, &self.environment)?;
+        let (roots, environment) = (self.roots.clone(), self.environment.clone());
+        let entries = tokio::time::timeout(
+            crate::launch::APP_LIST,
+            tokio::task::spawn_blocking(move || apps::discover(&roots, &environment)),
+        )
+        .await
+        .map_err(|_| PlatformError::TemporarilyUnavailable(crate::launch::SLOW_APP_LIST.into()))?
+        .map_err(|_| PlatformError::Native("The app list could not be read".into()))??;
         let mut applications = self.applications.lock().await;
         let mut next = BTreeMap::new();
         for entry in entries {
@@ -329,6 +336,7 @@ impl WindowActions for LinuxWindows {
                 &entry.name,
                 &|| authority.check(),
                 &|launch| authority.unstopped(launch),
+                false,
             )
             .await?;
             return Ok((
@@ -361,20 +369,36 @@ impl WindowActions for LinuxWindows {
         authority.check()?;
         match &self.backend {
             Backend::Hyprland { socket } => {
-                let reply = self
-                    .command(
-                        "hyprctl",
-                        &[
-                            "-i",
-                            socket,
-                            "dispatch",
-                            if close { "closewindow" } else { "focuswindow" },
-                            &format!("address:{}", current.native),
-                        ],
-                        true,
+                let program = self.program("hyprctl")?;
+                let target = format!("address:{}", current.native);
+                let classic = [
+                    "-i",
+                    socket,
+                    "dispatch",
+                    if close { "closewindow" } else { "focuswindow" },
+                    &target,
+                ];
+                let (mut done, reply) = run_output(&program, &classic, &self.environment)
+                    .await
+                    .map_err(|()| unconfirmed())?;
+                done &= reply.trim() == "ok";
+                // A Lua-configured Hyprland (0.55 and later) parses `dispatch`
+                // as Lua and refuses the classic form without acting, so the
+                // Lua form is safe to send next.
+                if !done && hyprland_lua_refused(&reply) && hex_id(&current.native) {
+                    // A new action: control may have ended meanwhile.
+                    authority.check()?;
+                    let lua = hyprland_lua_dispatch(close, &current.native);
+                    let (ok, reply) = run_output(
+                        &program,
+                        &["-i", socket, "dispatch", &lua],
+                        &self.environment,
                     )
-                    .await?;
-                if reply.trim() != "ok" {
+                    .await
+                    .map_err(|()| unconfirmed())?;
+                    done = ok && reply.trim() == "ok";
+                }
+                if !done {
                     return Err(PlatformError::OutcomeUnknown(
                         "The compositor didn’t confirm this window action".into(),
                     ));
@@ -463,6 +487,67 @@ impl WindowActions for LinuxWindows {
                     .ok()?,
             ),
             _ => None,
+        }
+    }
+}
+fn unconfirmed() -> PlatformError {
+    PlatformError::OutcomeUnknown(
+        "The desktop did not confirm the action. Check before trying again.".into(),
+    )
+}
+/// Hyprland's reply when a Lua config refused a classic `dispatch` line: it
+/// wraps the line in `hl.dispatch(...)` and reports a Lua syntax error.
+fn hyprland_lua_refused(reply: &str) -> bool {
+    reply.contains("hl.dispatch(")
+}
+/// The Lua form of focusing or closing a window, for an address `hex_id`
+/// has already checked, so nothing else can reach the Lua string.
+fn hyprland_lua_dispatch(close: bool, address: &str) -> String {
+    format!(
+        "hl.dsp.{}({{window='address:{address}'}})",
+        if close { "window.close" } else { "focus" }
+    )
+}
+/// Runs a helper for at most two seconds. `Ok((succeeded, stdout))`, or
+/// `Err(())` when it could not start, timed out or wrote too much.
+async fn run_output(
+    program: &Path,
+    args: &[&str],
+    environment: &BTreeMap<String, String>,
+) -> Result<(bool, String), ()> {
+    use std::process::Stdio;
+    let mut child = tokio::process::Command::new(program)
+        .args(args)
+        .env_clear()
+        .envs(environment)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .map_err(|_| ())?;
+    let Some(stdout) = child.stdout.take() else {
+        return Err(());
+    };
+    let result = tokio::time::timeout(Duration::from_secs(2), async {
+        let mut bytes = Vec::new();
+        stdout
+            .take(4 * 1024 * 1024 + 1)
+            .read_to_end(&mut bytes)
+            .await?;
+        if bytes.len() > 4 * 1024 * 1024 {
+            return Err(std::io::ErrorKind::FileTooLarge.into());
+        }
+        let status = child.wait().await?;
+        Ok::<_, std::io::Error>((status.success(), bytes))
+    })
+    .await;
+    match result {
+        Ok(Ok((ok, bytes))) => Ok((ok, String::from_utf8_lossy(&bytes).into_owned())),
+        _ => {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+            Err(())
         }
     }
 }
@@ -697,22 +782,48 @@ fn parse_x11(id: &str, text: &str, focused: bool) -> NativeWindow {
         text.lines()
             .find(|l| l.starts_with(&format!("{key}(")))
             .and_then(|l| l.split_once(" = "))
-            .map(|(_, v)| v.trim_matches('"').to_owned())
+            .map(|(_, v)| xprop_values(v))
     };
+    let first = |key: &str| property(key).and_then(|v| v.into_iter().next());
     NativeWindow {
         native: id.into(),
-        pid: property("_NET_WM_PID").and_then(|p| p.parse().ok()),
+        pid: first("_NET_WM_PID").and_then(|p| p.parse().ok()),
         info: WindowInfo {
             window_id: String::new(),
-            title: property("_NET_WM_NAME")
-                .or_else(|| property("WM_NAME"))
+            title: first("_NET_WM_NAME")
+                .or_else(|| first("WM_NAME"))
                 .unwrap_or_default(),
-            app: property("WM_CLASS").unwrap_or_default(),
-            workspace: property("_NET_WM_DESKTOP"),
+            // WM_CLASS is the instance and then the class; the class is the
+            // app's name, as Hyprland and KWin give it.
+            app: property("WM_CLASS")
+                .and_then(|mut v| (v.len() > 1).then(|| v.swap_remove(1)).or(v.pop()))
+                .unwrap_or_default(),
+            workspace: first("_NET_WM_DESKTOP"),
             monitor: None,
             focused,
         },
     }
+}
+/// The values xprop prints for a property: its quoted strings, with
+/// xprop's backslash escapes undone, or the bare value of a number.
+fn xprop_values(value: &str) -> Vec<String> {
+    if !value.starts_with('"') {
+        return vec![value.trim().to_owned()];
+    }
+    let mut values = Vec::new();
+    let mut chars = value.chars();
+    while chars.any(|c| c == '"') {
+        let mut text = String::new();
+        while let Some(c) = chars.next() {
+            match c {
+                '"' => break,
+                '\\' => text.extend(chars.next()),
+                c => text.push(c),
+            }
+        }
+        values.push(text);
+    }
+    values
 }
 #[cfg(test)]
 mod tests;

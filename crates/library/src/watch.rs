@@ -19,17 +19,37 @@ use std::{
 
 /// A refresh may acknowledge only requests that preceded its registration.
 /// A Boolean cleared after registration loses errors arriving during startup.
-#[derive(Debug, Default)]
+#[derive(Debug)]
 pub(crate) struct Rescan {
     requested: AtomicU64,
     acknowledged: AtomicU64,
+    /// Each request, for whoever shows the Library (see
+    /// [`ports::library::LibraryFs::rescans`]).
+    told: tokio::sync::watch::Sender<u64>,
     #[cfg(windows)]
     repair: AtomicBool,
 }
 
+impl Default for Rescan {
+    fn default() -> Self {
+        Self {
+            requested: AtomicU64::new(0),
+            acknowledged: AtomicU64::new(0),
+            told: tokio::sync::watch::Sender::new(0),
+            #[cfg(windows)]
+            repair: AtomicBool::new(false),
+        }
+    }
+}
+
 impl Rescan {
     pub(crate) fn mark(&self) {
-        self.requested.fetch_add(1, Ordering::AcqRel);
+        let requested = self.requested.fetch_add(1, Ordering::AcqRel) + 1;
+        self.told.send_replace(requested);
+    }
+
+    pub(crate) fn subscribe(&self) -> tokio::sync::watch::Receiver<u64> {
+        self.told.subscribe()
     }
 
     #[cfg(windows)]
@@ -525,7 +545,7 @@ pub(crate) fn start(
                         if relative.is_empty() || !root.holds(&relative) {
                             continue;
                         }
-                        match core.read(root, &relative) {
+                        match core.content(root, &relative) {
                             Ok(file) => {
                                 core.emit(root.spec.root_id, &relative, Some(file.revision))
                             }
@@ -792,6 +812,21 @@ mod tests {
         assert!(!rescan.required());
         rescan.mark();
         assert!(rescan.required());
+    }
+
+    #[test]
+    fn each_rescan_request_is_told_to_listeners() {
+        let rescan = Rescan::default();
+        let mut told = rescan.subscribe();
+        assert!(!told.has_changed().unwrap());
+        rescan.mark();
+        assert!(told.has_changed().unwrap());
+        told.mark_unchanged();
+        // Acknowledging a request tells no one: only a new one does.
+        rescan.refresh(|| Ok::<_, ()>(())).unwrap();
+        assert!(!told.has_changed().unwrap());
+        rescan.mark();
+        assert!(told.has_changed().unwrap());
     }
 
     #[test]

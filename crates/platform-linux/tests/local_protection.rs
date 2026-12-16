@@ -138,6 +138,27 @@ async fn private_bus_indicator_names_holders_stops_on_action_and_service_loss() 
         .await
         .unwrap()
         .unwrap();
+    // A user dismissal is also a Stop, but the server has already closed
+    // that notification: settling Stop must not need to close or reopen it.
+    let shown = state.lock().unwrap().bodies.len();
+    server
+        .emit_signal(
+            None::<&str>,
+            "/org/freedesktop/Notifications",
+            "org.freedesktop.Notifications",
+            "NotificationClosed",
+            &(7_u32, 2_u32),
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(3), indicator.stop.recv())
+        .await
+        .unwrap()
+        .unwrap();
+    indicator.indicator.hide().await.unwrap();
+    assert!(state.lock().unwrap().closed.is_empty());
+    assert_eq!(state.lock().unwrap().bodies.len(), shown);
+    indicator.indicator.show("Phone").await.unwrap();
     // A burst of local clicks must not hold the notification mutex while the
     // Stop consumer is waiting to hide it. A full queue already carries Stop.
     for _ in 0..32 {

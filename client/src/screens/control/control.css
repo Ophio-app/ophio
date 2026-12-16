@@ -7,16 +7,6 @@
   flex-direction: column;
   gap: var(--s3);
 }
-.control-intro {
-  color: var(--ink-2);
-  margin-bottom: var(--s3);
-}
-.control-cards,
-.control-list {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s3);
-}
 .control-target {
   background: var(--surface);
   border: 1px solid var(--line);
@@ -35,10 +25,6 @@
 .control-target .row {
   background: transparent;
 }
-.control-subline {
-  display: block;
-  margin-top: var(--s1);
-}
 .control-row {
   display: flex;
   align-items: center;
@@ -47,8 +33,7 @@
   gap: var(--s2);
 }
 .control-row h2,
-.control-receipt h2,
-.remote-keyboard h2 {
+.control-receipt h2 {
   font-size: var(--text-lg);
   font-weight: 650;
 }
@@ -205,7 +190,6 @@
   text-overflow: ellipsis;
   pointer-events: none;
 }
-.remote-keyboard,
 .control-receipt,
 .control-review {
   border: 1px solid var(--line);
@@ -215,20 +199,6 @@
   display: flex;
   flex-direction: column;
   gap: var(--s3);
-}
-/* Positioned so its hidden heading stays with it inside the typing composer
-   or the screen that scrolls it. */
-.remote-keyboard {
-  position: relative;
-}
-.remote-keyboard form {
-  display: flex;
-  flex-direction: column;
-  gap: var(--s2);
-}
-.remote-keyboard .btn[aria-pressed="true"] {
-  background: var(--accent-soft);
-  box-shadow: inset 0 0 0 2px var(--accent);
 }
 .control-receipt > p {
   font-size: var(--text-md);
@@ -495,8 +465,9 @@
   .agent-screen .control-task {
     order: -1;
   }
-  .desktop-screen .picture-surface,
-  .agent-screen .picture-surface {
+  /* Not the full-screen picture: it fills the screen in landscape too. */
+  .desktop-screen .live-picture:not(.live-picture--full) .picture-surface,
+  .agent-screen .live-picture:not(.live-picture--full) .picture-surface {
     width: auto;
     max-width: 100%;
     height: clamp(64px, calc(calc(100 * var(--pane-vh, 1dvh)) - 264px), 180px);
@@ -781,15 +752,6 @@
 .safety-rail--expanded .safety-rail__toggle svg {
   transform: rotate(180deg);
 }
-.safety-rail__display {
-  min-width: 0;
-  flex: 1;
-  overflow: hidden;
-  white-space: nowrap;
-  text-overflow: ellipsis;
-  text-align: end;
-  color: var(--ink-2);
-}
 .computer-choice__selected {
   display: flex;
   align-items: center;
@@ -887,23 +849,10 @@
   display: none;
 }
 
-/* The destination stays in view while the keyboard's accessories scroll. */
-.desktop-typing {
-  display: grid;
-  grid-template-rows: auto minmax(0, 1fr);
-  height: 100%;
-  min-height: 0;
-  gap: var(--s2);
-  padding: var(--s2) var(--s3);
-}
-.desktop-typing__composer { overflow: auto; min-height: 0; }
-.desktop-typing .remote-keyboard { padding: 0; border: 0; }
 .live-picture--compact { align-items: center; }
 .live-picture--compact .picture-caption { width: 100%; }
 .live-picture--compact .picture-surface { width: auto; height: clamp(56px, calc(14 * var(--pane-vh, 1dvh)), 112px); max-width: 100%; }
-.remote-keyboard__keys > summary { min-height: var(--target); display: flex; align-items: center; cursor: pointer; }
 @container pane (orientation: landscape) and (min-width: 700px) {
-  .desktop-typing { grid-template: minmax(0, 1fr) / minmax(0, 1fr) minmax(0, 1fr); }
   .live-picture--compact .picture-surface { width: 100%; height: auto; }
 }
 
@@ -919,18 +868,10 @@
   .app:has(.tab:not(.is-hidden) .route:not(.is-hidden) .desktop-screen--typing) > .nav { display: none; }
 }
 .live-picture--compact canvas { object-fit: contain; }
-.desktop-typing .remote-keyboard form { gap: var(--s1); }
-
-.typing-recovery { display: grid; gap: var(--s1); }
-.typing-recovery summary { min-height: var(--target); display: flex; align-items: center; cursor: pointer; }
-.typing-recovery p { margin: 0; }
 
 /* Keyboard input owns the available bottom space; Leave stays in the header. */
 :is(:root:not(:has(.pane)), .pane).app-tight .desktop-screen--typing { overflow: hidden; }
 :is(:root:not(:has(.pane)), .pane).app-tight .desktop-screen--typing .screen__body { min-height: 0; }
-.desktop-typing__status { margin: 0 0 var(--s1); }
-:is(:root:not(:has(.pane)), .pane).app-tight .desktop-typing { grid-template-rows: auto minmax(0, 1fr); gap: var(--s1); padding-block: var(--s1); }
-:is(:root:not(:has(.pane)), .pane).app-tight .desktop-typing .live-picture--compact .picture-surface { height: 48px; }
 
 :is(:root:not(:has(.pane)), .pane).app-narrow .desktop-screen--typing .bar {
   display: grid;

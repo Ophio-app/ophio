@@ -34,9 +34,11 @@ const EDGE = 44,
   SLOP = 6,
   SMALLEST = 8,
   PIN = 7;
+// A draw or grab keeps the shape it shows, so a lift that arrives before the
+// screen has redrawn after the last move still keeps that move.
 type Gesture =
-  | { kind: "draw"; start: Point; points: StrokePoint[]; moved: boolean; hit?: Mark }
-  | { kind: "grab"; start: Point; mark: Mark; moved: boolean }
+  | { kind: "draw"; start: Point; points: StrokePoint[]; moved: boolean; hit?: Mark; ink?: MarkShape }
+  | { kind: "grab"; start: Point; mark: Mark; moved: boolean; ink?: MarkShape }
   | { kind: "pan"; start: Point; viewport: Viewport; moved: boolean }
   | { kind: "pinch"; viewport: Viewport; t: Transform; center: Point; distance: number }
   | { kind: "none"; start: Point; moved: boolean };
@@ -220,8 +222,9 @@ export function Canvas({
     // begun just outside the picture is kept rather than dropped.
     const first = point(p),
       hit = tool === "pin" ? nearest(p) : undefined;
-    gesture.current = { kind: "draw", start: p, points: [first], moved: false, hit };
-    if (tool === "pin" && !hit) setInk(makeShape(tool, [first]));
+    const draw: Gesture = { kind: "draw", start: p, points: [first], moved: false, hit };
+    gesture.current = draw;
+    if (tool === "pin" && !hit) setInk((draw.ink = makeShape(tool, [first])));
   };
   const move = (e: PointerEvent<SVGSVGElement>) => {
     const g = gesture.current;
@@ -257,10 +260,10 @@ export function Canvas({
         }),
       );
     else if (g.kind === "grab")
-      setInk(moveShape(g.mark.shape, { x: (p.x - g.start.x) / t.width, y: (p.y - g.start.y) / t.height }));
+      setInk((g.ink = moveShape(g.mark.shape, { x: (p.x - g.start.x) / t.width, y: (p.y - g.start.y) / t.height })));
     else if (g.kind === "draw") {
       g.points.push(point(p));
-      setInk(makeShape(tool, g.points));
+      setInk((g.ink = makeShape(tool, g.points)));
     }
   };
   const end = (e: PointerEvent<SVGSVGElement>, cancel = false) => {
@@ -272,7 +275,7 @@ export function Canvas({
     if (g.kind === "none") {
       if (!g.moved) onSelect(null);
     } else if (g.kind === "grab") {
-      if (g.moved && ink) onMove(g.mark.mark_id, ink);
+      if (g.moved && g.ink) onMove(g.mark.mark_id, g.ink);
       onSelect(g.mark.mark_id);
     } else if (!g.moved) {
       // A tap with the pin places one, unless it lands on a mark; with any
@@ -281,11 +284,11 @@ export function Canvas({
         inside = p.x >= t.x && p.x <= t.x + t.width && p.y >= t.y && p.y <= t.y + t.height,
         hit = tool === "pin" ? g.hit : tapped(p, inside);
       if (hit) onSelect(hit.mark_id);
-      else if (tool === "pin" && ink) onAdd(ink);
+      else if (tool === "pin" && g.ink) onAdd(g.ink);
       else onSelect(null);
-    } else if (ink) {
-      const b = bounds(ink);
-      if (tool === "pin" || Math.max(b.w * t.width, b.h * t.height) >= SMALLEST) onAdd(ink);
+    } else if (g.ink) {
+      const b = bounds(g.ink);
+      if (tool === "pin" || Math.max(b.w * t.width, b.h * t.height) >= SMALLEST) onAdd(g.ink);
     }
   };
   const grabbed = gesture.current?.kind === "grab" ? gesture.current.mark.mark_id : null;

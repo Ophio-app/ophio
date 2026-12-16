@@ -13,6 +13,12 @@ use serde::{Deserialize, Serialize};
 /// it raises a Needs-you item when one isn't signed in.
 pub const SIGN_IN_ON_PHONE_FEATURE: &str = "sign_in_on_phone_v1";
 
+/// The computer's word that Antigravity signed in with Google runs turns
+/// Ophio or another agent started too (schedules, reviews, helpers), as
+/// Google's terms allow as of December 2026. An older computer runs only
+/// the turns a person starts with that sign-in.
+pub const ANTIGRAVITY_UNATTENDED_FEATURE: &str = "antigravity_unattended_v1";
+
 /// A value that must not be shown, logged or stored outside the computer's
 /// keyring. It is plain text on the wire, inside the paired connection, and
 /// wiped from memory when dropped.
@@ -88,6 +94,16 @@ pub enum AccountNeed {
     Client,
 }
 
+/// Which credentials this account is currently using.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum AccountSignInMethod {
+    Google,
+    GeminiApiKey,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
 #[ts(export)]
 pub struct Account {
@@ -120,6 +136,21 @@ pub struct Account {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub note: Option<String>,
+    /// Also offers an optional API-key sign-in via SetKey.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub api_key_sign_in: bool,
+    /// The selected credentials, if known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional, inline)]
+    pub sign_in_method: Option<AccountSignInMethod>,
+    /// The provider's plan name and ID, if reported by the sign-in check.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub plan: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub plan_id: Option<String>,
     /// Tasks running now that were given this account.
     pub used_by: Vec<crate::TaskId>,
 }
@@ -390,18 +421,6 @@ impl AccountAction {
             },
             other => other.clone(),
         }
-    }
-    /// Starts a program on the computer that the owner described from the phone.
-    pub fn runs_commands(&self) -> bool {
-        matches!(
-            self,
-            Self::AddService {
-                service: ServiceProfile {
-                    service: ServiceKind::Cli { .. },
-                    ..
-                }
-            }
-        )
     }
 }
 

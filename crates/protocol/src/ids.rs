@@ -102,6 +102,10 @@ id_type!(LibraryRootId);
 id_type!(TerminalId);
 id_type!(TransferId);
 id_type!(QueueItemId);
+id_type!(
+    /// A scheduled task: work the computer starts by itself on a timetable.
+    ScheduleId
+);
 id_type!(AttentionId);
 id_type!(
     /// One problem report, minted by the device that made it.

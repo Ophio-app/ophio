@@ -1,6 +1,6 @@
 [
  {
-  "name": "U41-1-paste-1280x800-100",
+  "name": "paste-1280x800-100",
   "path": "/?unpaired",
   "width": 1280,
   "height": 800,
@@ -44,7 +44,7 @@
   ]
  },
  {
-  "name": "U41-1-paste-1280x800-100-dark",
+  "name": "paste-1280x800-100-dark",
   "path": "/?unpaired",
   "width": 1280,
   "height": 800,
@@ -89,7 +89,7 @@
   "dark": true
  },
  {
-  "name": "U41-1-paste-390x844-100",
+  "name": "paste-390x844-100",
   "path": "/?unpaired",
   "width": 390,
   "height": 844,
@@ -133,7 +133,7 @@
   ]
  },
  {
-  "name": "U41-1-paste-360x780-200",
+  "name": "paste-360x780-200",
   "path": "/?unpaired",
   "width": 360,
   "height": 780,
@@ -178,7 +178,7 @@
   "text": 2
  },
  {
-  "name": "U41-1-paste-844x390-100",
+  "name": "paste-844x390-100",
   "path": "/?unpaired",
   "width": 844,
   "height": 390,
@@ -222,7 +222,7 @@
   ]
  },
  {
-  "name": "U41-1-paste-844x390-200",
+  "name": "paste-844x390-200",
   "path": "/?unpaired",
   "width": 844,
   "height": 390,
@@ -267,7 +267,7 @@
   "text": 2
  },
  {
-  "name": "U41-2-same-name-1280x800-100",
+  "name": "same-name-1280x800-100",
   "path": "/?same-name",
   "width": 1280,
   "height": 800,
@@ -324,7 +324,7 @@
   ]
  },
  {
-  "name": "U41-2-same-name-1280x800-100-dark",
+  "name": "same-name-1280x800-100-dark",
   "path": "/?same-name",
   "width": 1280,
   "height": 800,
@@ -354,7 +354,7 @@
   "dark": true
  },
  {
-  "name": "U41-2-same-name-390x844-100",
+  "name": "same-name-390x844-100",
   "path": "/?same-name",
   "width": 390,
   "height": 844,
@@ -383,7 +383,7 @@
   ]
  },
  {
-  "name": "U41-2-same-name-360x780-200",
+  "name": "same-name-360x780-200",
   "path": "/?same-name",
   "width": 360,
   "height": 780,
@@ -413,7 +413,7 @@
   "text": 2
  },
  {
-  "name": "U41-2-same-name-844x390-100",
+  "name": "same-name-844x390-100",
   "path": "/?same-name",
   "width": 844,
   "height": 390,
@@ -442,7 +442,7 @@
   ]
  },
  {
-  "name": "U41-2-rename-390x844-100",
+  "name": "rename-390x844-100",
   "path": "/?same-name",
   "width": 390,
   "height": 844,
@@ -504,7 +504,7 @@
   ]
  },
  {
-  "name": "U41-2-rename-360x780-200",
+  "name": "rename-360x780-200",
   "path": "/?same-name",
   "width": 360,
   "height": 780,
@@ -542,7 +542,7 @@
   "text": 2
  },
  {
-  "name": "U41-2-this-computer-390x844-100",
+  "name": "this-computer-390x844-100",
   "path": "/?same-name",
   "width": 390,
   "height": 844,
@@ -571,7 +571,7 @@
   ]
  },
  {
-  "name": "U41-3-checks-1280x800-100",
+  "name": "checks-1280x800-100",
   "width": 1280,
   "height": 800,
   "settle": 900,
@@ -639,7 +639,7 @@
   ]
  },
  {
-  "name": "U41-3-checks-1280x800-100-dark",
+  "name": "checks-1280x800-100-dark",
   "width": 1280,
   "height": 800,
   "settle": 900,
@@ -708,7 +708,7 @@
   "dark": true
  },
  {
-  "name": "U41-3-checks-390x844-100",
+  "name": "checks-390x844-100",
   "width": 390,
   "height": 844,
   "settle": 900,
@@ -776,7 +776,7 @@
   ]
  },
  {
-  "name": "U41-3-checks-360x780-200",
+  "name": "checks-360x780-200",
   "width": 360,
   "height": 780,
   "settle": 900,
@@ -845,7 +845,7 @@
   "text": 2
  },
  {
-  "name": "U41-3-checks-844x390-100",
+  "name": "checks-844x390-100",
   "width": 844,
   "height": 390,
   "settle": 900,
@@ -913,7 +913,7 @@
   ]
  },
  {
-  "name": "U41-3-checks-offline-390x844-100",
+  "name": "checks-offline-390x844-100",
   "width": 390,
   "height": 844,
   "settle": 900,
@@ -937,7 +937,7 @@
   ]
  },
  {
-  "name": "U41-3-checks-offline-360x780-200",
+  "name": "checks-offline-360x780-200",
   "width": 360,
   "height": 780,
   "text": 2,
@@ -962,7 +962,7 @@
   ]
  },
  {
-  "name": "U41-3-setup-390x844-100",
+  "name": "setup-390x844-100",
   "width": 390,
   "height": 844,
   "settle": 900,
@@ -986,7 +986,7 @@
   ]
  },
  {
-  "name": "U41-3-usage-limit-390x844-100",
+  "name": "usage-limit-390x844-100",
   "width": 390,
   "height": 844,
   "settle": 900,
@@ -1030,7 +1030,7 @@
   ]
  },
  {
-  "name": "U41-3-usage-limit-390x844-100-dark",
+  "name": "usage-limit-390x844-100-dark",
   "width": 390,
   "height": 844,
   "settle": 900,
@@ -1059,7 +1059,7 @@
   "dark": true
  },
  {
-  "name": "U41-3-usage-limit-360x780-200",
+  "name": "usage-limit-360x780-200",
   "width": 360,
   "height": 780,
   "settle": 900,
@@ -1088,7 +1088,7 @@
   "text": 2
  },
  {
-  "name": "U41-3-usage-limit-1280x800-100",
+  "name": "usage-limit-1280x800-100",
   "width": 1280,
   "height": 800,
   "settle": 900,
@@ -1116,7 +1116,7 @@
   ]
  },
  {
-  "name": "U41-3-agents-360x780-200",
+  "name": "agents-360x780-200",
   "width": 360,
   "height": 780,
   "text": 2,
@@ -1145,7 +1145,7 @@
   ]
  },
  {
-  "name": "U41-3-agents-390x844-100",
+  "name": "agents-390x844-100",
   "width": 390,
   "height": 844,
   "settle": 900,

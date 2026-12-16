@@ -16,7 +16,7 @@ export function idKind(key: string): PseudonymKind {
 }
 const mapKind = (key: string, parent: string) => ["", "host", "ui"].includes(parent) && Object.hasOwn(maps, key) ? maps[key] : undefined;
 const idField = (key: string) => key === "id" || /(?:_id|Id|_ids|Ids)$/.test(key) || key === "bootEpoch" || key === "boot_epoch";
-const modelName = (key: string, value: string) => /^(?:model|model_id|modelId)$/.test(key) && /^(?:claude-|gpt-|codex|o[1-9](?:-|$))[a-zA-Z0-9._-]*$/.test(value);
+const modelName = (key: string, value: string) => /^(?:model|model_id|modelId)$/.test(key) && /^(?:claude-|gemini-|gpt-|codex|o[1-9](?:-|$))[a-zA-Z0-9._-]*$/.test(value);
 export function textShape(text: string): string {
   const kind = /(?:^[a-z][a-z0-9+.-]*:\/\/)/i.test(text) ? "url" : /^(?:\/|~\/|\.\.?\/|[A-Za-z]:\\)/.test(text) || text.includes("\\") ? "path" : "text";
   return `~${kind}:${Array.from(text).length}`;

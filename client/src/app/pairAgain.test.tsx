@@ -17,8 +17,8 @@ let fake: ReturnType<typeof platform>;
 let run = 0, first: HostProfile, again: HostProfile;
 vi.mock("../host", () => ({ loadPlatform: async () => fake.value }));
 vi.mock("../shell/keyboard", () => ({ useKeyboardOpen: () => false, useCrampedLayout: () => false }));
-vi.mock("../screens/welcome/Welcome", () => ({ Welcome: ({ onPaired }: { onPaired(p: HostProfile): void }) =>
-  <button onClick={() => onPaired(again)}>Pair studio</button> }));
+vi.mock("../screens/welcome/Welcome", () => ({ Welcome: ({ onPaired, onContinue }: { onPaired(p: HostProfile): Promise<void>; onContinue(p: HostProfile): void }) =>
+  <button onClick={() => void onPaired(again).then(() => onContinue(again))}>Pair studio</button> }));
 vi.mock("../shell/Shell", () => ({ Shell: function TestShell() {
   const app = useApp();
   const draft = useStore(app.ui, () => app.ui.draft("p1", null)?.text ?? "none");

@@ -5,7 +5,7 @@ use super::*;
 use protocol::access::ConversationAccess;
 use protocol::work_cards::TaskOrigin;
 
-fn plan(title: &str) -> NewWork {
+pub(super) fn plan(title: &str) -> NewWork {
     NewWork {
         title: title.into(),
         brief: format!("Brief for {title}"),
@@ -15,10 +15,11 @@ fn plan(title: &str) -> NewWork {
         refused: None,
         after: None,
         all_issues: false,
+        schedule: None,
     }
 }
 
-fn outcome(summary: Option<&str>, new_work: Vec<NewWork>) -> RunOutcome {
+pub(super) fn outcome(summary: Option<&str>, new_work: Vec<NewWork>) -> RunOutcome {
     RunOutcome {
         summary: summary.map(Into::into),
         changed_files: vec![],
@@ -27,17 +28,19 @@ fn outcome(summary: Option<&str>, new_work: Vec<NewWork>) -> RunOutcome {
         unknowns: vec![],
         usage: None,
         report: (!new_work.is_empty()).then(|| RunReport {
+            scheduled: None,
             status: ReportStatus::Done,
             questions: vec![],
             remaining: vec![],
             new_work,
         }),
         verification: None,
+        struggle: None,
     }
 }
 
 /// A chat in a new project whose one turn has ended suggesting `work`.
-async fn chat_with(f: &Fixture, work: Vec<NewWork>) -> (ProjectId, TaskId, RunId) {
+pub(super) async fn chat_with(f: &Fixture, work: Vec<NewWork>) -> (ProjectId, TaskId, RunId) {
     let project = f.project().await;
     let owner = Caller::local_owner();
     let (chat, _) = f
@@ -52,16 +55,17 @@ async fn chat_with(f: &Fixture, work: Vec<NewWork>) -> (ProjectId, TaskId, RunId
     f.hub
         .write(|tx| {
             let mut infos: Vec<protocol::capability::HarnessInfo> =
-                tx.read().require("meta", "harnesses")?;
+                tx.read().require("meta", crate::CATALOG)?;
             infos[0].modes = [TaskMode::Ask, TaskMode::Plan, TaskMode::Work]
                 .into_iter()
                 .map(|mode| protocol::capability::ModeSupport {
                     mode,
                     availability: protocol::capability::Availability::Available,
                     enforcement: "Synthetic fixture restriction".into(),
+                    update: None,
                 })
                 .collect();
-            tx.put("meta", "harnesses", &infos)?;
+            tx.put("meta", crate::CATALOG, &infos)?;
             let mut task: Task = tx.read().require("task", chat)?;
             task.conversation = true;
             task.title = "Upload limits".into();
@@ -75,8 +79,15 @@ async fn chat_with(f: &Fixture, work: Vec<NewWork>) -> (ProjectId, TaskId, RunId
 }
 
 /// What a card's Start sends for suggestion `index` of the chat's turn.
-fn card_start(project: ProjectId, chat: TaskId, run: RunId, index: u32, w: &NewWork) -> Command {
+pub(super) fn card_start(
+    project: ProjectId,
+    chat: TaskId,
+    run: RunId,
+    index: u32,
+    w: &NewWork,
+) -> Command {
     Command::CreateTask {
+        goal: false,
         origin: Some(TaskOrigin {
             chat,
             run,
@@ -105,12 +116,13 @@ fn card_start(project: ProjectId, chat: TaskId, run: RunId, index: u32, w: &NewW
         place: None,
         browser: None,
         conversation: None,
+        continue_outside: None,
         access: None,
         review: None,
     }
 }
 
-async fn started(f: &Fixture, command: Command) -> (TaskId, RunId) {
+pub(super) async fn started(f: &Fixture, command: Command) -> (TaskId, RunId) {
     let r = f
         .hub
         .submit(&Caller::local_owner(), CommandEnvelope::new(command))
@@ -127,24 +139,24 @@ async fn started(f: &Fixture, command: Command) -> (TaskId, RunId) {
     (task_id, run)
 }
 
-fn notes(f: &Fixture, chat: TaskId) -> Vec<String> {
+pub(super) fn notes(f: &Fixture, chat: TaskId) -> Vec<String> {
     let (items, _) = f.hub.read(|r| r.timeline(chat, None, 500)).unwrap();
     items
         .into_iter()
         .filter_map(|i| match i.item {
-            TimelineBody::Note { text } => Some(text),
+            TimelineBody::Note { text, .. } => Some(text),
             _ => None,
         })
         .collect()
 }
 
-fn attention(f: &Fixture) -> Vec<AttentionItem> {
+pub(super) fn attention(f: &Fixture) -> Vec<AttentionItem> {
     f.hub
         .read(|r| r.list::<AttentionItem>("attention"))
         .unwrap()
 }
 
-async fn prompt_of(f: &Fixture, run: RunId) -> String {
+pub(super) async fn prompt_of(f: &Fixture, run: RunId) -> String {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if let Some(spec) = (f.harness.specs.lock().unwrap().iter())
@@ -161,7 +173,7 @@ async fn prompt_of(f: &Fixture, run: RunId) -> String {
 }
 
 /// The chat's next turn, from the person's message.
-async fn say(f: &Fixture, chat: TaskId, text: &str) -> RunId {
+pub(super) async fn say(f: &Fixture, chat: TaskId, text: &str) -> RunId {
     let current: Task = f.hub.read(|r| r.require("task", chat)).unwrap();
     let mut resume = CommandEnvelope::new(Command::ResumeTask {
         observed_reply: None,
@@ -275,7 +287,7 @@ async fn a_chats_cards_alert_once_when_all_their_work_is_through_and_a_failure_a
         .expect("one summary");
     assert_eq!(
         summary.title,
-        "Work from “Upload limits” is done: 1 failed, 1 finished"
+        "Work from “Upload limits”: 1 failed, 1 finished"
     );
     assert_eq!(
         summary.body.as_deref(),
@@ -742,7 +754,7 @@ async fn removing_archiving_or_requiring_permission_for_the_last_queued_card_rel
     }
 }
 
-async fn wait_for(mut ready: impl FnMut() -> bool) {
+pub(super) async fn wait_for(mut ready: impl FnMut() -> bool) {
     tokio::time::timeout(Duration::from_secs(10), async {
         while !ready() {
             tokio::task::yield_now().await;
@@ -754,7 +766,7 @@ async fn wait_for(mut ready: impl FnMut() -> bool) {
 
 // An event followed by a session marker lets the test wait until the real
 // adapter event loop has processed both, without guessing a sleep duration.
-async fn event(f: &Fixture, run: RunId, event: ports::HarnessEvent) {
+pub(super) async fn event(f: &Fixture, run: RunId, event: ports::HarnessEvent) {
     f.harness.emit(run, event).await;
     let marker = uuid::Uuid::new_v4().to_string();
     f.harness
@@ -780,7 +792,7 @@ async fn event(f: &Fixture, run: RunId, event: ports::HarnessEvent) {
 }
 
 /// Wait until the adapter has returned, not merely received its launch request.
-async fn launched(f: &Fixture, run: RunId) {
+pub(super) async fn launched(f: &Fixture, run: RunId) {
     tokio::time::timeout(Duration::from_secs(10), async {
         loop {
             if f.hub

@@ -51,7 +51,7 @@ export class SimDisabled {
     const harness = file.harness;
     const plugin = file.scope.endsWith(" plugin");
     const result = (kind: DisabledKind) => can(kind, this.has(path), path);
-    if (harness && !["claude_code", "codex"].includes(harness)) return cannot(NOT_RUN);
+    if (harness && !["claude_code", "codex", "antigravity"].includes(harness)) return cannot(NOT_RUN);
     switch (file.group) {
       case "skills":
         if (!/^SKILL\.md$/i.test(name)) return cannot(PART_OF_SKILL);
@@ -65,7 +65,7 @@ export class SimDisabled {
         return plugin ? cannot(PLUGIN) : harness === "claude_code" ? result("skill") : cannot(NOT_RUN);
       case "instructions":
         if (harness === "codex" && file.everywhere) return cannot(CODEX_GLOBAL);
-        return harness === "claude_code" || harness === "codex" ? result("file") : cannot(NOT_RUN);
+        return harness ? result("file") : cannot(NOT_RUN);
       case "rules": return harness === "claude_code" ? result("file") : cannot(NOT_RUN);
       case "memory":
         return harness !== "claude_code" ? cannot(NOT_RUN)

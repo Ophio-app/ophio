@@ -61,6 +61,7 @@ impl HarnessAdapter for Catalogued {
                 mode,
                 availability: Availability::Available,
                 enforcement: "The agent tool enforces this mode with its own permission settings on every tool call.".into(),
+                update: None,
             })
             .collect();
         info.catalog = Some(CatalogObservation {
@@ -130,6 +131,7 @@ async fn start_task(
         .submit(
             &Caller::local_owner(),
             CommandEnvelope::new(Command::CreateTask {
+                goal: false,
                 origin: None,
                 from_chat: None,
                 github: None,
@@ -152,6 +154,7 @@ async fn start_task(
                 place: None,
                 browser: None,
                 conversation: None,
+                continue_outside: None,
                 access: None,
                 review: None,
             }),
@@ -205,6 +208,7 @@ impl RunStates {
 fn activity(i: usize) -> HarnessEvent {
     HarnessEvent::Activity {
         key: format!("tool-{i}"),
+        evidence: None,
         tool: "Bash".into(),
         summary: format!("Ran step {i} of the build"),
         status: protocol::model::ActivityStatus::Succeeded,
@@ -341,6 +345,7 @@ async fn main() {
             Query::Snapshot {
                 reads_withheld: None,
                 account_items: false,
+                schedule_digest: false,
             },
         )
         .await
@@ -417,6 +422,7 @@ async fn main() {
             Query::Snapshot {
                 reads_withheld: None,
                 account_items: false,
+                schedule_digest: false,
             },
         )
         .await

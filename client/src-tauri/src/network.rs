@@ -30,7 +30,7 @@ use std::{
 };
 use tokio::{
     io::{AsyncRead, AsyncWrite, ReadBuf},
-    net::TcpStream,
+    net::{TcpStream, lookup_host},
     time::Instant,
 };
 use tokio_rustls::client::TlsStream;
@@ -152,6 +152,15 @@ impl<S: AsyncWrite + Unpin> AsyncWrite for HeardStream<S> {
 /// When the computer at the other end of this socket was last heard.
 pub fn heard(socket: &Socket) -> Heard {
     socket.get_ref().get_ref().0.heard()
+}
+
+/// Whether this authenticated socket actually used Tailscale, not just
+/// whether its pairing listed a Tailscale address. Inspect the connected TCP
+/// addresses so a hostname that resolved to a LAN address does not count.
+pub fn over_tailscale(socket: &Socket) -> bool {
+    let tcp = &socket.get_ref().get_ref().0.inner;
+    let tailscale = |addr: std::net::SocketAddr| tailscale_address(addr.ip().to_canonical());
+    tcp.peer_addr().is_ok_and(tailscale) && tcp.local_addr().is_ok_and(tailscale)
 }
 
 #[derive(Debug)]
@@ -278,19 +287,124 @@ impl Address {
     }
 }
 
-pub async fn dial(
-    addresses: &[String],
-    pin: &str,
-) -> Result<(TlsStream<HeardStream<TcpStream>>, Address)> {
+fn parse_addresses(addresses: &[String]) -> Result<Vec<Address>> {
     if addresses.is_empty() || addresses.len() > 16 {
         return Err(Error::Invalid(
             "The pairing code has no usable computer addresses.",
         ));
     }
-    let parsed = addresses
-        .iter()
-        .map(|s| Address::parse(s))
-        .collect::<Result<Vec<_>>>()?;
+    addresses.iter().map(|s| Address::parse(s)).collect()
+}
+
+fn local_network_allowed() -> bool {
+    #[cfg(target_os = "android")]
+    return crate::alerts::android::local_network_allowed();
+    #[cfg(not(target_os = "android"))]
+    true
+}
+
+/// Check the addresses put in pairing codes before showing an Android prompt.
+/// The connection checks again, including any addresses returned by DNS.
+pub fn local_network_needed(addresses: &[String]) -> Result<bool> {
+    Ok(!local_network_allowed()
+        && parse_addresses(addresses)?
+            .iter()
+            .any(|addr| addr.needs_local_network()))
+}
+
+fn local_network_ip(ip: IpAddr) -> bool {
+    match ip {
+        IpAddr::V4(ip) => {
+            ip.is_private()
+                || ip.is_link_local()
+                || ip.is_broadcast()
+                || ip.is_multicast()
+                || tailscale_address(ip.into())
+        }
+        IpAddr::V6(ip) => ip.to_ipv4_mapped().map_or_else(
+            || ip.is_unicast_link_local() || ip.is_unique_local() || ip.is_multicast(),
+            |v4| local_network_ip(v4.into()),
+        ),
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum RouteScope {
+    /// Android did not identify a more specific route on the active network.
+    Unknown,
+    /// Android excludes mobile data and VPN connections from the restriction.
+    #[cfg(any(target_os = "android", test))]
+    Exempt,
+    /// A specific route over Wi-Fi, Ethernet or another broadcast-capable network.
+    #[cfg(any(target_os = "android", test))]
+    LocalSubnet,
+}
+
+fn needs_local_route(
+    ip: IpAddr,
+    port: u16,
+    scope: impl Fn(IpAddr) -> RouteScope,
+    source: impl Fn(IpAddr, u16) -> Option<IpAddr>,
+) -> bool {
+    let ip = match ip {
+        IpAddr::V6(ip6) => ip6.to_ipv4_mapped().map_or(ip, IpAddr::V4),
+        ip => ip,
+    };
+    if ip.is_loopback() || ip.is_unspecified() {
+        return false;
+    }
+    match scope(ip) {
+        #[cfg(any(target_os = "android", test))]
+        RouteScope::Exempt => return false,
+        #[cfg(any(target_os = "android", test))]
+        RouteScope::LocalSubnet => return ip.is_ipv6() || local_network_ip(ip),
+        RouteScope::Unknown => {}
+    }
+    // A Tailscale address not known to be on a LAN is still worth trying.
+    // The shared IPv4 range also covers some LANs, handled above. In a split
+    // VPN the source address can tell us about a subnet route Android did not
+    // recognize as active.
+    !tailscale_address(ip)
+        && local_network_ip(ip)
+        && !source(ip, port).is_some_and(tailscale_address)
+}
+
+fn android_route_scope(ip: IpAddr) -> RouteScope {
+    #[cfg(target_os = "android")]
+    return crate::alerts::android::local_network_route(ip);
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = ip;
+        RouteScope::Unknown
+    }
+}
+
+fn address_needs_local_network(ip: IpAddr, port: u16) -> bool {
+    needs_local_route(ip, port, android_route_scope, local_route)
+}
+
+impl Address {
+    fn needs_local_network(&self) -> bool {
+        self.host.parse::<IpAddr>().map_or_else(
+            |_| self.host.trim_end_matches('.').ends_with(".local"),
+            |ip| address_needs_local_network(ip, self.port),
+        )
+    }
+}
+
+pub async fn dial(
+    addresses: &[String],
+    pin: &str,
+) -> Result<(TlsStream<HeardStream<TcpStream>>, Address)> {
+    dial_with_local_network(addresses, pin, local_network_allowed()).await
+}
+
+async fn dial_with_local_network(
+    addresses: &[String],
+    pin: &str,
+    allowed: bool,
+) -> Result<(TlsStream<HeardStream<TcpStream>>, Address)> {
+    let parsed = parse_addresses(addresses)?;
     let verifier = Arc::new(PinVerifier::new(pin)?);
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -304,11 +418,33 @@ pub async fn dial(
     config.resumption = rustls::client::Resumption::disabled();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
+    let mut blocked = false;
+    let mut tried = false;
     for addr in &parsed {
+        if !allowed && addr.needs_local_network() {
+            blocked = true;
+            continue;
+        }
         let result = tokio::time::timeout(Duration::from_secs(4), async {
-            let tcp = TcpStream::connect((addr.host.as_str(), addr.port))
-                .await
-                .map_err(|_| Error::Unreachable)?;
+            let target = (addr.host.as_str(), addr.port);
+            let tcp = if !allowed && addr.host.parse::<IpAddr>().is_err() {
+                // The name itself need not be local. Filter what it resolves
+                // to, while still trying any address Android allows.
+                let sockets = lookup_host(target).await.map_err(|_| Error::Unreachable)?;
+                let usable: Vec<_> = sockets
+                    .filter(|s| {
+                        let skip = address_needs_local_network(s.ip(), s.port());
+                        blocked |= skip;
+                        !skip
+                    })
+                    .collect();
+                tried |= !usable.is_empty();
+                TcpStream::connect(usable.as_slice()).await
+            } else {
+                tried = true;
+                TcpStream::connect(target).await
+            }
+            .map_err(|_| Error::Unreachable)?;
             tcp.set_nodelay(true).map_err(|_| Error::Unreachable)?;
             let name = ServerName::try_from(addr.host.clone())
                 .map_err(|_| Error::Invalid("Invalid computer address."))?;
@@ -327,11 +463,23 @@ pub async fn dial(
     // only when no address reaches it.
     Err(if verifier.mismatch.load(Ordering::Relaxed) {
         Error::CertificateMismatch
-    } else if off_tailscale(&parsed, local_route) {
-        Error::NoTailscale
     } else {
-        Error::Unreachable
+        unreachable(blocked, tried, || off_tailscale(&parsed, local_route))
     })
+}
+
+fn unreachable(blocked: bool, tried: bool, tailscale_off: impl FnOnce() -> bool) -> Error {
+    if blocked && !tried {
+        // Only park when Android ruled out every usable address. A temporary
+        // failure at a Tailscale address must keep its normal retry behavior.
+        return Error::LocalNetworkPermission;
+    }
+    match (blocked, tailscale_off()) {
+        (true, true) => Error::NoTailscaleWithLocalNetworkOff,
+        (true, false) => Error::AlternateUnreachableWithLocalNetworkOff,
+        (false, true) => Error::NoTailscale,
+        (false, false) => Error::Unreachable,
+    }
 }
 
 /// Whether `ip` is one Tailscale hands out: 100.64.0.0/10 or
@@ -344,6 +492,32 @@ fn tailscale_address(ip: IpAddr) -> bool {
         }
         IpAddr::V6(ip) => ip.segments()[..3] == [0xfd7a, 0x115c, 0xa1e0],
     }
+}
+
+/// How a paired computer is reached, by the addresses it gave at pairing.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Reach {
+    /// By a Tailscale address or Tailscale name.
+    pub tailscale: bool,
+    /// By an address on its own network, as the home Wi-Fi: a private
+    /// address that isn't Tailscale's, or a `.local` name.
+    pub home: bool,
+}
+
+/// How `addresses`, as kept from pairing, reach the computer. Addresses
+/// that don't parse say nothing.
+pub fn reach(addresses: &[String]) -> Reach {
+    let mut reach = Reach::default();
+    for address in addresses.iter().filter_map(|a| Address::parse(a).ok()) {
+        let host = address.host.trim_end_matches('.').to_ascii_lowercase();
+        match host.parse::<IpAddr>() {
+            Ok(ip) if tailscale_address(ip) => reach.tailscale = true,
+            Ok(ip) => reach.home |= !ip.is_loopback() && local_network_ip(ip),
+            Err(_) if host.ends_with(".ts.net") => reach.tailscale = true,
+            Err(_) => reach.home |= host.ends_with(".local"),
+        }
+    }
+    reach
 }
 
 /// The phone's own address for reaching `remote`, as its routing table
@@ -671,6 +845,48 @@ mod tests {
         address
     }
     #[test]
+    fn a_computer_is_reached_by_tailscale_or_its_home_network_as_its_addresses_say() {
+        let reach = |addresses: &[&str]| {
+            super::reach(
+                &addresses
+                    .iter()
+                    .map(|a| (*a).to_owned())
+                    .collect::<Vec<_>>(),
+            )
+        };
+        let both = Reach {
+            tailscale: true,
+            home: true,
+        };
+        let tailscale = Reach {
+            tailscale: true,
+            home: false,
+        };
+        let home = Reach {
+            tailscale: false,
+            home: true,
+        };
+        assert_eq!(
+            reach(&[
+                "desk.tail1234.ts.net:47100",
+                "100.101.7.7:47100",
+                "192.168.1.20:47100"
+            ]),
+            both
+        );
+        assert_eq!(reach(&["Desk.Tail1234.TS.net.:47100"]), tailscale);
+        assert_eq!(reach(&["[fd7a:115c:a1e0::1]:47100"]), tailscale);
+        assert_eq!(reach(&["10.0.2.2:47100"]), home);
+        assert_eq!(reach(&["desk.local:47100"]), home);
+        // A public name or address, the phone's own loopback and anything
+        // unreadable suggest neither.
+        assert_eq!(
+            reach(&["desk.example.com:47100", "127.0.0.1:47100", "no port"]),
+            Reach::default()
+        );
+    }
+
+    #[test]
     fn tailscale_addresses_are_its_two_ranges() {
         for ip in [
             "100.64.0.1",
@@ -691,6 +907,141 @@ mod tests {
             assert!(!tailscale_address(ip.parse().unwrap()), "{ip}");
         }
     }
+    #[test]
+    fn local_network_ranges_include_shared_link_local_and_multicast() {
+        for ip in [
+            "10.0.2.2",
+            "172.16.0.0",
+            "172.31.255.255",
+            "192.168.0.1",
+            "169.254.2.3",
+            "100.64.0.0",
+            "100.127.255.255",
+            "224.0.0.1",
+            "255.255.255.255",
+            "fe80::1",
+            "fd12::1",
+            "ff02::1",
+            "::ffff:10.0.2.2",
+        ] {
+            assert!(local_network_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for ip in [
+            "8.8.8.8",
+            "172.15.255.255",
+            "172.32.0.0",
+            "127.0.0.1",
+            "100.63.255.255",
+            "100.128.0.0",
+            "192.169.0.1",
+            "::1",
+            "2001:4860::1",
+            "::ffff:127.0.0.1",
+        ] {
+            assert!(!local_network_ip(ip.parse().unwrap()), "{ip}");
+        }
+        for host in ["computer.local:7443", "COMPUTER.LOCAL.:7443"] {
+            assert!(
+                Address::parse(host).unwrap().needs_local_network(),
+                "{host}"
+            );
+        }
+        assert!(
+            !Address::parse("computer.example:7443")
+                .unwrap()
+                .needs_local_network()
+        );
+    }
+
+    #[test]
+    fn a_possible_tailscale_route_is_not_discarded_with_the_lan() {
+        let wifi = |_, _| Some("192.168.1.20".parse().unwrap());
+        let tailnet = |_, _| Some("100.100.1.2".parse().unwrap());
+        let unknown = |_| RouteScope::Unknown;
+        let subnet = |_| RouteScope::LocalSubnet;
+        let exempt = |_| RouteScope::Exempt;
+        let local = "192.168.1.8".parse().unwrap();
+        let shared = "100.100.1.8".parse().unwrap();
+        let tailnet_v6 = "fd7a:115c:a1e0::8".parse().unwrap();
+        let directly_connected_v6 = "2001:db8::1".parse().unwrap();
+        assert!(needs_local_route(local, 7443, unknown, wifi));
+        assert!(!needs_local_route(local, 7443, exempt, wifi));
+        assert!(!needs_local_route(local, 7443, unknown, tailnet));
+        assert!(!needs_local_route(shared, 7443, unknown, wifi));
+        assert!(!needs_local_route(shared, 7443, unknown, tailnet));
+        assert!(!needs_local_route(tailnet_v6, 7443, unknown, wifi));
+        assert!(needs_local_route(shared, 7443, subnet, wifi));
+        assert!(needs_local_route(directly_connected_v6, 7443, subnet, wifi));
+        assert!(!needs_local_route(
+            directly_connected_v6,
+            7443,
+            unknown,
+            wifi
+        ));
+    }
+
+    #[tokio::test]
+    async fn denial_skips_lan_without_waiting_and_still_tries_another_address() {
+        use futures_util::FutureExt as _;
+        let computer = rcgen::generate_simple_self_signed(vec!["computer".into()]).unwrap();
+        let pin = fingerprint(computer.cert.der());
+        let lan = "10.0.2.2:9".to_owned();
+        assert!(matches!(
+            dial_with_local_network(std::slice::from_ref(&lan), &pin, false).now_or_never(),
+            Some(Err(Error::LocalNetworkPermission))
+        ));
+        assert_eq!(
+            serde_json::to_value(Error::LocalNetworkPermission).unwrap()["detail"]["reason"],
+            "local_network_permission"
+        );
+        let paired = tls_server(&computer).await;
+        let (_, reached) = dial_with_local_network(&[lan, paired.clone()], &pin, false)
+            .await
+            .unwrap();
+        assert_eq!(reached.authority, paired);
+    }
+
+    #[tokio::test]
+    async fn a_failed_alternative_to_blocked_lan_keeps_normal_retry_behavior() {
+        let pin = "ab".repeat(32);
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let closed = listener.local_addr().unwrap().to_string();
+        drop(listener);
+        let error = dial_with_local_network(&["10.0.2.2:9".into(), closed], &pin, false)
+            .await
+            .err()
+            .unwrap();
+        assert!(matches!(
+            error,
+            Error::AlternateUnreachableWithLocalNetworkOff
+        ));
+        assert!(
+            error
+                .connection_message()
+                .contains("Local network access is off")
+        );
+        assert_eq!(error.failure(), None);
+    }
+
+    #[test]
+    fn a_blocked_lan_with_tailscale_off_explains_both_without_parking() {
+        let error = unreachable(true, true, || true);
+        assert!(matches!(error, Error::NoTailscaleWithLocalNetworkOff));
+        assert_eq!(error.failure(), None);
+        let value = serde_json::to_value(error).unwrap();
+        assert_eq!(
+            value["detail"]["reason"],
+            "local_network_alternate_unreachable"
+        );
+        let message = value["message"].as_str().unwrap();
+        assert!(message.contains("Local network access is off"));
+        assert!(message.contains("turn on Tailscale"));
+        assert!(matches!(
+            unreachable(false, true, || true),
+            Error::NoTailscale
+        ));
+    }
+
     #[test]
     fn the_phone_is_off_tailscale_only_when_its_route_to_a_tailscale_address_says_so() {
         let addresses = |list: &[&str]| -> Vec<Address> {

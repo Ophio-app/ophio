@@ -13,4 +13,21 @@ questions: boolean,
  * sets them from its launch defaults. An agent without one starts
  * without flags, as before. Advertised as `launch_defaults_v1`.
  */
-launch_defaults?: Array<LaunchDefault>, revision: number, };
+launch_defaults?: Array<LaunchDefault>, 
+/**
+ * Øphio may point out to a chat's agent that the person keeps asking
+ * for the same kind of thing, so it can offer to schedule it, and a
+ * finished task's Receipt may say so. On unless the person turns it
+ * off; absent from older computers, which never offer. Advertised as
+ * [`REPEAT_OFFERS_FEATURE`].
+ */
+repeat_offers?: boolean, 
+/**
+ * When work a chat started finishes, the chat's agent reports back in
+ * the chat, read-only, with what each task came to, and the chat shows
+ * its pictures and what it waits on. Off, the chat gets only its one
+ * line per task, as before. On unless the person turns it off; absent
+ * from older computers, which never report. Advertised as
+ * [`CHAT_REPORTS_FEATURE`].
+ */
+chat_reports?: boolean, revision: number, };

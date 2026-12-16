@@ -10,12 +10,12 @@
     "rust:clippy::cast_lossless": 2,
     "rust:clippy::large_enum_variant": 3,
     "rust:clippy::permissions_set_readonly_false": 5,
-    "rust:clippy::too_many_arguments": 17,
+    "rust:clippy::too_many_arguments": 18,
     "rust:clippy::type_complexity": 2,
-    "rust:dead_code": 24,
+    "rust:dead_code": 23,
     "rust:deprecated": 3,
     "rust:unreachable_code": 1,
-    "rust:unsafe_code": 70,
+    "rust:unsafe_code": 73,
     "rust:unused_mut": 1
   }
 }

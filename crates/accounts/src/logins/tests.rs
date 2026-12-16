@@ -231,6 +231,78 @@ async fn nothing_but_stopping_works_until_the_notice_is_accepted() {
 }
 
 #[tokio::test]
+async fn upgrading_the_notice_keeps_logins_but_requires_fresh_consent() {
+    let setup = Setup::new().on().await;
+    let id = setup.add(details("Forum", "forum.example")).await;
+    let task = user(ProjectId::new());
+    let mut saved: Saved = serde_json::from_str(&setup.saved()).unwrap();
+    saved.accepted.as_mut().unwrap().version = 1;
+    std::fs::write(setup.dir.join(FILE), serde_json::to_vec(&saved).unwrap()).unwrap();
+
+    let upgraded = setup.reopened();
+    let view = upgraded.view().await;
+    assert_eq!(view.accepted_version, Some(1));
+    assert!(!view.enabled);
+    assert_eq!(view.logins[0].login_id, id);
+    assert!(matches!(upgraded.access(&id, &task), Access::Refused(_)));
+    assert!(
+        act(&upgraded, AgentLoginAction::Accept { version: 1 })
+            .await
+            .is_err()
+    );
+    act(
+        &upgraded,
+        AgentLoginAction::Accept {
+            version: view.disclaimer_version,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(setup.reopened().access(&id, &task), Access::Allowed);
+}
+
+#[cfg(unix)]
+#[tokio::test]
+async fn a_notice_accepted_but_not_saved_leaves_no_record_of_it() {
+    use std::os::unix::fs::PermissionsExt;
+    let setup = Setup::new();
+    // Saved once, so the folder is there to be made read-only.
+    act(&setup.logins, AgentLoginAction::PauseAll)
+        .await
+        .unwrap();
+    let mode = |m| std::fs::set_permissions(&setup.dir, std::fs::Permissions::from_mode(m));
+    mode(0o500).unwrap();
+    let accepted = act(
+        &setup.logins,
+        AgentLoginAction::Accept {
+            version: DISCLAIMER_VERSION,
+        },
+    )
+    .await;
+    mode(0o700).unwrap();
+    assert!(accepted.is_err(), "{accepted:?}");
+    let accepts = |history: &[AgentLoginHistoryEntry]| {
+        (history.iter())
+            .filter(|e| e.event == AgentLoginEvent::Accepted)
+            .count()
+    };
+    let view = setup.logins.view().await;
+    assert!(!view.enabled);
+    assert_eq!(accepts(&view.history), 0, "{:?}", view.history);
+    // Accepted again, it is recorded once, here and in what is saved.
+    act(
+        &setup.logins,
+        AgentLoginAction::Accept {
+            version: DISCLAIMER_VERSION,
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(accepts(&setup.logins.view().await.history), 1);
+    assert_eq!(setup.saved().matches("\"event\": \"accepted\"").count(), 1);
+}
+
+#[tokio::test]
 async fn a_password_is_kept_in_the_vault_and_masked_in_every_form() {
     let setup = Setup::new().on().await;
     let id = setup

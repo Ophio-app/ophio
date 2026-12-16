@@ -19,7 +19,14 @@ pub enum Method {
 #[derive(Debug, Clone)]
 pub enum ReportGit {
     Fetch,
-    Push { commit: String, branch: String },
+    Push {
+        commit: String,
+        branch: String,
+    },
+    /// The branch `branch` into the mirror's `refs/remotes/origin/<branch>`.
+    FetchBranch {
+        branch: String,
+    },
 }
 impl Method {
     pub fn as_str(self) -> &'static str {
@@ -43,6 +50,10 @@ pub enum GithubError {
     /// GitHub couldn't be reached, or answered with something unreadable.
     #[error("{0}")]
     Failed(String),
+    /// Refused before it reached GitHub, so nothing happened there; the
+    /// text says why.
+    #[error("{0}")]
+    Refused(String),
 }
 impl GithubError {
     pub fn status(&self) -> Option<u16> {
@@ -55,6 +66,10 @@ impl GithubError {
 
 #[async_trait]
 pub trait Github: Send + Sync + std::fmt::Debug + 'static {
+    /// Star only the public Ophio repository, confirmed by HTTP 204.
+    async fn star_ophio(&self) -> Result<(), GithubError> {
+        Err(GithubError::Failed("Starring Ophio is unavailable".into()))
+    }
     /// Host-only object transfer for an owned bare mirror. No credential reaches agents.
     async fn report_git(
         &self,

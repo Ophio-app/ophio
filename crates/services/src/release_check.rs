@@ -221,6 +221,8 @@ fn found(
         account_id: None,
         alert: None,
         alert_handled_at: None,
+        schedule_digest: false,
+        schedule_digest_deferred: false,
         agent_update: None,
         new_version: Some(newer.version.clone()),
     };

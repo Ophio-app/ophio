@@ -219,14 +219,14 @@ describe("composerMode", () => {
 });
 
 describe("review and labels", () => {
-  it("reviews anything that creates a task or carries markup", () => {
+  it("reviews new tasks and markup for Next up, but not pictures sent to a chat", () => {
     expect(needsReview({ kind: "new_task" }, false)).toBe(true);
     expect(needsReview({ kind: "next_up" }, false)).toBe(true);
     expect(needsReview({ kind: "message", delivery: "steer" }, false)).toBe(false);
-    expect(needsReview({ kind: "message", delivery: "steer" }, true)).toBe(true);
+    expect(needsReview({ kind: "message", delivery: "steer" }, true)).toBe(false);
     expect(sendLabel({ kind: "continue" }, false)).toBe("Continue");
     expect(sendLabel({ kind: "message", delivery: "next_turn" }, false)).toBe("Send");
-    expect(sendLabel({ kind: "continue" }, true)).toBe("Review");
+    expect(sendLabel({ kind: "continue" }, true, true)).toBe("Send");
     expect(needsReview({ kind: "continue_later" }, false)).toBe(false);
     expect(sendLabel({ kind: "continue_later" }, false)).toBe("Put in Next up");
     expect(sendLabel({ kind: "continue_later" }, true)).toBe("Review");
@@ -377,5 +377,21 @@ describe("settled approvals", () => {
     expect(settledText(question, me)).toEqual({ title: "Declined", meta: "Declined by you" });
     const access = { ...base, kind: "other" as const, access_request: { needs: ["internet" as const], reason: "to fetch it" }, state: "denied" as const, resolved_by: null };
     expect(settledText(access, me).title).toBe("Declined");
+  });
+});
+
+describe("composerMode during Ophio's report back", () => {
+  it("defaults to After this turn, because the report turn only reads", () => {
+    const chat = { ...task("working"), conversation: true } as Task;
+    const report = run({ run_id: "r-report", task_id: chat.task_id, state: "working", chat_report: true });
+    const mode = composerMode({ ...chat, current_run: report.run_id }, report, claude);
+    expect(mode.mode).toBe("running");
+    if (mode.mode !== "running") return;
+    expect(unavailable(mode.options)["Steer now"]).toBe("Ophio’s report back only reads, so your message is sent after it");
+    expect(defaultIntent(mode)).toEqual({ kind: "message", delivery: "next_turn" });
+    expect(unavailable(mode.options)["Stop the turn and send"]).toBe("Ophio’s report back only reads, so your message is sent after it");
+    // An ordinary turn still defaults to Steer now.
+    const plain = composerMode({ ...chat, current_run: report.run_id }, { ...report, chat_report: false }, claude);
+    expect(plain.mode === "running" && defaultIntent(plain)).toEqual({ kind: "message", delivery: "steer" });
   });
 });

@@ -3,7 +3,16 @@ use super::*;
 use ports::sandbox::*;
 use std::sync::Mutex;
 #[derive(Debug, Default)]
-struct Tracked(Mutex<Vec<&'static str>>, bool, bool);
+struct Tracked(Mutex<Vec<&'static str>>, bool, History);
+
+#[derive(Debug, Default, Clone, Copy)]
+enum History {
+    #[default]
+    Saved,
+    CopyFailed,
+    AlreadyDiverged,
+    DivergesOnFinish,
+}
 #[async_trait::async_trait]
 impl Sandbox for Tracked {
     fn relay(&self) -> Option<RelayEndpoint> {
@@ -30,6 +39,12 @@ impl Sandbox for Tracked {
             ],
         })
     }
+    fn wrap_fork(&self, request: WrapRequest<'_>, source: &str) -> Result<Wrapped, HarnessError> {
+        assert_eq!(request.resume, None);
+        assert_eq!(source, "outside-fixture");
+        self.0.lock().unwrap().push("fork");
+        self.wrap(request)
+    }
     fn prepare(&self, _: &mut std::process::Command) -> std::io::Result<()> {
         self.0.lock().unwrap().push("prepare");
         Ok(())
@@ -45,9 +60,16 @@ impl Sandbox for Tracked {
     async fn update(&self, _: Reach) -> Applied {
         Applied::Applied
     }
+    fn session_history_diverged(&self) -> bool {
+        match self.2 {
+            History::AlreadyDiverged => true,
+            History::DivergesOnFinish => self.0.lock().unwrap().contains(&"finished"),
+            History::Saved | History::CopyFailed => false,
+        }
+    }
     async fn finished(&self) -> Result<(), HarnessError> {
         self.0.lock().unwrap().push("finished");
-        if self.2 {
+        if matches!(self.2, History::CopyFailed) {
             return Err(HarnessError::SpawnFailed(
                 "History copy failed: disk full.".into(),
             ));
@@ -55,6 +77,36 @@ impl Sandbox for Tracked {
         Ok(())
     }
 }
+#[tokio::test]
+async fn sandbox_fork_seeds_the_source_separately_and_never_registers_it() {
+    for confirmed in [true, false] {
+        let (dir, adapter, mut spec) = fixture();
+        let sandbox = Arc::new(Tracked::default());
+        spec.sandbox = Some(sandbox.clone());
+        spec.resume_session = None;
+        spec.fork_from = Some("outside-fixture".into());
+        spec.prompt.text = "complete".into();
+        if !confirmed {
+            std::fs::write(
+                dir.path().join("fork-response.json"),
+                r#"{"thread":{"id":"outside-fixture"}}"#,
+            )
+            .unwrap();
+        }
+        let mut run = adapter.start_run(spec).await.unwrap();
+        loop {
+            if let HarnessEvent::Exited { exit, .. } = event(&mut run.events).await {
+                assert_eq!(matches!(exit, RunExit::Completed), confirmed, "{exit:?}");
+                break;
+            }
+        }
+        let calls = sandbox.0.lock().unwrap();
+        assert_eq!(calls.first(), Some(&"fork"));
+        assert_eq!(calls.contains(&"session"), confirmed);
+        assert_eq!(calls.last(), Some(&"finished"));
+    }
+}
+
 #[tokio::test]
 async fn sandbox_wrap_and_lifecycle_surround_the_native_process() {
     let (_dir, adapter, mut spec) = fixture();
@@ -83,7 +135,7 @@ async fn sandbox_wrap_and_lifecycle_surround_the_native_process() {
 async fn relay_uses_dummy_auth_without_account_credentials_or_subscription() {
     let (dir, adapter, mut spec) = fixture();
     std::fs::write(dir.path().join("api-auth"), "fixture").unwrap();
-    spec.sandbox = Some(Arc::new(Tracked(Mutex::new(vec![]), true, false)));
+    spec.sandbox = Some(Arc::new(Tracked(Mutex::new(vec![]), true, History::Saved)));
     spec.bridge = None;
     spec.resume_session = None;
     spec.env = ports::RunEnv(vec![
@@ -135,7 +187,7 @@ impl Sandbox for LocalCapability {
         })
     }
     fn wrap(&self, request: WrapRequest<'_>) -> Result<Wrapped, HarnessError> {
-        let mut wrapped = Tracked(Mutex::new(vec![]), true, false).wrap(request)?;
+        let mut wrapped = Tracked(Mutex::new(vec![]), true, History::Saved).wrap(request)?;
         wrapped.env.push((
             crate::launch::RELAY_KEY_ENV.into(),
             "fixture-local-capability".into(),
@@ -200,7 +252,11 @@ async fn relay_preserves_only_the_wrapped_local_capability() {
 async fn history_copy_warning_reports_the_error_without_claiming_start_failed() {
     for stopped in [false, true] {
         let (_dir, adapter, mut spec) = fixture();
-        spec.sandbox = Some(Arc::new(Tracked(Mutex::new(vec![]), false, true)));
+        spec.sandbox = Some(Arc::new(Tracked(
+            Mutex::new(vec![]),
+            false,
+            History::CopyFailed,
+        )));
         spec.prompt.text = if stopped { "wait" } else { "complete" }.into();
         let mut run = adapter.start_run(spec).await.unwrap();
         let mut warnings = Vec::new();
@@ -239,6 +295,39 @@ async fn history_copy_warning_reports_the_error_without_claiming_start_failed() 
                 .iter()
                 .any(|text| text.starts_with("could not start agent:"))
         );
+    }
+}
+
+#[tokio::test]
+async fn history_divergence_warns_once_when_detected() {
+    for (history, expected) in [
+        (History::AlreadyDiverged, &[false][..]),
+        (History::DivergesOnFinish, &[true][..]),
+        (History::Saved, &[][..]),
+    ] {
+        let (_dir, adapter, mut spec) = fixture();
+        spec.sandbox = Some(Arc::new(Tracked(Mutex::new(vec![]), false, history)));
+        spec.prompt.text = "complete".into();
+        let mut run = adapter.start_run(spec).await.unwrap();
+        let mut started = false;
+        let mut warnings = Vec::new();
+        loop {
+            match event(&mut run.events).await {
+                HarnessEvent::TurnStarted => started = true,
+                HarnessEvent::Warning { text } if text.contains("outside Øphio") => {
+                    assert!(text.contains("Codex’s history"), "{text}");
+                    assert!(text.contains("turns here stay in this chat"), "{text}");
+                    warnings.push(started);
+                }
+                HarnessEvent::Exited { exit, .. } => {
+                    assert_eq!(exit, RunExit::Completed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(started);
+        assert_eq!(warnings, expected, "{history:?}");
     }
 }
 
@@ -422,4 +511,185 @@ fn sandboxed_codex_disables_analytics_and_update_checks_only_for_that_run() {
             }
         }
     }
+}
+
+#[derive(Debug)]
+struct Managed;
+
+#[async_trait::async_trait]
+impl Sandbox for Managed {
+    fn is_managed_helper(&self) -> bool {
+        true
+    }
+    fn wrap(&self, request: WrapRequest<'_>) -> Result<Wrapped, HarnessError> {
+        let mut wrapped = Tracked::default().wrap(request)?;
+        wrapped.clear_env = true;
+        Ok(wrapped)
+    }
+    fn prepare(&self, _: &mut std::process::Command) -> std::io::Result<()> {
+        Ok(())
+    }
+    async fn started(&self) -> Result<(), HarnessError> {
+        Ok(())
+    }
+    async fn update(&self, _: Reach) -> Applied {
+        unreachable!("managed test runs do not change their sandbox")
+    }
+}
+
+fn managed_fixture(writable: bool) -> (tempfile::TempDir, CodexAdapter, RunSpec) {
+    let (dir, adapter, mut spec) = fixture();
+    std::fs::write(dir.path().join("version"), "codex-cli 0.171.0").unwrap();
+    spec.sandbox = Some(Arc::new(Managed));
+    spec.helper_policy = Some(Vec::new());
+    spec.bridge = None;
+    spec.resume_session = None;
+    spec.prompt.text = "complete".into();
+    // The proper helper environment never loads the person's server list.
+    std::fs::write(dir.path().join("mcp-list-fails"), "").unwrap();
+    if writable {
+        spec.launch_policy = Some(protocol::model::LaunchPolicy::Sandboxed);
+    } else {
+        spec.mode = TaskMode::Ask;
+    }
+    (dir, adapter, spec)
+}
+
+async fn managed_result(run: &mut RunStarted) -> RunExit {
+    loop {
+        match event(&mut run.events).await {
+            HarnessEvent::Exited { exit, .. } => return exit,
+            HarnessEvent::ApprovalRequested(_) => panic!("helper should never ask the person"),
+            _ => {}
+        }
+    }
+}
+
+fn native_frames(dir: &Path) -> Vec<Value> {
+    std::fs::read_to_string(dir.join("stdin.jsonl"))
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[tokio::test]
+async fn managed_helper_has_no_approval_or_external_tools_and_checks_writable_nesting() {
+    for writable in [false, true] {
+        let (dir, adapter, spec) = managed_fixture(writable);
+        let mut run = adapter.start_run(spec.clone()).await.unwrap();
+        assert_eq!(managed_result(&mut run).await, RunExit::Completed);
+        let args: Vec<String> =
+            serde_json::from_slice(&std::fs::read(dir.path().join("argv.json")).unwrap()).unwrap();
+        for flag in [
+            "approval_policy=\"never\"",
+            "features.hooks=false",
+            "features.plugins=false",
+            "features.apps=false",
+            "features.browser_use=false",
+            "project_doc_max_bytes=0",
+        ] {
+            assert!(args.iter().any(|arg| arg == flag), "{flag}");
+        }
+        assert!(
+            args.iter()
+                .any(|arg| arg.starts_with("projects={")
+                    && arg.contains("trust_level=\"untrusted\""))
+        );
+        assert!(
+            !args
+                .iter()
+                .any(|arg| arg == "features.default_mode_request_user_input=true")
+        );
+        let frames = native_frames(dir.path());
+        let find = |method| frames.iter().position(|f| f["method"] == method);
+        let thread = find("thread/start").unwrap();
+        let check = find("experimentalFeature/list").unwrap();
+        let turn = find("turn/start").unwrap();
+        assert!(thread < check && check < turn);
+        let native = &frames[thread]["params"];
+        assert_eq!(native["approvalPolicy"], "never");
+        assert_eq!(native["ephemeral"], true);
+        assert_eq!(
+            native["sandbox"],
+            if writable {
+                "workspace-write"
+            } else {
+                "read-only"
+            }
+        );
+        assert_eq!(native["model"], "requested-model");
+        assert_eq!(native["config"]["model_reasoning_effort"], "high");
+        let turn_config = &frames[turn]["params"];
+        assert_eq!(turn_config["approvalPolicy"], "never");
+        assert_eq!(turn_config["sandboxPolicy"]["networkAccess"], false);
+        if writable {
+            let preflight = find("command/exec").unwrap();
+            assert!(check < preflight && preflight < turn);
+            assert_eq!(
+                frames[preflight]["params"]["sandboxPolicy"],
+                turn_config["sandboxPolicy"]
+            );
+            assert_eq!(
+                turn_config["sandboxPolicy"]["writableRoots"],
+                json!([spec.cwd])
+            );
+            assert_eq!(turn_config["sandboxPolicy"]["excludeSlashTmp"], true);
+        } else {
+            assert!(find("command/exec").is_none());
+            assert_eq!(turn_config["sandboxPolicy"]["type"], "readOnly");
+        }
+    }
+}
+
+#[tokio::test]
+async fn managed_helper_refuses_unknown_model_effort_scope_or_nested_sandbox() {
+    for overrides in [
+        json!({"model":"different"}),
+        json!({"reasoningEffort":"low"}),
+        json!({"cwd":"/somewhere/else"}),
+        json!({"approvalPolicy":"on-request"}),
+        json!({"instructionSources":["/somewhere/instructions.md"]}),
+        json!({"sandbox":{"type":"workspaceWrite","networkAccess":false,"writableRoots":["/somewhere/else"]}}),
+        json!(null), // Fail the harmless command in the otherwise confirmed sandbox.
+    ] {
+        let (dir, adapter, spec) = managed_fixture(true);
+        let expected = if overrides.is_null() {
+            std::fs::write(dir.path().join("managed-preflight-failed"), "").unwrap();
+            "couldn’t start its command sandbox"
+        } else {
+            std::fs::write(
+                dir.path().join("managed-thread-response.json"),
+                overrides.to_string(),
+            )
+            .unwrap();
+            "didn’t confirm the helper’s selected model"
+        };
+        let mut run = adapter.start_run(spec).await.unwrap();
+        assert!(
+            matches!(managed_result(&mut run).await, RunExit::Failed { reason } if reason.contains(expected))
+        );
+        assert!(
+            !native_frames(dir.path())
+                .iter()
+                .any(|frame| frame["method"] == "turn/start")
+        );
+    }
+}
+
+#[tokio::test]
+async fn a_managed_child_never_uses_bypass_or_inherits_the_parent_thread() {
+    let (dir, adapter, mut spec) = managed_fixture(true);
+    spec.launch_policy = Some(protocol::model::LaunchPolicy::BypassPermissions);
+    assert!(matches!(
+        adapter.start_run(spec.clone()).await,
+        Err(HarnessError::Unsupported(_))
+    ));
+    spec.launch_policy = Some(protocol::model::LaunchPolicy::Sandboxed);
+    spec.resume_session = Some("parent-session".into());
+    assert!(matches!(
+        adapter.start_run(spec).await,
+        Err(HarnessError::Unsupported(_))
+    ));
+    assert!(!dir.path().join("argv.json").exists());
 }

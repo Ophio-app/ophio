@@ -1,6 +1,6 @@
 [
   {
-    "name": "U42-1-talk",
+    "name": "talk",
     "steps": [
       [
         "eval",
@@ -25,7 +25,7 @@
     ]
   },
   {
-    "name": "U42-1-talk-dark",
+    "name": "talk-dark",
     "dark": true,
     "steps": [
       [
@@ -51,7 +51,7 @@
     ]
   },
   {
-    "name": "U42-1-talk-large",
+    "name": "talk-large",
     "width": 360,
     "height": 780,
     "text": 2,
@@ -80,7 +80,7 @@
     ]
   },
   {
-    "name": "U42-1-talk-tablet",
+    "name": "talk-tablet",
     "width": 1280,
     "height": 800,
     "steps": [
@@ -107,7 +107,7 @@
     ]
   },
   {
-    "name": "U42-1-talk-landscape",
+    "name": "talk-landscape",
     "width": 844,
     "height": 390,
     "dark": true,
@@ -135,7 +135,7 @@
     ]
   },
   {
-    "name": "U42-12-receipt-alias",
+    "name": "receipt-alias",
     "steps": [
       [
         "eval",
@@ -168,7 +168,7 @@
     ]
   },
   {
-    "name": "U42-2-receipt-fallback",
+    "name": "receipt-fallback",
     "steps": [
       [
         "eval",
@@ -201,7 +201,7 @@
     ]
   },
   {
-    "name": "U42-3-offline",
+    "name": "offline",
     "steps": [
       [
         "wait",
@@ -230,7 +230,7 @@
     ]
   },
   {
-    "name": "U42-12-receipt-alias-dark",
+    "name": "receipt-alias-dark",
     "dark": true,
     "steps": [
       [
@@ -264,7 +264,7 @@
     ]
   },
   {
-    "name": "U42-2-receipt-fallback-dark",
+    "name": "receipt-fallback-dark",
     "dark": true,
     "steps": [
       [
@@ -298,7 +298,7 @@
     ]
   },
   {
-    "name": "U42-3-offline-dark",
+    "name": "offline-dark",
     "dark": true,
     "steps": [
       [
@@ -328,7 +328,7 @@
     ]
   },
   {
-    "name": "U42-12-receipt-alias-large",
+    "name": "receipt-alias-large",
     "width": 360,
     "height": 780,
     "text": 2,
@@ -365,7 +365,7 @@
     ]
   },
   {
-    "name": "U42-2-receipt-fallback-large",
+    "name": "receipt-fallback-large",
     "width": 360,
     "height": 780,
     "text": 2,
@@ -402,7 +402,7 @@
     ]
   },
   {
-    "name": "U42-3-offline-large",
+    "name": "offline-large",
     "width": 360,
     "height": 780,
     "text": 2,

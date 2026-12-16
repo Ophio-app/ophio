@@ -4,6 +4,7 @@ import type { GithubAction, Grants } from "../../protocol/types";
 // This is the simulator's actual enforcement, not a parallel inventory. A new
 // action must choose its grants here before the client can typecheck.
 export const githubActionGrants = {
+  star_ophio: ["accounts"],
   set_settings: ["admin"],
   answer_warning: ["admin"],
   protect_branch: ["admin"],

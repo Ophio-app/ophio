@@ -13,6 +13,11 @@ let checks: ReadinessCheck[] = [];
 const push = vi.fn();
 let listener: ((event: SpeechEvent) => void) | undefined;
 let connected = false;
+let finishRequest: (() => Promise<boolean>) | undefined;
+let routeActive = true;
+const onRecording = vi.fn((active: boolean, finish?: () => Promise<boolean>) => {
+  finishRequest = active ? finish : undefined;
+});
 const send = vi.fn(() => connected);
 const close = vi.fn();
 const platform = { speech: () => ({ send, close, listen: (l: (event: SpeechEvent) => void) => { listener = l; return () => { listener = undefined; }; } }) };
@@ -26,18 +31,23 @@ vi.mock("../../app/context", () => ({
     }),
   useLink: () => ({ state: online ? "online" : "offline" }),
 }));
-vi.mock("../../shell/Screen", () => ({ useRoute: () => ({ active: true }) }));
+vi.mock("../../shell/Screen", () => ({ useRoute: () => ({ active: routeActive }) }));
 const draft = { id: "d", createdAt: 0 } as AnnotationDraft;
 const store = { update: vi.fn(), record: vi.fn(), arrive: vi.fn() } as unknown as AnnotationStore;
-const view = () => render(<Speech draft={draft} store={store} recordingTarget={null} onRecording={() => {}} />);
+const view = () => render(<Speech draft={draft} store={store} recordingTarget={null} onRecording={onRecording} />);
 beforeEach(() => {
   HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   HTMLDialogElement.prototype.close = function () { this.open = false; };
   online = true;
+  routeActive = true;
   speech = { state: "available" };
   checks = [{ area: "speech", label: "Speech", status: "passed", detail: null, remedy: null }];
   push.mockClear();
   send.mockClear();
+  close.mockClear();
+  onRecording.mockClear();
+  finishRequest = undefined;
+  listener = undefined;
   connected = false;
 });
 afterEach(cleanup);
@@ -124,12 +134,126 @@ it("times speech from when the phone's microphone started, not from the tap", ()
       segment_id: "s1", text: "Here", start_ms: 500, end_ms: 900, revision: 1, is_final: true,
     } } }));
     const arrive = vi.mocked(store.arrive);
+    const [, initialize] = arrive.mock.calls.at(-2)!;
+    const startedDraft = initialize({ ...draft, comments: [], marks: [] });
     const [, change] = arrive.mock.calls.at(-1)!;
-    const kept = change({
-      ...draft, comments: [], marks: [], speech: { session_id: "x", audio_artifact: null, segments: [], transcript_revision: 0 },
-    } as AnnotationDraft);
+    const kept = change(startedDraft);
     expect(kept.speech?.segments.map((s) => [s.start_ms, s.end_ms])).toEqual([[4500, 4900]]);
   } finally {
     clock.mockRestore();
   }
+});
+
+it("lets Send wait for the computer to confirm the final transcript", async () => {
+  connected = true;
+  view();
+  fireEvent.click(screen.getByRole("button", { name: "Speak" }));
+  fireEvent.click(screen.getByRole("button", { name: "Start recording" }));
+  act(() => listener?.({ type: "state", state: { state: "online", since: 0 } }));
+  expect(finishRequest).toBeTypeOf("function");
+
+  let pending!: Promise<boolean>;
+  act(() => {
+    pending = finishRequest!();
+  });
+  expect(send).toHaveBeenCalledWith({ type: "finish" });
+  act(() => listener?.({
+    type: "text",
+    frame: { type: "finished", session_id: "session", audio_artifact: null },
+  }));
+  await expect(pending).resolves.toBe(true);
+});
+
+it("waits for a recording that the person already stopped", async () => {
+  connected = true;
+  const target = document.createElement("div");
+  document.body.append(target);
+  try {
+    render(<Speech draft={draft} store={store} recordingTarget={target} onRecording={onRecording} />);
+    fireEvent.click(screen.getByRole("button", { name: "Speak" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start recording" }));
+    act(() => listener?.({ type: "state", state: { state: "online", since: 0 } }));
+    fireEvent.click(screen.getByRole("button", { name: "Stop recording" }));
+
+    let pending!: Promise<boolean>;
+    act(() => {
+      pending = finishRequest!();
+    });
+    expect(send).toHaveBeenCalledTimes(2);
+    act(() => listener?.({
+      type: "text",
+      frame: { type: "finished", session_id: "session", audio_artifact: null },
+    }));
+    await expect(pending).resolves.toBe(true);
+  } finally {
+    target.remove();
+  }
+});
+
+it("returns false if the speech channel reports an error", async () => {
+  connected = true;
+  view();
+  fireEvent.click(screen.getByRole("button", { name: "Speak" }));
+  fireEvent.click(screen.getByRole("button", { name: "Start recording" }));
+  act(() => listener?.({ type: "state", state: { state: "online", since: 0 } }));
+  let pending!: Promise<boolean>;
+  act(() => {
+    pending = finishRequest!();
+  });
+  act(() => listener?.({
+    type: "text",
+    frame: { type: "error", message: "transcript unavailable" },
+  }));
+  await expect(pending).resolves.toBe(false);
+});
+
+it("returns false when the annotate screen exits during finalization", async () => {
+  connected = true;
+  const rendered = view();
+  fireEvent.click(screen.getByRole("button", { name: "Speak" }));
+  fireEvent.click(screen.getByRole("button", { name: "Start recording" }));
+  act(() => listener?.({ type: "state", state: { state: "online", since: 0 } }));
+  let pending!: Promise<boolean>;
+  act(() => {
+    pending = finishRequest!();
+  });
+
+  routeActive = false;
+  act(() => rendered.rerender(
+    <Speech draft={draft} store={store} recordingTarget={null} onRecording={onRecording} />,
+  ));
+  await expect(pending).resolves.toBe(false);
+});
+
+it("returns false when finalization times out", async () => {
+  vi.useFakeTimers();
+  try {
+    connected = true;
+    view();
+    fireEvent.click(screen.getByRole("button", { name: "Speak" }));
+    fireEvent.click(screen.getByRole("button", { name: "Start recording" }));
+    act(() => listener?.({ type: "state", state: { state: "online", since: 0 } }));
+    let pending!: Promise<boolean>;
+    act(() => {
+      pending = finishRequest!();
+    });
+    act(() => vi.advanceTimersByTime(15_000));
+    await expect(pending).resolves.toBe(false);
+  } finally {
+    vi.useRealTimers();
+  }
+});
+
+it("returns false when the component is canceled while finalizing", async () => {
+  connected = true;
+  const rendered = view();
+  fireEvent.click(screen.getByRole("button", { name: "Speak" }));
+  fireEvent.click(screen.getByRole("button", { name: "Start recording" }));
+  act(() => listener?.({ type: "state", state: { state: "online", since: 0 } }));
+  let pending!: Promise<boolean>;
+  act(() => {
+    pending = finishRequest!();
+  });
+  rendered.unmount();
+  await expect(pending).resolves.toBe(false);
 });

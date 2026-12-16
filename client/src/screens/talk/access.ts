@@ -27,7 +27,7 @@ export function newChatAccess(project: Pick<Project, "project_id" | "chat_access
 
 /** `access` without the projects this computer no longer lists, which it
  * would refuse to set a chat up with. Its own project always stays. */
-export function onlyKnown(access: ConversationAccess, projectId: string, known: Record<string, unknown>): ConversationAccess {
+function onlyKnown(access: ConversationAccess, projectId: string, known: Record<string, unknown>): ConversationAccess {
   const ok = (id: string) => id === projectId || !!known[id];
   return { ...access, read: access.read.filter(ok), write: access.write.filter(ok) };
 }
@@ -75,7 +75,7 @@ const list = (names: string[]): string => new Intl.ListFormat("en", { type: "con
  * Projects this computer no longer lists are left out. `cards`: the computer
  * has its agent suggest work as cards in the chat.
  */
-export function describeAccess(access: ConversationAccess, here: Project, projects: Record<string, Project | undefined>, cards = false): string {
+export function describeAccess(access: ConversationAccess, here: Project, projects: Record<string, Project | undefined>, cards = false, suggestWork = true): string {
   const names = (ids: string[]) => [...new Set(ids.map((id) => (id === here.project_id ? here : projects[id])).filter((p): p is Project => !!p).map(placeName))];
   const write = access.whole_write ? [] : names(access.write);
   const read = names([here.project_id, ...access.read]).filter((n) => !write.includes(n));
@@ -90,7 +90,7 @@ export function describeAccess(access: ConversationAccess, here: Project, projec
   const changes = access.whole_write || write.length > 0;
   // Where the agent suggests work as cards, the chat says so; before, the
   // person turned the chat into a task themselves.
-  const then = changes ? "" : cards ? " When something needs doing, it suggests a task you can start with one tap." : " Turn it into a task when you want something done.";
+  const then = changes || !suggestWork ? "" : cards ? " When something needs doing, it suggests a task you can start with one tap." : " Turn it into a task when you want something done.";
   return `${reach} ${internet}${then}`;
 }
 

@@ -19,19 +19,28 @@ pub(crate) mod apk;
 #[cfg(test)]
 mod tests;
 
-/// The app's Android package.
-pub const PACKAGE: &str = "app.ophio";
-const ACTIVITY: &str = "app.ophio/.MainActivity";
+/// The Android package for this build's app.
+pub const PACKAGE: &str = if PERSONAL_BUILD {
+    "app.ophio.dev"
+} else {
+    "app.ophio"
+};
+// The Kotlin class stays in app.ophio even when the application ID changes.
+const ACTIVITY: &str = if PERSONAL_BUILD {
+    "app.ophio.dev/app.ophio.MainActivity"
+} else {
+    "app.ophio/.MainActivity"
+};
 /// The SHA-256 of the certificate Øphio's public Android releases are signed
 /// with.
 const PUBLIC_CERT_SHA256: &str = "2df838f528a3edf7e6450eeac2b584e86820640876448cb5e2844c1cdd4b9516";
-/// The SHA-256 of the development certificate that personal builds were signed
-/// with before the public release, which phones installed from them still run.
-const PERSONAL_CERT_SHA256: &str =
-    "a4b1d0fb6bb576729111ef5ddd6d333dfa76275710606fbfdb574ced0d9741bf";
-/// A personal build, made from the newest source with
-/// `OPHIO_PERSONAL_SIGNING=1` for phones that run the development
-/// certificate. Public builds, and builds from the source without it, aren't.
+/// Supplied by the build script only for a personal build, empty otherwise.
+const PERSONAL_CERT_SHA256: &str = ::core::env!("OPHIO_COMPILED_PERSONAL_CERT_SHA256");
+const _: () = ::core::assert!(
+    !PERSONAL_CERT_SHA256.eq_ignore_ascii_case(PUBLIC_CERT_SHA256),
+    "OPHIO_PERSONAL_CERT_SHA256 must differ from the public certificate"
+);
+/// Personal builds trust the developer's certificate and use a separate package.
 pub const PERSONAL_BUILD: bool = ::core::cfg!(ophio_personal_signing);
 /// The SHA-256 of the certificate this build's Android app must be signed
 /// with: the public one, unless the build was made with

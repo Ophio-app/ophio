@@ -31,6 +31,7 @@ async fn task_origin_is_saved_and_a_second_start_identifies_the_first() {
                 unknowns: vec![],
                 usage: None,
                 report: Some(RunReport {
+                    scheduled: None,
                     status: ReportStatus::Done,
                     questions: vec![],
                     remaining: vec![],
@@ -43,9 +44,11 @@ async fn task_origin_is_saved_and_a_second_start_identifies_the_first() {
                         refused: None,
                         after: None,
                         all_issues: false,
+                        schedule: None,
                     }],
                 }),
                 verification: None,
+                struggle: None,
             });
             tx.put("run", run_id, &run)
         })
@@ -217,6 +220,7 @@ fn suggestion(
         refused: None,
         after: None,
         all_issues: false,
+        schedule: None,
     }
 }
 
@@ -224,6 +228,7 @@ fn suggestion(
 /// changes it.
 fn start(project: ProjectId, origin: TaskOrigin, w: &NewWork) -> Command {
     Command::CreateTask {
+        goal: false,
         origin: Some(origin),
         from_chat: None,
         github: None,
@@ -249,6 +254,7 @@ fn start(project: ProjectId, origin: TaskOrigin, w: &NewWork) -> Command {
         place: None,
         browser: None,
         conversation: None,
+        continue_outside: None,
         access: None,
         review: None,
     }
@@ -350,16 +356,17 @@ async fn a_suggestion_starts_only_as_its_card_showed() {
     f.hub
         .write(|tx| {
             let mut infos: Vec<protocol::capability::HarnessInfo> =
-                tx.read().require("meta", "harnesses")?;
+                tx.read().require("meta", crate::CATALOG)?;
             infos[0].modes = [TaskMode::Ask, TaskMode::Plan, TaskMode::Work]
                 .into_iter()
                 .map(|mode| protocol::capability::ModeSupport {
                     mode,
                     availability: protocol::capability::Availability::Available,
                     enforcement: "Synthetic fixture restriction".into(),
+                    update: None,
                 })
                 .collect();
-            tx.put("meta", "harnesses", &infos)
+            tx.put("meta", crate::CATALOG, &infos)
         })
         .unwrap();
     f.hub
@@ -381,12 +388,14 @@ async fn a_suggestion_starts_only_as_its_card_showed() {
                 unknowns: vec![],
                 usage: None,
                 report: Some(RunReport {
+                    scheduled: None,
                     status: ReportStatus::Done,
                     questions: vec![],
                     remaining: vec![],
                     new_work: kept,
                 }),
                 verification: None,
+                struggle: None,
             });
             tx.put("run", run_id, &run)
         })
@@ -578,7 +587,7 @@ async fn a_suggestion_starts_only_as_its_card_showed() {
                     *project_id = garden
                 }
             }),
-            Some("This work must come from a chat in the same project."),
+            Some(DIFFERS),
         ),
         ("an issue without its issue", 4, set(|_| {}), Some(DIFFERS)),
         (
@@ -710,16 +719,17 @@ async fn chat_suggesting(
         .write(|tx| {
             // The fixture's agent can hold a plan to planning.
             let mut infos: Vec<protocol::capability::HarnessInfo> =
-                tx.read().require("meta", "harnesses")?;
+                tx.read().require("meta", crate::CATALOG)?;
             infos[0].modes = [TaskMode::Ask, TaskMode::Plan, TaskMode::Work]
                 .into_iter()
                 .map(|mode| protocol::capability::ModeSupport {
                     mode,
                     availability: protocol::capability::Availability::Available,
                     enforcement: "Synthetic fixture restriction".into(),
+                    update: None,
                 })
                 .collect();
-            tx.put("meta", "harnesses", &infos)?;
+            tx.put("meta", crate::CATALOG, &infos)?;
             let mut chat: Task = tx.read().require("task", chat_id)?;
             chat.conversation = true;
             tx.put("task", chat_id, &chat)?;
@@ -732,17 +742,89 @@ async fn chat_suggesting(
                 unknowns: vec![],
                 usage: None,
                 report: Some(RunReport {
+                    scheduled: None,
                     status: ReportStatus::Done,
                     questions: vec![],
                     remaining: vec![],
                     new_work: work,
                 }),
                 verification: None,
+                struggle: None,
             });
             tx.put("run", run_id, &run)
         })
         .unwrap();
     (chat_id, run_id, garden)
+}
+
+#[tokio::test]
+async fn a_cross_project_question_binds_read_only_access_to_its_destination() {
+    let f = Fixture::new().await;
+    let project = f.project().await;
+    let owner = Caller::local_owner();
+    let folder = format!("{}-garden", f.project_dir().to_string_lossy());
+    std::fs::create_dir_all(&folder).unwrap();
+    let garden_path = ports::library::plain(std::fs::canonicalize(folder).unwrap())
+        .to_string_lossy()
+        .into_owned();
+    let work = suggestion(
+        "Find out in Garden",
+        TaskMode::Ask,
+        None,
+        Some(protocol::work_cards::WorkNeeds {
+            changes: Some(garden_path),
+            ..Default::default()
+        }),
+    );
+    let (chat, run, garden) = chat_suggesting(&f, project, vec![work.clone()]).await;
+    let origin = TaskOrigin {
+        chat,
+        run,
+        index: 0,
+        auto: false,
+        reviewed: false,
+    };
+    let with_access = |target, read, write| {
+        let mut cmd = start(target, origin.clone(), &work);
+        if let Command::CreateTask { access, .. } = &mut cmd {
+            *access = Some(ConversationAccess {
+                read,
+                write,
+                internet: false,
+                ..Default::default()
+            });
+        }
+        cmd
+    };
+    for cmd in [
+        with_access(project, vec![project], vec![]),
+        with_access(garden, vec![project], vec![]),
+        with_access(garden, vec![garden, project], vec![]),
+        with_access(garden, vec![garden], vec![garden]),
+    ] {
+        let receipt = f.hub.submit(&owner, CommandEnvelope::new(cmd)).await;
+        assert_eq!(
+            receipt.error.as_ref().map(|e| e.code),
+            Some(ErrorCode::InvalidRequest),
+            "{receipt:?}"
+        );
+    }
+    let accepted = f
+        .hub
+        .submit(
+            &owner,
+            CommandEnvelope::new(with_access(garden, vec![garden], vec![])),
+        )
+        .await;
+    let Some(CommandResult::TaskCreated { task_id, .. }) = accepted.result else {
+        panic!("{accepted:?}");
+    };
+    let task: Task = f.hub.read(|r| r.require("task", task_id)).unwrap();
+    let access = task.access.unwrap();
+    assert_eq!(task.project_id, garden);
+    assert_eq!(access.read, vec![garden]);
+    assert!(access.write.is_empty());
+    f.close().await;
 }
 
 /// A card can't start from a chat that is archived, by its Start or from
@@ -798,7 +880,7 @@ async fn a_card_started_from_review_is_still_that_cards_task() {
         changes: Some("Garden".into()),
         ..Default::default()
     });
-    let (chat_id, run_id, garden) =
+    let (chat_id, run_id, _) =
         chat_suggesting(&f, project, vec![here.clone(), elsewhere.clone()]).await;
     let origin = |index, reviewed| TaskOrigin {
         chat: chat_id,
@@ -850,16 +932,8 @@ async fn a_card_started_from_review_is_still_that_cards_task() {
         assert_eq!(error.message, "This was already started.");
         assert_eq!(error.detail.unwrap()["task_id"], serde_json::json!(task_id));
     }
-    // Another project only from Review.
-    let mut there = start(garden, origin(1, false), &elsewhere);
-    let refused = f
-        .hub
-        .submit(&owner, CommandEnvelope::new(there.clone()))
-        .await;
-    assert!(refused.error.is_some(), "{refused:?}");
-    if let Command::CreateTask { origin: o, .. } = &mut there {
-        *o = Some(origin(1, true));
-    }
+    // Review may still move a task away from the named destination.
+    let there = start(project, origin(1, true), &elsewhere);
     let r = f.hub.submit(&owner, CommandEnvelope::new(there)).await;
     let Some(CommandResult::TaskCreated { task_id, .. }) = r.result else {
         panic!("{r:?}");
@@ -867,7 +941,7 @@ async fn a_card_started_from_review_is_still_that_cards_task() {
     let task: Task = f.hub.read(|r| r.require("task", task_id)).unwrap();
     assert_eq!(
         (task.project_id, task.origin),
-        (garden, Some(origin(1, true)))
+        (project, Some(origin(1, true)))
     );
     f.close().await;
 }
@@ -882,13 +956,18 @@ async fn reviewed_card_starts_are_advertised() {
             .iter()
             .any(|f| f == protocol::work_cards::REVIEWED)
     );
+    assert!(
+        host.capabilities
+            .features
+            .iter()
+            .any(|f| f == protocol::work_cards::CROSS_PROJECT)
+    );
     f.close().await;
 }
 
 /// Started from Review, a card for fixing every issue still starts no task,
-/// and a set's later task keeps its order: in the same project it waits in
-/// Next up for the one before; moved to another project, whose Next up
-/// can't hold it after that one, it waits until the one before has finished.
+/// and a set's later task waits for the one before even when Review moves it
+/// into another project's Next up.
 #[tokio::test]
 async fn review_starts_keep_run_all_and_a_sets_order() {
     let f = Fixture::new().await;
@@ -925,15 +1004,96 @@ async fn review_starts_keep_run_all_and_a_sets_order() {
     else {
         panic!("{r:?}");
     };
-    let refused = submit(start(garden, origin(1), &second)).await;
-    let message = refused.error.expect("waits for the one before").message;
-    assert!(message.contains("still going outside Next up"), "{message}");
-    let r = submit(start(project, origin(1), &second)).await;
+    let r = submit(start(garden, origin(1), &second)).await;
     let Some(CommandResult::TaskCreated { task_id: after, .. }) = r.result else {
         panic!("{r:?}");
     };
     let queue: QueueView = f.hub.read(|r| r.require("queue", project)).unwrap();
-    let item = |id| queue.items.iter().find(|i| i.task_id == id).unwrap();
-    assert_eq!(item(after).depends_on, vec![item(before).item_id]);
+    let destination: QueueView = f.hub.read(|r| r.require("queue", garden)).unwrap();
+    let before = queue.items.iter().find(|i| i.task_id == before).unwrap();
+    let after = destination
+        .items
+        .iter()
+        .find(|i| i.task_id == after)
+        .unwrap();
+    assert_eq!(after.depends_on, vec![before.item_id]);
+    f.close().await;
+}
+
+/// A plan a chat suggests for another project, as the owner met it: it
+/// starts only in that project, never the chat's, and what that project
+/// says about starting work there, such as its Next up being paused, is
+/// what holds it, not the chat's project.
+#[tokio::test]
+async fn a_plan_for_another_project_starts_there_under_that_projects_own_rules() {
+    const DIFFERS: &str = "What would start differs from the suggestion you saw.";
+    let f = Fixture::new().await;
+    let project = f.project().await;
+    let owner = Caller::local_owner();
+    let plan = suggestion(
+        "Example viewer: show progress while a file is loading",
+        TaskMode::Plan,
+        None,
+        Some(protocol::work_cards::WorkNeeds {
+            changes: Some("garden".into()),
+            ..Default::default()
+        }),
+    );
+    let (chat, run, garden) = chat_suggesting(&f, project, vec![plan.clone()]).await;
+    let origin = TaskOrigin {
+        chat,
+        run,
+        index: 0,
+        auto: false,
+        reviewed: false,
+    };
+    let auto_start = |target| {
+        let mut cmd = start(target, origin.clone(), &plan);
+        if let Command::CreateTask { placement, .. } = &mut cmd {
+            *placement = TaskPlacement::Queue {
+                position: None,
+                authorization: QueueAuthorization::AutoStart,
+            };
+        }
+        cmd
+    };
+    let submit = |cmd| f.hub.submit(&owner, CommandEnvelope::new(cmd));
+    // In the chat's own project, it isn't what the card showed.
+    let here = submit(start(project, origin.clone(), &plan)).await;
+    assert_eq!(here.error.map(|e| e.message).as_deref(), Some(DIFFERS));
+    // The destination's paused Next up holds it; the chat's doesn't.
+    let paused = |id: ProjectId, paused: bool| {
+        f.hub
+            .write(|tx| {
+                let mut q: QueueView = tx.read().get("queue", id)?.unwrap_or(QueueView {
+                    project_id: id,
+                    revision: 0,
+                    paused: false,
+                    pause_reason: None,
+                    writer: None,
+                    items: vec![],
+                });
+                q.paused = paused;
+                q.revision += 1;
+                tx.put("queue", id, &q)
+            })
+            .unwrap()
+    };
+    paused(garden, true);
+    let held = submit(auto_start(garden)).await;
+    assert_eq!(
+        held.error.map(|e| e.message).as_deref(),
+        Some(crate::work_card_binding::PAUSED)
+    );
+    paused(garden, false);
+    paused(project, true);
+    let started = submit(auto_start(garden)).await;
+    let Some(CommandResult::TaskCreated { task_id, .. }) = started.result else {
+        panic!("{started:?}");
+    };
+    let task: Task = f.hub.read(|r| r.require("task", task_id)).unwrap();
+    assert_eq!(task.project_id, garden);
+    assert_eq!(task.mode, TaskMode::Plan);
+    assert_eq!(task.origin.map(|o| o.chat), Some(chat));
     f.close().await;
 }

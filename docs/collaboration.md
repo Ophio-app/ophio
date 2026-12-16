@@ -64,7 +64,12 @@ turn in a sandbox, and its tools keep to what the person gave it:
   computer itself, so while the turn lasts, its preview is opened through the
   sandbox. Once the turn ends the server stops with it, and the preview's
   **Start server** runs the command in a terminal on the computer, outside the
-  sandbox, as for any other preview.
+  sandbox, as for any other preview. Because that command, and the project
+  files it runs, may be the sandboxed agent's work, the computer marks a
+  preview whose command such an agent gave, or that such an agent showed
+  again, and the phone says beside **Start server** that it will run with the
+  person's full access, outside the chat's limits. A preview from a computer
+  that didn't record this gets a warning too.
 - Filing an issue or starting a review goes to GitHub, so it needs the
   conversation's **Internet**.
 - What it plans for the project's Next up waits for the person to start it,

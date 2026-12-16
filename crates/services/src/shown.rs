@@ -163,12 +163,21 @@ impl CompanionHub {
                         .into_iter()
                         .filter(|p| p.project_id == task.project_id)
                         .collect();
+                    // Ophio starts a preview's server outside any sandbox,
+                    // so the phone warns before it starts one a held agent
+                    // gave, or one whose project files a held agent showing
+                    // it again could have changed.
+                    let held = Some(sandboxed);
                     let preview = match previews.iter().find(|p| crate::preview::same_page(&p.url, &url)) {
                         // One found by itself becomes the agent's, kept while
                         // its server is stopped so it can be started again.
-                        Some(p) if start.is_some() && p.start != start => {
+                        Some(p)
+                            if (start.is_some() && p.start != start)
+                                || (p.start.is_some() && sandboxed && p.start_sandboxed != held) =>
+                        {
                             let p = PreviewEndpoint {
-                                start: start.clone(),
+                                start: start.clone().or_else(|| p.start.clone()),
+                                start_sandboxed: held,
                                 automatic: false,
                                 ..p.clone()
                             };
@@ -198,6 +207,7 @@ impl CompanionHub {
                                 reachable: None,
                                 checked_at: None,
                                 automatic: false,
+                                start_sandboxed: start.is_some().then_some(sandboxed),
                                 start: start.clone(),
                             };
                             tx.put("preview", p.preview_id, &p)?;
@@ -273,7 +283,11 @@ impl CompanionHub {
                 person_reason.iter_mut().for_each(&hide);
                 self.wake_me(run_id, task, minutes, reason, person_reason)
             }
-            PersonCall::CanAsk => self.can_ask(),
+            PersonCall::CanAsk => self.can_ask(task),
+            PersonCall::Goal { done, mut note } => {
+                hide(&mut note);
+                self.goal_report(run_id, done, note)
+            }
             PersonCall::ChecklistRead => self.checklist_read(run_id, task),
             PersonCall::ChecklistAdd {
                 title,
@@ -310,15 +324,39 @@ pub(crate) fn append(
     task_id: TaskId,
     shown: Shown,
 ) -> store::Result<()> {
-    tx.emit(Event::TimelineAppended {
+    // Deliver the actual shared item, not a path from an agent's prose.
+    // A later wake, review or retry may be the only turn the report sees.
+    // Use the same transaction and artifact, without another copy of the
+    // bytes, another grant, a chat run, or another notification.
+    let parent = if matches!(shown, Shown::Media { .. } | Shown::Preview { .. }) {
+        let task: Task = tx.read().require("task", task_id)?;
+        if task.current_run == Some(run_id)
+            && task.state != TaskState::Archived
+            && let Some(chat) = crate::chat_news::chat_of(&tx.read(), &task)?
+            && crate::chat_report::on(&tx.read())?
+        {
+            Some(chat.task_id)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    let entry = |task_id, run_id, from_task, shown| Event::TimelineAppended {
         task_id,
         item: TimelineItem {
             seq: 0,
             at,
-            run_id: Some(run_id),
-            item: TimelineBody::Shown { shown },
+            run_id,
+            item: TimelineBody::Shown { shown, from_task },
         },
-    })?;
+    };
+    if let Some(chat) = parent {
+        tx.emit(entry(task_id, Some(run_id), None, shown.clone()))?;
+        tx.emit(entry(chat, None, Some(task_id), shown))?;
+    } else {
+        tx.emit(entry(task_id, Some(run_id), None, shown))?;
+    }
     Ok(())
 }
 

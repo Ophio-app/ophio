@@ -15,6 +15,7 @@ impl Repo {
             .submit(
                 &Caller::local_owner(),
                 CommandEnvelope::new(Command::CreateTask {
+                    goal: false,
                     origin: None,
                     from_chat: None,
                     github: Some(Box::new(link)),
@@ -37,6 +38,7 @@ impl Repo {
                     place: None,
                     browser: None,
                     conversation: None,
+                    continue_outside: None,
                     access: None,
                     review: None,
                 }),
@@ -684,6 +686,44 @@ impl Repo {
         let text = call(&self.f, binding, found).await.unwrap();
         assert!(text.contains("Stop here"), "{text}");
     }
+}
+
+#[tokio::test]
+async fn a_not_reproduced_comment_whose_answer_is_lost_is_not_posted_twice() {
+    let r = repo(true).await;
+    r.set(drafts()).await.unwrap();
+    r.mine(12, "Crash on save");
+    let (task, binding) = r
+        .started(GithubLink::Issue {
+            number: 12,
+            review_with: None,
+            when_green: None,
+        })
+        .await;
+    const POST: &str = "POST /repos/octo/app/issues/12/comments";
+    r.gh.refuse(POST, 502);
+    // GitHub kept the comment, but its answer never arrived.
+    let gh = r.gh.clone();
+    r.gh.meanwhile(POST, move || {
+        let body = gh.called(POST).unwrap()["body"].clone();
+        gh.answer(
+            "GET /repos/octo/app/issues/comments?sort=created&direction=desc&per_page=100",
+            json!([{
+                "issue_url": "https://api.github.com/repos/octo/app/issues/12",
+                "body": body, "user": { "login": "me" },
+            }]),
+        );
+    });
+    let found = GithubCall::CannotReproduce {
+        tried: "Saved twenty times on a full disk.".into(),
+        already_fixed: false,
+    };
+    let text = call(&r.f, &binding, found).await.unwrap();
+    assert!(text.contains("Stop here"), "{text}");
+    assert_eq!(r.times(POST), 1);
+    let github = r.task(task.task_id).github.unwrap();
+    assert_eq!(github.stage, Some(PrStage::NotReproduced));
+    r.f.close().await;
 }
 
 #[tokio::test]
@@ -2103,6 +2143,7 @@ async fn work_started_without_asking_stops_at_its_pull_request_in_through_merge(
                 tasks: vec![json!("Fix the crash on save")],
                 in_order: false,
                 all_issues: false,
+                schedule: None,
             },
         )
         .await

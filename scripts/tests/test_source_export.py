@@ -219,6 +219,25 @@ class ExportReview(unittest.TestCase):
         self.assertNotIn(term.lower(), str(failure.exception).lower())
         self.assert_no_output()
 
+    def test_fingerprint_is_not_exported_but_refuses_a_matching_path_or_content(self) -> None:
+        safe_revision = self.good_commit()
+        sentinel = b"Kestrelwood"
+        digest = hashlib.sha256(sentinel.lower()).hexdigest()
+        (self.root / ".git/info/private-terms").write_text(
+            f"OtherPrivateTerm\n# fingerprint-sha256 {len(sentinel)} {digest}\n", encoding="utf-8"
+        )
+        report = export_source.export(self.root, safe_revision, self.destination, self.receipt)
+        self.assertEqual([item["path"] for item in report["files"]], ["README.md"])
+        self.assertNotIn(digest, self.receipt.read_text(encoding="utf-8"))
+        self.destination.rename(self.base / "safe-export")
+        self.receipt.rename(self.base / "safe-receipt.json")
+        self.add_file("docs/prefixKESTRELWOODsuffix.txt", b"Public fixture\n")
+        self.add_file("docs/body.txt", b"prefix" + sentinel + b"suffix\n")
+        bad_revision = commit_all(self.root)
+        with self.assertRaisesRegex(ReleaseError, "Source audit refused the export: 2 findings"):
+            export_source.export(self.root, bad_revision, self.destination, self.receipt)
+        self.assert_no_output()
+
     def test_candidate_policy_cannot_exempt_a_private_home_without_private_terms(self) -> None:
         username = "sensitive" + "user"
         self.add_file(
@@ -230,7 +249,7 @@ class ExportReview(unittest.TestCase):
         self.add_file("README.md", source_candidate.HOME_PREFIX + username.encode() + b"/work\n")
         revision = commit_all(self.root)
         (self.root / ".git/info/private-terms").unlink()
-        self.assertIsNone(source_candidate.private_terms(self.root))
+        self.assertIsNone(source_candidate.load_private_policy(self.root).terms)
         _, hits = source_candidate.audit(self.root)
         self.assertIn("absolute-home-path", {hit["rule"] for hit in hits})
         with self.assertRaisesRegex(ReleaseError, "Required private-term list"):
@@ -436,7 +455,10 @@ class ExportReview(unittest.TestCase):
 
 class ArchiveAuditReview(unittest.TestCase):
     @staticmethod
-    def audit(members: list[tuple[str, bytes | None, bytes | None]]) -> list[dict]:
+    def audit(
+        members: list[tuple[str, bytes | None, bytes | None]],
+        private: source_candidate.PrivatePolicy = source_candidate.PrivatePolicy(),
+    ) -> list[dict]:
         """Build tar members without extracting them; tuple holds name, data, type."""
         buffer = io.BytesIO()
         with tarfile.open(fileobj=buffer, mode="w") as output:
@@ -453,7 +475,17 @@ class ArchiveAuditReview(unittest.TestCase):
                     output.addfile(info)
         buffer.seek(0)
         with tarfile.open(fileobj=buffer, mode="r:") as archive:
-            return source_candidate.audit_archive(archive, private=None, omit_workflows=False)
+            return source_candidate.audit_archive(archive, private)
+
+    def test_rejected_archive_paths_redact_fingerprint_matches(self) -> None:
+        sentinel = b"kestrelwood"
+        private = source_candidate.PrivatePolicy(fingerprint=source_candidate.Fingerprint(
+            len(sentinel), hashlib.sha256(sentinel).digest()
+        ))
+        hits = self.audit([("../prefixKeStReLwOoDsuffix.txt", None, None)], private)
+        self.assertEqual(hits, [
+            {"path": "../prefix[private]suffix.txt", "line": 0, "rule": "unsafe-archive-path"}
+        ])
 
     def test_traversal_absolute_backslash_duplicate_and_git_names_are_rejected(self) -> None:
         cases = (

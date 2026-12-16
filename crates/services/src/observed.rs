@@ -12,7 +12,7 @@ impl CompanionHub {
         self.write(|tx| {
             let run: Run = tx.read().require("run", run_id)?;
             let mut harnesses: Vec<HarnessInfo> =
-                tx.read().get("meta", "harnesses")?.unwrap_or_default();
+                tx.read().get("meta", crate::CATALOG)?.unwrap_or_default();
             let (mut label, mut summary) = (
                 "Agent sandbox".to_owned(),
                 "Agents can’t start tasks right now".to_owned(),
@@ -24,7 +24,7 @@ impl CompanionHub {
                     reason: reason.into(),
                 };
             }
-            tx.put("meta", "harnesses", &harnesses)?;
+            tx.put("meta", crate::CATALOG, &harnesses)?;
             tx.emit(Event::HarnessesChanged { harnesses })?;
             let mut report = tx
                 .read()
@@ -65,11 +65,14 @@ use std::{
 pub(crate) struct Observer {
     state: Mutex<ObservationState>,
     scan: tokio::sync::Mutex<()>,
+    pub(crate) t3: tokio::sync::Mutex<Option<crate::outside_metadata::Cached>>,
 }
 #[derive(Default)]
 struct ObservationState {
     source: Option<Arc<dyn AgentSessionSource>>,
     last_scan: Option<Instant>,
+    /// When a scan last succeeded: what Stop acts on is from then.
+    last_success: Option<Instant>,
     revision: u64,
     view: Option<ObservedSessions>,
     processes: HashMap<String, AgentProcess>,
@@ -92,6 +95,22 @@ impl CompanionHub {
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .source = Some(source);
+    }
+
+    pub(crate) fn outside_source(&self) -> Result<Arc<dyn AgentSessionSource>, ProtocolError> {
+        self.inner
+            .observed
+            .state
+            .lock()
+            .map_err(crate::internal)?
+            .source
+            .clone()
+            .ok_or_else(|| {
+                crate::error(
+                    ErrorCode::TemporarilyUnavailable,
+                    "This computer can’t read outside conversations right now.",
+                )
+            })
     }
 
     pub(crate) async fn observed_sessions(&self) -> Result<ObservedSessions, ProtocolError> {
@@ -206,6 +225,7 @@ impl CompanionHub {
                         let mut coverage = vec![COVERAGE.into()];
                         coverage.extend(scan.coverage);
                         state.processes = processes;
+                        state.last_success = Some(now);
                         state.view = Some(ObservedSessions {
                             checked_at: Some(at),
                             sessions: rows,
@@ -275,7 +295,7 @@ impl CompanionHub {
             })?;
         domain::revision(expected, row.revision)?;
         domain::availability(&row.stop)?;
-        if state.last_scan.is_none_or(|last| {
+        if state.last_success.is_none_or(|last| {
             self.inner.clock.monotonic().saturating_duration_since(last) > Duration::from_secs(30)
         }) {
             return Err(crate::error(

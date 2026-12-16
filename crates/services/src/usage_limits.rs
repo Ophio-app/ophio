@@ -43,7 +43,7 @@ pub(crate) fn usage_returned(tx: &mut store::Write<'_>, harness: HarnessKind) ->
     }
     // An entry without a limit leaves the key out, so where it appears
     // nowhere there is nothing to clear.
-    let Some(json) = tx.read().text("meta", "harnesses")? else {
+    let Some(json) = tx.read().text("meta", crate::CATALOG)? else {
         return Ok(());
     };
     if !json.contains(r#""usage_limit""#) {
@@ -64,7 +64,8 @@ fn set(
     harness: HarnessKind,
     limit: Option<UsageLimit>,
 ) -> store::Result<()> {
-    let mut harnesses: Vec<HarnessInfo> = tx.read().get("meta", "harnesses")?.unwrap_or_default();
+    let mut harnesses: Vec<HarnessInfo> =
+        tx.read().get("meta", crate::CATALOG)?.unwrap_or_default();
     let Some(info) = harnesses.iter_mut().find(|h| h.kind == harness) else {
         return Ok(());
     };
@@ -72,7 +73,7 @@ fn set(
         return Ok(());
     }
     info.usage_limit = limit;
-    tx.put("meta", "harnesses", &harnesses)?;
+    tx.put("meta", crate::CATALOG, &harnesses)?;
     tx.emit(Event::HarnessesChanged { harnesses })?;
     Ok(())
 }

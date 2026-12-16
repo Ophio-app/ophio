@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Public Android staging uses synthetic artifacts, never Gradle or real keys."""
+"""Android package and public staging checks, without Gradle or real keys."""
 from __future__ import annotations
 
 import os
@@ -13,6 +13,32 @@ from unittest import mock
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import package_android
 from release_common import ReleaseError
+
+
+class AndroidPackageIdentityTests(unittest.TestCase):
+    def check_package(self, mode, package):
+        environment = {} if mode is None else {"OPHIO_PERSONAL_SIGNING": mode}
+        badging = f"package: name='{package}' versionCode='1' versionName='1.2.3'\nnative-code: 'arm64-v8a'\n"
+        with (
+            mock.patch.dict(os.environ, environment, clear=True),
+            mock.patch.object(package_android.subprocess, "check_output", return_value=badging),
+        ):
+            return package_android.check_identity(Path("app.apk"), Path("tools"), environment, "1.2.3")
+
+    def test_each_signing_setting_accepts_its_package(self):
+        for mode, package in ((None, "app.ophio"), ("0", "app.ophio"), ("1", "app.ophio.dev")):
+            with self.subTest(mode=mode):
+                self.assertIn(f"name='{package}'", self.check_package(mode, package))
+
+    def test_each_signing_setting_rejects_the_other_package(self):
+        for mode, expected, found in (
+            (None, "app.ophio", "app.ophio.dev"),
+            ("0", "app.ophio", "app.ophio.dev"),
+            ("1", "app.ophio.dev", "app.ophio"),
+        ):
+            with self.subTest(mode=mode), self.assertRaises(ReleaseError) as raised:
+                self.check_package(mode, found)
+            self.assertEqual(str(raised.exception), f"APK package must be {expected}; found {found}")
 
 
 class PublicAndroidStagingTests(unittest.TestCase):
@@ -61,6 +87,22 @@ class PublicAndroidStagingTests(unittest.TestCase):
         self.assertNotIn("test-signed", manifest)
         self.assertEqual(self.apk.read_bytes(), (self.output / "unsigned.apk").read_bytes())
         self.assertEqual(sorted(path.name for path in self.dist.iterdir()), ["MANIFEST.txt", "android-public-unsigned"])
+
+    def test_play_staging_publishes_only_bundle(self):
+        package_android.publish_candidates(
+            [(self.aab, "play-unsigned.aab")], self.licences,
+            "UNSIGNED ONLY\n", public=True, play=True,
+        )
+        manifest = (self.dist / "MANIFEST.txt").read_text(encoding="utf-8")
+        self.assertIn("android-play-public-unsigned/play-unsigned.aab\t", manifest)
+        self.assertNotIn(".apk", manifest)
+        self.assertFalse(self.output.exists())
+
+    def test_play_packaging_requires_public_mode(self):
+        with mock.patch.dict(os.environ, {"OPHIO_PUBLIC_RELEASE": "0"}):
+            with self.assertRaisesRegex(ReleaseError, "OPHIO_PUBLIC_RELEASE=1"):
+                package_android.main(play=True)
+        self.assertFalse(self.dist.exists())
 
     def test_symlinked_dist_and_output_are_rejected_without_external_writes(self):
         outside = self.root / "outside"

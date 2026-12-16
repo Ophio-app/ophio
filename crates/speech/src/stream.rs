@@ -68,6 +68,10 @@ impl StreamState {
         Ok(out)
     }
 
+    pub(crate) fn has_nothing_to_finalize(&self) -> bool {
+        self.active.is_none() && (self.remainder.is_empty() || !voiced(&self.remainder))
+    }
+
     pub(crate) fn finish(
         &mut self,
         decoder: &mut dyn Decoder,

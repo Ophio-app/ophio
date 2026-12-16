@@ -839,7 +839,7 @@ export default function Connections(_props: RouteProps<"connections">) {
                     })
                   }
                 />
-                {GRANT_WORDS[key]}
+                {GRANT_WORDS[key]}{key === "tasks" && " (can give agents full access to this computer)"}
               </label>
             ))}
             {!action.device.grants.accounts && (

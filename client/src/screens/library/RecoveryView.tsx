@@ -131,7 +131,7 @@ export default function Recovery({ route }: RouteProps<"library_recovery">) {
       const result = await commandResult(session, receipt);
       if (result?.kind !== "library_recovery_discarded")
         throw new Error(
-          "The computer hasn’t confirmed the discard. Refresh the recovery list before trying again.",
+          "The computer hasn’t confirmed the discard. Tap Refresh comparison to see whether the copy is still here before trying again.",
         );
       setDiscard(false);
       setRemoved(true);

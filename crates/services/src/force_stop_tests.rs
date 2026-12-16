@@ -132,6 +132,7 @@ async fn fixture_in(
             .submit(
                 &owner,
                 CommandEnvelope::new(Command::CreateTask {
+                    goal: false,
                     origin: None,
                     from_chat: None,
                     project_id,
@@ -152,6 +153,7 @@ async fn fixture_in(
                     place: None,
                     browser: None,
                     conversation: None,
+                    continue_outside: None,
                     access: None,
                     github: None,
                     agent_chosen: None,

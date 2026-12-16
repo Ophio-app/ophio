@@ -14,6 +14,7 @@ import { toast } from "../../design/Toast";
 import { REPORT_LOOK_INTO_FEATURE, REPORT_TASK_FEATURE } from "../../diagnostics/constants";
 import { commandResult } from "../../host/commandResult";
 import type { Project, Task } from "../../protocol/types";
+import { updateAction } from "../../app/updates";
 
 /** The task still open for a report: the newest not put away. */
 function openTaskFor(tasks: Record<string, Task>, reportId: string): Task | undefined {
@@ -68,7 +69,7 @@ export function ReportTask({ reportId, open }: { reportId: string; open: boolean
       ui.openTask(madeIn, made.task_id);
       ui.selectCreated(madeIn, made.task_id);
     } catch (e) {
-      toast(describeError(e, profile.name), { tone: "stop" });
+      toast(describeError(e, profile.name), { tone: "stop", action: updateAction(e, ui) });
     } finally {
       setBusy(false);
     }

@@ -14,10 +14,11 @@ import { ListRow } from "../../design/ListRow";
 import { toast } from "../../design/Toast";
 import type { ChecklistSummary, Project } from "../../protocol/types";
 import "./row.css";
+import { updateAction } from "../../app/updates";
 
 /** Starts a new task in `project` from the checklist skill, asking for one,
  * and opens it in Chat to send. */
-export function useRequestChecklist(project: Project) {
+function useRequestChecklist(project: Project) {
   const { ui, session, profile } = useApp();
   const launchers = useHost((s) => !!s.capabilities?.features.includes(LAUNCHERS_FEATURE));
   const [busy, setBusy] = useState(false);
@@ -32,7 +33,7 @@ export function useRequestChecklist(project: Project) {
       if (!ui.draft(pid, null)?.text.trim()) ui.saveDraft(pid, null, { text: REQUEST_TEXT });
       ui.openTask(pid, null);
     } catch (e) {
-      toast(describeError(e, profile.name), { tone: "stop" });
+      toast(describeError(e, profile.name), { tone: "stop", action: updateAction(e, ui) });
     } finally {
       setBusy(false);
     }

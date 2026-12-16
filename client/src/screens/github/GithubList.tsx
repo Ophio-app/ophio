@@ -39,7 +39,9 @@ export default function GithubList({ route }: RouteProps<"github_list">) {
   const { view } = useGithubProject(project ? route.projectId : null);
   const { items, error, loading, reload } = useGithubItems(project && supported && allowed ? route.projectId : null, "prs");
   const draft = useDraftGithub(route.projectId);
-  const [open, setOpen] = useState<GithubItem | null>(null);
+  const [opened, setOpen] = useState<GithubItem | null>(null);
+  // The open sheet follows the list as it is read again: who wrote it, its task and its note can change.
+  const open = opened && (items?.items.find((i) => i.number === opened.number) ?? opened);
   const off = view?.settings.mode === "off";
   const line = useMergeLine(route.projectId);
   const togetherSupported = useHost((s) => !!s.capabilities?.features.includes(GITHUB_TOGETHER_FEATURE));

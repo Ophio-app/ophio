@@ -13,6 +13,8 @@ pub const SETS: &str = "chat_work_sets_v1";
 /// A card opened in Review and started from there stays that card's task
 /// ([`TaskOrigin::reviewed`]).
 pub const REVIEWED: &str = "chat_work_reviewed_v1";
+/// Project names and paths, and a person's card starts and ordered sets across projects.
+pub const CROSS_PROJECT: &str = "cross_project_work_cards_v1";
 
 /// The minimum access suggested work needs, not permission to start it.
 #[derive(
@@ -20,10 +22,11 @@ pub const REVIEWED: &str = "chat_work_reviewed_v1";
 )]
 #[ts(export)]
 pub struct WorkNeeds {
-    /// Names of other projects to read.
+    /// Names or absolute folder paths of other projects to read.
     #[serde(default)]
     pub read: Vec<String>,
-    /// Name of another project to change; none means this chat's project.
+    /// Name or absolute folder path of the task's project; none means the chat's project.
+    /// Ask and Plan (including planning a fix for an issue) stay read-only.
     pub changes: Option<String>,
     #[serde(default)]
     pub internet: bool,

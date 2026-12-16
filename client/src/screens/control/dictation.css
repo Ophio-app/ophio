@@ -1,0 +1,13 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.local-dictation {
+  display: flex;
+  align-items: center;
+  gap: var(--s1);
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+}
+.local-dictation > span {
+  flex: 1;
+  overflow-wrap: anywhere;
+}
+.local-dictation > button { flex: none; }

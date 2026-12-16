@@ -6,7 +6,7 @@ import { stopFactWord, stopProgress, stopReceipt, stopUnknowns } from "./stopPro
 const quote = (value: string) => value.split("\n").map((line) => `> ${line}`).join("\n");
 const line = (value: string) => value.replaceAll("\n", " ").replaceAll("\r", " ");
 const date = (at: number) => new Date(at).toISOString();
-export interface BriefInput {
+interface BriefInput {
   task: Task;
   project?: Project;
   runs: Run[];

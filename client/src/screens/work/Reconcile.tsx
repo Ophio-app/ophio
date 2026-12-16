@@ -8,7 +8,7 @@ import type { Reconciliation, Run, Task } from "../../protocol/types";
 import { CommandFeedback, useCanWork, useUnconfirmedCommand } from "./shared";
 
 /** Recording what happened to a run whose outcome the computer couldn't confirm. */
-export function useReconcile(task: Task, onDone?: () => void) {
+function useReconcile(task: Task, onDone?: () => void) {
   const send = useCommand();
   const can = useCanWork();
   const uncertain = useUnconfirmedCommand((c) => c.command === "reconcile_task" && c.task_id === task.task_id);

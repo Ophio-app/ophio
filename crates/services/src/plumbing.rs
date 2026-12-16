@@ -27,9 +27,9 @@ impl CompanionHub {
             release_check: None,
         };
         let targets = if let Some(d) = self.desktop_option() {
-            d.targets().await.unwrap_or_default()
+            d.targets().await.ok()
         } else {
-            Vec::new()
+            Some(Vec::new())
         };
         let roots = if let Some(l) = &self.inner.library {
             l.roots().await
@@ -43,10 +43,11 @@ impl CompanionHub {
             host.release_check = self.release_check_for_host(&tx.read())?;
             // What the computer can do is announced as such whenever it
             // changes, as when desktop sharing is turned on or off.
-            let changed = tx
-                .read()
-                .get::<HostInfo>("meta", "host")?
-                .is_some_and(|before| before.capabilities != host.capabilities);
+            let previous = tx.read().get::<HostInfo>("meta", "host")?;
+            let new_boot = previous
+                .as_ref()
+                .is_none_or(|h| h.boot_epoch != host.boot_epoch);
+            let changed = previous.is_some_and(|before| before.capabilities != host.capabilities);
             let capabilities = changed.then(|| Box::new(host.capabilities.clone()));
             tx.put("meta", "host", &host)?;
             tx.emit(Event::HostUpdated {
@@ -57,14 +58,21 @@ impl CompanionHub {
             }
             tx.put("meta", "library_roots", &roots)?;
             tx.emit(Event::LibraryRootsChanged { roots })?;
-            Ok(())
-        })?;
-        self.publish_targets(targets)
+            Self::write_targets(tx, targets, new_boot)
+        })
     }
     pub(crate) async fn query_impl(
         &self,
         caller: &Caller,
         query: Query,
+    ) -> Result<QueryData, ProtocolError> {
+        self.query_with_origin(caller, query, false).await
+    }
+    pub(crate) async fn query_with_origin(
+        &self,
+        caller: &Caller,
+        query: Query,
+        agent: bool,
     ) -> Result<QueryData, ProtocolError> {
         let caller = self.authorize(caller, |g| domain::grants::query(g, &query))?;
         match query {
@@ -74,10 +82,30 @@ impl CompanionHub {
             Query::ContributionOperation { operation_id } => Ok(QueryData::ContributionOperation { operation: self.contribution_view(&caller, &operation_id)? }),
             Query::ContributionPolicy { operation_id, path } => Ok(QueryData::ContributionPolicy { document: self.contribution_policy(&caller, &operation_id, &path).await? }),
             Query::ProjectFolders { path, after, show_hidden, search } => Ok(QueryData::ProjectFolders { listing: self.project_folders(&caller, path, after, show_hidden, search).await? }),
-            Query::Snapshot { reads_withheld, account_items } => self.read(|r| { let caller = Self::current_caller(r,&caller)?; let g = caller.grants; let mut snapshot = crate::history::always(r,&g)?; if matches!(caller.principal, Principal::Channel { .. }) { crate::history::fill_whole(r,&g,&mut snapshot)?; snapshot.attention.retain(|item| !crate::report_inbox::is_inbox(item)); } else { crate::history::fill(r,&g,&mut snapshot,reads_withheld == Some(true),account_items)?; } Ok(QueryData::Snapshot(Box::new(snapshot))) }),
-            Query::TaskHistory { project_id, from, limit } => self.read(|r| crate::history::page(r, &caller.grants, project_id, from, limit)),
-            Query::Task { task_id } => self.read(|r| crate::history::task(r, &caller.grants, task_id)),
-            Query::Run { run_id } => self.read(|r| crate::history::run(r, &caller.grants, run_id)),
+            Query::Snapshot { reads_withheld, account_items, schedule_digest } => self.read(|r| {
+                let current = Self::current_caller(r, &caller)?;
+                let g = &current.grants;
+                let mut snapshot = crate::history::always(r, g)?;
+                if matches!(current.principal, Principal::Channel { .. }) {
+                    crate::history::fill_whole(r, g, &mut snapshot)?;
+                    snapshot.attention.retain(|item| !crate::report_inbox::is_inbox(item) && !item.schedule_digest);
+                } else {
+                    crate::history::fill(r, g, &mut snapshot, reads_withheld == Some(true), account_items, schedule_digest && !agent, Self::sees_cleanup(&current, agent))?;
+                }
+                Ok(QueryData::Snapshot(Box::new(snapshot)))
+            }),
+            Query::TaskHistory { project_id, from, limit } => self.read(|r| {
+                let current = Self::current_caller(r, &caller)?;
+                crate::history::page(r, &caller.grants, project_id, from, limit, Self::sees_cleanup(&current, agent))
+            }),
+            Query::Task { task_id } => self.read(|r| {
+                let current = Self::current_caller(r, &caller)?;
+                crate::history::task(r, &caller.grants, task_id, Self::sees_cleanup(&current, agent))
+            }),
+            Query::Run { run_id } => self.read(|r| {
+                let current = Self::current_caller(r, &caller)?;
+                crate::history::run(r, &caller.grants, run_id, Self::sees_cleanup(&current, agent))
+            }),
             Query::Approval { approval_id } => self.read(|r| Ok(QueryData::Approval { approval: Box::new(r.require("approval", approval_id)?) })),
             Query::CommandStatus { command_id } => self.read(|r| {
                 // Recheck grants under the same lock as the stored result. Like
@@ -99,8 +127,10 @@ impl CompanionHub {
             }),
             Query::TaskTimeline { task_id,before_seq,limit } => self.read(|r| { let _: Task = r.require("task",task_id)?; let (items,has_more) = r.timeline(task_id,before_seq,limit.clamp(1,1000) as usize)?; Ok(timeline_page(items,has_more)) }),
             Query::ProjectStages { project_id, before_revision, limit } => self.read(|r| Ok(QueryData::ProjectStages { history: r.project_stages(project_id, before_revision, limit)? })),
+            Query::OutsideConversations { project_id } => Ok(QueryData::OutsideConversations { view: self.outside_conversations(project_id).await? }),
+            Query::OutsideConversation { harness, native_session, before } => Ok(QueryData::OutsideConversation { preview: Box::new(self.outside_preview(harness, &native_session, before).await?) }),
             Query::ObservedSessions => Ok(QueryData::ObservedSessions { view: self.observed_sessions().await? }),
-            Query::Harnesses => self.read(|r| Ok(QueryData::Harnesses { harnesses:r.get("meta","harnesses")?.unwrap_or_default() })),
+            Query::Harnesses => self.read(|r| Ok(QueryData::Harnesses { harnesses:r.get("meta",crate::CATALOG)?.unwrap_or_default() })),
             Query::ControlTargets => { let targets=self.desktop()?.targets().await.map_err(platform)?; Ok(QueryData::ControlTargets { targets }) },
             Query::LibraryList { root_id,dir } => { relative(&dir,true)?; let listing=self.library()?.list(root_id,&dir).await.map_err(library_error)?; Ok(QueryData::LibraryList { listing }) },
             Query::LibraryRead { root_id,path } => { relative(&path,false)?; let file=self.library()?.read(root_id,&path).await.map_err(library_error)?; Ok(QueryData::LibraryRead { file }) },
@@ -114,6 +144,11 @@ impl CompanionHub {
             Query::AgentFiles => self.agent_files().await,
             Query::DisabledInOphio => Ok(QueryData::DisabledInOphio { items: self.disabled_items().await? }),
             Query::SystemStats => { let sampler = self.inner.system.as_ref().ok_or_else(|| unsupported("System stats"))?; Ok(QueryData::SystemStats { stats: Box::new(sampler.stats(&*self.inner.clock).await) }) },
+            Query::HealthFacts => {
+                let (report, refreshing) = self.health_facts_report().await?;
+                self.authorize(&caller, |g| g.admin)?;
+                Ok(QueryData::HealthFacts { report, refreshing })
+            },
             Query::Readiness => self.read(|r| Ok(QueryData::Readiness { report:r.get("meta","readiness")?.unwrap_or(ReadinessReport { checked_at:self.inner.started,checks:Vec::new() }) })),
             Query::Devices => self.read(|r| { let devices=r.list::<crate::identity::Device>("device")?.into_iter().map(|d| { let mut d=d.record; d.is_current=matches!(caller.principal, Principal::Device { device_id } if device_id==d.device_id); d }).collect(); Ok(QueryData::Devices { devices,identities:self.channel_identities(r)? }) }),
             Query::ChannelLink { link_code } => Ok(QueryData::ChannelLink { link: self.pending_link(&link_code)? }),
@@ -129,14 +164,34 @@ impl CompanionHub {
             Query::AgentUpdates => Ok(QueryData::AgentUpdates { view: self.agent_updates_view()? }),
             Query::ReleaseCheck => Ok(QueryData::ReleaseCheck { view: self.release_check_view()? }),
             Query::AgentPreferences => Ok(QueryData::AgentPreferences { view: self.agent_preferences_view()? }),
+            Query::StarPrompt => self.read(|r| {
+                let current = Self::current_caller(r, &caller)?;
+                if agent || !current.grants.tasks || !crate::star_prompt::person(current.principal) {
+                    return Err(error(ErrorCode::PermissionDenied, "Only a person using Ophio can check for the star prompt").into());
+                }
+                Ok(QueryData::StarPrompt { due: crate::star_prompt::due(r, self.inner.clock.now())? })
+            }),
+            Query::ModelToolRules => self.model_tool_rules(&caller),
             Query::Checklists => Ok(QueryData::Checklists { checklists: self.checklists_view()? }),
             Query::Checklist { project_id } => Ok(QueryData::Checklist { checklist: self.checklist_view(project_id)? }),
             Query::FileDelivery => Ok(QueryData::FileDelivery { view: self.file_delivery_view().await? }),
             Query::NotificationSettings => Ok(QueryData::NotificationSettings { view: self.notification_settings_view()? }),
-            Query::Reports => Ok(QueryData::Reports { view: self.reports_view()? }),
+            Query::ScheduleDigestSettings => self.read(|r| Ok(QueryData::ScheduleDigestSettings { settings: crate::schedule_digest::settings(r)? })),
+            Query::ScheduleDigest { attention_id, offset } => self.read(|r| {
+                let current = Self::current_caller(r, &caller)?;
+                if agent || !current.grants.tasks || matches!(current.principal, Principal::Channel { .. }) {
+                    return Err(error(ErrorCode::PermissionDenied, "This connection can’t read the morning digest").into());
+                }
+                let Some(digest) = crate::schedule_digest::digest(r, attention_id)? else {
+                    return Ok(QueryData::ScheduleDigest { digest: None, next_offset: None, total_runs: None });
+                };
+                let (digest, next_offset, total_runs) = digest.page(offset.unwrap_or_default());
+                Ok(QueryData::ScheduleDigest { digest: Some(digest), next_offset, total_runs: Some(total_runs) })
+            }),
+            Query::Reports => Ok(QueryData::Reports { view: self.reports_view_for(&caller)? }),
             Query::InboxReportCode { report_id } => Ok(QueryData::InboxReportCode { code: self.inbox_report_code(&caller, report_id)? }),
             Query::ReportTaskProject => Ok(QueryData::ReportTaskProject { project_id: self.report_task_project(&caller).await? }),
-            Query::Report { report_id } => self.read(|r| Ok(QueryData::Report { detail: r.report_detail(report_id)?.map(Box::new) })),
+            Query::Report { report_id } => self.read(|r| Ok(QueryData::Report { detail: crate::reports::report_detail(r, &caller, report_id)?.map(Box::new) })),
             Query::ReportPreview { salt, extras } => Ok(QueryData::ReportPreview { part: Box::new(self.report_preview(&salt, &extras).await?) }),
             Query::Windows { search } => Ok(QueryData::Windows { catalog: self.window_catalog(&search).await? }),
             Query::Accounts { on_phone } => {
@@ -145,6 +200,10 @@ impl CompanionHub {
                 Ok(QueryData::Accounts { view: Box::new(crate::accounts::view_for(view, &current, on_phone)) })
             }
             Query::AgentLogins => Ok(QueryData::AgentLogins { view: Box::new(self.agent_logins()?.view().await) }),
+            Query::Schedules => Ok(QueryData::Schedules { view: Box::new(self.schedules_view().await?) }),
+            Query::Schedule { schedule_id } => Ok(QueryData::Schedule { detail: self.schedule_detail(schedule_id)?.map(Box::new) }),
+            Query::SchedulePreview { cron } => Ok(QueryData::SchedulePreview { preview: self.schedule_preview(&cron) }),
+            Query::ScheduleTemplates => Ok(QueryData::ScheduleTemplates { view: Box::new(self.schedule_templates_view(&caller).await?) }),
             Query::AgentLoginPassword { login_id } => Ok(QueryData::AgentLoginPassword { password: self.agent_login_password(&caller, &login_id).await? }),
             Query::ReusableFormats { task_id, harness } => self.reusable_formats(task_id, harness),
             Query::LibraryRecoveryList => Ok(QueryData::LibraryRecoveryList { items: self.library()?.list_recovery().await.map_err(library_error)? }),
@@ -463,7 +522,6 @@ impl CompanionHub {
                 ));
             }
         }
-        let _ = caller;
         Ok(result)
     }
     pub async fn refresh_readiness(&self) -> Result<(), ProtocolError> {
@@ -568,7 +626,7 @@ impl CompanionHub {
             ));
         }
         let harnesses: Vec<HarnessInfo> =
-            self.read(|r| Ok(r.get("meta", "harnesses")?.unwrap_or_default()))?;
+            self.read(|r| Ok(r.get("meta", crate::CATALOG)?.unwrap_or_default()))?;
         for h in harnesses {
             if h.integration == protocol::capability::IntegrationLevel::NotIntegrated {
                 continue;

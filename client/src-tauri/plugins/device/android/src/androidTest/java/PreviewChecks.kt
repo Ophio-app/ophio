@@ -5,20 +5,31 @@ import android.app.Activity
 import android.app.Instrumentation
 import android.app.UiAutomation
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.SystemClock
+import android.security.NetworkSecurityPolicy
 import android.view.InputDevice
+import android.view.KeyEvent
 import android.view.MotionEvent
+import android.view.View
 import android.view.WindowInsets
 import android.view.WindowManager
 import android.view.accessibility.AccessibilityNodeInfo
+import android.view.inspector.WindowInspector
+import android.webkit.WebView
+import androidx.core.view.allViews
 import app.tauri.plugin.Invoke
 import com.fasterxml.jackson.databind.ObjectMapper
 import java.io.File
 import java.net.InetAddress
 import java.net.ServerSocket
+import java.net.SocketTimeoutException
+import java.net.URLDecoder
+import java.util.UUID
+import java.util.concurrent.ConcurrentHashMap
 import java.util.concurrent.atomic.AtomicReference
 import kotlin.concurrent.thread
 import kotlin.math.abs
@@ -49,7 +60,14 @@ internal object PreviewChecks {
 p{margin:0;padding:60px 24px;font:18px sans-serif}</style>
 <div id="tl"></div><div id="br"></div><p>Preview check</p>"""
 
+    private fun previewHost(): String {
+        val label = (UUID.randomUUID().toString() + UUID.randomUUID()).replace("-", "").take(48)
+        return "preview-$label.localhost"
+    }
+
     fun run(instrumentation: Instrumentation, name: String): String {
+        if (name == "sandbox") return sandboxedFrame(instrumentation)
+        if (name in listOf("motion", "motion-diagnostic", "orientation")) return motion(instrumentation, name)
         val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
         val serving = thread { serve(server) }
         try {
@@ -72,7 +90,7 @@ p{margin:0;padding:60px 24px;font:18px sans-serif}</style>
         val answer = AtomicReference<String?>(null)
         val args =
             JSONObject()
-                .put("url", "http://127.0.0.1:$port/")
+                .put("url", "http://${previewHost()}:$port/")
                 .put("id", "check-$name")
                 .put("profileId", "check")
                 .put("previewId", "check")
@@ -151,7 +169,7 @@ p{margin:0;padding:60px 24px;font:18px sans-serif}</style>
                 .put(JSONObject().put("question", "Anything else feel off?").put("options", JSONArray()))
         val args =
             JSONObject()
-                .put("url", "http://127.0.0.1:$port/")
+                .put("url", "http://${previewHost()}:$port/")
                 .put("id", "check-questions")
                 .put("profileId", "check")
                 .put("previewId", "check")
@@ -232,6 +250,461 @@ p{margin:0;padding:60px 24px;font:18px sans-serif}</style>
         } finally {
             browser.close()
             host.finish()
+        }
+    }
+
+    /** A real WebView checks what an opaque frame sends to the loopback gate. */
+    private fun sandboxedFrame(i: Instrumentation): String {
+        // No hosts-file or resolver override: WebView must resolve this fresh name itself.
+        val name = previewHost()
+        val policy = NetworkSecurityPolicy.getInstance()
+        check(policy.isCleartextTrafficPermitted(name)) { "App network policy did not allow the preview host" }
+        check(!policy.isCleartextTrafficPermitted() && !policy.isCleartextTrafficPermitted("example.invalid")) {
+            "App network policy allowed cleartext traffic beyond localhost"
+        }
+        val host = i.startActivitySync(
+            Intent(i.targetContext, PreviewHost::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        val browser = PreviewBrowser { host }
+        val requests = ConcurrentHashMap<String, Map<String, String>>()
+        val report = AtomicReference<JSONObject?>()
+        val answer = AtomicReference<String?>()
+        ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { server ->
+            val authority = "$name:${server.localPort}"
+            val cookie = "preview_${server.localPort}_check=local"
+            val serving = thread(name = "sandbox-preview-fixture") { serveSandbox(server, cookie, requests, report) }
+            try {
+                val args = JSONObject()
+                    .put("url", "http://$authority/")
+                    .put("id", "check-sandbox")
+                    .put("profileId", "check")
+                    .put("previewId", "check")
+                    .toString()
+                browser.show(Invoke(1, "previewShow", 1, 2, { _, data -> answer.set(data) }, args, ObjectMapper()))
+                try {
+                    until("sandboxed frame ready") { report.get() != null || answer.get() != null }
+                } catch (e: IllegalStateException) {
+                    error("${e.message}; reached ${requests.keys.sorted()}")
+                }
+                val result = report.get() ?: error("Preview did not open: ${answer.get()}")
+                val autofillModes = mutableListOf<Int>()
+                i.runOnMainSync {
+                    WindowInspector.getGlobalWindowViews().forEach { root ->
+                        root.allViews.filterIsInstance<WebView>().forEach { autofillModes.add(it.importantForAutofill) }
+                    }
+                }
+                check(autofillModes == listOf(View.IMPORTANT_FOR_AUTOFILL_NO_EXCLUDE_DESCENDANTS)) {
+                    "Preview WebView and its fields must be excluded from Android Autofill: $autofillModes"
+                }
+                check(result.optBoolean("rootSecure") && result.optBoolean("secure")) { "Insecure context: $result" }
+                check(result.optString("origin") == "null" && result.optString("messageOrigin") == "null") {
+                    "The script-only frame is not opaque: $result"
+                }
+                check(result.optString("cookieAccess") == "SecurityError" && result.optBoolean("ready")) {
+                    "The opaque frame could read cookies or did not complete its relative fetch: $result"
+                }
+                check(result.optBoolean("includeRejected") && result.optString("rootCookie").isEmpty()) {
+                    "The credentialed read succeeded or script could read the gate cookie: $result"
+                }
+                val root = requests.getValue("/frame/report")
+                val frame = requests.getValue("/frame/view")
+                val child = requests.getValue("/frame/value")
+                val include = requests.getValue("/frame/include")
+                check(requests.getValue("/")["host"] == authority) { "Root did not use the private authority" }
+                check(root["cookie"] == cookie && frame["cookie"] == cookie) {
+                    "Expected the root and the iframe navigation to carry the gate cookie"
+                }
+                check(frame["sec-fetch-site"] == "same-origin" && frame["sec-fetch-mode"] == "navigate" &&
+                    frame["sec-fetch-dest"] == "iframe"
+                ) { "Unexpected iframe navigation fetch metadata" }
+                for (headers in listOf(child, include)) {
+                    check(headers["host"] == authority && headers["origin"] == "null" &&
+                        headers["sec-fetch-site"] == "cross-site" && headers["sec-fetch-mode"] == "cors" &&
+                        headers["sec-fetch-dest"] == "empty" && headers["cookie"] == null
+                    ) { "Unexpected sandboxed fetch metadata or cookie" }
+                }
+                return "sandboxed frame ready on .localhost with secure root and child, opaque CORS fetch, " +
+                    "and gate cookie on root and frame navigation but not frame fetch"
+            } finally {
+                browser.close()
+                host.finish()
+                server.close()
+                serving.join(2_000)
+            }
+        }
+    }
+
+    private const val SANDBOX_ROOT = """<!doctype html>
+<iframe sandbox="allow-scripts" referrerpolicy="no-referrer"></iframe>
+<script>
+const frame = document.querySelector('iframe');
+addEventListener('message', e => {
+    if (e.source !== frame.contentWindow || e.data?.fixture !== 'sandbox-frame') return;
+    const report = { ...e.data, rootSecure: isSecureContext, rootCookie: document.cookie, messageOrigin: e.origin };
+    fetch('/frame/report?' + encodeURIComponent(JSON.stringify(report)));
+});
+frame.addEventListener('load', () => frame.contentWindow.postMessage('init', '*'), { once: true });
+frame.src = '/frame/view';
+</script>"""
+
+    private const val SANDBOX_FRAME = """<!doctype html><script>
+(async () => {
+    const report = { fixture: 'sandbox-frame', secure: isSecureContext, origin: self.origin };
+    const init = new Promise(resolve => addEventListener('message', e => {
+        if (e.source === parent && e.data === 'init') resolve();
+    }));
+    try { report.cookieAccess = document.cookie; }
+    catch (e) { report.cookieAccess = e.name; }
+    try {
+        const response = await fetch('./value');
+        report.ready = response.ok && await response.text() === 'frame value';
+    } catch (e) { report.fetchError = String(e); }
+    // Observe that even an explicit request for credentials cannot send the gate cookie.
+    try { await fetch('./include', { credentials: 'include' }); }
+    catch (e) { report.includeRejected = e instanceof TypeError; }
+    await init;
+    parent.postMessage(report, '*');
+})();
+</script>"""
+
+    private fun serveSandbox(
+        server: ServerSocket,
+        cookie: String,
+        requests: ConcurrentHashMap<String, Map<String, String>>,
+        report: AtomicReference<JSONObject?>,
+    ) {
+        while (!server.isClosed) {
+            val socket = runCatching { server.accept() }.getOrNull() ?: return
+            socket.use {
+                // The browser can make a speculative connection without issuing a request.
+                it.soTimeout = 1_000
+                val reader = it.getInputStream().bufferedReader()
+                val target = try {
+                    reader.readLine()?.split(' ')?.getOrNull(1)
+                } catch (_: SocketTimeoutException) { null } ?: return@use
+                val path = target.substringBefore('?')
+                val headers = mutableMapOf<String, String>()
+                try {
+                    while (true) {
+                        val line = reader.readLine()?.takeIf(String::isNotEmpty) ?: break
+                        headers[line.substringBefore(':').lowercase()] = line.substringAfter(':').trim()
+                    }
+                } catch (_: SocketTimeoutException) { return@use }
+                requests[path] = headers
+                val body = when (path) {
+                    "/" -> SANDBOX_ROOT
+                    "/frame/view" -> SANDBOX_FRAME
+                    "/frame/value" -> "frame value"
+                    else -> ""
+                }.toByteArray()
+                val extra = when (path) {
+                    "/" -> "Set-Cookie: $cookie; Path=/; HttpOnly; SameSite=Strict; Secure\r\n"
+                    "/frame/view" -> "Content-Security-Policy: frame-ancestors 'self'\r\n"
+                    "/frame/value", "/frame/include" -> "Access-Control-Allow-Origin: null\r\n"
+                    else -> ""
+                }
+                val contentType = if (path == "/" || path == "/frame/view") "text/html" else "text/plain"
+                val head = "HTTP/1.1 200 OK\r\nContent-Type: $contentType; charset=utf-8\r\n" +
+                    "Content-Length: ${body.size}\r\nConnection: close\r\nCache-Control: no-store\r\n$extra\r\n"
+                it.getOutputStream().apply {
+                    write(head.toByteArray())
+                    write(body)
+                    flush()
+                }
+                if (path == "/frame/report") {
+                    report.set(JSONObject(URLDecoder.decode(target.substringAfter('?'), "UTF-8")))
+                }
+            }
+        }
+    }
+
+    /** Use a real preview WebView, with actual emulator sensor changes driven by preview-motion.mjs. */
+    private fun motion(i: Instrumentation, mode: String): String {
+        val fixture = i.context.assets.open("preview-motion.html").use { it.readBytes() }
+        val host = i.startActivitySync(
+            Intent(i.targetContext, PreviewHost::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+        )
+        val browser = PreviewBrowser { host }
+        val answer = AtomicReference<String?>()
+        ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { server ->
+            val serving = thread(name = "motion-preview-fixture") { serveMotion(server, fixture) }
+            try {
+                val authority = "${previewHost()}:${server.localPort}"
+                val args = JSONObject()
+                    .put("url", "http://$authority/?mode=${if (mode == "orientation") "orientation" else "motion"}")
+                    .put("id", "check-$mode")
+                    .put("profileId", "check")
+                    .put("previewId", "check")
+                    .toString()
+                browser.show(Invoke(1, "previewShow", 1, 2, { _, data -> answer.set(data) }, args, ObjectMapper()))
+                var view: WebView? = null
+                until("motion WebView available") {
+                    check(answer.get() == null) { "Preview did not open: ${answer.get()}" }
+                    i.runOnMainSync {
+                        view = WindowInspector.getGlobalWindowViews().asSequence()
+                            .flatMap { it.allViews }.filterIsInstance<WebView>()
+                            .firstOrNull { it.url?.startsWith("http://$authority/") == true }
+                    }
+                    view != null
+                }
+                val web = checkNotNull(view)
+                fun sample(): JSONObject {
+                    val result = AtomicReference<String?>()
+                    i.runOnMainSync {
+                        web.evaluateJavascript("window.previewMotionSample?.() ?? null") { result.set(it) }
+                    }
+                    until("WebView sample callback") { result.get() != null }
+                    return if (result.get() == "null") JSONObject() else JSONObject(result.get()!!)
+                }
+                return if (mode == "orientation") checkOrientation(i, host, web, answer, ::sample)
+                else checkMotion(i, mode == "motion-diagnostic", ::sample)
+            } finally {
+                browser.close()
+                host.finish()
+                server.close()
+                serving.join(2_000)
+            }
+        }
+    }
+
+    private fun steer(i: Instrumentation, x: Int, y: Double) {
+        i.sendStatus(1, Bundle().apply { putString("preview-motion-tilt", "$x:$y:1.2") })
+    }
+
+    private fun report(i: Instrumentation, step: String, reading: JSONObject) {
+        i.sendStatus(2, Bundle().apply { putString("preview-motion-sample", "$step $reading") })
+    }
+
+    private fun motionX(reading: JSONObject?): Double =
+        reading?.optJSONObject("motion")?.optJSONArray("values")?.optDouble(0) ?: Double.NaN
+
+    private fun checkMotion(i: Instrumentation, diagnostic: Boolean, sample: () -> JSONObject): String {
+        val frames = listOf("noAllow", "standardAllow", "wildcardAllow")
+        var readings = JSONObject()
+        until("motion fixture and all three frames ready") {
+            readings = sample()
+            readings.has("top") && frames.all { readings.has(it) }
+        }
+        report(i, "ready", readings)
+        check(readings.getJSONObject("top").optBoolean("secure")) { "Insecure root: $readings" }
+        for (frame in frames) {
+            val child = readings.getJSONObject(frame)
+            check(child.optBoolean("secure") && child.optBoolean("opaque") && child.optString("messageOrigin") == "null") {
+                "Frame $frame is not secure with an opaque origin: $child"
+            }
+        }
+        for (direction in listOf(1, -1)) {
+            steer(i, direction * 4, 8.8)
+            val deadline = SystemClock.elapsedRealtime() + 5_000
+            var x: Double
+            do {
+                Thread.sleep(150)
+                readings = sample()
+                x = motionX(readings.optJSONObject("top"))
+            } while (!(direction * x > 3) && SystemClock.elapsedRealtime() < deadline)
+            // Give the equally visible frames time to deliver any readings after the top page.
+            Thread.sleep(900)
+            readings = sample()
+            report(i, "tilt-$direction", readings)
+            if (!diagnostic) {
+                val top = readings.getJSONObject("top")
+                val generic = top.getJSONObject("generic")
+                check(top.optBoolean("focused") && direction * motionX(top) > 3 &&
+                    top.getJSONObject("orientation").optInt("count") > 0 &&
+                    direction * generic.getJSONObject("Accelerometer").getJSONArray("values").optDouble(0) > 3 &&
+                    generic.getJSONObject("Gyroscope").optInt("count") > 0
+                ) { "The focused preview did not deliver all motion readings: $top" }
+                val allowed = readings.getJSONObject("standardAllow")
+                check(direction * motionX(allowed) > 3 && allowed.getJSONObject("orientation").optInt("count") > 0) {
+                    "The opaque frame with ordinary allow did not receive tilt: $allowed"
+                }
+                val noAllow = readings.getJSONObject("noAllow")
+                val policy = noAllow.optJSONObject("policy")
+                check(policy == null || listOf("accelerometer", "gyroscope", "magnetometer").none { policy.optBoolean(it) }) {
+                    "The opaque frame without allow gained sensor permissions: $noAllow"
+                }
+                val blocked = noAllow.optJSONObject("motion")?.optJSONArray("values")
+                check(blocked == null || (0 until blocked.length()).all { blocked.isNull(it) }) {
+                    "The opaque frame without allow received acceleration values: $noAllow"
+                }
+            }
+        }
+        return if (diagnostic) "motion diagnostic snapshots captured; no delivery assertion"
+        else "top page received both real emulator tilts; all three opaque frame readings reported"
+    }
+
+    private fun checkOrientation(
+        i: Instrumentation,
+        host: Activity,
+        web: WebView,
+        answer: AtomicReference<String?>,
+        sample: () -> JSONObject,
+    ): String {
+        val a = i.uiAutomation
+        fun nativeOrientation(): Int {
+            var orientation = Configuration.ORIENTATION_UNDEFINED
+            i.runOnMainSync { orientation = host.resources.configuration.orientation }
+            return orientation
+        }
+        fun page(what: String, matches: (JSONObject) -> Boolean): JSONObject {
+            var last = JSONObject()
+            try {
+                until(what) {
+                    last = sample().optJSONObject("top") ?: JSONObject()
+                    matches(last)
+                }
+            } catch (e: IllegalStateException) {
+                report(i, "$what: last sample", last)
+                throw e
+            }
+            report(i, what, last)
+            return last
+        }
+        fun oriented(reading: JSONObject, portrait: Boolean): Boolean {
+            val axis = if (portrait) "portrait" else "landscape"
+            val native = if (portrait) Configuration.ORIENTATION_PORTRAIT else Configuration.ORIENTATION_LANDSCAPE
+            return reading.optString("screen").startsWith(axis) && nativeOrientation() == native
+        }
+        fun tapPage(button: String) {
+            val top = page("visible page control $button") {
+                it.optJSONObject("targets")?.has(button) == true
+            }
+            val rect = top.getJSONObject("targets").getJSONArray(button)
+            val viewport = top.getJSONArray("viewport")
+            val bounds = Rect()
+            i.runOnMainSync {
+                val location = IntArray(2)
+                web.getLocationOnScreen(location)
+                bounds.set(location[0], location[1], location[0] + web.width, location[1] + web.height)
+            }
+            val x = (bounds.left + rect.getDouble(0) * bounds.width() / viewport.getInt(0)).toFloat()
+            val y = (bounds.top + rect.getDouble(1) * bounds.height() / viewport.getInt(1)).toFloat()
+            tapAt(a, x, y, button)
+        }
+        fun enter() {
+            tapPage("lock")
+            val entered = page("page fullscreen and locked") {
+                val attempt = it.optJSONObject("enter")
+                if (attempt?.has("fullscreen") == true && attempt.optString("fullscreen") !in listOf("ok", "pending")) {
+                    error("Fullscreen request failed: $attempt")
+                }
+                if (attempt?.has("lock") == true && attempt.optString("lock") != "ok") {
+                    error("Fullscreen orientation lock failed: $attempt")
+                }
+                attempt?.optString("lock") == "ok" && it.optString("fullscreen") == "stage" && oriented(it, true)
+            }.getJSONObject("enter")
+            check(entered.optBoolean("trusted") && entered.optBoolean("activation")) { "No real user activation: $entered" }
+        }
+        fun heldPortrait(direction: Int) {
+            val before = sample().getJSONObject("top").getInt("screenChanges")
+            steer(i, direction * 9, 3.5)
+            page("sideways motion reaches locked page") { direction * motionX(it) > 7 }
+            // Wait long enough for Android's rotation to follow the sensor if not locked.
+            Thread.sleep(1_000)
+            val reading = sample().getJSONObject("top")
+            report(i, "held portrait", reading)
+            check(reading.optString("fullscreen") == "stage" && oriented(reading, true) &&
+                reading.getInt("screenChanges") == before && direction * motionX(reading) > 7) {
+                "The display rotated despite the page lock or lost its motion readings: $reading"
+            }
+        }
+        val outside = page("outside-fullscreen lock completed") {
+            it.has("outsideLock") && oriented(it, true)
+        }
+        check(outside.optBoolean("secure") && outside.optString("lockAPI") == "function" &&
+            outside.optString("outsideLock") in listOf("SecurityError", "NotAllowedError")) {
+            "Portrait lock did not reject outside fullscreen: $outside"
+        }
+
+        enter()
+        heldPortrait(1)
+        tapPage("unlock")
+        page("unlocked page rotates in fullscreen") {
+            it.optString("unlock") == "ok" && it.optString("fullscreen") == "stage" && oriented(it, false)
+        }
+        tapPage("exit")
+        page("page exits fullscreen") { it.optString("exit") == "ok" && it.isNull("fullscreen") }
+        steer(i, 0, 9.8)
+        page("upright again after exit") { oriented(it, true) && abs(motionX(it)) < 2 }
+
+        enter()
+        heldPortrait(-1)
+        tapPage("exit")
+        page("exiting fullscreen releases the lock") { it.isNull("fullscreen") && oriented(it, false) }
+        steer(i, 0, 9.8)
+        page("upright before back check") { oriented(it, true) }
+
+        enter()
+        heldPortrait(1)
+        i.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+        page("Android Back leaves fullscreen and releases lock") {
+            check(answer.get() == null) { "Android Back closed the entire fullscreen preview" }
+            it.isNull("fullscreen") && oriented(it, false)
+        }
+        steer(i, 0, 9.8)
+        page("upright before navigating") { oriented(it, true) }
+
+        enter()
+        heldPortrait(1)
+        tapPage("navigate")
+        page("document navigation releases the lock") {
+            it.optBoolean("navigated") && it.isNull("fullscreen") && oriented(it, false)
+        }
+        steer(i, 0, 9.8)
+        page("upright before preview close") { oriented(it, true) }
+
+        enter()
+        heldPortrait(1)
+        tap(a, "Close preview")
+        until("locked preview closed") { answer.get() != null && find(a, "Close preview") == null }
+        until("closing preview releases the lock") { nativeOrientation() == Configuration.ORIENTATION_LANDSCAPE }
+        steer(i, 0, 9.8)
+        until("activity rotates back after closing") { nativeOrientation() == Configuration.ORIENTATION_PORTRAIT }
+        return "real page tap locked portrait in fullscreen while receiving motion; unlock, exit, Back, navigation and close restored rotation"
+    }
+
+    private fun tap(a: UiAutomation, label: String) {
+        val bounds = Rect()
+        until("touch target $label") {
+            val node = find(a, label)
+            if (node == null || !node.isVisibleToUser) false
+            else {
+                node.getBoundsInScreen(bounds)
+                !bounds.isEmpty
+            }
+        }
+        tapAt(a, bounds.exactCenterX(), bounds.exactCenterY(), label)
+    }
+
+    private fun tapAt(a: UiAutomation, x: Float, y: Float, label: String) {
+        val down = SystemClock.uptimeMillis()
+        for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
+            val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0)
+            event.source = InputDevice.SOURCE_TOUCHSCREEN
+            try { check(a.injectInputEvent(event, true)) { "Touch not injected for $label at $x, $y" } }
+            finally { event.recycle() }
+        }
+    }
+
+    private fun serveMotion(server: ServerSocket, fixture: ByteArray) {
+        while (!server.isClosed) {
+            val socket = runCatching { server.accept() }.getOrNull() ?: return
+            try {
+                socket.use {
+                    it.soTimeout = 1_000
+                    val reader = it.getInputStream().bufferedReader()
+                    val path = reader.readLine()?.split(' ')?.getOrNull(1)?.substringBefore('?') ?: return@use
+                    while (!reader.readLine().isNullOrEmpty()) { /* discard headers */ }
+                    val body = if (path == "/" || path == "/frame/view") fixture else byteArrayOf()
+                    val status = if (body.isNotEmpty()) "200 OK" else "404 Not Found"
+                    it.getOutputStream().apply {
+                        write(("HTTP/1.1 $status\r\nContent-Type: text/html; charset=utf-8\r\n" +
+                            "Content-Length: ${body.size}\r\nConnection: close\r\nCache-Control: no-store\r\n\r\n").toByteArray())
+                        write(body)
+                        flush()
+                    }
+                }
+            } catch (_: java.io.IOException) { /* a speculative or canceled WebView connection */ }
         }
     }
 

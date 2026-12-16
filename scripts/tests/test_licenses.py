@@ -8,6 +8,7 @@ import io
 import json
 import os
 from pathlib import Path
+import subprocess
 import sys
 import tempfile
 import tomllib
@@ -196,21 +197,32 @@ class LicenseTests(unittest.TestCase):
 class SourceCandidateTests(unittest.TestCase):
     def test_every_sensitive_line_is_reported_without_contents(self):
         forbidden = b"Kestrelwood"
-        with (
-            mock.patch.object(source_candidate, "LEGACY_NAME_LENGTH", len(forbidden)),
-            mock.patch.object(source_candidate, "LEGACY_NAME_SHA256", hashlib.sha256(forbidden.lower()).hexdigest()),
-        ):
-            data = (
-                b"public\n"
-                + b"before" + forbidden + b"after\n"
-                + forbidden.upper()
-                + b"\n"
-                + source_candidate.HOME_PREFIX
-                + b"user/file\n"
+        data = (
+            b"public\n"
+            + b"before" + forbidden + b"after\n"
+            + forbidden.upper()
+            + b"\n"
+            + source_candidate.HOME_PREFIX
+            + b"user/file\n"
+        )
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            subprocess.run(["git", "init", "-q", str(root)], check=True)
+            digest = hashlib.sha256(forbidden.lower()).hexdigest()
+            (root / ".git/info/private-terms").write_text(
+                f"OtherPrivateTerm\n# fingerprint-sha256 {len(forbidden)} {digest}\n", encoding="utf-8"
             )
-            hits = source_candidate.inspect("test.txt", data, [])
-        self.assertEqual([h["line"] for h in hits], [2, 3, 4])
-        self.assertNotIn(forbidden.decode(), json.dumps(hits))
+            with (
+                mock.patch.object(source_candidate, "ROOT", root),
+                mock.patch.object(source_candidate, "load_private_policy", wraps=source_candidate.load_private_policy) as load,
+            ):
+                path = "testKestrelwood.txt"
+                hits = source_candidate.inspect(path, data, [])
+                self.assertEqual(source_candidate.inspect(path, data, []), hits)
+                load.assert_called_once_with(root)
+        self.assertEqual([h["line"] for h in hits], [0, 2, 3, 4])
+        self.assertEqual({h["path"] for h in hits}, {"test[private].txt"})
+        self.assertNotIn(forbidden.decode().lower(), json.dumps(hits).lower())
 
     def test_only_listed_example_homes_are_allowed(self):
         examples = frozenset({b"sam"})
@@ -445,8 +457,11 @@ class WindowsArchiveTests(unittest.TestCase):
             output = target / "packaging/licenses/windows"
             self.assertTrue(licenses.emit(root, "windows", output, [], {}, [], POLICY))
             for mode, public_mode, wrong_pin in (("0", "1", personal), ("0", "0", personal), ("1", "0", public)):
-                with self.subTest(mode=mode, public_mode=public_mode), mock.patch.dict(os.environ, {
+                with self.subTest(mode=mode, public_mode=public_mode), mock.patch(
+                    "sign_android.PUBLIC_CERTIFICATE", public.decode("ascii")
+                ), mock.patch.dict(os.environ, {
                     "OPHIO_PERSONAL_SIGNING": mode, "OPHIO_PUBLIC_RELEASE": public_mode,
+                    "OPHIO_PERSONAL_CERT_SHA256": personal.decode("ascii"),
                 }):
                     (release / "ophio.exe").write_bytes(executable + wrong_pin)
                     with self.assertRaisesRegex(ReleaseError, "rebuild.*OPHIO_PERSONAL_SIGNING"):

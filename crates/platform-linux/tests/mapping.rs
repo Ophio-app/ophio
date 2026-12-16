@@ -254,6 +254,78 @@ async fn capture_obeys_max_fps_with_injected_clock() {
     assert_eq!(fake.captures.load(Ordering::Relaxed), 2);
 }
 
+/// A display whose every picture comes one pixel too wide.
+#[derive(Debug, Default)]
+struct Mismatched {
+    captures: std::sync::atomic::AtomicU64,
+    events: Arc<Mutex<Vec<Event>>>,
+}
+#[async_trait]
+impl Driver for Mismatched {
+    async fn outputs(&self) -> Result<Vec<Output>, PlatformError> {
+        Ok(vec![Output {
+            name: "test".into(),
+            x: 0.0,
+            y: 0.0,
+            width: 10,
+            height: 10,
+            scale: 1.0,
+            rotation: 0,
+        }])
+    }
+    async fn input(&self) -> Result<Box<dyn NativeInput>, PlatformError> {
+        Ok(Box::new(Sink(self.events.clone())))
+    }
+    async fn capture(&self, _: &Output) -> Result<CapturedFrame, PlatformError> {
+        self.captures
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        Ok(CapturedFrame {
+            width: 11,
+            height: 10,
+            stride: 44,
+            format: PixelFormat::Rgba8,
+            data: vec![0; 440],
+            geometry: TargetGeometry {
+                width: 11,
+                height: 10,
+                scale: 1.0,
+                rotation_degrees: 0,
+                revision: 0,
+            },
+            cursor: None,
+            damage: None,
+        })
+    }
+}
+#[tokio::test(start_paused = true)]
+async fn pictures_that_never_fit_their_display_are_retried_at_the_frame_rate() {
+    use std::{sync::atomic::Ordering, time::Duration};
+    let fake = Arc::new(Mismatched::default());
+    let desktop = LinuxDesktop::new(
+        fake.clone(),
+        LinuxDesktop::detect(&Environment {
+            session_type: "x11".into(),
+            x11_available: true,
+            ..Default::default()
+        })
+        .capabilities,
+        None,
+    );
+    let target = desktop.targets().await.unwrap()[0].target_id;
+    let _stream = desktop.open_stream(target, 10).await.unwrap();
+    for _ in 0..1000 {
+        tokio::task::yield_now().await;
+    }
+    // At once, and once more for a display that may have just changed.
+    assert_eq!(fake.captures.load(Ordering::Relaxed), 2);
+    // Then once a frame.
+    for _ in 0..5 {
+        tokio::time::advance(Duration::from_millis(100)).await;
+        tokio::task::yield_now().await;
+    }
+    let captures = fake.captures.load(Ordering::Relaxed);
+    assert!((6..=8).contains(&captures), "{captures}");
+}
 #[derive(Debug)]
 struct Locker(Arc<std::sync::atomic::AtomicBool>);
 #[async_trait]

@@ -1,0 +1,45 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.outside-row__markers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s1);
+}
+.outside-row__markers:not(:empty) { margin-top: var(--s1); }
+.outside-history {
+  padding-bottom: var(--s4);
+  border-bottom: 1px solid var(--line);
+  color: var(--ink-2);
+}
+.outside-history__heading {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: var(--s2);
+  min-height: var(--s5);
+  margin-bottom: var(--s2);
+}
+.outside-history__heading h2 {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.outside-open {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s1);
+  margin-bottom: var(--s2);
+}
+.outside-carry .composer__bubble { padding-inline-start: var(--s3); }
+.outside-copy-note {
+  width: min(100%, var(--screen-max, 42rem));
+  align-self: center;
+  padding: var(--s2) var(--s4);
+}
+.outside-folder {
+  display: grid;
+  justify-items: start;
+  gap: var(--s1);
+}
+.outside-folder + .outside-folder { margin-top: var(--s4); }

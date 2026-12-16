@@ -282,16 +282,20 @@ deleted after signing. `apksigner verify --verbose --print-certs` and
 checked against the source configuration. No emulator or physical device is
 started or installed to by packaging.
 
-Public signing uses a separate owner-operated step, never a build-time key.
-See the [protected signing ceremony and offline helper](packaging/android/SIGNING.md)
-for the account boundary, off-machine backup, exact command and unfinished
-Android rotation. The checked-in public certificate policy names the public
-release key, which every build's companion trusts; a personal build for phones
-that still run the earlier development key sets `OPHIO_PERSONAL_SIGNING=1` to
-trust that one instead. `OPHIO_PUBLIC_RELEASE=1` makes packaging fail closed
-unless the policy and the companion's public pin agree and the personal setting
-is off; Android public
-preparation produces unsigned artifacts only, not a test-signed fallback. It
+Public signing is a [separate offline step](packaging/android/SIGNING.md).
+By default the companion trusts only the official Android release certificate.
+`OPHIO_PUBLIC_RELEASE=1` requires the policy, the companion and the signing
+helper to agree on that certificate. It refuses personal signing.
+
+For your own development build (`app.ophio.dev`), set `OPHIO_PERSONAL_SIGNING=1`
+and `OPHIO_PERSONAL_CERT_SHA256` in your private build environment for both
+building and packaging. Use the SHA-256 digest of your development signing
+certificate in DER form: exactly 64 lowercase hexadecimal characters, without
+separators. Keep using the same certificate for updates. There is no default,
+and the official certificate is not allowed. This selects trust, not a signing
+key. Do not commit the setting or pass it to public builds.
+
+Android public preparation produces unsigned artifacts only, not a test-signed fallback. It
 requires empty `dist` (an existing empty `dist/android-public-unsigned/` is allowed)
 and rejects symlinked output directories; use a fresh throwaway checkout rather
 than deleting previous artifacts. To embed a signed `OPHIO_PHONE_APK` in a public
@@ -305,9 +309,34 @@ additional Android tools when the public variable is unset or `0`.
 
 The fresh-key helper verifies the approved unsigned input hash and resulting
 v2/v3 certificate before returning a signed APK. It neither proves that the key
-is protected nor authorizes publication. Rotated personal-install upgrades,
-AAB/upload-key signing, live key setup and real device migration remain separate,
-owner-approved work; no production signing material is used by packaging tests.
+is protected nor authorizes publication. Certificate rotation, app bundle
+signing and device migration are separate operations. Packaging tests do not
+use production signing material.
+
+### Android builds for Google Play
+
+The default `scripts/package-android.sh` remains the website build. It can
+install updates offered by the paired computer. To produce the Play build in a
+fresh checkout with the same SDK and build prerequisites:
+
+```sh
+OPHIO_PUBLIC_RELEASE=1 OPHIO_BUNDLETOOL_JAR=/path/to/bundletool-all.jar \
+  scripts/package-android.sh --channel play
+```
+
+Use a trusted standalone [bundletool](https://github.com/google/bundletool/releases)
+JAR. The script produces only an unsigned ARM64 and x86-64 App Bundle in
+`dist/android-play-public-unsigned/`, plus the licence inventory and manifest
+verification. It checks the bundle with `bundletool`, rejects APK installation
+permissions from the final merged manifest, and scans the bundle and its contents
+for private terms and local paths before staging it. The licence inventory covers
+both architectures. Both builds target Android 17 (API 37). Android 17 restricts
+direct local-network access at this target; see the [Android local network
+permission guide](https://developer.android.com/privacy-and-security/local-network-permission).
+Test local-network pairing on Android 17 separately before claiming support.
+Run the committed-source audit before release. Play handles phone app updates; the paired computer cannot
+install them. Play Console requires a separate owner-operated upload signature;
+this script never supplies one.
 
 ## Licence inventory and release checks
 

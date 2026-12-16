@@ -2,6 +2,7 @@
 import { useCallback, useState, type ReactNode } from "react";
 import { useStore } from "../state/store";
 import { Button } from "../design/Button";
+import { PicturePreview } from "../design/PictureViewer";
 import { Sheet } from "../design/Sheet";
 import { reports, type ReportDraft, type ReportService } from "../diagnostics/reports";
 import { MAX_REPORT_WORDS } from "../diagnostics/constants";
@@ -11,6 +12,8 @@ import { BundleDescription } from "./BundleDescription";
 import { Markup, pictureUrl } from "./Markup";
 import "./reports.css";
 
+/** Why a phone without Tasks can't add a conversation or names. */
+export const NO_TASKS = "This phone wasn’t given the Tasks permission on this computer, so it can’t add a task’s conversation or real names.";
 export function includedWords(draft: ReportDraft): string {
   const b = draft.bundle;
   const parts = [...(b.versions.phone || b.versions.computer ? ["versions"] : []), "where it happened", ...(b.phone_trail.length || b.computer_trail.length ? ["the last few minutes of what the app did"] : []), ...(b.state ? ["screen state"] : []), ...(b.crashes.length ? ["crash details"] : []), ...(b.screenshot ? ["this screen’s picture"] : [])];
@@ -32,15 +35,21 @@ export function ReportSheet({ draft, taskId, onClose, onSent, speech, requiredEx
     try { service.send(draft); setSent(true); onSent?.(); } catch (e) { setError(e instanceof Error ? e.message : "The report couldn’t be saved. Try again."); }
   }}>Send</Button>}>
     {sent ? <div className="report-stack" role="status"><p className="report-receipt">Got it, report <strong>{draft.reference}</strong>. You’ll hear back here.</p>{queued && <p>{progressWords({ state: "queued" })}</p>}<Button block onClick={onClose}>Done</Button></div> : <div className="report-stack">
-      {picture && <div><button className="report-picture" type="button" aria-label="Mark up this screen" onClick={() => setMarkup(true)}><img src={pictureUrl(picture)} alt="Ophio’s screen when this report started" /><span>Tap to mark up</span></button><Button size="sm" variant="quiet" onClick={() => { setRemoved(picture); service.setScreenshot(draft); refresh(); }}>Remove</Button></div>}
+      {picture && <div>
+        <PicturePreview src={pictureUrl(picture)} alt="Ophio’s screen when this report started" title="Report screenshot" buttonClassName="report-picture" imageClassName="report-picture__image" />
+        <div className="report-picture__actions">
+          <Button size="sm" variant="quiet" onClick={() => setMarkup(true)}>Mark up this screen</Button>
+          <Button size="sm" variant="quiet" onClick={() => { setRemoved(picture); service.setScreenshot(draft); refresh(); }}>Remove</Button>
+        </div>
+      </div>}
       {!picture && removed && <Button size="sm" variant="quiet" onClick={() => { service.setScreenshot(draft, removed); setRemoved(null); refresh(); }}>Add the picture back</Button>}
       {speech ? speech(draft.bundle.words ?? "", words, setRecording) : <label className="field"><span className="field__label">What happened?</span><textarea aria-label="What happened?" rows={3} maxLength={MAX_REPORT_WORDS} value={draft.bundle.words ?? ""} onChange={e => words(e.target.value)} placeholder="A sentence is enough. You can leave this blank." /></label>}
       <p className="report-meta">{includedWords(draft)}</p>
       <Button variant="quiet" aria-expanded={all} onClick={() => setAll(v => !v)}>{all ? "Show less" : "See all ›"}</Button>
-      {all && <div className="report-stack">{!draft.phoneOnly && <fieldset className="report-extras"><legend>Include more, if you choose</legend>
+      {all && <div className="report-stack">{!draft.phoneOnly && (draft.mayReadTasks === false ? <p className="report-meta">{NO_TASKS}</p> : <fieldset className="report-extras"><legend>Include more, if you choose</legend>
         {taskId && <label><input type="checkbox" checked={draft.extras.some(e => e.type === "task_transcript")} onChange={e => extra({ type: "task_transcript", task_id: taskId }, e.target.checked)} />This task’s conversation</label>}
         <label><input type="checkbox" checked={draft.extras.some(e => e.type === "names")} onChange={e => extra({ type: "names" }, e.target.checked)} />Real names for the pseudonyms</label>
-      </fieldset>}<BundleDescription bundle={draft.bundle} /></div>}
+      </fieldset>)}<BundleDescription bundle={draft.bundle} /></div>}
       {error && <p className="error-text" role="status">{error}</p>}
     </div>}
   </Sheet>{markup && picture && <Markup picture={picture} onClose={() => setMarkup(false)} onSave={p => { service.setScreenshot(draft, p); setMarkup(false); refresh(); }} />}</>;

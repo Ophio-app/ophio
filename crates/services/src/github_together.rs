@@ -830,6 +830,11 @@ impl CompanionHub {
                     (None, Some(refused)) => refused,
                     (None, None) => "GitHub wouldn't merge it.".to_owned(),
                 };
+                // Given up on, it isn't a merge a Stop waits for, even when
+                // the last answer was lost and it still read open.
+                if t.dispatched == Some(number) {
+                    t.dispatched = None;
+                }
                 t.set(number, TogetherState::LeftOut, Some(why));
                 batch.merged += 1;
                 t.batch = Some(batch);

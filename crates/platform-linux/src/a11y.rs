@@ -16,6 +16,8 @@ pub const REMEDY: &str = "Enable accessibility on the computer (GNOME or KDE Acc
 pub const NO_FOCUS: &str = "No app on the computer that exposes its controls has focus. Bring one to the front; many terminals don't expose theirs";
 pub const NO_CONTROLS: &str = "The focused app on the computer exposes no controls";
 const SLOW: &str = "Accessibility on the computer didn't answer in time";
+/// The longest an app may take to answer a request to act on a control.
+const ACTION: std::time::Duration = std::time::Duration::from_secs(2);
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub struct Object {
     pub bus: String,
@@ -222,25 +224,35 @@ impl Bus for NativeBus {
         })
     }
     async fn activate(&self, o: &Object, focus: bool) -> Result<bool, Error> {
+        // Bounded: an app may answer only once what the action opened
+        // closes, as a Qt button opening a modal dialog does. Once asked,
+        // one that hasn't answered may still have acted.
+        let asked = |result| match result {
+            Ok(result) => result,
+            Err(_) => Err(Error::OutcomeUnknown),
+        };
         if focus {
-            return self
-                .proxy(o, "org.a11y.atspi.Component")
-                .await?
-                .call("GrabFocus", &())
-                .await
-                .map_err(failure);
+            let component = self.proxy(o, "org.a11y.atspi.Component").await?;
+            return asked(
+                tokio::time::timeout(ACTION, component.call("GrabFocus", &()))
+                    .await
+                    .map(|result| result.map_err(failure)),
+            );
         }
-        let m = self.metadata(o).await?;
+        let m = tokio::time::timeout(ACTION, self.metadata(o))
+            .await
+            .map_err(|_| Error::Unavailable(SLOW.into()))??;
         if let Some(index) = m
             .actions
             .iter()
             .position(|a| matches!(a.as_str(), "click" | "activate" | "press"))
         {
-            self.proxy(o, "org.a11y.atspi.Action")
-                .await?
-                .call("DoAction", &(index as i32,))
-                .await
-                .map_err(|_| Error::OutcomeUnknown)
+            let action = self.proxy(o, "org.a11y.atspi.Action").await?;
+            asked(
+                tokio::time::timeout(ACTION, action.call("DoAction", &(index as i32,)))
+                    .await
+                    .map(|result| result.map_err(|_| Error::OutcomeUnknown)),
+            )
         } else {
             Ok(false)
         }
@@ -534,6 +546,62 @@ mod tests {
             self.actions
                 .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
             Ok(true)
+        }
+    }
+    /// An app whose button opens a modal dialog, and which answers the
+    /// press only once the dialog closes: here, never.
+    struct Modal;
+    #[zbus::interface(name = "org.a11y.atspi.Accessible")]
+    impl Modal {
+        fn get_role_name(&self) -> String {
+            "push button".into()
+        }
+        #[zbus(property)]
+        fn name(&self) -> String {
+            "Open".into()
+        }
+        fn get_state(&self) -> Vec<u32> {
+            vec![0, 0]
+        }
+    }
+    struct ModalAction;
+    #[zbus::interface(name = "org.a11y.atspi.Action")]
+    impl ModalAction {
+        fn get_actions(&self) -> Vec<(String, String, String)> {
+            vec![("click".into(), String::new(), String::new())]
+        }
+        async fn do_action(&self, _index: i32) -> bool {
+            std::future::pending().await
+        }
+    }
+    struct ModalComponent;
+    #[zbus::interface(name = "org.a11y.atspi.Component")]
+    impl ModalComponent {
+        fn get_extents(&self, _coordinates: u32) -> (i32, i32, i32, i32) {
+            (0, 0, 10, 10)
+        }
+        async fn grab_focus(&self) -> bool {
+            std::future::pending().await
+        }
+    }
+    #[tokio::test]
+    async fn an_app_that_never_answers_an_action_leaves_it_unknown_in_time() {
+        let bus = crate::fake_portal::Bus::start();
+        let app = bus.connect().await;
+        let server = app.object_server();
+        server.at("/button", Modal).await.unwrap();
+        server.at("/button", ModalAction).await.unwrap();
+        server.at("/button", ModalComponent).await.unwrap();
+        let button = Object {
+            bus: app.unique_name().unwrap().to_string(),
+            path: OwnedObjectPath::try_from("/button").unwrap(),
+        };
+        let native = NativeBus(bus.connect().await);
+        for focus in [false, true] {
+            let answer = tokio::time::timeout(ACTION * 2, native.activate(&button, focus))
+                .await
+                .expect("a hung app must not hang voice control");
+            assert!(matches!(answer, Err(Error::OutcomeUnknown)), "{answer:?}");
         }
     }
     #[tokio::test]

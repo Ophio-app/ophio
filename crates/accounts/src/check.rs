@@ -40,6 +40,9 @@ pub async fn tool(profile: &Profile, tools: &Tools, config: &Path) -> Checked {
         ),
         _ => return Checked::Unknown("not a tool".into()),
     };
+    if status.is_empty() {
+        return Checked::Unknown("This account does not have a status command.".into());
+    }
     let result = match &profile.method {
         Method::Agent {
             harness: HarnessKind::ClaudeCode,

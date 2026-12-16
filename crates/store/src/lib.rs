@@ -7,19 +7,22 @@
 mod approvals;
 pub mod checks;
 mod diagnostics;
+mod held_back;
 mod history;
 mod instance_lock;
 mod native_sessions;
+pub mod outside_metadata;
 pub mod reports;
 mod secret_answers;
 pub use diagnostics::{io_error_summary, json_error_summary};
 pub use instance_lock::InstanceLock;
 
 use protocol::{
-    CommandEnvelope, CommandReceipt, Event, EventEnvelope,
+    CommandEnvelope, CommandReceipt, Event, EventEnvelope, ProjectId, QueueItemId,
     auth::Principal,
     event::EventSource,
     model::{Provenance, TimelineItem},
+    queue::QueueItemState,
     time::Timestamp,
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
@@ -41,7 +44,15 @@ fn decode<T: DeserializeOwned>(json: &str) -> Result<T> {
         let (rows, bytes) = cost.get();
         cost.set((rows + 1, bytes + json.len()));
     });
-    Ok(serde_json::from_str(json)?)
+    parse(json)
+}
+/// A stored record as `T`, with anything it held back for older versions
+/// put back first (see `held_back`).
+fn parse<T: DeserializeOwned>(json: &str) -> Result<T> {
+    Ok(match held_back::restore(json)? {
+        Some(record) => serde_json::from_value(record)?,
+        None => serde_json::from_str(json)?,
+    })
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -273,7 +284,8 @@ impl Read<'_> {
     pub fn get<T: DeserializeOwned>(&self, kind: &str, id: impl ToString) -> Result<Option<T>> {
         self.text(kind, id)?.map(|s| decode(&s)).transpose()
     }
-    /// A document's stored JSON, not decoded.
+    /// A document's stored JSON, not decoded: an automatic record may hold
+    /// detail back for older versions (see `held_back`).
     pub fn text(&self, kind: &str, id: impl ToString) -> Result<Option<String>> {
         Ok(self
             .connection
@@ -293,6 +305,55 @@ impl Read<'_> {
         statement
             .query_map([kind], |r| r.get::<_, String>(0))?
             .map(|s| decode(&s?))
+            .collect()
+    }
+    /// States of the named prerequisite items outside the queue being edited.
+    /// The caller has the current local queue; do not read its older copy or
+    /// decode unrelated items in other projects.
+    pub fn foreign_queue_item_states(
+        &self,
+        local: ProjectId,
+        ids: &[QueueItemId],
+    ) -> Result<Vec<(QueueItemId, QueueItemState)>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT item.value -> '$.item_id', item.value -> '$.state'
+             FROM documents, json_each(documents.json, '$.items') AS item
+             WHERE kind='queue' AND documents.id != ?1
+             AND item.value ->> '$.item_id' IN (SELECT value FROM json_each(?2))",
+        )?;
+        statement
+            .query_map(
+                params![local.to_string(), serde_json::to_string(ids)?],
+                |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)),
+            )?
+            .map(|row| {
+                let (id, state) = row?;
+                Ok((serde_json::from_str(&id)?, decode(&state)?))
+            })
+            .collect()
+    }
+    /// Which candidate items still have a pending follower in another queue.
+    /// A follower whose state can't be read counts as pending, so what it
+    /// waits for is kept.
+    pub fn foreign_queue_prerequisites(
+        &self,
+        local: ProjectId,
+        candidates: &[QueueItemId],
+    ) -> Result<Vec<QueueItemId>> {
+        let mut statement = self.connection.prepare_cached(
+            "SELECT DISTINCT dep.value
+             FROM documents, json_each(documents.json, '$.items') AS item,
+                  json_each(item.value, '$.depends_on') AS dep
+             WHERE kind='queue' AND documents.id != ?1
+             AND item.value ->> '$.state.state' IS NOT 'started'
+             AND dep.value IN (SELECT value FROM json_each(?2))",
+        )?;
+        statement
+            .query_map(
+                params![local.to_string(), serde_json::to_string(candidates)?],
+                |r| r.get::<_, String>(0),
+            )?
+            .map(|row| Ok(serde_json::from_value(serde_json::Value::String(row?))?))
             .collect()
     }
     /// `list` of only the records whose id starts with `prefix`, which ends in
@@ -329,7 +390,7 @@ impl Read<'_> {
             })?
             .map(|row| {
                 let (id, json) = row?;
-                Ok((id, serde_json::from_str(&json)?))
+                Ok((id, parse(&json)?))
             })
             .collect()
     }
@@ -470,7 +531,11 @@ impl Write<'_> {
         &self.events
     }
     pub fn put<T: Serialize>(&self, kind: &str, id: impl ToString, value: &T) -> Result<()> {
-        self.tx.prepare_cached("INSERT INTO documents(kind,id,json) VALUES(?1,?2,?3) ON CONFLICT(kind,id) DO UPDATE SET json=excluded.json")?.execute(params![kind, id.to_string(), safe_json(value)?])?;
+        let mut json = safe_json(value)?;
+        if kind == "attention" {
+            json = held_back::attention(json)?;
+        }
+        self.tx.prepare_cached("INSERT INTO documents(kind,id,json) VALUES(?1,?2,?3) ON CONFLICT(kind,id) DO UPDATE SET json=excluded.json")?.execute(params![kind, id.to_string(), json])?;
         self.changed(kind);
         Ok(())
     }
@@ -573,9 +638,13 @@ impl Write<'_> {
             provenance,
             event,
         };
+        let json = match held_back::envelope(&envelope)? {
+            Some(stored) => stored,
+            None => safe_json(&envelope)?,
+        };
         self.tx
             .prepare_cached("UPDATE journal SET json=?1 WHERE seq=?2")?
-            .execute(params![safe_json(&envelope)?, seq as i64])?;
+            .execute(params![json, seq as i64])?;
         if let Event::TimelineAppended { task_id, item } = &envelope.event {
             self.put(&timeline_kind(*task_id), timeline_key(seq), item)?;
         }
@@ -664,6 +733,31 @@ mod tests {
         std::env::temp_dir()
             .join(format!("store-test-{}", uuid::Uuid::now_v7()))
             .join("db")
+    }
+    #[test]
+    fn a_follower_without_a_state_still_holds_what_it_waits_for() {
+        let mut db = Store::open(path(), Retention::default()).unwrap();
+        let [waiting, unreadable, started] = [(); 3].map(|()| QueueItemId::new());
+        let queue = serde_json::json!({"items": [
+            {"state": {"state": "waiting"}, "depends_on": [waiting]},
+            {"depends_on": [unreadable]},
+            {"state": {"state": "started"}, "depends_on": [started]},
+        ]});
+        db.connection
+            .execute(
+                "INSERT INTO documents(kind,id,json) VALUES('queue',?1,?2)",
+                params![ProjectId::new().to_string(), queue.to_string()],
+            )
+            .unwrap();
+        let mut held = db
+            .read(|r| {
+                r.foreign_queue_prerequisites(ProjectId::new(), &[waiting, unreadable, started])
+            })
+            .unwrap();
+        held.sort();
+        let mut expected = vec![waiting, unreadable];
+        expected.sort();
+        assert_eq!(held, expected);
     }
     #[test]
     fn safe_sequence_and_revision_limits_roll_back_atomically() {
@@ -933,7 +1027,10 @@ mod tests {
                 seq: 0,
                 at: Timestamp(0),
                 run_id: None,
-                item: protocol::model::TimelineBody::Note { text: text.into() },
+                item: protocol::model::TimelineBody::Note {
+                    text: text.into(),
+                    update: None,
+                },
             },
         };
         db.write(Timestamp(0), |tx| {

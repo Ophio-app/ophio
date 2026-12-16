@@ -5,6 +5,7 @@
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../../app/context";
+import { rememberUsual } from "../../app/launchMemory";
 import { UiStore } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
@@ -48,4 +49,21 @@ it("starts one task for two fast taps on Start, and says Starting at once", asyn
   expect(starts).toHaveLength(1);
   expect(starts[0]).toMatchObject({ project_id: ids.pTide, origin: { chat: ids.tOneCard, run: ids.rOneCard, index: 0 } });
   expect(screen.queryByText("This was already started.")).toBeNull();
+});
+
+it("starts with the agent, model and effort the chat is using, not the project's usual one", async () => {
+  // The person's usual agent for a change here is Claude Code; this chat uses Codex.
+  rememberUsual(app.profile.profileId, ids.pTide, "change", { harness: "claude_code", model: "claude-opus-5-5", effort: "high", launchPolicy: "standard" });
+  const chat = { harness: "codex", model: "gpt-6-astra", effort: "high" } as const;
+  Object.assign(window.__sim!.host.tasks.find((t) => t.task_id === ids.tOneCard)!, chat);
+  app.session.state.set((s) => ({ ...s, tasks: { ...s.tasks, [ids.tOneCard]: { ...s.tasks[ids.tOneCard]!, ...chat } } }));
+  app.ui.selectProject(ids.pTide);
+  app.ui.selectTask(ids.pTide, ids.tOneCard);
+  render(<AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: 0, active: true, route: { screen: "talk" } }}><Talk route={{ screen: "talk" }} /></RouteProvider></AppProvider>);
+  await tick(600);
+  const command = vi.spyOn(app.session, "command");
+  act(() => { screen.getByRole<HTMLButtonElement>("button", { name: "Start" }).click(); });
+  await tick(3000);
+  const starts = command.mock.calls.map((c) => c[0]).filter((b) => b.command === "create_task");
+  expect(starts).toEqual([expect.objectContaining({ harness: "codex", model: "gpt-6-astra", effort: "high" })]);
 });

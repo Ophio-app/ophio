@@ -9,7 +9,7 @@ import { shallowEqual, useHost, useUi } from "../../app/context";
 
 /** Whether something of `owner` belongs to the chosen project. With no project
  * chosen everything does, and Home also holds what belongs to none. */
-export function inProject(owner: string | null, projectId: string | null, homeId: string | null): boolean {
+function inProject(owner: string | null, projectId: string | null, homeId: string | null): boolean {
   if (!projectId) return true;
   return owner === projectId || (owner === null && projectId === homeId);
 }

@@ -17,9 +17,9 @@ const OLDER: &str = "0.9.0";
 const OLD_BYTES: &[u8] = b"inert selected program; must not be executed";
 const BEFORE_BYTES: &[u8] = b"inert previous program; must not be executed";
 const OLDER_BYTES: &[u8] = b"inert older program; must not be executed";
-type Files = Arc<Mutex<HashMap<String, Vec<u8>>>>;
+pub(super) type Files = Arc<Mutex<HashMap<String, Vec<u8>>>>;
 
-async fn registry() -> (String, Files) {
+pub(super) async fn registry() -> (String, Files) {
     let files: Files = Arc::default();
     let app = Router::new()
         .fallback(get(
@@ -40,7 +40,7 @@ async fn registry() -> (String, Files) {
 /// Valid metadata, but the archive is deliberately absent. A failed old-program
 /// probe must not discard anything before this download fails.
 fn publish_missing_archive(base: &str, files: &Files, platform: Platform, version: &str) {
-    let package = CODEX.system_package(platform);
+    let package = CODEX.system_package(platform).unwrap();
     let latest = serde_json::json!({
         "version": version,
         "optionalDependencies": { package.clone(): version },
@@ -53,7 +53,7 @@ fn publish_missing_archive(base: &str, files: &Files, platform: Platform, versio
     });
     let mut files = files.lock().unwrap();
     files.insert(
-        format!("/{}/latest", CODEX.package),
+        format!("/{}/latest", CODEX.package.unwrap()),
         latest.to_string().into_bytes(),
     );
     files.insert(

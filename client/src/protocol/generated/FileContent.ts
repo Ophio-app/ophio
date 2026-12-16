@@ -8,4 +8,8 @@ import type { Timestamp } from "./Timestamp";
  * File content as the host read it. `revision` is the SHA-256 of the exact
  * bytes; saves must quote it as `base_revision`.
  */
-export type FileContent = { root_id: LibraryRootId, path: string, text: string, revision: string, encoding: TextEncoding, newline: NewlineStyle, has_bom: boolean, modified_at: Timestamp | null, size: number, };
+export type FileContent = { root_id: LibraryRootId, path: string, text: string, revision: string, encoding: TextEncoding, newline: NewlineStyle, has_bom: boolean, 
+/**
+ * Native settings cannot be changed even in a shared writable root.
+ */
+read_only?: boolean, modified_at: Timestamp | null, size: number, };

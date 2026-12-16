@@ -18,6 +18,7 @@ async fn snapshot(phone: &mut Phone) -> Box<Snapshot> {
         .query(Query::Snapshot {
             reads_withheld: None,
             account_items: false,
+            schedule_digest: false,
         })
         .await
     else {

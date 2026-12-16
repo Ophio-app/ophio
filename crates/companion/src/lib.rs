@@ -23,6 +23,7 @@ pub fn say_line(line: std::fmt::Arguments<'_>) {
 mod agent_release_notes;
 pub mod agent_updates;
 mod alerts;
+pub mod claude_sessions;
 pub mod cli;
 pub mod compose;
 pub mod config;
@@ -38,6 +39,7 @@ mod local_protection;
 pub mod network;
 mod person_only;
 pub mod phone;
+pub mod push;
 pub mod readable;
 pub mod release_check;
 pub mod reports;
@@ -56,5 +58,7 @@ mod named_targets;
 pub mod jev;
 
 mod observed;
+mod outside_native;
+mod outside_preview;
 mod preview;
 mod voice;

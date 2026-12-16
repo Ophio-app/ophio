@@ -66,7 +66,7 @@ const markupCases: [string, () => Error, "not_delivered" | "failed", (name: stri
   ["dropped mid-upload", () => new TransferError("Wi-Fi dropped. Resolve this, then retry to continue where it stopped.", "t1", true), "not_delivered", uploaded],
   ["refused", () => new CommandError({ code: "permission_denied", message: "This device can’t upload files." }, null), "failed", (n) => `${uploaded(n)} This device can’t upload files.`],
   ["failed on the computer", () => new TransferError("The disk is full.", "t1", false), "failed", (n) => `${uploaded(n)} The disk is full.`],
-  ["not ready on this device", () => new Error("Add your typed comment before sending."), "failed", () => "Add your typed comment before sending."],
+  ["not ready on this device", () => new Error("Describe every step before sending."), "failed", () => "Describe every step before sending."],
 ];
 
 it.each(markupCases)("the markup stage says one thing when it is %s, and the request never leaves", async (_case, error, phase, detail) => {

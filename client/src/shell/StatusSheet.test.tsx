@@ -160,3 +160,13 @@ it("warns that another device answered, keeps trying, and returns to normal when
   expect(identity.querySelector(".evidence__meta")!.textContent).not.toMatch(/[0-9A-F]{4} [0-9A-F]{4}/);
   expect(identity.querySelector(".evidence__reason")!.textContent).toMatch(/saved when you paired: ([0-9A-F]{4} ){15}[0-9A-F]{4}$/);
 });
+
+
+it("reports when Antigravity signs out and offers to sign in again", async () => {
+  render(<StatusSheet open onClose={vi.fn()} />, { wrapper });
+  expect(row("Antigravity").textContent).toContain("Antigravity Starter Quota");
+  act(() => window.__sim!.signedOut("antigravity"));
+  await advance();
+  expect(row("Antigravity").textContent).toContain("Antigravity isn’t signed in");
+  expect(screen.getByRole("button", { name: "Antigravity: sign in again" })).toBeTruthy();
+});

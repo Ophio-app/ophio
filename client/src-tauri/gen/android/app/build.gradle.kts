@@ -7,11 +7,22 @@ plugins {
     id("rust")
 }
 
+val ophioAndroidChannel = providers.gradleProperty("ophioAndroidChannel").orElse("direct").get()
+require(ophioAndroidChannel == "direct" || ophioAndroidChannel == "play") {
+    "ophioAndroidChannel must be direct or play."
+}
+
 val tauriProperties = Properties().apply {
     val propFile = file("tauri.properties")
     if (propFile.exists()) {
         propFile.inputStream().use { load(it) }
     }
+}
+
+val personalSigning = when (val setting = providers.environmentVariable("OPHIO_PERSONAL_SIGNING").orElse("0").get()) {
+    "0" -> false
+    "1" -> true
+    else -> error("OPHIO_PERSONAL_SIGNING must be 0 or 1, not '$setting'")
 }
 
 android {
@@ -20,6 +31,13 @@ android {
     defaultConfig {
         manifestPlaceholders["usesCleartextTraffic"] = "false"
         applicationId = "app.ophio"
+        // Keep the Kotlin namespace but give the development key its own installed app.
+        if (personalSigning) {
+            applicationIdSuffix = ".dev"
+            resValue("string", "dev_app_name", "Øphio Dev")
+        }
+        manifestPlaceholders["appLabel"] = if (personalSigning) "@string/dev_app_name" else "@string/app_name"
+        manifestPlaceholders["mainActivityLabel"] = if (personalSigning) "@string/dev_app_name" else "@string/main_activity_title"
         minSdk = 29
         targetSdk = 37
         versionCode = tauriProperties.getProperty("tauri.android.versionCode", "1").toInt()
@@ -50,12 +68,19 @@ android {
             )
         }
     }
+    // A build-type manifest is higher priority than the main and library
+    // manifests. Both profiles use the same Play overlay without new flavors.
+    if (ophioAndroidChannel == "play") {
+        sourceSets.named("debug") { manifest.srcFile("src/play/AndroidManifest.xml") }
+        sourceSets.named("release") { manifest.srcFile("src/play/AndroidManifest.xml") }
+    }
     compileOptions {
         sourceCompatibility = JavaVersion.VERSION_1_8
         targetCompatibility = JavaVersion.VERSION_1_8
     }
     buildFeatures {
         buildConfig = true
+        if (personalSigning) resValues = true
     }
 }
 
@@ -67,6 +92,7 @@ kotlin {
 
 rust {
     rootDirRel = "../../../"
+    androidChannel = ophioAndroidChannel
 }
 
 dependencies {

@@ -4,13 +4,13 @@ pub(crate) mod github;
 mod sender;
 mod trail;
 mod validation;
-use crate::{CompanionHub, error, internal};
-use protocol::{model::*, reports::*, time::Timestamp, *};
+use crate::{CompanionHub, api::Caller, error, internal};
+use protocol::{auth::Principal, model::*, reports::*, time::Timestamp, *};
 use std::{
     path::{Path, PathBuf},
     sync::Mutex,
 };
-use store::reports::{BUNDLE, Delivery, META, QUEUE, ReportDelivery, SUMMARY};
+use store::reports::{BUNDLE, Delivery, FILER, META, QUEUE, ReportDelivery, SUMMARY};
 
 /// Composition supplies install information without giving the sender updater authority.
 #[derive(Debug, Clone)]
@@ -146,6 +146,20 @@ impl CompanionHub {
             trail.push(self.inner.clock.now(), event);
         }
     }
+    /// [`Self::reports_view`], without the words of reports `caller` may
+    /// not read whole (see [`report_detail`]).
+    pub(crate) fn reports_view_for(&self, caller: &Caller) -> Result<ReportsView, ProtocolError> {
+        let mut view = self.reports_view()?;
+        self.read(|r| {
+            for report in &mut view.reports {
+                if !sees_whole_report(r, caller, report.report_id)? {
+                    report.words = None;
+                }
+            }
+            Ok(())
+        })?;
+        Ok(view)
+    }
     pub(crate) fn reports_view(&self) -> Result<ReportsView, ProtocolError> {
         let mut view = self.read(|r| {
             let mut reports = r.report_summaries()?;
@@ -196,7 +210,7 @@ impl CompanionHub {
         let mut part = self.read(|r| {
             let host: Option<HostInfo> = r.get("meta", "host")?;
             let harnesses: Vec<protocol::capability::HarnessInfo> =
-                r.get("meta", "harnesses")?.unwrap_or_default();
+                r.get("meta", crate::CATALOG)?.unwrap_or_default();
             let versions = ComputerVersions {
                 build: self.inner.reports.config.build.clone(),
                 os: self.inner.reports.config.os.clone(),
@@ -225,7 +239,7 @@ impl CompanionHub {
                                     TimelineBody::Activity {
                                         summary, detail, ..
                                     } => ("tool", detail.unwrap_or(summary)),
-                                    TimelineBody::Note { text } => ("system", text),
+                                    TimelineBody::Note { text, .. } => ("system", text),
                                     _ => return None,
                                 };
                                 Some(TranscriptEntry {
@@ -303,6 +317,7 @@ impl CompanionHub {
     pub(crate) fn submit_report(
         &self,
         tx: &mut store::Write<'_>,
+        caller: &Caller,
         bundle: &ReportBundle,
     ) -> store::Result<()> {
         if tx
@@ -315,6 +330,7 @@ impl CompanionHub {
         validation::validate(bundle)?;
         let now = self.inner.clock.now();
         tx.keep_report(bundle, now)?;
+        tx.put(FILER, bundle.report_id, &caller.principal)?;
         let mut consumed: Vec<String> = tx.read().get(META, "carried_crashes")?.unwrap_or_default();
         for c in &bundle.crashes {
             if c.side == ReportSide::Computer && !consumed.contains(&crash_key(c)) {
@@ -334,6 +350,7 @@ impl CompanionHub {
     pub(crate) fn answer_report(
         &self,
         tx: &mut store::Write<'_>,
+        caller: &Caller,
         id: ReportId,
         qid: ReportQuestionId,
         answer: &ReportAnswer,
@@ -346,6 +363,7 @@ impl CompanionHub {
             return Err(error(ErrorCode::InvalidRequest, "The answer is too long").into());
         }
         let mut summary: ReportSummary = tx.read().require(SUMMARY, id)?;
+        may_change(&tx.read(), caller, id)?;
         let question = summary
             .questions
             .iter_mut()
@@ -376,8 +394,11 @@ impl CompanionHub {
     pub(crate) fn withdraw_report(
         &self,
         tx: &mut store::Write<'_>,
+        caller: &Caller,
         id: ReportId,
     ) -> store::Result<()> {
+        tx.read().require::<ReportSummary>(SUMMARY, id)?;
+        may_change(&tx.read(), caller, id)?;
         if tx.withdraw_report(id, self.inner.clock.now())? {
             let summary = tx.read().require(SUMMARY, id)?;
             sync_attention(tx, &summary, self.inner.clock.now(), false)?;
@@ -407,6 +428,45 @@ impl CompanionHub {
         Ok(())
     }
 }
+/// Whether `caller` sent report `id`. A report kept before senders were
+/// recorded has none.
+pub(crate) fn filed_by(r: &store::Read<'_>, caller: &Caller, id: ReportId) -> store::Result<bool> {
+    Ok(r.get::<Principal>(FILER, id)? == Some(caller.principal))
+}
+/// Only the device or chat that sent a report, or one that may manage this
+/// computer, answers its questions or withdraws it.
+fn may_change(r: &store::Read<'_>, caller: &Caller, id: ReportId) -> store::Result<()> {
+    if caller.grants.admin || filed_by(r, caller, id)? {
+        return Ok(());
+    }
+    Err(error(
+        ErrorCode::PermissionDenied,
+        "Only the device that sent this report, or one with Manage access, can answer for it or withdraw it.",
+    )
+    .into())
+}
+/// What a report shows of the person's own screen and work (its
+/// conversation and real names, its screenshot and its words) needs Tasks,
+/// unless the caller sent it. The rest is codes, states and versions.
+fn sees_whole_report(r: &store::Read<'_>, caller: &Caller, id: ReportId) -> store::Result<bool> {
+    Ok(caller.grants.tasks || filed_by(r, caller, id)?)
+}
+pub(crate) fn report_detail(
+    r: &store::Read<'_>,
+    caller: &Caller,
+    id: ReportId,
+) -> store::Result<Option<ReportDetail>> {
+    let Some(mut detail) = r.report_detail(id)? else {
+        return Ok(None);
+    };
+    if !sees_whole_report(r, caller, id)? {
+        detail.bundle.extras.clear();
+        detail.bundle.screenshot = None;
+        detail.bundle.words = None;
+        detail.summary.words = None;
+    }
+    Ok(Some(detail))
+}
 fn crash_key(crash: &CrashRecord) -> String {
     use sha2::Digest;
     format!(
@@ -415,12 +475,6 @@ fn crash_key(crash: &CrashRecord) -> String {
     )
 }
 static CRASH_FILE: Mutex<()> = Mutex::new(());
-pub fn append_crash(data: &Path, crash: &CrashRecord) -> std::io::Result<()> {
-    let _lock = CRASH_FILE
-        .lock()
-        .map_err(|_| std::io::Error::other("Crash capture unavailable"))?;
-    write_crash(data, crash)
-}
 pub fn try_append_crash(data: &Path, crash: &CrashRecord) -> std::io::Result<()> {
     let Ok(_lock) = CRASH_FILE.try_lock() else {
         return Ok(());
@@ -515,6 +569,8 @@ fn sync_attention(
         account_id: None,
         alert: None,
         alert_handled_at: None,
+        schedule_digest: false,
+        schedule_digest_deferred: false,
         agent_update: None,
         new_version: None,
     };

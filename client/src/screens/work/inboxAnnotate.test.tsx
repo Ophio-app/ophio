@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { act, cleanup, fireEvent, render, screen, waitFor } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, waitFor, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../../app/context";
 import { UiStore } from "../../app/ui";
@@ -76,6 +76,31 @@ beforeEach(() => {
 afterEach(() => {
   cleanup();
   vi.restoreAllMocks();
+});
+
+it("opens a shared image from the inbox without starting a draft or annotation", async () => {
+  const { app, profileId } = setup();
+  vi.spyOn(URL, "createObjectURL").mockReturnValue("blob:inbox-picture");
+  const revoke = vi.spyOn(URL, "revokeObjectURL").mockImplementation(() => {});
+  await inboxStore(profileId).addBlob(picture(), { kind: "image", name: "Screenshot.png", sourceApp: null, projectId: null });
+  const { unmount } = render(
+    <AppProvider app={app}>
+      <RouteProvider value={{ tab: "work", route: { screen: "inbox" }, depth: 1, active: true }}>
+        <Inbox route={{ screen: "inbox" }} />
+      </RouteProvider>
+    </AppProvider>,
+  );
+  fireEvent.click(await screen.findByRole("button", { name: "View picture: Screenshot.png" }));
+  const viewer = screen.getByRole("dialog", { name: "Screenshot.png" });
+  expect(within(viewer).getByRole("img", { name: "Screenshot.png" }).getAttribute("src")).toBe("blob:inbox-picture");
+  fireEvent.click(within(viewer).getByRole("button", { name: /^close/i }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByRole("button", { name: "Annotate" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Use in a message" })).toBeTruthy();
+  expect(Object.values(annotationStore(profileId).get())).toHaveLength(0);
+  expect(revoke).not.toHaveBeenCalled();
+  unmount();
+  expect(revoke).toHaveBeenCalledWith("blob:inbox-picture");
 });
 
 it.each(["Annotate", "Use in a message"])(

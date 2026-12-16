@@ -162,9 +162,15 @@ pub struct FakeHarness {
     pub specs: Mutex<Vec<RunSpec>>,
     /// Refuses the next start as unsupported, before any native write.
     pub refuse_start: Mutex<Option<String>>,
+    /// Refuses the next start because its own tool is too old.
+    pub outdated_start: Mutex<Option<String>>,
     pub fail_spawn: AtomicBool,
     /// What its status check says of its sign-in.
     pub account: Mutex<AccountReadiness>,
+    /// The modes its status check says it takes, beyond Work. A real
+    /// adapter says so each time Ophio starts; tests that reopen a hub set
+    /// this instead of patching the stored catalog again.
+    pub modes: Mutex<Vec<protocol::capability::ModeSupport>>,
 }
 impl std::fmt::Debug for FakeHarness {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -182,11 +188,13 @@ impl Default for FakeHarness {
             acknowledge_spawn: AtomicBool::new(true),
             specs: Mutex::new(Vec::new()),
             refuse_start: Mutex::new(None),
+            outdated_start: Mutex::new(None),
             fail_spawn: AtomicBool::new(false),
             account: Mutex::new(AccountReadiness::SignedIn {
                 account_label: None,
                 plan: None,
             }),
+            modes: Mutex::new(Vec::new()),
         }
     }
 }
@@ -207,6 +215,10 @@ impl FakeHarness {
             .cloned()
             .expect("run exists");
         sender.send(event).await.expect("run listener");
+    }
+    /// Run `id`'s events end without its exit: what it did since is lost.
+    pub fn end_events(&self, id: RunId) {
+        self.senders.lock().expect("fake mutex").remove(&id);
     }
     pub fn runs(&self) -> Vec<RunId> {
         self.senders
@@ -234,8 +246,10 @@ impl HarnessAdapter for FakeHarness {
             installed: a.clone(),
             account: self.account.lock().expect("fake mutex").clone(),
             models: Vec::new(),
+            model_identities: Default::default(),
+            helper_support: None,
             efforts: Vec::new(),
-            modes: Vec::new(),
+            modes: self.modes.lock().expect("fake mutex").clone(),
             capabilities: HarnessCapabilities {
                 cancel_queued_message: None,
                 start_run: a.clone(),
@@ -255,6 +269,9 @@ impl HarnessAdapter for FakeHarness {
         self.starts.fetch_add(1, Ordering::SeqCst);
         if let Some(reason) = self.refuse_start.lock().expect("fake mutex").take() {
             return Err(HarnessError::Unsupported(reason));
+        }
+        if let Some(reason) = self.outdated_start.lock().expect("fake mutex").take() {
+            return Err(HarnessError::agent_outdated(self.kind, reason));
         }
         if self.fail_spawn.load(Ordering::SeqCst) {
             return Err(HarnessError::SpawnFailed("synthetic spawn failure".into()));
@@ -279,20 +296,22 @@ impl HarnessAdapter for FakeHarness {
 }
 #[derive(Debug)]
 pub struct FakeRunControl {
+    pub computer_turn: Mutex<Option<ports::harness::ComputerTurn>>,
     pub interrupts: AtomicU64,
     pub messages: AtomicU64,
+    pub person_messages: AtomicU64,
     pub message_refs: Mutex<Vec<MessageRef>>,
     /// What each message said, in order.
     pub texts: Mutex<Vec<String>>,
     pub resolutions: AtomicU64,
     /// Each decision the agent was given, in order.
     pub decisions: Mutex<Vec<protocol::command::ApprovalDecision>>,
-    pub fail_interrupt: AtomicBool,
     pub hold_interrupt: AtomicBool,
     pub terminates: AtomicU64,
     pub private_confirmed: AtomicBool,
     pub delivery: Mutex<DeliveryState>,
     pub hold_message: AtomicBool,
+    pub refuse_message: AtomicBool,
     pub message_entered: Semaphore,
     pub message_gate: Semaphore,
     pub hold_resolution: AtomicBool,
@@ -313,18 +332,20 @@ pub struct FakeRunControl {
 impl Default for FakeRunControl {
     fn default() -> Self {
         Self {
+            computer_turn: Mutex::new(Some(ports::harness::ComputerTurn::fresh())),
             interrupts: AtomicU64::new(0),
             messages: AtomicU64::new(0),
+            person_messages: AtomicU64::new(0),
             message_refs: Mutex::new(Vec::new()),
             texts: Mutex::new(Vec::new()),
             resolutions: AtomicU64::new(0),
             decisions: Mutex::new(Vec::new()),
-            fail_interrupt: AtomicBool::new(false),
             hold_interrupt: AtomicBool::new(false),
             terminates: AtomicU64::new(0),
             private_confirmed: AtomicBool::new(false),
             delivery: Mutex::new(DeliveryState::NativeDelivered),
             hold_message: AtomicBool::new(false),
+            refuse_message: AtomicBool::new(false),
             message_entered: Semaphore::new(0),
             message_gate: Semaphore::new(0),
             hold_resolution: AtomicBool::new(false),
@@ -342,6 +363,27 @@ impl Default for FakeRunControl {
 }
 #[async_trait]
 impl RunControl for FakeRunControl {
+    fn computer_turn(&self) -> Option<ports::harness::ComputerTurn> {
+        *self.computer_turn.lock().expect("fake mutex")
+    }
+
+    async fn steer_computer(
+        &self,
+        message_ref: MessageRef,
+        input: PromptInput,
+        expected: ports::harness::ComputerTurn,
+    ) -> Result<DeliveryState, HarnessError> {
+        if self.computer_turn() != Some(expected) {
+            return Err(HarnessError::NotActive);
+        }
+        self.send_message(
+            message_ref,
+            input,
+            protocol::command::MessageDelivery::Steer,
+        )
+        .await
+    }
+
     async fn pause_for_private(&self) -> Result<(), HarnessError> {
         self.interrupt().await?;
         if self.private_confirmed.load(Ordering::SeqCst) {
@@ -352,6 +394,10 @@ impl RunControl for FakeRunControl {
             ))
         }
     }
+    fn person_spoke(&self) {
+        self.person_messages.fetch_add(1, Ordering::SeqCst);
+    }
+
     async fn send_message(
         &self,
         message_ref: MessageRef,
@@ -372,6 +418,9 @@ impl RunControl for FakeRunControl {
                 .expect("message gate")
                 .forget();
         }
+        if self.refuse_message.load(Ordering::SeqCst) {
+            return Err(HarnessError::NotActive);
+        }
         Ok(*self.delivery.lock().expect("fake mutex"))
     }
     async fn interrupt(&self) -> Result<(), HarnessError> {
@@ -379,11 +428,7 @@ impl RunControl for FakeRunControl {
         if self.hold_interrupt.load(Ordering::SeqCst) {
             std::future::pending::<()>().await;
         }
-        if self.fail_interrupt.load(Ordering::SeqCst) {
-            Err(HarnessError::Protocol("Synthetic lost ack".into()))
-        } else {
-            Ok(())
-        }
+        Ok(())
     }
     async fn terminate(&self) -> Result<(), HarnessError> {
         self.terminates.fetch_add(1, Ordering::SeqCst);
@@ -470,6 +515,7 @@ impl Default for FakeDesktop {
                 },
                 capture: Availability::Available,
                 input: Availability::Available,
+                features: Some(vec![]),
             }),
             input: Arc::new(FakeInput::default()),
             captures: AtomicU64::new(0),
@@ -484,6 +530,7 @@ pub struct FakeInput {
     pub injected: AtomicU64,
     /// Every action injected, in order.
     pub actions: Mutex<Vec<InputAction>>,
+    pub next_injection_error: Mutex<Option<PlatformError>>,
     pub releases: AtomicU64,
     pub hold_release: AtomicBool,
     pub release_gate: Semaphore,
@@ -496,6 +543,7 @@ impl Default for FakeInput {
         Self {
             injected: AtomicU64::new(0),
             actions: Mutex::default(),
+            next_injection_error: Mutex::default(),
             releases: AtomicU64::new(0),
             hold_release: AtomicBool::new(false),
             release_gate: Semaphore::new(0),
@@ -512,6 +560,15 @@ impl InputSink for FakeSink {
         action: &InputAction,
         _: &TargetGeometry,
     ) -> Result<(), PlatformError> {
+        if let Some(error) = self
+            .0
+            .next_injection_error
+            .lock()
+            .expect("fake mutex")
+            .take()
+        {
+            return Err(error);
+        }
         self.0
             .actions
             .lock()
@@ -872,6 +929,8 @@ pub struct FakeLibrary {
     instructions: Mutex<Vec<protocol::library::InstructionSource>>,
     purges: std::sync::atomic::AtomicUsize,
     changes: broadcast::Sender<LibraryChange>,
+    /// Bump to stand for the watcher missing changes.
+    pub rescans: tokio::sync::watch::Sender<u64>,
     pub download_file: Mutex<Option<std::fs::File>>,
     pub hold_read: AtomicBool,
     pub read_entered: Semaphore,
@@ -886,6 +945,7 @@ impl Default for FakeLibrary {
             instructions: Mutex::new(Vec::new()),
             purges: std::sync::atomic::AtomicUsize::new(0),
             changes,
+            rescans: tokio::sync::watch::Sender::new(0),
             download_file: Mutex::new(None),
             hold_read: AtomicBool::new(false),
             read_entered: Semaphore::new(0),
@@ -932,6 +992,7 @@ impl FakeLibrary {
             encoding: protocol::library::TextEncoding::Utf8,
             newline: protocol::library::NewlineStyle::Lf,
             has_bom: false,
+            read_only: None,
             modified_at: Some(Timestamp(0)),
         }
     }
@@ -976,6 +1037,7 @@ impl LibraryFs for FakeLibrary {
                 name: path.clone(),
                 path: path.clone(),
                 kind: protocol::library::EntryKind::Markdown,
+                read_only: None,
                 size: text.len() as u64,
                 modified_at: None,
                 title: None,
@@ -985,6 +1047,7 @@ impl LibraryFs for FakeLibrary {
         Ok(protocol::library::DirListing {
             root_id: id,
             dir: dir.into(),
+            read_only: None,
             entries,
         })
     }
@@ -1172,6 +1235,9 @@ impl LibraryFs for FakeLibrary {
     }
     fn changes(&self) -> broadcast::Receiver<LibraryChange> {
         self.changes.subscribe()
+    }
+    fn rescans(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.rescans.subscribe())
     }
 }
 

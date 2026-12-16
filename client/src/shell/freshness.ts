@@ -63,4 +63,5 @@ const FAILED: Record<Extract<LinkState, { state: "failed" }>["reason"], string> 
   unauthenticated: "Not recognized",
   not_paired: "Not paired",
   unreachable: "Unreachable",
+  local_network_permission: "Local network access needed",
 };

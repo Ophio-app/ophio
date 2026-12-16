@@ -20,7 +20,7 @@ const picture = { at: Date.now(), revision: 1, connected: true, error: null };
 const show = (options: { direct?: boolean; enabled?: boolean; full?: boolean; target?: ControlTarget } = {}) => render(
   <LivePicture target={options.target ?? target} canvas={canvas} retry={() => undefined}
     enabled={options.enabled ?? true} full={options.full ?? false} send={send}
-    touchBehavior={options.direct === false ? undefined : "direct"} picture={picture} />,
+    touchBehavior={options.direct === false ? "position-first" : undefined} picture={picture} />,
 );
 const surface = () => (document.querySelector(".picture-stage") ?? document.querySelector(".picture-surface")) as HTMLElement;
 const event = (kind: "Down" | "Move" | "Up" | "Cancel", x = 100, y = 45, id = 1) => {
@@ -88,7 +88,7 @@ it("does not anchor to a refused click or to a previous right click", () => {
   ]);
 });
 
-it("retains the untouched position-first default and the next-right-click choice", () => {
+it("keeps the older position-first behaviour on request, and the next-right-click choice", () => {
   show({ direct: false });
   tap();
   expect(sent()).toEqual([{ action: "pointer_move", to: { x: 0.25, y: 0.2 } }]);

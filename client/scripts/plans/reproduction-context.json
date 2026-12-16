@@ -361,16 +361,26 @@
     "name": "localhost-preview-fallback",
     "caption": "Phone forwarder not implemented; this image shows the explicit localhost limitation.",
     "steps": [
-      ["click", "Control"],
+      ["nav", "Control"],
       [
         "eval",
         "(async()=>{const {previewCompletion}=await import('/src/dev/sim/annotationCompletion.ts');previewCompletion(window.__sim.host)})()"
       ],
       ["wait", 300],
       [
+        "click",
+        "Previews",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      ["wait", 200],
+      [
         "eval",
-        "(()=>{const e=document.querySelector('#control-previews');const b=e?.closest('.screen__body');if(e&&b)b.scrollTop+=e.getBoundingClientRect().top-b.getBoundingClientRect().top})()"
-      ]
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      ["wait", 200]
     ]
   },
   {
@@ -378,16 +388,26 @@
     "width": 360,
     "text": 2,
     "steps": [
-      ["click", "Control"],
+      ["nav", "Control"],
       [
         "eval",
         "(async()=>{const {previewCompletion}=await import('/src/dev/sim/annotationCompletion.ts');previewCompletion(window.__sim.host)})()"
       ],
       ["wait", 300],
       [
-        "eval",
-        "(()=>{const e=document.querySelector('#control-previews');const b=e?.closest('.screen__body');if(e&&b)b.scrollTop+=e.getBoundingClientRect().top-b.getBoundingClientRect().top})()"
+        "click",
+        "Previews",
+        {
+          "role": "radio",
+          "starts": true
+        }
       ],
+      ["wait", 200],
+      [
+        "eval",
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      ["wait", 200],
       ["eval", "window.__sim.offline()"],
       ["wait", 300]
     ]
@@ -395,16 +415,26 @@
   {
     "name": "previews-empty",
     "steps": [
-      ["click", "Control"],
+      ["nav", "Control"],
       [
         "eval",
         "(async()=>{const {previewCompletion}=await import('/src/dev/sim/annotationCompletion.ts');previewCompletion(window.__sim.host,true)})()"
       ],
       ["wait", 300],
       [
+        "click",
+        "Previews",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      ["wait", 200],
+      [
         "eval",
-        "(()=>{const e=document.querySelector('#control-previews');const b=e?.closest('.screen__body');if(e&&b)b.scrollTop+=e.getBoundingClientRect().top-b.getBoundingClientRect().top})()"
-      ]
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      ["wait", 200]
     ]
   },
   {

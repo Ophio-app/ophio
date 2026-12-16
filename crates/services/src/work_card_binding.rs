@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! What a chat's suggestion may start as. A task started from a suggestion
+//! What a chat or scheduled run's suggestion may start as. A task started from a suggestion
 //! (`CreateTask.origin`) by the card's Start must be exactly what its card
 //! showed. The phone works the same out to draw the card (`workCards.ts`);
 //! the computer works it out again from the suggestion it keeps and refuses
@@ -21,7 +21,7 @@
 //!
 //! A card the person opened in Review and started from there (`reviewed`)
 //! isn't compared at all: they saw and could change every part of it. It is
-//! still that card's task: started once, linked to the chat, and only by
+//! still that card's task: started once, linked to its source, and only by
 //! the person.
 
 use protocol::ProjectId;
@@ -30,20 +30,85 @@ use protocol::command::Command;
 use protocol::github::{GithubLink, LaunchChoice};
 use protocol::model::{NewWork, Project, TaskKind, TaskMode};
 
+pub(crate) const SCHEDULED_TAP: &str =
+    "Only you can start a scheduled suggestion, one task at a time.";
+pub(crate) const SCHEDULED_BATCH: &str =
+    "Scheduled runs can only suggest independent tasks, each started with its own tap.";
 pub(crate) const DIFFERS: &str = "What would start differs from the suggestion you saw.";
 /// A card's Start never resumes a Next up the person paused.
 pub(crate) const PAUSED: &str = "Next up is paused, so this can't start by itself. Start it again from the card: it waits in Next up until you start it.";
 
-/// The one project named `name`, as the card finds it: by name, ignoring
-/// case, and only where exactly one project that isn't a one-off has it.
-fn by_name(name: &str, projects: &[Project]) -> Option<ProjectId> {
-    let name = name.trim().to_lowercase();
-    let mut found = projects
+/// Compare absolute paths as text, as the phone does. Windows drive and UNC
+/// paths accept either separator and ignore ASCII case; POSIX paths remain
+/// case-sensitive. No filesystem lookup, relative paths, or symlink aliases.
+pub(crate) fn path_key(path: &str) -> Option<String> {
+    let windows = path.replace('\\', "/");
+    let bytes = windows.as_bytes();
+    let drive = bytes.len() >= 3 && bytes[0].is_ascii_alphabetic() && &bytes[1..3] == b":/";
+    let unc = windows.strip_prefix("//").is_some_and(|tail| {
+        let mut parts = tail.split('/');
+        (0..2).all(|_| parts.next().is_some_and(|part| !part.is_empty()))
+    });
+    if drive || unc {
+        Some(windows.trim_end_matches('/').to_ascii_lowercase())
+    } else if path.starts_with('/') {
+        let key = path.trim_end_matches('/');
+        Some(if key.is_empty() { "/" } else { key }.to_owned())
+    } else {
+        None
+    }
+}
+
+/// Every project `reference` names, by name or by folder path, each once.
+/// One-off folders never count, except `own` itself: a chat in a one-off
+/// folder may still name its own.
+pub(crate) fn named(
+    reference: &str,
+    projects: &[Project],
+    own: Option<ProjectId>,
+) -> Vec<ProjectId> {
+    let name = reference.trim().to_lowercase();
+    let path = path_key(reference);
+    let mut found = Vec::new();
+    for p in projects
         .iter()
-        .filter(|p| !p.one_off && p.name.trim().to_lowercase() == name);
-    match (found.next(), found.next()) {
-        (Some(p), None) => Some(p.project_id),
+        .filter(|p| !p.one_off || Some(p.project_id) == own)
+    {
+        if (p.name.trim().to_lowercase() == name
+            || path
+                .as_ref()
+                .is_some_and(|key| path_key(&p.host_path).as_ref() == Some(key)))
+            && !found.contains(&p.project_id)
+        {
+            found.push(p.project_id);
+        }
+    }
+    found
+}
+
+/// Name and path are aliases. Neither wins if the same reference points to
+/// more than one project; one-off folders never count.
+fn by_reference(reference: &str, projects: &[Project]) -> Option<ProjectId> {
+    match named(reference, projects, None).as_slice() {
+        [id] => Some(*id),
         _ => None,
+    }
+}
+
+/// The project a suggestion is for, or its source project if it names none.
+pub(crate) fn target_project(
+    w: &NewWork,
+    source: ProjectId,
+    projects: &[Project],
+) -> Option<ProjectId> {
+    match w
+        .needs
+        .as_ref()
+        .and_then(|n| n.changes.as_deref())
+        .filter(|s| !s.trim().is_empty())
+    {
+        Some(reference) => by_reference(reference, projects),
+        None => Some(source),
     }
 }
 
@@ -62,13 +127,13 @@ pub(crate) fn mode_of(w: &NewWork) -> TaskMode {
 /// it says so. Reaching the own network goes through the internet.
 pub(crate) fn least_access(
     w: &NewWork,
-    chat: ProjectId,
+    target: ProjectId,
     projects: &[Project],
 ) -> Result<ConversationAccess, &'static str> {
     let needs = w.needs.clone().unwrap_or_default();
-    let mut read = vec![chat];
-    for name in &needs.read {
-        read.push(by_name(name, projects).ok_or(DIFFERS)?);
+    let mut read = vec![target];
+    for reference in &needs.read {
+        read.push(by_reference(reference, projects).ok_or(DIFFERS)?);
     }
     let local = needs.local_network;
     Ok(ConversationAccess {
@@ -115,6 +180,7 @@ pub(crate) fn check(
         place,
         browser,
         conversation,
+        continue_outside,
         access,
         github,
         mission,
@@ -123,12 +189,14 @@ pub(crate) fn check(
         // still holds it (the caller's).
         placement: _,
         review,
+        goal,
     } = create
     else {
         return Err(DIFFERS);
     };
-    // Fixing every issue starts as Run all, not as one task.
-    if w.all_issues {
+    // Fixing every issue starts as Run all, not as one task; a card never
+    // starts a goal.
+    if w.all_issues || continue_outside.is_some() || *goal {
         return Err(DIFFERS);
     }
     // Why is on the card already.
@@ -136,18 +204,19 @@ pub(crate) fn check(
         return Err("This suggestion can’t start as written. Open it in Review instead.");
     }
     let needs = w.needs.clone().unwrap_or_default();
-    // The desktop chooses its screen first, and another project starts from
-    // Review: neither is one tap from a card.
-    if needs.desktop {
-        return Err(DIFFERS);
-    }
-    if let Some(name) = &needs.changes
-        && by_name(name, projects) != Some(chat)
+    // The desktop chooses its screen first. Unknown reads cannot start as
+    // written, even when their access is later held by mode/launch policy.
+    if needs.desktop
+        || needs
+            .read
+            .iter()
+            .any(|r| by_reference(r, projects).is_none())
     {
         return Err(DIFFERS);
     }
-    // Only the chat's own project, as a plain task of the suggestion's words.
-    if *project_id != chat
+    let target = target_project(w, chat, projects).ok_or(DIFFERS)?;
+    // Only the named project, as a plain task of the suggestion's words.
+    if *project_id != target
         || *kind != TaskKind::Coding
         || conversation.unwrap_or(false)
         || bundle.is_some()
@@ -195,7 +264,9 @@ pub(crate) fn check(
     // A question runs held to exactly the least it needs; a plan is held
     // read-only by its mode, and a change by the person's permission setting.
     match (want, access) {
-        (TaskMode::Ask, Some(a)) if a.clone().normalized() == least_access(w, chat, projects)? => {
+        (TaskMode::Ask, Some(a))
+            if a.clone().normalized() == least_access(w, target, projects)? =>
+        {
             Ok(())
         }
         (TaskMode::Plan | TaskMode::Work, None) => Ok(()),
@@ -220,11 +291,13 @@ mod tests {
             refused: None,
             after: None,
             all_issues: false,
+            schedule: None,
         }
     }
 
     fn create(chat: ProjectId, w: &NewWork, mode: TaskMode, github: Option<GithubLink>) -> Command {
         Command::CreateTask {
+            goal: false,
             origin: None,
             from_chat: None,
             github: github.map(Box::new),
@@ -250,9 +323,23 @@ mod tests {
             place: None,
             browser: None,
             conversation: None,
+            continue_outside: None,
             access: None,
             review: None,
         }
+    }
+
+    #[test]
+    fn absolute_path_aliases_keep_the_hosts_case_rules() {
+        assert_eq!(path_key(r"C:\Work\Ophio\"), path_key("c:/work/ophio"));
+        assert_eq!(
+            path_key(r"\\HOST\Share\Ophio"),
+            path_key("//host/share/ophio/")
+        );
+        assert_eq!(path_key("/work/Ophio/"), path_key("/work/Ophio"));
+        assert_ne!(path_key("/work/Ophio"), path_key("/work/ophio"));
+        assert_ne!(path_key("/work/./ophio"), path_key("/work/ophio"));
+        assert_eq!(path_key("work/ophio"), None);
     }
 
     /// A suggestion's route on GitHub is exactly the one its card showed.

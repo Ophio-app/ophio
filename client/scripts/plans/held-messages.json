@@ -1,6 +1,6 @@
 [
   {
-    "name": "U30-1-stop-held",
+    "name": "stop-held",
     "steps": [
       [
         "eval",
@@ -33,7 +33,7 @@
     ]
   },
   {
-    "name": "U30-1-dark-large",
+    "name": "dark-large-case-1",
     "width": 360,
     "height": 780,
     "text": 2,
@@ -70,7 +70,7 @@
     ]
   },
   {
-    "name": "U30-1-light-large",
+    "name": "light-large-case-1",
     "width": 360,
     "height": 780,
     "text": 2,
@@ -106,7 +106,7 @@
     ]
   },
   {
-    "name": "U30-1-tablet",
+    "name": "tablet-case-1",
     "width": 1280,
     "height": 800,
     "steps": [
@@ -141,7 +141,7 @@
     ]
   },
   {
-    "name": "U30-1-landscape",
+    "name": "landscape-case-1",
     "width": 844,
     "height": 390,
     "dark": true,
@@ -177,7 +177,7 @@
     ]
   },
   {
-    "name": "U30-1-restored",
+    "name": "restored",
     "steps": [
       [
         "eval",
@@ -222,7 +222,7 @@
     ]
   },
   {
-    "name": "U30-2-review-latest",
+    "name": "review-latest",
     "steps": [
       [
         "eval",
@@ -259,7 +259,7 @@
     ]
   },
   {
-    "name": "U30-2-review-earlier",
+    "name": "review-earlier",
     "steps": [
       [
         "eval",
@@ -304,7 +304,7 @@
     ]
   },
   {
-    "name": "U30-2-dark-large",
+    "name": "dark-large-case-2",
     "width": 360,
     "height": 780,
     "text": 2,
@@ -345,7 +345,7 @@
     ]
   },
   {
-    "name": "U30-2-light-large",
+    "name": "light-large-case-2",
     "width": 360,
     "height": 780,
     "text": 2,
@@ -385,7 +385,7 @@
     ]
   },
   {
-    "name": "U30-2-tablet",
+    "name": "tablet-case-2",
     "width": 1280,
     "height": 800,
     "steps": [
@@ -432,7 +432,7 @@
     ]
   },
   {
-    "name": "U30-2-landscape",
+    "name": "landscape-case-2",
     "steps": [
       [
         "eval",
@@ -472,7 +472,7 @@
     "dark": true
   },
   {
-    "name": "U30-2-sent",
+    "name": "sent",
     "steps": [
       [
         "eval",
@@ -529,7 +529,7 @@
     ]
   },
   {
-    "name": "U30-2-sent-dark-large",
+    "name": "sent-dark-large",
     "steps": [
       [
         "eval",
@@ -590,7 +590,7 @@
     "dark": true
   },
   {
-    "name": "U30-3-talk",
+    "name": "talk",
     "steps": [
       [
         "eval",
@@ -611,7 +611,7 @@
     ]
   },
   {
-    "name": "U30-3-work",
+    "name": "work",
     "steps": [
       [
         "eval",
@@ -644,7 +644,7 @@
     ]
   },
   {
-    "name": "U30-3-tasks",
+    "name": "tasks",
     "steps": [
       [
         "eval",
@@ -677,7 +677,7 @@
     ]
   },
   {
-    "name": "U30-3-receipt",
+    "name": "receipt",
     "steps": [
       [
         "eval",
@@ -706,7 +706,7 @@
     ]
   },
   {
-    "name": "U30-3-talk-dark-large",
+    "name": "talk-dark-large",
     "width": 360,
     "height": 780,
     "text": 2,
@@ -731,7 +731,7 @@
     ]
   },
   {
-    "name": "U30-3-work-light-large",
+    "name": "work-light-large",
     "width": 360,
     "height": 780,
     "text": 2,
@@ -767,7 +767,7 @@
     ]
   },
   {
-    "name": "U30-3-tablet",
+    "name": "tablet-case-3",
     "width": 1280,
     "height": 800,
     "steps": [
@@ -794,7 +794,7 @@
     ]
   },
   {
-    "name": "U30-3-landscape",
+    "name": "landscape-case-3",
     "width": 844,
     "height": 390,
     "dark": true,
@@ -818,7 +818,7 @@
     ]
   },
   {
-    "name": "U30-4-collapsed",
+    "name": "collapsed",
     "steps": [
       [
         "eval",
@@ -839,7 +839,7 @@
     ]
   },
   {
-    "name": "U30-4-sheet",
+    "name": "sheet-case-1",
     "steps": [
       [
         "eval",
@@ -868,7 +868,7 @@
     ]
   },
   {
-    "name": "U30-4-sheet-dark-large",
+    "name": "sheet-dark-large-case-1",
     "width": 360,
     "height": 780,
     "text": 2,
@@ -901,7 +901,7 @@
     ]
   },
   {
-    "name": "U30-4-sheet-light-large",
+    "name": "sheet-light-large",
     "width": 360,
     "height": 780,
     "text": 2,
@@ -933,7 +933,7 @@
     ]
   },
   {
-    "name": "U30-4-tablet",
+    "name": "tablet-case-4",
     "width": 1280,
     "height": 800,
     "steps": [
@@ -964,7 +964,7 @@
     ]
   },
   {
-    "name": "U30-4-landscape",
+    "name": "landscape-case-4",
     "width": 844,
     "height": 390,
     "dark": true,
@@ -996,7 +996,7 @@
     ]
   },
   {
-    "name": "U30-5-expired",
+    "name": "expired",
     "steps": [
       [
         "eval",
@@ -1026,7 +1026,7 @@
     ]
   },
   {
-    "name": "U30-5-unknown",
+    "name": "unknown",
     "steps": [
       [
         "eval",
@@ -1056,7 +1056,7 @@
     ]
   },
   {
-    "name": "U30-5-expired-dark-large",
+    "name": "expired-dark-large",
     "width": 360,
     "height": 780,
     "text": 2,
@@ -1090,7 +1090,7 @@
     ]
   },
   {
-    "name": "U30-5-expired-light-large",
+    "name": "expired-light-large",
     "width": 360,
     "height": 780,
     "text": 2,
@@ -1123,7 +1123,7 @@
     ]
   },
   {
-    "name": "U30-5-tablet",
+    "name": "tablet-case-5",
     "width": 1280,
     "height": 800,
     "steps": [
@@ -1155,7 +1155,7 @@
     ]
   },
   {
-    "name": "U30-5-landscape",
+    "name": "landscape-case-5",
     "width": 844,
     "height": 390,
     "dark": true,
@@ -1188,7 +1188,7 @@
     ]
   },
   {
-    "name": "U30-6-card",
+    "name": "card",
     "steps": [
       [
         "eval",
@@ -1217,7 +1217,7 @@
     ]
   },
   {
-    "name": "U30-6-row",
+    "name": "row",
     "steps": [
       [
         "eval",
@@ -1246,7 +1246,7 @@
     ]
   },
   {
-    "name": "U30-6-sheet",
+    "name": "sheet-case-2",
     "steps": [
       [
         "eval",
@@ -1275,7 +1275,7 @@
     ]
   },
   {
-    "name": "U30-6-sheet-open",
+    "name": "sheet-open",
     "steps": [
       [
         "eval",
@@ -1320,7 +1320,7 @@
     ]
   },
   {
-    "name": "U30-6-card-dark-large",
+    "name": "card-dark-large",
     "width": 360,
     "height": 780,
     "text": 2,
@@ -1361,7 +1361,7 @@
     ]
   },
   {
-    "name": "U30-6-row-light-large",
+    "name": "row-light-large",
     "width": 360,
     "height": 780,
     "text": 2,
@@ -1401,7 +1401,7 @@
     ]
   },
   {
-    "name": "U30-6-sheet-dark-large",
+    "name": "sheet-dark-large-case-2",
     "width": 360,
     "height": 780,
     "text": 2,
@@ -1442,7 +1442,7 @@
     ]
   },
   {
-    "name": "U30-6-tablet",
+    "name": "tablet-case-6",
     "width": 1280,
     "height": 800,
     "steps": [
@@ -1481,7 +1481,7 @@
     ]
   },
   {
-    "name": "U30-6-landscape",
+    "name": "landscape-case-6",
     "width": 844,
     "height": 390,
     "dark": true,
@@ -1521,7 +1521,7 @@
     ]
   },
   {
-    "name": "U30-6-settled",
+    "name": "settled",
     "steps": [
       [
         "eval",

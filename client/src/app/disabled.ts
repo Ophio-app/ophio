@@ -234,4 +234,4 @@ export function kindLabel(item: { kind: DisabledKind; group?: AgentFileGroup | n
 
 /** What disabling does, said once wherever the choice is offered. */
 export const DISABLE_ABOUT =
-  "Agents that Øphio runs won’t see it, list it or use it. The file isn’t changed, and Claude Code and Codex used outside Øphio still have it.";
+  "Agents that Øphio runs won’t see it, list it or use it. The file isn’t changed, and Agent apps used outside Øphio still have it.";

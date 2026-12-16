@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // Images from the phone: several chosen at once are added in order, while
 // the message has room for them.
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../../app/context";
 import { UiStore } from "../../app/ui";
@@ -11,12 +11,14 @@ import { annotationStore, blobs, MAX_SOURCES, outgoingSources, useAnnotation, ty
 import { emptyHostState } from "../../state/projection";
 import { Sources } from "./SourcesView";
 
-vi.mock("./useSourceUrl", () => ({ useSourceUrl: () => ({ url: null, error: null }) }));
+let sourceUrl: string | null;
+vi.mock("./useSourceUrl", () => ({ useSourceUrl: () => ({ url: sourceUrl, error: null }) }));
 
 let app: App;
 let store: AnnotationStore;
 let id: string;
 beforeEach(() => {
+  sourceUrl = null;
   localStorage.clear();
   HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   HTMLDialogElement.prototype.close = function () { this.open = false; };
@@ -66,6 +68,28 @@ async function choose(files: File[]) {
   // Each is hashed and saved in turn.
   for (let i = 0; i < 20; i++) await act(() => new Promise((done) => setTimeout(done, 0)));
 }
+
+it("opens a still without selecting it, and leaves source selection and adding separate", () => {
+  sourceUrl = "data:image/png;base64,";
+  const sources = existing(3);
+  sources[2] = { ...sources[2]!, mediaType: "video/webm" };
+  store.record(id, (d) => ({ ...d, sources, selectedSource: "S1" }));
+  render(<AppProvider app={app}><Harness /></AppProvider>);
+
+  expect(screen.queryByRole("button", { name: /View picture: Source S3/ })).toBeNull();
+  const preview = screen.getByRole("button", { name: "View picture: Source S2: From this device" });
+  fireEvent.click(within(preview).getByRole("img"));
+  const viewer = screen.getByRole("dialog");
+  expect(within(viewer).getByRole("img", { name: "Source S2: From this device" }).getAttribute("src")).toBe(sourceUrl);
+  expect(draft().selectedSource).toBe("S1");
+
+  fireEvent.click(within(viewer).getByRole("button", { name: /close/i }));
+  fireEvent.click(screen.getByRole("button", { name: "Source S2: From this device" }));
+  expect(draft().selectedSource).toBe("S2");
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Add source" }));
+  expect(screen.getByRole("dialog", { name: "Add a source" })).toBeTruthy();
+});
 
 it("adds every image chosen at once, in order, and starts on the first", async () => {
   await choose([image("one.png"), image("two.png"), image("three.png")]);

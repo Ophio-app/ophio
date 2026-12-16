@@ -5,7 +5,7 @@ import "./OphioCheckResults.css";
 import type { CheckJob } from "../../protocol/generated/CheckJob";
 import type { OphioCheckResult } from "../../protocol/generated/OphioCheckResult";
 
-export function checkOutcomeLabel(result: OphioCheckResult): string {
+function checkOutcomeLabel(result: OphioCheckResult): string {
   switch (result.outcome.kind) {
     case "passed": return "Passed";
     case "failed": return "Failed";

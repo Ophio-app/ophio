@@ -34,7 +34,8 @@ const DOWNLOAD_LIMIT: f64 = 500. * 1024. * 1024.;
 pub(super) const VIEWPORT: (u32, u32) = (1280, 800);
 /// The origins the browser has sent requests to, one a line, in its profile.
 const ORIGINS_FILE: &str = "ophio-origins";
-/// The most origins remembered; the longest unseen are forgotten first.
+/// The most origins remembered; those first seen longest ago are forgotten
+/// first, however recently they were seen again.
 const ORIGINS_KEPT: usize = 20_000;
 
 pub(super) struct Running {
@@ -1076,10 +1077,6 @@ async fn follow(running: Arc<Running>, mut events: mpsc::UnboundedReceiver<Value
     running.ended.store(true, Ordering::Release);
 }
 
-/// Makes the profile private to the owner's user and sets what Ophio needs
-/// before the browser reads it: no third-party cookies, so a page can't send
-/// a request carrying another site's session, and no saving or filling of
-/// passwords or addresses by the browser itself.
 /// Every http and https origin the browser has sent a request to, kept in
 /// its profile across starts: anything a page stored, it stored under one of
 /// them, so signing out of a site can clear them all.
@@ -1145,6 +1142,10 @@ impl Origins {
     }
 }
 
+/// Makes the profile private to the owner's user and sets what Ophio needs
+/// before the browser reads it: no third-party cookies, so a page can't send
+/// a request carrying another site's session, and no saving or filling of
+/// passwords or addresses by the browser itself.
 async fn prepare_profile(profile: &Path, staging: &Path) -> std::io::Result<()> {
     let profile = profile.to_owned();
     let staging = staging.to_owned();

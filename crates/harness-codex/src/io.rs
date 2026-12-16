@@ -122,10 +122,20 @@ pub(crate) fn command(binary: &Path) -> Command {
 pub(crate) async fn inspect(binary: &Path, args: &[&str]) -> Option<std::process::Output> {
     let mut cmd = command(binary);
     cmd.args(args).stdin(Stdio::null()).stderr(Stdio::piped());
-    tokio::time::timeout(Duration::from_secs(5), cmd.output())
-        .await
-        .ok()?
-        .ok()
+    let child = cmd.spawn().ok()?;
+    #[cfg(unix)]
+    let group = leader_id(&child);
+    // As long as the app-server checks: a busy computer slows these as much.
+    let output = tokio::time::timeout(crate::APP_SERVER_CHECK, child.wait_with_output()).await;
+    // Dropping the wait kills only the program itself; what it started, such
+    // as the native Codex behind npm's launcher, is in its group.
+    #[cfg(unix)]
+    if output.is_err()
+        && let Some(group) = group
+    {
+        let _ = rustix::process::kill_process_group(group, rustix::process::Signal::KILL);
+    }
+    output.ok()?.ok()
 }
 /// Kill the owned process group and its leader, without waiting for either or
 /// reaping the leader (see [`Leader`]). What left the group ends with the run's

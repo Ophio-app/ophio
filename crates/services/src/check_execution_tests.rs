@@ -291,6 +291,7 @@ impl ExecutionFixture {
             .submit(
                 &Caller::local_owner(),
                 CommandEnvelope::new(Command::CreateTask {
+                    goal: false,
                     project_id: self.project,
                     kind: TaskKind::Coding,
                     origin: None,
@@ -308,6 +309,7 @@ impl ExecutionFixture {
                     place: None,
                     browser: None,
                     conversation: None,
+                    continue_outside: None,
                     access: None,
                     github: None,
                     mission: None,
@@ -351,9 +353,14 @@ impl ExecutionFixture {
             .hub
             .write(|tx| {
                 let mut task: Task = tx.read().require("task", task_id)?;
-                let run_id =
-                    self.hub
-                        .new_run(tx, &mut task, CommandId::new(), None, None, false)?;
+                let run_id = self.hub.new_run(
+                    tx,
+                    &mut task,
+                    crate::runs::RunTrigger::automatic(CommandId::new()),
+                    None,
+                    None,
+                    false,
+                )?;
                 tx.put("run_access", run_id, &task.access)?;
                 tx.put("task", task_id, &task)?;
                 Ok(run_id)
@@ -1942,6 +1949,16 @@ async fn finished_job_awaiting_ownership_transfer_is_resumable_by_stop_or_schedu
 }
 
 #[tokio::test]
+async fn finished_job_awaiting_ownership_transfer_is_resumed_after_a_restart() {
+    let f = ExecutionFixture::new().await;
+    let (task_id, _, job) = f.checking_task().await;
+    f.hub.finish_check_job(job.id, false, false).unwrap();
+    let f = f.reopened().await;
+    assert_completed_without_uncertainty(&f, task_id);
+    f.close().await;
+}
+
+#[tokio::test]
 async fn startup_reconciliation_discards_prepared_end_journal_after_failed_completion() {
     let f = ExecutionFixture::new().await;
     let task_id = f.queued_task().await;
@@ -1949,9 +1966,14 @@ async fn startup_reconciliation_discards_prepared_end_journal_after_failed_compl
         .hub
         .write(|tx| {
             let mut task: Task = tx.read().require("task", task_id)?;
-            let run_id = f
-                .hub
-                .new_run(tx, &mut task, CommandId::new(), None, None, false)?;
+            let run_id = f.hub.new_run(
+                tx,
+                &mut task,
+                crate::runs::RunTrigger::automatic(CommandId::new()),
+                None,
+                None,
+                false,
+            )?;
             tx.put("task", task_id, &task)?;
             Ok(run_id)
         })

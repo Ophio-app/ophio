@@ -25,7 +25,7 @@ impl CompanionHub {
         let (project, agents) = self.read(|r| {
             Ok((
                 r.require::<Project>("project", project_id)?,
-                r.get::<Vec<HarnessInfo>>("meta", "harnesses")?
+                r.get::<Vec<HarnessInfo>>("meta", crate::CATALOG)?
                     .unwrap_or_default(),
             ))
         })?;
@@ -115,6 +115,7 @@ fn checks_task(
         )
     };
     Command::CreateTask {
+        goal: false,
         project_id,
         kind: TaskKind::Coding,
         origin: None,
@@ -133,6 +134,7 @@ fn checks_task(
         place: None,
         browser: None,
         conversation: None,
+        continue_outside: None,
         access: None,
         github: None,
         mission: None,

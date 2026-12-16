@@ -15,7 +15,7 @@ import { screenOn, routePattern } from "../diagnostics/routes";
 import { takeNativeCrashes, onScreenshot, screenshotSupported, captureOwnView } from "../platform/reportNative";
 import type { CrashRecord } from "../protocol/types";
 import { useStore } from "../state/store";
-import { ReportSheet } from "./ReportSheet";
+import { NO_TASKS, ReportSheet } from "./ReportSheet";
 import { reportContext, reportRequest, openReport } from "./request";
 import { ReportSpeech } from "./ReportSpeech";
 import { useReports } from "./store";
@@ -97,6 +97,7 @@ export function ReportsOverlay({ computerCrashes = NONE, connected = false }: { 
       }
       if (request.extra) {
         await reports.toggleExtra(next, request.extra, true);
+        if (next.mayReadTasks === false) throw new Error(`${NO_TASKS} You can choose Don’t allow.`);
         if (!next.bundle.extras.some(e => e.type === request.extra!.type)) throw new Error("The requested extra isn’t available. Connect to the original computer to review it.");
       }
       if (active) { setDraft(next); setChip(false); }

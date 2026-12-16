@@ -363,10 +363,10 @@ async fn github_signs_in_with_its_code_and_tasks_get_its_own_folder() {
     assert!(!f.dir().join("signin").exists(), "the scratch is emptied");
 
     // A task gets the folder, and gh's token is masked in what it says.
-    let task = TaskId::new();
+    let (task, run) = (TaskId::new(), RunId::new());
     let given = f
         .accounts
-        .for_run(HarnessKind::ClaudeCode, task)
+        .for_run(HarnessKind::ClaudeCode, task, run)
         .await
         .unwrap();
     assert_eq!(
@@ -378,9 +378,32 @@ async fn github_signs_in_with_its_code_and_tasks_get_its_own_folder() {
     assert_eq!(said, format!("pushed with {} ok", ports::accounts::MASK));
     assert_eq!(f.account("github").await.used_by, [task]);
     assert_eq!(f.account("claude").await.used_by, [task]);
-    f.accounts.run_ended(task);
+    f.accounts.run_ended(run);
     assert!(f.account("github").await.used_by.is_empty());
     assert!(f.account("claude").await.used_by.is_empty());
+
+    // A run given everything but GitHub, as a scheduled one is, gets no
+    // folder and can't renew it.
+    let (scheduled, scheduled_run) = (TaskId::new(), RunId::new());
+    let given = f
+        .accounts
+        .for_run_without(
+            HarnessKind::ClaudeCode,
+            scheduled,
+            scheduled_run,
+            &["github"],
+        )
+        .await
+        .unwrap();
+    assert_eq!(env_of(&given, "GH_CONFIG_DIR"), None);
+    assert!(!given.secrets.iter().any(|s| s.contains("gho_TestToken")));
+    assert!(f.account("github").await.used_by.is_empty());
+    assert_eq!(f.account("claude").await.used_by, [scheduled]);
+    assert!(matches!(
+        f.accounts.renew(scheduled_run, "github").await,
+        Err(AccountsError::NotFound(_))
+    ));
+    f.accounts.run_ended(scheduled_run);
 
     // `ophio token GitHub` gives the tool's current token.
     assert_eq!(
@@ -406,7 +429,7 @@ async fn github_signs_in_with_its_code_and_tasks_get_its_own_folder() {
     ));
     let given = f
         .accounts
-        .for_run(HarnessKind::ClaudeCode, TaskId::new())
+        .for_run(HarnessKind::ClaudeCode, TaskId::new(), RunId::new())
         .await
         .unwrap();
     assert_eq!(env_of(&given, "GH_CONFIG_DIR"), None);
@@ -986,7 +1009,7 @@ async fn keys_stay_in_the_vault_and_are_masked_in_what_tasks_say() {
 
     let given = f
         .accounts
-        .for_run(HarnessKind::Codex, TaskId::new())
+        .for_run(HarnessKind::Codex, TaskId::new(), RunId::new())
         .await
         .unwrap();
     assert_eq!(
@@ -1039,7 +1062,7 @@ async fn paused_accounts_are_given_to_no_task() {
     assert_eq!(f.account("groq").await.state, AccountState::Paused);
     let given = f
         .accounts
-        .for_run(HarnessKind::Codex, TaskId::new())
+        .for_run(HarnessKind::Codex, TaskId::new(), RunId::new())
         .await
         .unwrap();
     assert_eq!(env_of(&given, "GROQ_API_KEY"), None);
@@ -1055,7 +1078,7 @@ async fn paused_accounts_are_given_to_no_task() {
     .unwrap();
     let given = f
         .accounts
-        .for_run(HarnessKind::Codex, TaskId::new())
+        .for_run(HarnessKind::Codex, TaskId::new(), RunId::new())
         .await
         .unwrap();
     assert!(env_of(&given, "GROQ_API_KEY").is_some());
@@ -1068,14 +1091,14 @@ async fn paused_accounts_are_given_to_no_task() {
     .unwrap();
     let refused = f
         .accounts
-        .for_run(HarnessKind::ClaudeCode, TaskId::new())
+        .for_run(HarnessKind::ClaudeCode, TaskId::new(), RunId::new())
         .await
         .unwrap_err();
     assert!(matches!(refused, AccountsError::NotReady(_)));
     assert!(refused.to_string().contains("Claude Code is paused"));
     assert!(
         f.accounts
-            .for_run(HarnessKind::Codex, TaskId::new())
+            .for_run(HarnessKind::Codex, TaskId::new(), RunId::new())
             .await
             .is_ok()
     );
@@ -1084,7 +1107,12 @@ async fn paused_accounts_are_given_to_no_task() {
     let view = f.accounts.view().await;
     assert_eq!(view.history[0].event, AccountEvent::PausedAll);
     for harness in [HarnessKind::ClaudeCode, HarnessKind::Codex] {
-        assert!(f.accounts.for_run(harness, TaskId::new()).await.is_err());
+        assert!(
+            f.accounts
+                .for_run(harness, TaskId::new(), RunId::new())
+                .await
+                .is_err()
+        );
     }
     assert!(matches!(
         f.act(AccountAction::Pause {
@@ -1148,6 +1176,69 @@ async fn an_added_service_cannot_shadow_another_or_what_the_computer_needs() {
         assert!(refused.to_string().contains(why), "{refused}");
     }
     assert!(f.accounts.view().await.history.is_empty());
+}
+
+#[tokio::test]
+async fn a_service_kept_under_a_name_now_refused_still_loads_but_tasks_never_get_it() {
+    // Kept by an older Ophio, which let a service set any variable.
+    let saved = Saved {
+        added: vec![Profile {
+            id: "perl".into(),
+            name: "Perl".into(),
+            method: Method::ApiKey {
+                variable: "PERL5OPT".into(),
+                check_url: None,
+            },
+            manage_url: None,
+            builtin: false,
+        }],
+        accounts: [(
+            "perl".to_owned(),
+            Kept {
+                status: Status::SignedIn,
+                ..Kept::default()
+            },
+        )]
+        .into(),
+        ..Saved::default()
+    };
+    let f = Fixture::with(Duration::from_secs(20), saved);
+    f.vault
+        .set("perl", Item::Key, "-Mbase;print(1)")
+        .await
+        .unwrap();
+    let AccountState::NeedsAttention { reason } = f.account("perl").await.state else {
+        panic!("not flagged");
+    };
+    assert!(reason.contains("Tasks don't receive it"), "{reason}");
+    let given = f
+        .accounts
+        .for_run(HarnessKind::Codex, TaskId::new(), RunId::new())
+        .await
+        .unwrap();
+    assert_eq!(env_of(&given, "PERL5OPT"), None);
+    assert!(matches!(
+        f.act(AccountAction::SetKey {
+            account_id: "perl".into(),
+            key: Secret::new("-Mbase;print(2)"),
+        })
+        .await,
+        Err(AccountsError::Invalid(_))
+    ));
+    // It can still be deleted.
+    f.act(AccountAction::Delete {
+        account_id: "perl".into(),
+    })
+    .await
+    .unwrap();
+    assert!(
+        !f.accounts
+            .view()
+            .await
+            .accounts
+            .iter()
+            .any(|a| a.account_id == "perl")
+    );
 }
 
 #[tokio::test]
@@ -1413,10 +1504,10 @@ async fn an_oauth_service_signs_in_through_the_browser_and_refreshes_for_tasks()
     assert_eq!(f.account("mail").await.state, AccountState::Active);
 
     // A task gets the access token and a credentials file only it can read.
-    let task = TaskId::new();
+    let (task, run) = (TaskId::new(), RunId::new());
     let given = f
         .accounts
-        .for_run(HarnessKind::ClaudeCode, task)
+        .for_run(HarnessKind::ClaudeCode, task, run)
         .await
         .unwrap();
     assert_eq!(
@@ -1434,7 +1525,7 @@ async fn an_oauth_service_signs_in_through_the_browser_and_refreshes_for_tasks()
     ] {
         assert!(given.secrets.iter().any(|s| s == secret), "{secret}");
     }
-    f.accounts.run_ended(task);
+    f.accounts.run_ended(run);
     assert!(!file.exists(), "the file goes when the run ends");
 
     // A check refreshes; the token the next task gets is the new one.
@@ -1463,6 +1554,60 @@ async fn an_oauth_service_signs_in_through_the_browser_and_refreshes_for_tasks()
     assert!(forms[1].contains("grant_type=refresh_token"));
 }
 
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn one_run_ending_leaves_another_run_of_the_task_what_it_was_given() {
+    let access =
+        || serde_json::json!({"access_token": "ya29.Shared0123456789", "expires_in": 3600});
+    let (url, _served) = recording_endpoint(vec![access(), access()]).await;
+    let mut saved = oauth_saved(url);
+    let Method::Oauth { google, .. } = &mut saved.added[0].method else {
+        unreachable!("an OAuth service")
+    };
+    // Its refresh token and client go to each run in a file.
+    *google = true;
+    let f = Fixture::with(Duration::from_secs(20), saved);
+    let client = r#"{"client_id":"123.apps.example.com","client_secret":"ClientSecret0123"}"#;
+    f.vault.set("mail", Item::Client, client).await.unwrap();
+    f.vault
+        .set("mail", Item::Refresh, "1//Refresh0123456789")
+        .await
+        .unwrap();
+
+    // Two runs of one task at once.
+    let (task, first, second) = (TaskId::new(), RunId::new(), RunId::new());
+    let given_first = f
+        .accounts
+        .for_run(HarnessKind::ClaudeCode, task, first)
+        .await
+        .unwrap();
+    let given_second = f
+        .accounts
+        .for_run(HarnessKind::ClaudeCode, task, second)
+        .await
+        .unwrap();
+    let file_of = |given: &RunAccounts| PathBuf::from(env_of(given, GOOGLE_CREDENTIALS).unwrap());
+    let (first_file, second_file) = (file_of(&given_first), file_of(&given_second));
+    assert!(first_file.is_file() && second_file.is_file());
+
+    // The first ending takes only its own.
+    f.accounts.run_ended(first);
+    assert!(!first_file.exists());
+    assert!(second_file.is_file(), "the other run's credentials stay");
+    assert_eq!(f.account("mail").await.used_by, [task]);
+    assert_eq!(
+        f.accounts.renew(second, "mail").await.unwrap(),
+        "ya29.Shared0123456789"
+    );
+    assert!(matches!(
+        f.accounts.renew(first, "mail").await,
+        Err(AccountsError::NotFound(_))
+    ));
+
+    f.accounts.run_ended(second);
+    assert!(!second_file.exists());
+    assert!(f.account("mail").await.used_by.is_empty());
+}
+
 #[tokio::test]
 async fn a_task_renews_only_the_accounts_it_was_given() {
     let f = Fixture::new();
@@ -1478,20 +1623,23 @@ async fn a_task_renews_only_the_accounts_it_was_given() {
     .await
     .unwrap();
     f.until_state("groq", AccountState::Active).await;
-    let task = TaskId::new();
-    f.accounts.for_run(HarnessKind::Codex, task).await.unwrap();
+    let (task, run) = (TaskId::new(), RunId::new());
+    f.accounts
+        .for_run(HarnessKind::Codex, task, run)
+        .await
+        .unwrap();
     assert_eq!(
-        f.accounts.renew(task, "Groq").await.unwrap(),
+        f.accounts.renew(run, "Groq").await.unwrap(),
         "gsk_Value0123456789"
     );
-    // GitHub is signed out, so the task wasn't given it; another task wasn't
+    // GitHub is signed out, so the run wasn't given it; another run wasn't
     // given anything.
     assert!(matches!(
-        f.accounts.renew(task, "github").await,
+        f.accounts.renew(run, "github").await,
         Err(AccountsError::NotFound(_))
     ));
     assert!(matches!(
-        f.accounts.renew(TaskId::new(), "groq").await,
+        f.accounts.renew(RunId::new(), "groq").await,
         Err(AccountsError::NotFound(_))
     ));
     // Paused, the account renews for nobody.
@@ -1501,7 +1649,7 @@ async fn a_task_renews_only_the_accounts_it_was_given() {
     .await
     .unwrap();
     assert!(matches!(
-        f.accounts.renew(task, "groq").await,
+        f.accounts.renew(run, "groq").await,
         Err(AccountsError::NotReady(_))
     ));
     f.act(AccountAction::Resume {
@@ -1509,9 +1657,9 @@ async fn a_task_renews_only_the_accounts_it_was_given() {
     })
     .await
     .unwrap();
-    f.accounts.run_ended(task);
+    f.accounts.run_ended(run);
     assert!(matches!(
-        f.accounts.renew(task, "groq").await,
+        f.accounts.renew(run, "groq").await,
         Err(AccountsError::NotFound(_))
     ));
 }
@@ -1976,10 +2124,10 @@ async fn what_ophio_reads_is_masked_and_stays_masked_while_it_is_kept() {
     f.accounts.lock().tokens.clear();
     let short = f.accounts.token("mail").await.err().unwrap();
     assert!(short.to_string().contains("can't hide"), "{short}");
-    let task = TaskId::new();
+    let (task, run) = (TaskId::new(), RunId::new());
     let given = f
         .accounts
-        .for_run(HarnessKind::ClaudeCode, task)
+        .for_run(HarnessKind::ClaudeCode, task, run)
         .await
         .unwrap();
     assert!(env_of(&given, "MAIL_TOKEN").is_none());
@@ -2038,22 +2186,26 @@ async fn pausing_or_ending_while_a_token_is_fetched_gives_nothing() {
         release.send(()).unwrap();
     };
     let (given, ()) = tokio::join!(
-        f.accounts.for_run(HarnessKind::ClaudeCode, TaskId::new()),
+        f.accounts
+            .for_run(HarnessKind::ClaudeCode, TaskId::new(), RunId::new()),
         starting
     );
     assert!(env_of(&given.unwrap(), "MAIL_TOKEN").is_none());
     pause(false).await.unwrap();
 
     // A task given the account and ending while it renews it.
-    let task = TaskId::new();
-    f.accounts.lock().runs.insert(task, vec!["mail".into()]);
+    let (task, run) = (TaskId::new(), RunId::new());
+    f.accounts
+        .lock()
+        .runs
+        .insert(run, (task, vec!["mail".into()]));
     f.accounts.lock().tokens.clear();
     let ending = async {
         asked.recv().await.unwrap();
-        f.accounts.run_ended(task);
+        f.accounts.run_ended(run);
         release.send(()).unwrap();
     };
-    let (renewed, ()) = tokio::join!(f.accounts.renew(task, "mail"), ending);
+    let (renewed, ()) = tokio::join!(f.accounts.renew(run, "mail"), ending);
     assert!(matches!(renewed, Err(AccountsError::NotFound(_))));
 }
 
@@ -2266,8 +2418,8 @@ async fn an_account_paused_while_a_later_one_is_fetched_is_not_given() {
         .set("groq", Item::Key, "gsk_Value0123456789")
         .await
         .unwrap();
-    let task = TaskId::new();
-    let starting = f.accounts.for_run(HarnessKind::ClaudeCode, task);
+    let (task, run) = (TaskId::new(), RunId::new());
+    let starting = f.accounts.for_run(HarnessKind::ClaudeCode, task, run);
     let meanwhile = async {
         asked.recv().await.unwrap();
         f.act(AccountAction::Pause {
@@ -2286,11 +2438,49 @@ async fn an_account_paused_while_a_later_one_is_fetched_is_not_given() {
     );
     // Masked all the same: the task might have reached it some other way.
     assert!(given.secrets.iter().any(|s| s == "gsk_Value0123456789"));
-    assert!(!f.accounts.lock().runs[&task].contains(&"groq".to_owned()));
+    assert!(!f.accounts.lock().runs[&run].1.contains(&"groq".to_owned()));
     assert!(matches!(
-        f.accounts.renew(task, "groq").await,
+        f.accounts.renew(run, "groq").await,
         Err(AccountsError::NotFound(_))
     ));
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_task_refused_once_its_accounts_are_fetched_leaves_no_credentials_file() {
+    let (url, mut asked, release) = held_endpoint(vec![serde_json::json!({
+        "access_token": "ya29.Fresh0123456789", "expires_in": 3600
+    })])
+    .await;
+    let mut saved = oauth_saved(url);
+    let Method::Oauth { google, .. } = &mut saved.added[0].method else {
+        unreachable!("an OAuth service")
+    };
+    // Its refresh token and client go to the task in a file.
+    *google = true;
+    let f = Fixture::with(Duration::from_secs(20), saved);
+    let client = r#"{"client_id":"123.apps.example.com","client_secret":"ClientSecret0123"}"#;
+    f.vault.set("mail", Item::Client, client).await.unwrap();
+    f.vault
+        .set("mail", Item::Refresh, "1//Refresh0123456789")
+        .await
+        .unwrap();
+    let (task, run) = (TaskId::new(), RunId::new());
+    let starting = f.accounts.for_run(HarnessKind::ClaudeCode, task, run);
+    let meanwhile = async {
+        asked.recv().await.unwrap();
+        // The task's own agent is paused while Mail is fetched.
+        f.act(AccountAction::Pause {
+            account_id: "claude".into(),
+        })
+        .await
+        .unwrap();
+        release.send(()).unwrap();
+    };
+    let (given, ()) = tokio::join!(starting, meanwhile);
+    assert!(matches!(given, Err(AccountsError::NotReady(_))));
+    assert!(!f.accounts.lock().runs.contains_key(&run));
+    let files = f.dir().join("runs").join(run.to_string());
+    assert!(!files.exists(), "left behind: {files:?}");
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
@@ -2327,11 +2517,13 @@ async fn refreshes_of_one_account_take_turns() {
     );
 }
 
-/// A vault that refuses to keep anything while `refusing`.
+/// A vault that refuses to keep anything while `refusing`, and to remove
+/// anything while `refusing_removal`.
 #[derive(Debug, Default)]
 struct RefusingVault {
     inner: MemoryVault,
     refusing: std::sync::atomic::AtomicBool,
+    refusing_removal: std::sync::atomic::AtomicBool,
 }
 #[async_trait::async_trait]
 impl Vault for RefusingVault {
@@ -2352,11 +2544,70 @@ impl Vault for RefusingVault {
         self.inner.set(account, item, value).await
     }
     async fn remove(&self, account: &str, item: Item) -> Result<(), vault::VaultError> {
+        if self
+            .refusing_removal
+            .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(vault::VaultError("The keyring is locked".into()));
+        }
         self.inner.remove(account, item).await
     }
     async fn clear(&self) -> Result<(), vault::VaultError> {
         self.inner.clear().await
     }
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn a_sign_out_the_vault_refuses_hands_out_no_token_kept_in_memory() {
+    let (url, _served) = recording_endpoint(vec![
+        serde_json::json!({"access_token": "ya29.Before0123456789", "expires_in": 3600}),
+        serde_json::json!({"access_token": "ya29.After0123456789", "expires_in": 3600}),
+    ])
+    .await;
+    let vault = Arc::new(RefusingVault::default());
+    let f = Fixture::with_vault(
+        Duration::from_secs(20),
+        oauth_saved(url),
+        Some(vault.clone()),
+    );
+    let client = r#"{"client_id":"123.apps.example.com","client_secret":"ClientSecret0123"}"#;
+    vault.set("mail", Item::Client, client).await.unwrap();
+    vault
+        .set("mail", Item::Refresh, "1//Refresh0123456789")
+        .await
+        .unwrap();
+    let given = f
+        .accounts
+        .for_run(HarnessKind::ClaudeCode, TaskId::new(), RunId::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        env_of(&given, "MAIL_TOKEN").as_deref(),
+        Some("ya29.Before0123456789")
+    );
+
+    // The keyring is locked as the person signs out.
+    vault
+        .refusing_removal
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let failed = f
+        .act(AccountAction::SignOut {
+            account_id: "mail".into(),
+        })
+        .await;
+    assert!(matches!(failed, Err(AccountsError::Failed(_))));
+
+    // The token fetched before is not handed out again: the next run gets
+    // one fetched afresh with what the vault still keeps.
+    let given = f
+        .accounts
+        .for_run(HarnessKind::ClaudeCode, TaskId::new(), RunId::new())
+        .await
+        .unwrap();
+    assert_eq!(
+        env_of(&given, "MAIL_TOKEN").as_deref(),
+        Some("ya29.After0123456789")
+    );
 }
 
 /// A token endpoint answering each request with the next of `bodies`, and
@@ -2415,7 +2666,7 @@ async fn a_renewed_sign_in_the_vault_cannot_keep_is_used_and_kept_later() {
     assert!(reason.contains("couldn't be saved"), "{reason}");
     let given = f
         .accounts
-        .for_run(HarnessKind::ClaudeCode, TaskId::new())
+        .for_run(HarnessKind::ClaudeCode, TaskId::new(), RunId::new())
         .await
         .unwrap();
     assert_eq!(
@@ -2567,7 +2818,7 @@ async fn a_refusal_answered_after_a_new_sign_in_changes_nothing() {
     assert_eq!(f.account("mail").await.state, AccountState::Active);
     let given = f
         .accounts
-        .for_run(HarnessKind::ClaudeCode, TaskId::new())
+        .for_run(HarnessKind::ClaudeCode, TaskId::new(), RunId::new())
         .await
         .unwrap();
     assert_eq!(
@@ -2944,7 +3195,7 @@ async fn a_refusal_of_a_replaced_key_changes_nothing() {
     assert_eq!(f.account("keyed").await.state, AccountState::Active);
     let given = f
         .accounts
-        .for_run(HarnessKind::ClaudeCode, TaskId::new())
+        .for_run(HarnessKind::ClaudeCode, TaskId::new(), RunId::new())
         .await
         .unwrap();
     assert_eq!(
@@ -3091,6 +3342,48 @@ async fn github_calls_go_as_the_signed_in_account_and_say_what_github_refused() 
         asked[4].0,
         "DELETE /repos/octo/app/git/refs/heads/x HTTP/1.1"
     );
+}
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 2)]
+async fn github_stars_only_ophio_with_the_active_account_and_requires_http_204() {
+    use ports::github::{Github, GithubError};
+    let f = Fixture::new();
+    let (url, served) = github_endpoint(vec![(204, ""), (200, ""), (403, "")]).await;
+    let api = github::GithubApi::at(f.accounts.clone(), &url);
+    assert_eq!(api.star_ophio().await, Err(GithubError::NotSignedIn));
+    f.act(AccountAction::SignIn {
+        account_id: "github".into(),
+        on_phone: false,
+    })
+    .await
+    .unwrap();
+    f.go();
+    f.until_stage(|s| matches!(s, SignInStage::Done { .. }))
+        .await;
+
+    assert_eq!(api.star_ophio().await, Ok(()));
+    assert!(matches!(
+        api.star_ophio().await,
+        Err(GithubError::Status { code: 200, .. })
+    ));
+    assert!(matches!(
+        api.star_ophio().await,
+        Err(GithubError::Status { code: 403, .. })
+    ));
+    f.act(AccountAction::Pause {
+        account_id: "github".into(),
+    })
+    .await
+    .unwrap();
+    assert_eq!(api.star_ophio().await, Err(GithubError::NotSignedIn));
+
+    let asked = served.await.unwrap();
+    assert_eq!(asked.len(), 3);
+    for (request, auth, body) in asked {
+        assert_eq!(request, "PUT /user/starred/ophio-app/ophio HTTP/1.1");
+        assert_eq!(auth, "Bearer gho_TestToken0123456789");
+        assert!(body.is_empty());
+    }
 }
 
 // ---- Signing in from the phone's own browser ---------------------------

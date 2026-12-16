@@ -41,15 +41,15 @@ export function useQueue(projectId: string | null) {
 }
 
 /** The same ordered pending items on Work and Next up; history is separate. */
-export function pendingQueueItems(queue: import("../../protocol/types").QueueView | undefined) {
+export function pendingQueueItems(queue: QueueView | undefined) {
   return (queue?.items ?? []).filter((item) => item.state.state !== "started").sort((a, b) => a.position - b.position);
 }
 
 /** An item's state in Next up. Only the front item can start, so only it is
- * ever ready; the rest say how many tasks are ahead of them. */
-/** @param hold what keeps a Work item from starting though the queue says
+ * ever ready; the rest say how many tasks are ahead of them.
+ * @param hold what keeps a Work item from starting though the queue says
  * it may: the computer asks for the go-ahead whatever the writer is doing. */
-export function queueItemState(item: import("../../protocol/types").QueueItem, index: number, hold?: WriterHold | null): string {
+export function queueItemState(item: QueueItem, index: number, hold?: WriterHold | null): string {
   if (item.state.state === "blocked") return `Blocked — ${item.state.reason}`;
   if (index > 0) return `After ${index} earlier ${index === 1 ? "task" : "tasks"}`;
   if (hold) return writerHoldState(hold);
@@ -58,12 +58,12 @@ export function queueItemState(item: import("../../protocol/types").QueueItem, i
 
 /** Next up's state on its header and Work's row: it runs only while nothing
  * at its front waits on the person or on an earlier task. */
-export function queueState(queue: import("../../protocol/types").QueueView) {
+export function queueState(queue: QueueView) {
   const front = pendingQueueItems(queue)[0]?.state.state;
   return queue.paused ? "Paused" : front === "awaiting_start" ? "Needs your go-ahead" : front === "blocked" ? "Blocked" : "Running";
 }
 
-export function queueMoveError(queue: import("../../protocol/types").QueueView, itemId: string, position: number): string | null {
+export function queueMoveError(queue: QueueView, itemId: string, position: number): string | null {
   const items = [...queue.items];
   const index = items.findIndex((i) => i.item_id === itemId);
   const item = items[index];
@@ -91,9 +91,13 @@ export function waitingOn(items: readonly QueueItem[], changed: readonly string[
  * Next up as the computer will have it once `body` is done. A move asks
  * again of every item still waiting (`invalidate` in
  * crates/domain/src/queue.rs); a removal only of what waited on the item
- * removed. Null for anything else.
+ * removed; a resume clears the pause and its reason. Null for anything else.
  */
 export function queueAfter(queue: QueueView, body: Command): QueueView | null {
+  if (body.command === "queue_resume") {
+    const { pause_reason: _, ...rest } = queue;
+    return { ...rest, paused: false };
+  }
   if (body.command !== "queue_move" && body.command !== "queue_remove") return null;
   const index = queue.items.findIndex((i) => i.item_id === body.item_id);
   if (index < 0 || (body.command === "queue_move" && body.position >= queue.items.length)) return null;
@@ -111,8 +115,8 @@ export function queueAfter(queue: QueueView, body: Command): QueueView | null {
   };
 }
 
-/** A move or removal shown in Next up before the computer has it. */
-export interface ExpectedQueueChange {
+/** A move, removal or resume shown in Next up before the computer has it. */
+interface ExpectedQueueChange {
   /** It goes to the computer against this revision of the queue. */
   sending(revision: number): void;
   /** True once the computer has taken it: it stays until the queue the
@@ -121,7 +125,7 @@ export interface ExpectedQueueChange {
 }
 
 /**
- * Shows a move or removal in Next up at once, over the queue it was made
+ * Shows a move, removal or resume in Next up at once, over the queue it was made
  * on. One made while another change is on its way (`waiting`) goes once
  * that one is answered, so until it is sent it also shows over the queue
  * that one leaves.

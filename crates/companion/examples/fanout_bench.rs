@@ -130,6 +130,7 @@ async fn bench(devices: tokio::runtime::Handle, phones: u64, activities: u64) {
             ws.send(text(&ClientFrame::Subscribe(Subscribe {
                 after_seq: Some(head),
                 account_items: false,
+                schedule_digest: false,
             })))
             .await
             .unwrap();
@@ -161,6 +162,7 @@ async fn bench(devices: tokio::runtime::Handle, phones: u64, activities: u64) {
                     ws.send(text(&ClientFrame::Subscribe(Subscribe {
                         after_seq: Some(applied),
                         account_items: false,
+                        schedule_digest: false,
                     })))
                     .await
                     .unwrap();

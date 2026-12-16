@@ -182,10 +182,10 @@
 │  │                 │  Øphio can tell your phone when an agent needs you or   │
 │  ● Agents          │  a task ends, even while the app is closed.             │
 │  │                 │                                                         │
-│  ◉ Phone ──────────┤  Nothing stays in the status bar while it waits. For    │
-│  ┊                 │  alerts after you swipe the app away, the phone asks    │
-│  ○ Extras          │  to let Øphio run without battery limits.               │
-│  ┊                 │                                                         │
+│  ◉ Phone ──────────┤  Nothing stays in the status bar while it waits,        │
+│  ┊                 │  unless a computer is out of reach. For alerts after    │
+│  ○ Extras          │  you swipe the app away, the phone asks to let Øphio    │
+│  ┊                 │  run without battery limits.                            │
 │  ○ Check           │                                                         │
 │                    │                                                         │
 │                    │                                                         │
@@ -267,8 +267,8 @@
 │                    │          locked.                                        │
 │                    │      [e] Everyday                                       │
 │                    │          Run and answer agent tasks, watch the desktop  │
-│                    │          and read the Library. Nothing that controls    │
-│                    │          this computer or changes who has access.       │
+│                    │          and read the Library. Tasks can give agents    │
+│                    │          full access to this computer.                  │
 │                    │      [c] Choose each                                    │
 │                    │      [k] Keep it as it is                               │
 │                    │                                                         │
@@ -286,7 +286,7 @@
 │  ┊                 │      [ ] 1 Watch the desktop                            │
 │  ○ Extras          │      [ ] 2 Control the desktop                          │
 │  ┊                 │      [ ] 3 Open terminals                               │
-│  ○ Check           │      [ ] 4 Run agent tasks                              │
+│  ○ Check           │      [ ] 4 Run tasks (can give full access)             │
 │                    │      [ ] 5 Answer agents                                │
 │                    │      [ ] 6 Let an agent use the desktop                 │
 │                    │      [ ] 7 Read the Library                             │

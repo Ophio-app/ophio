@@ -98,8 +98,9 @@ impl CheckLine {
 pub fn shell_line(command: &str) -> ShellLine {
     let script = unwrapped(command.trim());
     let Some(segments) = segments(&script) else {
-        // A here-document's lines can't be told from commands: anything
-        // may run, and anything may be written.
+        // A here-document's lines can't be told from commands, nor can a
+        // line nested too deeply to read: anything may run, and anything
+        // may be written.
         return ShellLine {
             script,
             check: None,
@@ -197,12 +198,15 @@ fn pipefail_set(words: &[String]) -> Option<bool> {
     let mut state = None;
     for pair in words.windows(2) {
         let (flag, name) = (pair[0].as_str(), pair[1].as_str());
-        if name == "pipefail" && flag.len() > 1 && flag[1..].ends_with('o') {
-            match flag.as_bytes()[0] {
-                b'-' => state = Some(true),
-                b'+' => state = Some(false),
-                _ => {}
-            }
+        if name != "pipefail" {
+            continue;
+        }
+        // Bytes, not characters: a flag may hold any text, such as a
+        // pasted dash that isn't ASCII.
+        match flag.as_bytes() {
+            [b'-', .., b'o'] => state = Some(true),
+            [b'+', .., b'o'] => state = Some(false),
+            _ => {}
         }
     }
     state
@@ -233,7 +237,8 @@ pub fn failure_shown(output: &str) -> bool {
 }
 
 /// The end of a check's output: its last lines without terminal colour
-/// codes, cut to [`MAX_OUTPUT`] bytes. None when it printed nothing.
+/// codes, cut to [`MAX_OUTPUT`] bytes. None when it printed nothing, or
+/// when its end is one word too long to show.
 ///
 /// Where the bound cuts a line, the cut moves on past the next space, and a
 /// `… ` marks it. A secret Ophio hides never holds a space, so no end of
@@ -528,6 +533,12 @@ fn shell_words(command: &str) -> Option<Vec<String>> {
 /// quotes, `$(…)` or backticks are data, and so is a comment. None for a
 /// script with a here-document, whose lines can't be told from commands
 /// here.
+/// How deeply `$(...)` may nest before a line counts as unreadable. Each
+/// level is read again by [`shell_line`], so without a limit a line of
+/// thousands of nested substitutions overflows the stack and takes the
+/// whole program down; no real command nests anywhere near this deep.
+const MAX_NESTING: usize = 32;
+
 fn segments(script: &str) -> Option<Vec<Segment>> {
     if script.contains("<<") {
         return None;
@@ -593,11 +604,19 @@ fn segments(script: &str) -> Option<Vec<Segment>> {
                 inner_from = i + 2;
             }
             depth += 1;
+            if depth > MAX_NESTING {
+                return None;
+            }
             current.push_str("$(");
             i += 1;
         } else if depth > 0 || backtick.is_some() {
             match ch {
-                '(' if depth > 0 => depth += 1,
+                '(' if depth > 0 => {
+                    depth += 1;
+                    if depth > MAX_NESTING {
+                        return None;
+                    }
+                }
                 ')' if depth > 0 => {
                     depth -= 1;
                     if depth == 0 && backtick.is_none() {
@@ -681,6 +700,10 @@ fn harmless_target(after: &[char]) -> bool {
 }
 
 fn harmless_path(path: &str) -> bool {
+    // `/tmp/../home/you/project/src` only starts in a harmless place.
+    if path.split('/').any(|part| part == "..") {
+        return false;
+    }
     ["/dev/null", "/dev/stdout", "/dev/stderr", "/dev/tty"].contains(&path)
         || [
             "/dev/fd/",
@@ -735,9 +758,18 @@ fn may_write(segment: &Segment) -> bool {
             .iter()
             .filter(|w| !w.starts_with('-'))
             .all(|w| harmless_path(w)),
-        "curl" | "wget" => {
+        "curl" => {
+            flag(&["--output", "--remote-name", "--remote-name-all"])
+                // Short flags, alone or together: `-o FILE`, `-sSLO`, `-sLo FILE`.
+                || rest.iter().any(|w| {
+                    w.strip_prefix('-').is_some_and(|flags| {
+                        !flags.starts_with('-') && flags.contains(['o', 'O'])
+                    })
+                })
+        }
+        "wget" => {
             flag(&["-o", "-O", "--output", "--remote-name", "-P"])
-                || (name == "wget" && !flag(&["-O-", "-qO-", "--spider"]))
+                || !flag(&["-O-", "-qO-", "--spider"])
         }
         "git" => git_writes(rest),
         "gh" => matches!(
@@ -921,11 +953,24 @@ fn is_check(words: &[String]) -> bool {
             }
         }
         "npm" | "pnpm" | "yarn" | "bun" => {
-            let rest: Vec<&str> = rest
-                .iter()
-                .copied()
-                .filter(|w| !w.starts_with('-'))
-                .collect();
+            // Options that name where to run, with their value:
+            // `npm --prefix client test`, `pnpm -C client test`.
+            let mut rest: Vec<&str> = rest.to_vec();
+            while let Some(at) = rest.iter().position(|w| {
+                [
+                    "--prefix",
+                    "-C",
+                    "--dir",
+                    "--cwd",
+                    "--filter",
+                    "-F",
+                    "--workspace",
+                ]
+                .contains(w)
+            }) {
+                rest.drain(at..(at + 2).min(rest.len()));
+            }
+            let rest: Vec<&str> = rest.into_iter().filter(|w| !w.starts_with('-')).collect();
             match rest.as_slice() {
                 ["run" | "run-script", name, ..] => script(name),
                 ["exec" | "x" | "dlx", more @ ..] => runner(more),
@@ -1037,6 +1082,34 @@ mod tests {
             status("set -euo pipefail\ncargo test 2>&1 | tail -20", 101),
             Some(CheckStatus::Failed)
         );
+    }
+
+    #[test]
+    fn a_dash_that_is_not_ascii_in_set_does_not_panic() {
+        // An en dash, as pasted from documentation.
+        assert_eq!(
+            status("set \u{2013}o pipefail; cargo test | tail -3", 0),
+            Some(CheckStatus::Unknown)
+        );
+        assert!(pipefail_set(&["set".into(), "\u{e9}o".into(), "pipefail".into()]).is_none());
+    }
+
+    #[test]
+    fn deeply_nested_substitutions_do_not_overflow_the_stack() {
+        let depth = 10_000;
+        let cmd = format!("echo {}x{}", "$(".repeat(depth), ")".repeat(depth));
+        // The default stack of a spawned thread. Without the nesting limit
+        // a release build overflowed it at this depth, a debug build at a
+        // fifth of it.
+        let line = std::thread::Builder::new()
+            .stack_size(2 << 20)
+            .spawn(move || shell_line(&cmd))
+            .unwrap()
+            .join()
+            .unwrap();
+        assert!(line.writes());
+        // A line nested within the limit is still read.
+        assert!(!shell_line("echo $(echo $(echo $(cat a)))").writes());
     }
 
     #[test]
@@ -1163,6 +1236,9 @@ mod tests {
             "make -C client check",
             "./gradlew :app:testDebugUnitTest :app:lint",
             "go vet ./...",
+            "npm --prefix client test",
+            "pnpm -C client test",
+            "yarn --cwd client run test:unit",
         ] {
             assert!(shell_line(command).check.is_some(), "{command}");
         }
@@ -1186,6 +1262,7 @@ mod tests {
             "cargo fmt --check",
             "ls | xargs grep -l main",
             "export X=1",
+            "curl -sSL https://example.com",
         ] {
             assert!(!writes(command), "{command}");
         }
@@ -1202,6 +1279,10 @@ mod tests {
             "git stash",
             "npm install",
             "curl -o a.bin https://example.com",
+            "curl -sSLO https://example.com/a.bin",
+            "curl -sLo a.bin https://example.com",
+            "cat a | tee /tmp/../a.rs",
+            "echo x > /tmp/../a.rs",
             "touch a.rs",
             "echo $(touch a.rs)",
             "cat a | tee a.out",
@@ -1408,6 +1489,7 @@ mod tests {
             usage: None,
             report: None,
             verification: Some(verification),
+            struggle: None,
         };
         let fitted = fit_outcome(outcome, 64 * 1024);
         assert!(json_len(&fitted) <= 64 * 1024);

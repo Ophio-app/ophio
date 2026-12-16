@@ -92,6 +92,33 @@ it("offers explicit long-text paste without saving or silently overwriting a cli
   expect(send).not.toHaveBeenCalled(); fireEvent.click(screen.getByRole("button", { name: "Paste on computer" })); await flush();
   expect(sent()).toEqual([{ action: "paste", text: "long text" }]); expect(sessionStorage.length).toBe(0);
 });
+it("disables Paste and blocks the phone paste shortcut when the target cannot paste", () => {
+  const view = show();
+  fireEvent.click(screen.getByRole("button", { name: "Paste" }));
+  expect(screen.getByRole("textbox", { name: "Text to paste" })).toBeTruthy();
+  view.rerender(<LiveKeyboard targetId="display" enabled pasteSupported={false} send={send} onClose={close} />);
+  const button = screen.getByRole<HTMLButtonElement>("button", { name: "Paste" });
+  expect(button.disabled).toBe(true);
+  expect(document.getElementById(button.getAttribute("aria-describedby")!)?.textContent).toBe("Paste isn’t available here.");
+  const getData = vi.fn(() => "private text");
+  fireEvent.paste(input(), { clipboardData: { getData } });
+  expect(getData).not.toHaveBeenCalled();
+  expect(screen.queryByRole("textbox", { name: "Text to paste" })).toBeNull();
+  expect(send).not.toHaveBeenCalled();
+});
+
+it("checks the paste limit in bytes, not just characters", () => {
+  show();
+  fireEvent.click(screen.getByRole("button", { name: "Paste" }));
+  const field = screen.getByRole("textbox", { name: "Text to paste" });
+  const submit = screen.getByRole<HTMLButtonElement>("button", { name: "Paste on computer" });
+  fireEvent.change(field, { target: { value: "雪".repeat(22_000) } });
+  expect(submit.disabled).toBe(true);
+  expect(screen.getByText(/up to 64 KB/)).toBeTruthy();
+  expect(send).not.toHaveBeenCalled();
+  fireEvent.change(field, { target: { value: "x".repeat(65_536) } });
+  expect(submit.disabled).toBe(false);
+});
 it("cancels pending typing and its replacement baseline when the desktop is touched", async () => {
   let done!: (ok: boolean) => void;
   send.mockImplementationOnce(() => new Promise(resolve => { done = resolve; }));
@@ -145,4 +172,18 @@ it("an uncertain prior action also drops an explicit insertion rather than overt
   render(<LiveKeyboard bridge={bridge} targetId="display" enabled send={send} onClose={close} />);
   edit("teh"); act(() => { bridge.current!.insert({ action: "text", text: "123456" }); });
   await act(async () => done(false)); await flush(); expect(send).toHaveBeenCalledTimes(1);
+});
+it("a second tap on the same insertion while the first is still waiting types it once", async () => {
+  let done!: (ok: boolean) => void;
+  send.mockImplementationOnce(() => new Promise(resolve => { done = resolve; }));
+  const bridge = createRef<LiveKeyboardHandle>();
+  render(<LiveKeyboard bridge={bridge} targetId="display" enabled send={send} onClose={close} />);
+  const code = { action: "text" as const, text: "123456" };
+  act(() => { expect(bridge.current!.insert(code)).toBe(true); });
+  act(() => { expect(bridge.current!.insert(code)).toBe(true); });
+  await act(async () => done(true)); await flush();
+  expect(sent()).toEqual([code]);
+  // Once the computer confirmed it, a new tap is a deliberate second insertion.
+  act(() => { expect(bridge.current!.insert(code)).toBe(true); }); await flush();
+  expect(sent()).toEqual([code, code]);
 });

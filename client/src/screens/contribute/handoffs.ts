@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Handoffs from Clankerhub kept on this phone until they're opened or expire
-// (CH-016 D-7). A handoff is two JSON records the phone carries unchanged to
+// Handoffs from Clankerhub kept on this phone until they're opened or expire.
+// A handoff is two JSON records the phone carries unchanged to
 // the computer the person chooses, whose receiver checks them; the phone
 // trusts neither. Before that check it reads only two things to show: when
 // the handoff expires, and the game's id when it is a plain id.

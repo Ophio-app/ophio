@@ -87,29 +87,34 @@ it("retains each agent and model effort through a round trip and an applied shee
   const project = app.session.state.get().projects[ids.pTide]!;
   const sheet = () => <AgentSheet open onClose={() => {}} project={project} value={{ harness: "claude_code", model: "claude-opus-5-5", effort: "high" }} onChange={() => {}} />;
   view(sheet());
-  const agents = within(screen.getByRole("group", { name: "Agent" }));
-  expect(agents.getAllByRole("button").map((b) => b.textContent)).toEqual(["Claude Code", "Codex"]);
-  expect(agents.queryByText(/Signed in|Personal|Max/)).toBeNull();
-  expect(within(screen.getByRole("group", { name: "Model" })).getAllByRole("button").length).toBeLessThanOrEqual(5);
-  fireEvent.click(screen.getByRole("button", { name: /^Codex/ }));
-  // One chip says default: Agent’s default, not also the model it is.
-  const models = within(screen.getByRole("group", { name: "Model" })).getAllByRole("button").map((b) => b.textContent);
-  expect(models.filter((m) => /default/i.test(m ?? ""))).toEqual(["Agent’s default"]);
-  fireEvent.click(screen.getByRole("button", { name: "GPT-6-Sol" }));
+  const models = () => within(screen.getByRole("group", { name: "Model" }));
+  const opus = "Claude Opus 5.5 · fixed";
+  const sol = "GPT-6-Sol";
+  expect(models().queryByText(/Signed in|Personal|Max/)).toBeNull();
+  const labels = models().getAllByRole("button").map((b) => b.textContent);
+  expect(labels.filter((label) => /default/i.test(label ?? ""))).toEqual(["Default model · Claude Code", "Default model · Codex", "Default model · Antigravity"]);
+  expect(labels.length).toBeLessThanOrEqual(6);
+  // With three tools ready, some models move behind All models.
+  const model = (name: string) => {
+    const toggle = screen.queryByRole("button", { name: "All models" });
+    if (toggle) fireEvent.click(toggle);
+    return screen.getByRole("button", { name });
+  };
+  fireEvent.click(model(sol));
   fireEvent.click(screen.getByRole("button", { name: "Medium" }));
-  fireEvent.click(screen.getByRole("button", { name: /GPT-6-Astra/ }));
+  fireEvent.click(model("GPT-6-Astra"));
   fireEvent.click(screen.getByRole("button", { name: "High" }));
-  fireEvent.click(screen.getByRole("button", { name: /^Claude Code/ }));
-  fireEvent.click(screen.getByRole("button", { name: /^Codex/ }));
-  fireEvent.click(screen.getByRole("button", { name: "GPT-6-Sol" }));
+  fireEvent.click(model(opus));
+  expect(screen.getByRole("button", { name: "High" }).getAttribute("aria-pressed")).toBe("true");
+  fireEvent.click(model(sol));
   expect(screen.getByRole("button", { name: "Medium" }).getAttribute("aria-pressed")).toBe("true");
   expect(screen.getByText(/Effort changed to Medium.*restoring your choice/)).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: /^Claude Code/ }));
+  fireEvent.click(model(opus));
   fireEvent.click(screen.getByRole("button", { name: "Use this agent" }));
   cleanup();
   view(sheet());
-  fireEvent.click(screen.getByRole("button", { name: /^Codex/ }));
-  expect(screen.getByRole("button", { name: "GPT-6-Sol" }).getAttribute("aria-pressed")).toBe("true");
+  fireEvent.click(model(sol));
+  expect(model(sol).getAttribute("aria-pressed")).toBe("true");
   expect(screen.getByRole("button", { name: "Medium" }).getAttribute("aria-pressed")).toBe("true");
 });
 

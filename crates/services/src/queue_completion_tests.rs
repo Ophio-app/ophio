@@ -271,6 +271,186 @@ async fn queue_reorder_refuses_to_move_a_dependency_after_its_dependent() {
     f.close().await;
 }
 
+async fn add_empty_project_queue(f: &Fixture, source: ProjectId, project_id: ProjectId) {
+    let path = f.project_dir().join(project_id.to_string());
+    std::fs::create_dir_all(&path).unwrap();
+    f.hub
+        .write(|tx| {
+            let mut project: Project = tx.read().require("project", source)?;
+            let queue: QueueView = tx.read().require("queue", source)?;
+            project.project_id = project_id;
+            project.name = format!("Project {project_id}");
+            project.host_path = path.to_string_lossy().into_owned();
+            project.active_writer = None;
+            project.auto_start = None;
+            tx.put("project", project_id, &project)?;
+
+            let mut queue = queue;
+            queue.project_id = project_id;
+            queue.revision = 0;
+            queue.writer = None;
+            queue.items.clear();
+            tx.put("queue", project_id, &queue)
+        })
+        .unwrap();
+}
+
+#[tokio::test]
+async fn queue_move_refuses_cycle_through_cross_project_dependencies() {
+    let f = Fixture::new().await;
+    let owner = Caller::local_owner();
+    let project_a = f.project().await;
+    let project_b = ProjectId::new();
+    add_empty_project_queue(&f, project_a, project_b).await;
+    for project in [project_a, project_b] {
+        let (busy, _) = f
+            .task(project, TaskPlacement::StartNow, &owner, false)
+            .await;
+        run_started(&f, busy).await;
+    }
+
+    let queued = TaskPlacement::Queue {
+        position: None,
+        authorization: QueueAuthorization::AskBeforeStart,
+    };
+    let (first, _) = f.task(project_a, queued, &owner, false).await;
+    let (second, _) = f.task(project_a, queued, &owner, false).await;
+    let (foreign, _) = f.task(project_b, queued, &owner, false).await;
+    let item_for = |project, task| {
+        let queue: QueueView = f.hub.read(|r| r.require("queue", project)).unwrap();
+        queue
+            .items
+            .iter()
+            .find(|item| item.task_id == task)
+            .unwrap()
+            .item_id
+    };
+    let first_item = item_for(project_a, first);
+    let second_item = item_for(project_a, second);
+    let foreign_item = item_for(project_b, foreign);
+    macro_rules! submit_edit {
+        ($project:expr, $command:expr) => {{
+            let queue: QueueView = f.hub.read(|r| r.require("queue", $project)).unwrap();
+            f.hub.submit(&owner, edit($command, queue.revision)).await
+        }};
+    }
+
+    // The dependencies alone form the acyclic path first -> foreign -> second.
+    let receipt = submit_edit!(
+        project_a,
+        Command::QueueSetDependencies {
+            item_id: second_item,
+            depends_on: vec![foreign_item],
+        }
+    );
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    let receipt = submit_edit!(
+        project_b,
+        Command::QueueSetDependencies {
+            item_id: foreign_item,
+            depends_on: vec![first_item],
+        }
+    );
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+
+    // Dragging second ahead of first adds second -> first and closes the cycle.
+    let before: QueueView = f.hub.read(|r| r.require("queue", project_a)).unwrap();
+    let first_position = before
+        .items
+        .iter()
+        .position(|item| item.item_id == first_item)
+        .unwrap();
+    let receipt = submit_edit!(
+        project_a,
+        Command::QueueMove {
+            item_id: second_item,
+            position: first_position as u32,
+        }
+    );
+    assert_eq!(
+        receipt.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::Conflict)
+    );
+    assert_eq!(
+        f.hub
+            .read(|r| r.require::<QueueView>("queue", project_a))
+            .unwrap(),
+        before
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn dependency_edit_refuses_cycle_with_pending_queue_order() {
+    let f = Fixture::new().await;
+    let owner = Caller::local_owner();
+    let project_a = f.project().await;
+    let project_b = ProjectId::new();
+    add_empty_project_queue(&f, project_a, project_b).await;
+    for project in [project_a, project_b] {
+        let (busy, _) = f
+            .task(project, TaskPlacement::StartNow, &owner, false)
+            .await;
+        run_started(&f, busy).await;
+    }
+
+    let queued = TaskPlacement::Queue {
+        position: None,
+        authorization: QueueAuthorization::AskBeforeStart,
+    };
+    let (first, _) = f.task(project_a, queued, &owner, false).await;
+    let (second, _) = f.task(project_a, queued, &owner, false).await;
+    let (foreign, _) = f.task(project_b, queued, &owner, false).await;
+    let item_for = |project, task| {
+        let queue: QueueView = f.hub.read(|r| r.require("queue", project)).unwrap();
+        queue
+            .items
+            .iter()
+            .find(|item| item.task_id == task)
+            .unwrap()
+            .item_id
+    };
+    let first_item = item_for(project_a, first);
+    let second_item = item_for(project_a, second);
+    let foreign_item = item_for(project_b, foreign);
+    macro_rules! submit_edit {
+        ($project:expr, $command:expr) => {{
+            let queue: QueueView = f.hub.read(|r| r.require("queue", $project)).unwrap();
+            f.hub.submit(&owner, edit($command, queue.revision)).await
+        }};
+    }
+
+    // Before the attempted edit, foreign -> second; adding second -> first
+    // keeps dependency edges acyclic but closes first -> second from queue order.
+    let receipt = submit_edit!(
+        project_a,
+        Command::QueueSetDependencies {
+            item_id: second_item,
+            depends_on: vec![foreign_item],
+        }
+    );
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    let before: QueueView = f.hub.read(|r| r.require("queue", project_a)).unwrap();
+    let receipt = submit_edit!(
+        project_a,
+        Command::QueueSetDependencies {
+            item_id: first_item,
+            depends_on: vec![second_item],
+        }
+    );
+    assert_eq!(
+        receipt.error.as_ref().map(|error| error.code),
+        Some(ErrorCode::Conflict)
+    );
+    assert_eq!(
+        f.hub
+            .read(|r| r.require::<QueueView>("queue", project_a))
+            .unwrap(),
+        before
+    );
+    f.close().await;
+}
+
 struct WithdrawingControl {
     held: std::sync::Mutex<Vec<ports::MessageRef>>,
     /// How the agent takes a follow-up: held for its next turn unless a test
@@ -334,10 +514,10 @@ async fn holding_task(f: &Fixture, owner: &Caller) -> (TaskId, Arc<WithdrawingCo
     f.hub
         .write(|tx| {
             let mut catalog: Vec<protocol::capability::HarnessInfo> =
-                tx.read().require("meta", "harnesses")?;
+                tx.read().require("meta", crate::CATALOG)?;
             catalog[0].capabilities.cancel_queued_message =
                 Some(protocol::capability::Availability::Available);
-            tx.put("meta", "harnesses", &catalog)
+            tx.put("meta", crate::CATALOG, &catalog)
         })
         .unwrap();
     let control = Arc::new(WithdrawingControl {
@@ -1011,7 +1191,7 @@ async fn a_queued_start_that_cannot_begin_ends_with_its_reason() {
         .unwrap();
     assert!(notes.iter().any(|item| matches!(
         &item.item,
-        TimelineBody::Note { text } if text.starts_with("The agent didn’t start.")
+        TimelineBody::Note { text, .. } if text.starts_with("The agent didn’t start.")
     )));
     assert_eq!(f.harness.starts.load(Ordering::SeqCst), 0);
     f.close().await;
@@ -1555,6 +1735,403 @@ async fn removing_a_task_asks_again_only_of_what_waited_for_it() {
             .unwrap()
             .is_none()
     );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn manual_cross_project_dependencies_reject_cycles_and_withdraw_foreign_followers() {
+    let f = Fixture::new().await;
+    let owner = Caller::local_owner();
+    let project_a = f.project().await;
+    let project_b = ProjectId::new();
+    let project_c = ProjectId::new();
+    let project_b_path = f.project_dir().join("project-b");
+    let project_c_path = f.project_dir().join("project-c");
+    std::fs::create_dir_all(&project_b_path).unwrap();
+    std::fs::create_dir_all(&project_c_path).unwrap();
+    f.hub
+        .write(|tx| {
+            let mut project: Project = tx.read().require("project", project_a)?;
+            let queue: QueueView = tx.read().require("queue", project_a)?;
+            for (project_id, name, path) in [
+                (project_b, "Project B", &project_b_path),
+                (project_c, "Project C", &project_c_path),
+            ] {
+                project.project_id = project_id;
+                project.name = name.into();
+                project.host_path = path.to_string_lossy().into_owned();
+                project.active_writer = None;
+                project.auto_start = None;
+                tx.put("project", project_id, &project)?;
+
+                let mut queue = queue.clone();
+                queue.project_id = project_id;
+                queue.revision = 0;
+                queue.writer = None;
+                queue.items.clear();
+                tx.put("queue", project_id, &queue)?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    for project in [project_a, project_b, project_c] {
+        let (busy, _) = f
+            .task(project, TaskPlacement::StartNow, &owner, false)
+            .await;
+        run_started(&f, busy).await;
+    }
+
+    let queued = TaskPlacement::Queue {
+        position: None,
+        authorization: QueueAuthorization::AutoStart,
+    };
+    let (root, _) = f.task(project_a, queued, &owner, false).await;
+    let (replacement, _) = f.task(project_a, queued, &owner, false).await;
+    let (middle, _) = f.task(project_b, queued, &owner, false).await;
+    let (tail, _) = f.task(project_c, queued, &owner, false).await;
+    let (unrelated, _) = f.task(project_c, queued, &owner, false).await;
+    let item_for = |project, task| {
+        let queue: QueueView = f.hub.read(|r| r.require("queue", project)).unwrap();
+        queue
+            .items
+            .iter()
+            .find(|item| item.task_id == task)
+            .unwrap()
+            .item_id
+    };
+    let root_item = item_for(project_a, root);
+    let replacement_item = item_for(project_a, replacement);
+    let middle_item = item_for(project_b, middle);
+    let tail_item = item_for(project_c, tail);
+    let unrelated_item = item_for(project_c, unrelated);
+    let authorization = |project, item_id| {
+        let queue: QueueView = f.hub.read(|r| r.require("queue", project)).unwrap();
+        queue
+            .items
+            .iter()
+            .find(|item| item.item_id == item_id)
+            .unwrap()
+            .authorization
+    };
+    let has_permit = |item_id| {
+        f.hub
+            .read(|r| r.get::<crate::runs::QueuePermit>("queue_permit", item_id))
+            .unwrap()
+            .is_some()
+    };
+    macro_rules! submit_edit {
+        ($project:expr, $command:expr) => {{
+            let queue: QueueView = f.hub.read(|r| r.require("queue", $project)).unwrap();
+            f.hub.submit(&owner, edit($command, queue.revision)).await
+        }};
+    }
+
+    let receipt = submit_edit!(
+        project_b,
+        Command::QueueSetDependencies {
+            item_id: middle_item,
+            depends_on: vec![root_item],
+        }
+    );
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    let receipt = submit_edit!(
+        project_c,
+        Command::QueueSetDependencies {
+            item_id: tail_item,
+            depends_on: vec![middle_item],
+        }
+    );
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+
+    // The path spans three projects: root -> tail -> middle -> root.
+    let cycle = submit_edit!(
+        project_a,
+        Command::QueueSetDependencies {
+            item_id: root_item,
+            depends_on: vec![tail_item],
+        }
+    );
+    assert_eq!(cycle.error.unwrap().code, ErrorCode::Conflict);
+
+    for (project, item_id) in [(project_b, middle_item), (project_c, tail_item)] {
+        let receipt = submit_edit!(
+            project,
+            Command::QueueSetAuthorization {
+                item_id,
+                authorization: QueueAuthorization::AutoStart,
+            }
+        );
+        assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    }
+    assert!(has_permit(middle_item));
+    assert!(has_permit(tail_item));
+    assert!(has_permit(unrelated_item));
+
+    // Editing a predecessor revokes permissions through foreign queue hops.
+    let receipt = submit_edit!(
+        project_b,
+        Command::QueueSetDependencies {
+            item_id: middle_item,
+            depends_on: vec![replacement_item],
+        }
+    );
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    assert_eq!(
+        authorization(project_b, middle_item),
+        QueueAuthorization::AskBeforeStart
+    );
+    assert_eq!(
+        authorization(project_c, tail_item),
+        QueueAuthorization::AskBeforeStart
+    );
+    assert_eq!(
+        authorization(project_c, unrelated_item),
+        QueueAuthorization::AutoStart
+    );
+    assert!(!has_permit(middle_item));
+    assert!(!has_permit(tail_item));
+    assert!(has_permit(unrelated_item));
+
+    for (project, item_id) in [(project_b, middle_item), (project_c, tail_item)] {
+        let receipt = submit_edit!(
+            project,
+            Command::QueueSetAuthorization {
+                item_id,
+                authorization: QueueAuthorization::AutoStart,
+            }
+        );
+        assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    }
+    assert!(has_permit(middle_item));
+    assert!(has_permit(tail_item));
+
+    // Removing that predecessor also withdraws every foreign follower.
+    let receipt = submit_edit!(
+        project_a,
+        Command::QueueRemove {
+            item_id: replacement_item,
+        }
+    );
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    assert_eq!(
+        authorization(project_b, middle_item),
+        QueueAuthorization::AskBeforeStart
+    );
+    assert_eq!(
+        authorization(project_c, tail_item),
+        QueueAuthorization::AskBeforeStart
+    );
+    assert_eq!(
+        authorization(project_c, unrelated_item),
+        QueueAuthorization::AutoStart
+    );
+    assert!(!has_permit(middle_item));
+    assert!(!has_permit(tail_item));
+    assert!(has_permit(unrelated_item));
+
+    f.close().await;
+}
+
+#[tokio::test]
+async fn queue_move_withdraws_foreign_followers_but_preserves_run_all_permission() {
+    let f = Fixture::new().await;
+    let owner = Caller::local_owner();
+    let project_a = f.project().await;
+    let project_b = ProjectId::new();
+    let project_b_path = f.project_dir().join("project-b");
+    std::fs::create_dir_all(&project_b_path).unwrap();
+    f.hub
+        .write(|tx| {
+            let mut project: Project = tx.read().require("project", project_a)?;
+            let mut queue: QueueView = tx.read().require("queue", project_a)?;
+            project.project_id = project_b;
+            project.name = "Project B".into();
+            project.host_path = project_b_path.to_string_lossy().into_owned();
+            project.active_writer = None;
+            project.auto_start = None;
+            tx.put("project", project_b, &project)?;
+            queue.project_id = project_b;
+            queue.revision = 0;
+            queue.writer = None;
+            queue.items.clear();
+            tx.put("queue", project_b, &queue)
+        })
+        .unwrap();
+    for project in [project_a, project_b] {
+        let (busy, _) = f
+            .task(project, TaskPlacement::StartNow, &owner, false)
+            .await;
+        run_started(&f, busy).await;
+    }
+
+    let queued = TaskPlacement::Queue {
+        position: None,
+        authorization: QueueAuthorization::AutoStart,
+    };
+    let (target, _) = f.task(project_a, queued, &owner, false).await;
+    let (sibling, _) = f.task(project_a, queued, &owner, false).await;
+    let (run_all_follower, _) = f.task(project_b, queued, &owner, false).await;
+    let (manual_follower, _) = f.task(project_b, queued, &owner, false).await;
+    let (unrelated, _) = f.task(project_b, queued, &owner, false).await;
+    let item_for = |project, task_id| {
+        let queue: QueueView = f.hub.read(|r| r.require("queue", project)).unwrap();
+        queue
+            .items
+            .iter()
+            .find(|item| item.task_id == task_id)
+            .unwrap()
+            .item_id
+    };
+    let target_item = item_for(project_a, target);
+    let sibling_item = item_for(project_a, sibling);
+    let run_all_follower_item = item_for(project_b, run_all_follower);
+    let manual_follower_item = item_for(project_b, manual_follower);
+    let unrelated_item = item_for(project_b, unrelated);
+    for item_id in [run_all_follower_item, manual_follower_item] {
+        let queue: QueueView = f.hub.read(|r| r.require("queue", project_b)).unwrap();
+        let receipt = f
+            .hub
+            .submit(
+                &owner,
+                edit(
+                    Command::QueueSetDependencies {
+                        item_id,
+                        depends_on: vec![target_item],
+                    },
+                    queue.revision,
+                ),
+            )
+            .await;
+        assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    }
+
+    let install_run_all = |project_id, fixes: Vec<TaskId>| {
+        let running = crate::github_run::Running {
+            view: protocol::github::IssueRun {
+                started_at: f.clock.now(),
+                fixes: fixes
+                    .iter()
+                    .enumerate()
+                    .map(|(index, task_id)| protocol::github::RunFix {
+                        number: index as u64 + 1,
+                        task_id: *task_id,
+                    })
+                    .collect(),
+                sorting: None,
+                paused: false,
+                ended_at: None,
+                stopped: false,
+                origin: None,
+            },
+            by: owner.principal,
+            paused_tasks: Vec::new(),
+            starting_since: None,
+            calm: false,
+            told: None,
+            earlier: Vec::new(),
+            other_origins: Vec::new(),
+            sorts: Vec::new(),
+        };
+        f.hub
+            .write(|tx| {
+                tx.put(crate::github_run::RUN, project_id, &running)?;
+                Ok(())
+            })
+            .unwrap();
+    };
+    install_run_all(project_a, vec![target, sibling]);
+    install_run_all(project_b, vec![run_all_follower]);
+
+    let queue_a: QueueView = f.hub.read(|r| r.require("queue", project_a)).unwrap();
+    let moved = f
+        .hub
+        .submit(
+            &owner,
+            edit(
+                Command::QueueMove {
+                    item_id: sibling_item,
+                    position: 0,
+                },
+                queue_a.revision,
+            ),
+        )
+        .await;
+    assert_eq!(moved.status, ReceiptStatus::Accepted, "{moved:?}");
+    let authorization = |project, item_id| {
+        let queue: QueueView = f.hub.read(|r| r.require("queue", project)).unwrap();
+        queue
+            .items
+            .iter()
+            .find(|item| item.item_id == item_id)
+            .unwrap()
+            .authorization
+    };
+    let has_permit = |item_id| {
+        f.hub
+            .read(|r| r.get::<crate::runs::QueuePermit>("queue_permit", item_id))
+            .unwrap()
+            .is_some()
+    };
+
+    // The move revokes the manual follower. Run all's standing go-ahead for
+    // its own fix survives, matching the established local behavior.
+    assert_eq!(
+        authorization(project_b, manual_follower_item),
+        QueueAuthorization::AskBeforeStart
+    );
+    assert!(!has_permit(manual_follower_item));
+    assert_eq!(
+        authorization(project_b, run_all_follower_item),
+        QueueAuthorization::AutoStart
+    );
+    assert!(has_permit(run_all_follower_item));
+    assert_eq!(
+        authorization(project_b, unrelated_item),
+        QueueAuthorization::AutoStart
+    );
+    assert!(has_permit(unrelated_item));
+
+    let queue_a: QueueView = f.hub.read(|r| r.require("queue", project_a)).unwrap();
+    let edited = f
+        .hub
+        .submit(
+            &owner,
+            edit(
+                Command::QueueEditPrompt {
+                    item_id: target_item,
+                    prompt: "Use the updated request".into(),
+                },
+                queue_a.revision,
+            ),
+        )
+        .await;
+    assert_eq!(edited.status, ReceiptStatus::Accepted, "{edited:?}");
+    assert_eq!(
+        authorization(project_a, target_item),
+        QueueAuthorization::AskBeforeStart
+    );
+    assert!(!has_permit(target_item));
+    assert_eq!(
+        authorization(project_b, run_all_follower_item),
+        QueueAuthorization::AskBeforeStart
+    );
+    assert!(!has_permit(run_all_follower_item));
+    assert_eq!(
+        authorization(project_b, manual_follower_item),
+        QueueAuthorization::AskBeforeStart
+    );
+    assert!(!has_permit(manual_follower_item));
+    assert_eq!(
+        authorization(project_a, sibling_item),
+        QueueAuthorization::AutoStart
+    );
+    assert!(has_permit(sibling_item));
+    assert_eq!(
+        authorization(project_b, unrelated_item),
+        QueueAuthorization::AutoStart
+    );
+    assert!(has_permit(unrelated_item));
+
     f.close().await;
 }
 

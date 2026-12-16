@@ -509,7 +509,6 @@ impl CompanionHub {
             FileDelivery::Taildrop { device } => {
                 let mut command = quiet(tailscale());
                 command.env(ports::tailscale::AS_CLI.0, ports::tailscale::AS_CLI.1);
-                command.env(ports::tailscale::AS_CLI.0, ports::tailscale::AS_CLI.1);
                 command.args(["file", "cp", "--name", &name]);
                 command.arg(&blob).arg(format!("{device}:"));
                 finish(command, Duration::from_secs(300), "Taildrop").await?;
@@ -871,11 +870,29 @@ pub(crate) fn waited_on(
     project_id: ProjectId,
     task_id: TaskId,
 ) -> store::Result<Vec<String>> {
+    waiting(r, project_id, task_id, |i| i.title.clone())
+}
+
+/// The ids of the items [`waited_on`] names.
+pub(crate) fn waited_on_ids(
+    r: &store::Read<'_>,
+    project_id: ProjectId,
+    task_id: TaskId,
+) -> store::Result<Vec<String>> {
+    waiting(r, project_id, task_id, |i| i.item_id.clone())
+}
+
+fn waiting(
+    r: &store::Read<'_>,
+    project_id: ProjectId,
+    task_id: TaskId,
+    each: impl Fn(&ChecklistItem) -> String,
+) -> store::Result<Vec<String>> {
     Ok(r.get::<Checklist>(CHECKLIST, project_id)?
         .map(|l| {
             l.items()
                 .filter(|i| !i.is_done() && i.waiting.is_some() && i.task_id == Some(task_id))
-                .map(|i| i.title.clone())
+                .map(each)
                 .collect()
         })
         .unwrap_or_default())
@@ -1958,9 +1975,10 @@ async fn copy_into(
             let _ = tokio::fs::remove_file(&partial).await;
             return Err(unavailable(e));
         }
-        tokio::fs::rename(&partial, &to)
-            .await
-            .map_err(unavailable)?;
+        if let Err(e) = tokio::fs::rename(&partial, &to).await {
+            let _ = tokio::fs::remove_file(&partial).await;
+            return Err(unavailable(e));
+        }
         return Ok(to);
     }
     Err(error(
@@ -1976,13 +1994,13 @@ async fn same(path: &Path, sha256: &str) -> bool {
         .is_ok_and(|bytes| crate::transfers::hex(&sha2::Sha256::digest(&bytes)) == sha256)
 }
 
-/// A program run without a window or input, stopped with Ophio.
 /// The Tailscale program, where its installer put it; by name when it isn't
 /// found, so the failure says Tailscale couldn't be started.
 fn tailscale() -> std::ffi::OsString {
     ports::tailscale::program().map_or_else(|| "tailscale".into(), Into::into)
 }
 
+/// A program run without a window or input, stopped with Ophio.
 fn quiet(program: impl AsRef<std::ffi::OsStr>) -> tokio::process::Command {
     let mut command = tokio::process::Command::new(program);
     command

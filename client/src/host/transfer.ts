@@ -62,6 +62,8 @@ export class TransferError extends Error {
     readonly resumable: boolean,
     /** Download bytes received so far, to pass back as `resume.received`. */
     readonly partial: Blob | null = null,
+    /** A failed final response doesn't say whether the upload was put in place. */
+    readonly unconfirmed = false,
   ) {
     super(message);
   }
@@ -80,7 +82,7 @@ export async function upload(ctx: Ctx, o: UploadOptions): Promise<UploadResult> 
       { label: o.label, ...(o.commandId ? { commandId: o.commandId } : {}) },
     );
     const result = await commandResult(ctx.session, r);
-    if (result?.kind !== "transfer") throw new TransferError("The computer didn’t start the transfer.", null, false);
+    if (result?.kind !== "transfer") throw new TransferError("The computer hasn’t confirmed the upload declaration.", null, !!o.commandId);
     transferId = result.transfer.transfer_id;
   }
   await o.onDeclared?.(transferId);
@@ -101,7 +103,10 @@ async function send(link: TransferLink, id: string, sha256: string, o: UploadOpt
     if (start.type === "failed") throw new TransferError(start.reason, id, false);
     if (start.type !== "resume_at") throw new TransferError("Unexpected reply from the computer.", id, true);
     const size = o.blob.size;
-    for (let at = Number(start.offset); at < size; ) {
+    const offset = Number(start.offset);
+    if (!Number.isSafeInteger(offset) || offset < 0 || offset > size)
+      throw new TransferError("The computer couldn’t verify where this upload should continue.", id, false, null, true);
+    for (let at = offset; at < size; ) {
       if (o.signal?.aborted) {
         link.send({ type: "cancel", transfer_id: id });
         throw new TransferError("Cancelled.", id, false);
@@ -115,7 +120,7 @@ async function send(link: TransferLink, id: string, sha256: string, o: UploadOpt
     }
     if (!link.send({ type: "finish", transfer_id: id })) throw new TransferError("Not connected.", id, true);
     const done = await frames.next(o.signal);
-    if (done.type === "failed") throw new TransferError(done.reason, id, false);
+    if (done.type === "failed") throw new TransferError(done.reason, id, false, null, true);
     if (done.type !== "completed") throw new TransferError("Unexpected reply from the computer.", id, true);
     if (done.sha256 !== sha256) throw new TransferError("The computer received different bytes.", id, false);
     return { transferId: id, sha256, artifactId: done.artifact_id };
@@ -266,9 +271,11 @@ class FrameQueue {
           const state = e.state;
           if (state.state !== "offline" && state.state !== "failed") return;
           const missing = state.state === "offline" && state.code === "not_found";
+          const unconfirmed = state.state === "offline" && state.code === "outcome_unknown";
           const reason = state.state === "offline" ? state.reason : state.detail;
           const said = /[.!?…]$/.test(reason.trim()) ? reason.trim() : `${reason.trim()}.`;
-          const err = new TransferError(`${said} ${missing ? "Start a new transfer." : "Resolve this, then retry to continue where it stopped."}`, id, !missing);
+          const guidance = missing ? " Start a new transfer." : unconfirmed ? "" : " Resolve this, then retry to continue where it stopped.";
+          const err = new TransferError(`${said}${guidance}`, id, !missing && !unconfirmed, null, unconfirmed);
           this.#connectionError = err;
           this.#onlineWaiters.splice(0).forEach((w) => w(err));
           this.#waiters.splice(0).forEach((w) => w(err));
@@ -295,9 +302,10 @@ class FrameQueue {
   }
 
   next(signal?: AbortSignal): Promise<TransferServerFrame> {
-    if (this.#connectionError) return Promise.reject(this.#connectionError);
+    // The final receipt can be delivered in the same batch as the close.
     const f = this.#queue.shift();
     if (f) return Promise.resolve(f);
+    if (this.#connectionError) return Promise.reject(this.#connectionError);
     return withTimeout(
       new Promise<TransferServerFrame>((resolve, reject) =>
         this.#waiters.push((x) => (x instanceof Error ? reject(x) : resolve(x))),

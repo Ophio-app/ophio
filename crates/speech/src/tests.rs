@@ -68,6 +68,54 @@ async fn bounds_are_explicit_and_rejected_input_does_not_advance_clock() {
 }
 
 #[tokio::test]
+async fn empty_and_quiet_sessions_finish_without_waiting_for_inference() {
+    let engine = engine(Box::new(FakeDecoder));
+    // Include a complete 20 ms frame and a partial frame, all below the energy gate.
+    let quiet: Vec<i16> = (0..357)
+        .map(|i| if i % 2 == 0 { 50 } else { -50 })
+        .collect();
+    for samples in [&[][..], &quiet[..]] {
+        let mut session = engine.start(None).await.unwrap();
+        assert!(session.push_pcm(samples).await.unwrap().is_empty());
+        let _busy = engine
+            .shared
+            .as_ref()
+            .unwrap()
+            .inference
+            .acquire()
+            .await
+            .unwrap();
+        let segments = tokio::time::timeout(std::time::Duration::from_secs(1), session.finish())
+            .await
+            .expect("gated audio requires no inference")
+            .unwrap();
+        assert!(segments.is_empty());
+        assert!(session.finish().await.unwrap().is_empty());
+        assert!(session.push_pcm(&[0]).await.is_err());
+    }
+}
+
+#[tokio::test]
+async fn audible_tail_shorter_than_a_frame_is_decoded_at_finish() {
+    let engine = engine(Box::new(FakeDecoder));
+    let mut session = engine.start(None).await.unwrap();
+    assert!(
+        session
+            .push_pcm(&[1200, -1200].repeat(80))
+            .await
+            .unwrap()
+            .is_empty()
+    );
+    let segments = session.finish().await.unwrap();
+    let [segment] = segments.as_slice() else {
+        panic!("expected one segment, got {segments:?}");
+    };
+    assert_eq!(segment.text, "test words");
+    assert!(segment.is_final);
+    assert_eq!((segment.start_ms, segment.end_ms), (0, 10));
+}
+
+#[tokio::test]
 async fn dropping_an_in_flight_future_cancels_decoder_and_poisoned_session() {
     struct Blocking {
         entered: Option<tokio::sync::oneshot::Sender<()>>,

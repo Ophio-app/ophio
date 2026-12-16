@@ -22,6 +22,7 @@ impl Repo {
             .submit(
                 &Caller::local_owner(),
                 CommandEnvelope::new(Command::CreateTask {
+                    goal: false,
                     origin: None,
                     from_chat: None,
                     github: None,
@@ -44,6 +45,7 @@ impl Repo {
                     place: None,
                     browser: None,
                     conversation: None,
+                    continue_outside: None,
                     access: None,
                     review: None,
                 }),
@@ -544,6 +546,7 @@ async fn a_held_chat_plans_only_within_its_access() {
         .submit(
             &owner,
             CommandEnvelope::new(Command::CreateTask {
+                goal: false,
                 origin: None,
                 from_chat: None,
                 github: None,
@@ -566,6 +569,7 @@ async fn a_held_chat_plans_only_within_its_access() {
                 place: None,
                 browser: None,
                 conversation: Some(true),
+                continue_outside: None,
                 access: Some(access.clone()),
                 review: None,
             }),

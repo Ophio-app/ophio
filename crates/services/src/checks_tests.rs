@@ -423,6 +423,34 @@ async fn saving_and_querying_uses_computed_facts_and_tracks_changed_inputs() {
 }
 
 #[tokio::test]
+async fn a_missing_project_folder_reports_inputs_changed_without_hiding_the_list() {
+    let f = Fixture::new().await;
+    let project_id = f.project().await;
+    std::fs::write(f.project_dir().join("check.sh"), "first version").unwrap();
+    let mut check = check();
+    check.inputs = vec!["check.sh".into()];
+    let job_id = save(&f, project_id, 0, check.clone()).await;
+    stop(&f, job_id).await;
+    std::fs::remove_dir_all(f.project_dir()).unwrap();
+    // The folder can't be read, so its inputs can't be confirmed unchanged.
+    let view = list(&f, project_id).await;
+    assert_eq!(view.checks[0].inputs_changed, vec!["check.sh"]);
+    let QueryData::ChecksList { projects, .. } = f
+        .hub
+        .query(
+            &Caller::local_owner(),
+            Query::ChecksList { project_id: None },
+        )
+        .await
+        .unwrap()
+    else {
+        panic!("Expected checks");
+    };
+    assert!(projects.iter().any(|view| view.project_id == project_id));
+    f.close().await;
+}
+
+#[tokio::test]
 async fn a_persons_saved_check_is_approved_at_once_while_the_project_is_working() {
     let f = Fixture::new().await;
     let project_id = f.project().await;

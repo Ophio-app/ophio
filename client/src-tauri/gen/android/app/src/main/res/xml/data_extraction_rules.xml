@@ -1,7 +1,10 @@
 <?xml version="1.0" encoding="utf-8"?>
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 <!-- Paired computers, cached transcripts and pending sends stay on this phone.
-     A new phone pairs again; its device keys cannot move with the data. -->
+     A new phone pairs again; its device keys cannot move with the data.
+     The database and shared preference exclusions also cover UnifiedPush keys
+     (unifiedpush-connector, unifiedpush.connector.xml) and our private push
+     registration preferences (alert-push.xml). -->
 <data-extraction-rules>
     <cloud-backup>
         <exclude domain="root" path="." />

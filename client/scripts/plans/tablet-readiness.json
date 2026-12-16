@@ -1118,66 +1118,11 @@
     ]
   },
   {
-    "name": "desktop-saved-text",
-    "scale": 1,
-    "steps": [
-      [
-        "click",
-        "Control"
-      ],
-      [
-        "wait",
-        500
-      ],
-      [
-        "click",
-        "Watch HDMI-A-1"
-      ],
-      [
-        "wait",
-        700
-      ],
-      [
-        "click",
-        "Enable control"
-      ],
-      [
-        "wait",
-        600
-      ],
-      [
-        "click",
-        "Keyboard"
-      ],
-      [
-        "fill",
-        "Text for the computer",
-        "Caf\u00e9 \u65e5\u672c\u8a9e \u2014 a saved message"
-      ],
-      [
-        "eval",
-        "window.__sim.control.refuseText('\u00e9\u65e5\u672c\u8a9e', true)"
-      ],
-      [
-        "click",
-        "Send text"
-      ],
-      [
-        "wait",
-        400
-      ],
-      [
-        "eval",
-        "const p=document.querySelector('.control-saved-text');if(!p)throw Error('Saved text missing');p.scrollIntoView({block:'center'})"
-      ]
-    ]
-  },
-  {
     "name": "control-output-age",
     "scale": 1,
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -1185,8 +1130,28 @@
         700
       ],
       [
+        "click",
+        "Terminals",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      [
+        "wait",
+        200
+      ],
+      [
         "eval",
-        "const s=document.getElementById('control-terminals');if(!s)throw Error('Terminals missing');s.scrollIntoView();if(!s.closest('section').textContent.includes('Output'))throw Error('Output age missing')"
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      [
+        "wait",
+        200
+      ],
+      [
+        "eval",
+        "if(!document.querySelector('.control-part')?.textContent.includes('Output'))throw Error('Output age missing')"
       ]
     ]
   }

@@ -13,6 +13,32 @@ it.each(cases)("scrubs the shared Rust case %s", (input, want) => expect(scrub(i
 it("cuts scrubbed messages at the Rust character boundary", () => {
   expect(scrub("🙂".repeat(161))).toBe("🙂".repeat(160) + "…");
 });
+it.each([
+  ["opening quotes", "“".repeat(300_000)],
+  ["dots before a letter", ".".repeat(300_000) + "a"],
+  ["one long word", "x".repeat(300_000)],
+])("scrubs a long message of %s quickly, to a short result", (_, text) => {
+  // Another computer can send a message of any length; these once took minutes.
+  const started = performance.now();
+  const out = scrub(text)!;
+  expect(performance.now() - started).toBeLessThan(200);
+  expect(Array.from(out).length).toBeLessThanOrEqual(limits.MAX_REPORT_CODE + 1);
+  expect(out.endsWith("…")).toBe(true);
+});
+it("reads a message only up to the limit, keeping what is read the same", () => {
+  expect(scrub("“".repeat(300_000))).toBe("“".repeat(limits.MAX_REPORT_CODE) + "…");
+  const words = "word ".repeat(limits.MAX_SCRUB_INPUT / 5);
+  expect(scrub(words)).toBe(words.slice(0, limits.MAX_REPORT_CODE) + "…");
+  // A pair of quotes closing past the cut still hides what is between them.
+  expect(scrub(`see ‘${"a ".repeat(limits.MAX_SCRUB_INPUT)}’`)).toBe('see "…"…');
+  // A word that runs past it is left out: half an address is still an address.
+  const path = "/" + "d/".repeat((limits.MAX_SCRUB_INPUT - 4) / 2);
+  expect(scrub(`${path} sam.smith@example.com`)).toBe("<path>…");
+  expect(scrub(`${path} sa`)).toBe("<path> sa");
+  // Characters outside the basic plane count once, as in Rust.
+  expect(scrub("🙂".repeat(limits.MAX_SCRUB_INPUT))).toBe("🙂".repeat(limits.MAX_REPORT_CODE) + "…");
+  expect(scrub(`${"🙂 ".repeat(limits.MAX_SCRUB_INPUT / 2 - 1)}x`)).toBe("🙂 ".repeat(limits.MAX_REPORT_CODE / 2) + "…");
+});
 it("matches the Rust limits", async () => {
   const fs = await vi.importActual<{ readFileSync(path: string, encoding: string): string }>("node:fs");
   const contract = fs.readFileSync("../crates/protocol/src/reports.rs", "utf8");

@@ -1,16 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Øphio's own copies of Claude Code and Codex, kept at their makers' newest
-//! release when the owner turns that on (see [`ports::agent_copy`]).
+//! Øphio's own copies of Claude Code, Codex and Antigravity, kept at their
+//! makers' newest release when the owner turns that on (see [`ports::agent_copy`]).
 //!
-//! Both makers publish each release's programs on the npm registry, one
-//! package per system. A copy is the package for this computer's system,
-//! downloaded only from the registry, checked against the checksum the
-//! registry publishes, unpacked as plain files and folders inside the agent's
-//! folder, and started once with `--version` before tasks use it. The copy
-//! before stays beside it for tasks already running, until the next update.
+//! Claude Code and Codex publish on the npm registry; Antigravity publishes
+//! a Google manifest per system. A copy is downloaded only from its official
+//! source, checked against the published checksum, and started once with
+//! `--version` before tasks use it. The previous copy stays beside it for
+//! tasks already running, until the next update.
 use crate::{agent_release_notes, identity};
 use async_trait::async_trait;
 use base64::Engine as _;
+use harness_acp::antigravity;
 use ports::agent_copy::{self, AgentUpdater, CopyState};
 use protocol::capability::HarnessKind;
 use sha2::{Digest, Sha512};
@@ -24,6 +24,10 @@ use std::{
 use tokio::io::AsyncWriteExt;
 
 pub const REGISTRY: &str = "https://registry.npmjs.org";
+const ANTIGRAVITY_MANIFESTS: &str =
+    "https://antigravity-cli-auto-updater-974169037036.us-central1.run.app/manifests";
+const ANTIGRAVITY_DOWNLOADS: &str =
+    "https://storage.googleapis.com/antigravity-public/antigravity-cli/";
 /// In an agent's folder: the version tasks started with before the current
 /// one, kept until the next update.
 const PREVIOUS: &str = "previous";
@@ -37,7 +41,7 @@ const METADATA_LIMIT: u64 = 1 << 20;
 const STALL: Duration = Duration::from_secs(60);
 const START_LIMIT: Duration = Duration::from_secs(30);
 
-const UNSUPPORTED: &str = "Øphio cannot update agents on this system. Update the agent on the computer using its maker's instructions.";
+const UNSUPPORTED: &str = "Øphio cannot update this agent on this system. Update it on the computer using its maker's instructions.";
 const PINNED: &str = "This agent uses a program chosen by path. Update that program on the computer; Øphio will not replace it.";
 const CLAUDE_NOTES: &str =
     "https://raw.githubusercontent.com/anthropics/claude-code/main/CHANGELOG.md";
@@ -110,6 +114,19 @@ impl Platform {
             exe,
         })
     }
+
+    fn antigravity_manifest(self) -> Option<&'static str> {
+        Some(match (self.os, self.arch, self.musl) {
+            ("linux", "x64", false) => "linux_amd64",
+            ("linux", "arm64", false) => "linux_arm64",
+            ("linux", "x64", true) => "linux_amd64_musl",
+            ("linux", "arm64", true) => "linux_arm64_musl",
+            ("darwin", "x64", _) => "darwin_amd64",
+            ("darwin", "arm64", _) => "darwin_arm64",
+            ("win32", "x64", _) => "windows_amd64",
+            _ => return None,
+        })
+    }
 }
 
 /// One agent Øphio can keep a copy of.
@@ -118,8 +135,8 @@ pub struct Agent {
     pub kind: HarnessKind,
     /// Its folder under the copies' root.
     pub folder: &'static str,
-    /// The npm package whose `latest` names each system's package.
-    pub package: &'static str,
+    /// For npm releases, the package whose `latest` names each system's package.
+    package: Option<&'static str>,
     /// Whether the computer has the agent's own program.
     pub installed: fn() -> bool,
 }
@@ -128,41 +145,81 @@ impl Agent {
     pub const CLAUDE: Self = Self {
         kind: HarnessKind::ClaudeCode,
         folder: "claude",
-        package: "@anthropic-ai/claude-code",
+        package: Some("@anthropic-ai/claude-code"),
         installed: || harness_claude::installed().is_some(),
     };
     pub const CODEX: Self = Self {
         kind: HarnessKind::Codex,
         folder: "codex",
-        package: "@openai/codex",
+        package: Some("@openai/codex"),
         installed: || harness_codex::installed().is_some(),
     };
 
-    /// The key in `latest`'s `optionalDependencies` for this system.
-    fn system_package(&self, platform: Platform) -> String {
+    pub const ANTIGRAVITY: Self = Self {
+        kind: HarnessKind::Antigravity,
+        folder: "antigravity",
+        package: None,
+        installed: || antigravity::installed().is_some(),
+    };
+
+    fn supports(&self, platform: Platform) -> bool {
+        self.package.is_some() || platform.antigravity_manifest().is_some()
+    }
+    /// The key in npm `latest`'s `optionalDependencies` for this system.
+    fn system_package(&self, platform: Platform) -> Option<String> {
+        let package = self.package?;
         let musl = if platform.musl && self.kind == HarnessKind::ClaudeCode {
             "-musl"
         } else {
             ""
         };
-        format!("{}-{}-{}{musl}", self.package, platform.os, platform.arch)
+        Some(format!("{package}-{}-{}{musl}", platform.os, platform.arch))
     }
+
     /// The program inside the unpacked package.
     fn program(&self, platform: Platform) -> String {
         match self.kind {
             HarnessKind::Codex => format!("vendor/{}/bin/codex{}", platform.triple, platform.exe),
+            HarnessKind::Antigravity => format!("antigravity{}", platform.exe),
             _ => format!("claude{}", platform.exe),
         }
     }
     fn env(&self) -> Vec<(String, String)> {
-        match self.kind {
-            HarnessKind::ClaudeCode => agent_copy::CLAUDE_ENV
-                .iter()
-                .map(|(key, value)| ((*key).into(), (*value).into()))
-                .collect(),
-            _ => Vec::new(),
-        }
+        let env: &[(&str, &str)] = match self.kind {
+            HarnessKind::ClaudeCode => &agent_copy::CLAUDE_ENV,
+            HarnessKind::Antigravity => &[antigravity::NO_SELF_UPDATE],
+            _ => &[],
+        };
+        env.iter()
+            .map(|(key, value)| ((*key).into(), (*value).into()))
+            .collect()
     }
+}
+
+struct Release {
+    version: String,
+    source: ReleaseSource,
+}
+
+enum ReleaseSource {
+    Npm {
+        package: &'static str,
+        latest: serde_json::Value,
+    },
+    Google(Download),
+}
+
+struct Download {
+    url: String,
+    sha512: Vec<u8>,
+    layout: Layout,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Layout {
+    Npm,
+    AntigravityTar,
+    AntigravityExe,
 }
 
 #[derive(Debug)]
@@ -171,7 +228,9 @@ pub struct NpmUpdater {
     registry: String,
     platform: Option<Platform>,
     agents: Vec<Agent>,
-    client: reqwest::Client,
+    client: Option<reqwest::Client>,
+    antigravity_manifests: String,
+    antigravity_downloads: String,
     /// Serializes checks and downloads. Retention never depends on a restart.
     applied: tokio::sync::Mutex<()>,
     pinned: Vec<HarnessKind>,
@@ -189,7 +248,7 @@ impl NpmUpdater {
             root,
             REGISTRY.into(),
             Platform::detect(),
-            vec![Agent::CLAUDE, Agent::CODEX],
+            vec![Agent::CLAUDE, Agent::CODEX, Agent::ANTIGRAVITY],
         )
     }
     pub fn with(
@@ -201,16 +260,18 @@ impl NpmUpdater {
         let client = reqwest::Client::builder()
             .user_agent(concat!("ophio/", env!("CARGO_PKG_VERSION")))
             .connect_timeout(Duration::from_secs(15))
-            // Registry programs and official notes never redirect to another source.
+            // Programs and official notes never redirect to another source.
             .redirect(reqwest::redirect::Policy::none())
             .build()
-            .unwrap_or_default();
+            .ok();
         Self {
             root,
             registry: registry.trim_end_matches('/').into(),
             platform,
             agents,
             client,
+            antigravity_manifests: ANTIGRAVITY_MANIFESTS.into(),
+            antigravity_downloads: ANTIGRAVITY_DOWNLOADS.into(),
             applied: tokio::sync::Mutex::new(()),
             pinned: Vec::new(),
             observed: std::sync::Mutex::new(Vec::new()),
@@ -241,20 +302,26 @@ impl NpmUpdater {
         if !pinned
             && version.is_none()
             && !(agent.installed)()
-            && self.observed_version(agent.kind).is_none()
+            // A previously observed version alone is not evidence that agy
+            // is still installed. Keep any copy already made, as for Codex.
+            && (agent.kind == HarnessKind::Antigravity
+                || self.observed_version(agent.kind).is_none())
         {
             return None;
         }
+        let supported = self
+            .platform
+            .is_some_and(|platform| agent.supports(platform));
         Some(CopyState {
             harness: agent.kind,
             version,
             latest_version: None,
-            update_supported: !pinned && self.platform.is_some(),
+            update_supported: !pinned && supported,
             released_models: Vec::new(),
             checked: false,
             problem: if pinned {
                 Some(PINNED.into())
-            } else if self.platform.is_none() {
+            } else if !supported {
                 Some(UNSUPPORTED.into())
             } else {
                 None
@@ -273,24 +340,20 @@ impl NpmUpdater {
 
     async fn agent(&self, agent: &Agent, install: bool) -> Option<CopyState> {
         let mut state = self.state(agent)?;
-        // Updating pinned or unsupported installations cannot do anything useful.
-        // A separate check can still read their latest release metadata.
-        if install && !state.update_supported {
+        // A separate check can read npm metadata on unsupported hosts, but
+        // Google publishes only per-platform manifests.
+        let platform = self.platform.filter(|platform| agent.supports(*platform));
+        if (install && !state.update_supported) || (agent.package.is_none() && platform.is_none()) {
             return Some(state);
         }
-        let latest = match self.document(agent.package, "latest").await {
+        let latest = match self.latest(agent, platform).await {
             Ok(latest) => latest,
             Err(problem) => {
                 state.problem = Some(problem.into());
                 return Some(state);
             }
         };
-        let Some(version) = text(&latest, &["version"])
-            .and_then(|v| agent_copy::normalized_version(agent.kind, &v))
-        else {
-            state.problem = Some(UNREADABLE.into());
-            return Some(state);
-        };
+        let version = &latest.version;
         state.latest_version = Some(version.clone());
         state.checked = true;
         let installed = state
@@ -298,18 +361,18 @@ impl NpmUpdater {
             .clone()
             .or_else(|| self.observed_version(agent.kind));
         if !install && let Some(installed) = installed.as_deref() {
-            state.released_models = self.released_models(agent.kind, installed, &version).await;
+            state.released_models = self.released_models(agent.kind, installed, version).await;
         }
         if !install
             || installed
                 .as_deref()
                 .and_then(version_numbers)
-                .zip(version_numbers(&version))
+                .zip(version_numbers(version))
                 .is_some_and(|(current, newest)| current > newest)
         {
             return Some(state);
         }
-        let platform = self.platform.expect("supported install has a platform");
+        let platform = platform.expect("supported install has a platform");
         let folder = self.root.join(agent.folder);
         if identity::private_dir(&folder)
             .map_err(filesystem_error("secure agent directory", &folder, DISK))
@@ -326,18 +389,11 @@ impl NpmUpdater {
         } else {
             false
         };
-        if state.version.as_deref() == Some(&version) && !broken {
+        if state.version.as_deref() == Some(version) && !broken {
             return Some(state);
         }
         match self
-            .install(
-                agent,
-                platform,
-                &folder,
-                state.version.as_deref(),
-                &latest,
-                &version,
-            )
+            .install(agent, platform, &folder, state.version.as_deref(), &latest)
             .await
         {
             Ok(version) => {
@@ -432,6 +488,65 @@ impl NpmUpdater {
         }
     }
 
+    async fn latest(
+        &self,
+        agent: &Agent,
+        platform: Option<Platform>,
+    ) -> Result<Release, &'static str> {
+        if let Some(package) = agent.package {
+            let latest = self.document(package, "latest").await?;
+            let version = text(&latest, &["version"])
+                .and_then(|v| agent_copy::normalized_version(agent.kind, &v))
+                .ok_or(UNREADABLE)?;
+            return Ok(Release {
+                version,
+                source: ReleaseSource::Npm { package, latest },
+            });
+        }
+        let platform = platform.ok_or(NO_BUILD)?;
+        let name = platform.antigravity_manifest().ok_or(NO_BUILD)?;
+        let url = format!("{}/{name}.json", self.antigravity_manifests);
+        let body = self.bounded_document(&url, DOCUMENT_LIMIT).await?;
+        antigravity_release(&body, &self.antigravity_downloads, platform).ok_or(UNREADABLE)
+    }
+
+    async fn npm_download(
+        &self,
+        agent: &Agent,
+        platform: Platform,
+        package: &str,
+        latest: &serde_json::Value,
+    ) -> Result<Download, &'static str> {
+        let key = agent.system_package(platform).ok_or(UNREADABLE)?;
+        let spec = text(latest, &["optionalDependencies", &key]).ok_or(NO_BUILD)?;
+        // Codex's are aliases, `npm:@openai/codex@0.1.0-linux-x64`.
+        let (name, package_version) = match spec.strip_prefix("npm:") {
+            Some(alias) => alias.rsplit_once('@').ok_or(UNREADABLE)?,
+            None => (key.as_str(), spec.as_str()),
+        };
+        let ours = name == package
+            || name
+                .strip_prefix(package)
+                .and_then(|rest| rest.strip_prefix('-'))
+                .is_some_and(plain);
+        if !ours || !plain(package_version) {
+            return Err(UNREADABLE);
+        }
+        let package = self.document(name, package_version).await?;
+        let url = text(&package, &["dist", "tarball"]).ok_or(UNREADABLE)?;
+        if !url.starts_with(&format!("{}/", self.registry)) {
+            return Err(UNREADABLE);
+        }
+        let sha512 = text(&package, &["dist", "integrity"])
+            .and_then(|integrity| sha512(&integrity))
+            .ok_or(UNREADABLE)?;
+        Ok(Download {
+            url,
+            sha512,
+            layout: Layout::Npm,
+        })
+    }
+
     /// Brings `folder` to the newest release, returning its version.
     async fn install(
         &self,
@@ -439,41 +554,28 @@ impl NpmUpdater {
         platform: Platform,
         folder: &Path,
         held: Option<&str>,
-        latest: &serde_json::Value,
-        version: &str,
+        latest: &Release,
     ) -> Result<String, &'static str> {
-        let key = agent.system_package(platform);
-        let spec = text(latest, &["optionalDependencies", &key]).ok_or(NO_BUILD)?;
-        // Codex's are aliases, `npm:@openai/codex@0.1.0-linux-x64`.
-        let (name, package_version) = match spec.strip_prefix("npm:") {
-            Some(alias) => alias.rsplit_once('@').ok_or(UNREADABLE)?,
-            None => (key.as_str(), spec.as_str()),
+        let version = latest.version.as_str();
+        let npm;
+        let download = match &latest.source {
+            ReleaseSource::Google(download) => download,
+            ReleaseSource::Npm { package, latest } => {
+                npm = self.npm_download(agent, platform, package, latest).await?;
+                &npm
+            }
         };
-        let ours = name == agent.package
-            || name
-                .strip_prefix(agent.package)
-                .and_then(|rest| rest.strip_prefix('-'))
-                .is_some_and(plain);
-        if !ours || !plain(package_version) {
-            return Err(UNREADABLE);
-        }
-        let package = self.document(name, package_version).await?;
-        let tarball = text(&package, &["dist", "tarball"]).ok_or(UNREADABLE)?;
-        if !tarball.starts_with(&format!("{}/", self.registry)) {
-            return Err(UNREADABLE);
-        }
-        let digest = text(&package, &["dist", "integrity"])
-            .and_then(|integrity| sha512(&integrity))
-            .ok_or(UNREADABLE)?;
         let work = tempfile::Builder::new()
             .prefix(".download-")
             .tempdir_in(folder)
             .map_err(filesystem_error("create download directory", folder, DISK))?;
-        let archive = work.path().join("package.tgz");
-        self.download(&tarball, &archive, &digest).await?;
+        let payload = work.path().join("package");
+        self.download(&download.url, &payload, &download.sha512)
+            .await?;
         let unpacked = work.path().join("unpacked");
         let into = unpacked.clone();
-        tokio::task::spawn_blocking(move || unpack(&archive, &into))
+        let layout = download.layout;
+        tokio::task::spawn_blocking(move || unpack(&payload, &into, layout))
             .await
             .map_err(|_| UNSAFE)??;
         let relative = agent.program(platform);
@@ -513,6 +615,8 @@ impl NpmUpdater {
     async fn bounded_document(&self, url: &str, limit: usize) -> Result<Vec<u8>, &'static str> {
         let mut response = self
             .client
+            .as_ref()
+            .ok_or(UNREACHABLE)?
             .get(url)
             .header("accept", "application/json")
             .timeout(Duration::from_secs(30))
@@ -539,7 +643,8 @@ impl NpmUpdater {
     }
 
     async fn download(&self, url: &str, to: &Path, digest: &[u8]) -> Result<(), &'static str> {
-        let mut response = tokio::time::timeout(STALL, self.client.get(url).send())
+        let client = self.client.as_ref().ok_or(UNREACHABLE)?;
+        let mut response = tokio::time::timeout(STALL, client.get(url).send())
             .await
             .map_err(|_| UNREACHABLE)?
             .map_err(|_| UNREACHABLE)?;
@@ -805,23 +910,85 @@ fn sha512(integrity: &str) -> Option<Vec<u8>> {
     })
 }
 
-/// Unpacks an npm package into `into`: plain files and folders only, all
-/// inside it, within the size and count limits.
-fn unpack(archive: &Path, into: &Path) -> Result<(), &'static str> {
-    let file =
-        std::fs::File::open(archive).map_err(filesystem_error("open archive", archive, DISK))?;
-    let allowance = Rc::new(Cell::new(0));
-    let mut tar = tar::Archive::new(Budgeted {
-        inner: flate2::read::GzDecoder::new(file),
-        allowance: allowance.clone(),
-    });
+/// Google's manifest uses plain hexadecimal, not npm's integrity format.
+fn antigravity_release(body: &[u8], download_base: &str, platform: Platform) -> Option<Release> {
+    #[derive(serde::Deserialize)]
+    struct Manifest {
+        version: String,
+        url: String,
+        sha512: String,
+    }
+    let manifest: Manifest = serde_json::from_slice(body).ok()?;
+    let version = agent_copy::normalized_version(HarnessKind::Antigravity, &manifest.version)?;
+    let (layout, extension) = if platform.os == "win32" {
+        (Layout::AntigravityExe, ".exe")
+    } else {
+        (Layout::AntigravityTar, ".tar.gz")
+    };
+    // The trusted manifest names the object, but not a different host/bucket
+    // or an insecure URL. Compare its parsed form as well, so normalization
+    // cannot turn a path within the bucket into one outside it.
+    let url = reqwest::Url::parse(&manifest.url).ok()?;
+    let object = url.as_str().strip_prefix(download_base)?;
+    if url.as_str() != manifest.url
+        || url.query().is_some()
+        || url.fragment().is_some()
+        || !object.ends_with(extension)
+    {
+        return None;
+    }
+    let hex = manifest.sha512;
+    if hex.len() != 128 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return None;
+    }
+    let sha512 = (0..hex.len())
+        .step_by(2)
+        .map(|i| u8::from_str_radix(&hex[i..i + 2], 16))
+        .collect::<Result<_, _>>()
+        .ok()?;
+    Some(Release {
+        version,
+        source: ReleaseSource::Google(Download {
+            url: manifest.url,
+            sha512,
+            layout,
+        }),
+    })
+}
+
+/// Places a verified payload in a private staging directory. Archives may
+/// only contain plain files and directories, within the size and count limits.
+fn unpack(archive: &Path, into: &Path, layout: Layout) -> Result<(), &'static str> {
     identity::private_dir(into).map_err(filesystem_error(
         "secure extraction directory",
         into,
         DISK,
     ))?;
+    if layout == Layout::AntigravityExe {
+        // Windows receives a bare executable, not an archive. The same
+        // downloader has already verified the hash and enforced its byte cap.
+        let target = into.join("antigravity.exe");
+        std::fs::rename(archive, &target).map_err(filesystem_error(
+            "move bare executable",
+            &target,
+            DISK,
+        ))?;
+        return Ok(());
+    }
+    let file =
+        std::fs::File::open(archive).map_err(filesystem_error("open archive", archive, DISK))?;
+    let allowance = Rc::new(Cell::new(0));
+    let mut tar = tar::Archive::new(Budgeted {
+        inner: flate2::read::MultiGzDecoder::new(file),
+        allowance: allowance.clone(),
+    });
+    let single_file = layout == Layout::AntigravityTar;
+    // Keep reading after tar's zero blocks so an extra member cannot hide
+    // after them. Raw entries expose metadata entries instead of merging them.
+    tar.set_ignore_zeros(single_file);
+    let mut found = false;
     let mut total = 0u64;
-    let mut entries = tar.entries().map_err(|_| UNSAFE)?;
+    let mut entries = tar.entries().map_err(|_| UNSAFE)?.raw(single_file);
     for count in 0.. {
         allowance.set(METADATA_LIMIT);
         let Some(entry) = entries.next() else { break };
@@ -830,24 +997,33 @@ fn unpack(archive: &Path, into: &Path) -> Result<(), &'static str> {
         }
         let mut entry = entry.map_err(|_| UNSAFE)?;
         let kind = entry.header().entry_type();
-        if kind.is_pax_global_extensions() {
-            continue;
-        }
-        let path = entry.path().map_err(|_| UNSAFE)?.into_owned();
-        let mut parts = path.components();
-        if parts.next() != Some(Component::Normal("package".as_ref())) {
-            return Err(UNSAFE);
-        }
-        let relative = parts.as_path();
-        if !relative
-            .components()
-            .all(|part| matches!(part, Component::Normal(_)))
-        {
-            return Err(UNSAFE);
-        }
-        if relative.as_os_str().is_empty() {
-            continue;
-        }
+        let relative = if single_file {
+            if found || !kind.is_file() || entry.path_bytes().as_ref() != b"antigravity" {
+                return Err(UNSAFE);
+            }
+            found = true;
+            PathBuf::from("antigravity")
+        } else {
+            if kind.is_pax_global_extensions() {
+                continue;
+            }
+            let path = entry.path().map_err(|_| UNSAFE)?.into_owned();
+            let mut parts = path.components();
+            if parts.next() != Some(Component::Normal("package".as_ref())) {
+                return Err(UNSAFE);
+            }
+            let relative = parts.as_path();
+            if !relative
+                .components()
+                .all(|part| matches!(part, Component::Normal(_)))
+            {
+                return Err(UNSAFE);
+            }
+            if relative.as_os_str().is_empty() {
+                continue;
+            }
+            relative.to_path_buf()
+        };
         let target = into.join(relative);
         if kind.is_dir() {
             identity::private_dir(&target).map_err(filesystem_error(
@@ -861,10 +1037,10 @@ fn unpack(archive: &Path, into: &Path) -> Result<(), &'static str> {
             return Err(UNSAFE);
         }
         let size = entry.size();
-        total += size;
-        if total > UNPACKED_LIMIT {
+        if size > UNPACKED_LIMIT - total {
             return Err(UNSAFE);
         }
+        total += size;
         if let Some(parent) = target.parent() {
             identity::private_dir(parent).map_err(filesystem_error(
                 "secure archive parent",
@@ -872,7 +1048,7 @@ fn unpack(archive: &Path, into: &Path) -> Result<(), &'static str> {
                 DISK,
             ))?;
         }
-        let executable = entry.header().mode().is_ok_and(|mode| mode & 0o111 != 0);
+        let executable = single_file || entry.header().mode().is_ok_and(|mode| mode & 0o111 != 0);
         let mut out = create(&target, executable).map_err(filesystem_error(
             "create archive file",
             &target,
@@ -884,6 +1060,9 @@ fn unpack(archive: &Path, into: &Path) -> Result<(), &'static str> {
         if copied != size {
             return Err(UNSAFE);
         }
+    }
+    if single_file && !found {
+        return Err(UNSAFE);
     }
     Ok(())
 }
@@ -955,10 +1134,13 @@ async fn starts(
         let output = containment::inherit::tokio_output(&mut command);
         match tokio::time::timeout(START_LIMIT, output).await {
             Ok(Ok(output)) => {
-                return Some(
-                    output.status.success()
-                        && String::from_utf8_lossy(&output.stdout).contains(version),
-                );
+                let answer = String::from_utf8_lossy(&output.stdout);
+                let matches = if kind == HarnessKind::Antigravity {
+                    agent_copy::normalized_version(kind, &answer).as_deref() == Some(version)
+                } else {
+                    answer.contains(version)
+                };
+                return Some(output.status.success() && matches);
             }
             Ok(Err(_)) => tokio::time::sleep(Duration::from_millis(200)).await,
             Err(_) => return None,
@@ -986,13 +1168,13 @@ mod tests {
     const CLAUDE: Agent = Agent {
         kind: HarnessKind::ClaudeCode,
         folder: "claude",
-        package: "@anthropic-ai/claude-code",
+        package: Some("@anthropic-ai/claude-code"),
         installed: || true,
     };
     const CODEX: Agent = Agent {
         kind: HarnessKind::Codex,
         folder: "codex",
-        package: "@openai/codex",
+        package: Some("@openai/codex"),
         installed: || false,
     };
 
@@ -1317,7 +1499,7 @@ mod tests {
             std::fs::write(&archive, body).unwrap();
             let into = dir.path().join("unpacked");
             let _ = std::fs::remove_dir_all(&into);
-            unpack(&archive, &into)
+            unpack(&archive, &into, Layout::Npm)
         };
         // A long name the reader holds in memory, on a header Øphio skips.
         let named = |length: usize| {
@@ -1519,10 +1701,13 @@ mod tests {
             ..LINUX
         };
         assert_eq!(
-            CLAUDE.system_package(musl),
-            "@anthropic-ai/claude-code-linux-x64-musl"
+            CLAUDE.system_package(musl).as_deref(),
+            Some("@anthropic-ai/claude-code-linux-x64-musl")
         );
-        assert_eq!(CODEX.system_package(musl), "@openai/codex-linux-x64");
+        assert_eq!(
+            CODEX.system_package(musl).as_deref(),
+            Some("@openai/codex-linux-x64")
+        );
         assert_eq!(
             CODEX.program(LINUX),
             "vendor/x86_64-unknown-linux-musl/bin/codex"
@@ -1543,7 +1728,7 @@ mod windows_tests {
         let archive = std::env::var_os("OPHIO_TEST_CODEX_ARCHIVE").expect("archive path");
         let root = tempfile::tempdir().unwrap();
         let into = root.path().join("unpacked");
-        unpack(Path::new(&archive), &into).unwrap();
+        unpack(Path::new(&archive), &into, Layout::Npm).unwrap();
         assert!(
             into.join(Agent::CODEX.program(Platform::detect().unwrap()))
                 .is_file()
@@ -1616,3 +1801,7 @@ mod windows_tests {
 #[cfg(test)]
 #[path = "agent_updates/retention_tests.rs"]
 mod retention_tests;
+
+#[cfg(test)]
+#[path = "agent_updates_antigravity_tests.rs"]
+mod antigravity_tests;

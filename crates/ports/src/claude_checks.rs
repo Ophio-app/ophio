@@ -7,6 +7,10 @@ use std::{future::Future, io, path::PathBuf, time::Duration};
 /// write. EOF is not permission to interrupt either operation.
 pub const EXIT_GRACE: Duration = Duration::from_secs(120);
 const LOCK_WAIT: Duration = Duration::from_secs(180);
+/// How long a caller of [`run_within`] waits for another check to finish
+/// before it gives up; the same allowance Codex's checks get on a busy
+/// computer.
+pub const CALLER_LOCK_WAIT: Duration = Duration::from_secs(15);
 
 /// Run a check in an owned task, serialized with every other check for this
 /// computer login. Cancelling the caller does not drop the child or release
@@ -91,6 +95,52 @@ where
     received.await.map_err(io::Error::other)?
 }
 
+/// [`run`], with `limit` counted from when the check starts rather than from
+/// when it was asked for: waiting up to [`CALLER_LOCK_WAIT`] for another check
+/// to finish doesn't count against it. `None` when the check couldn't start in
+/// time, failed to, or ran past `limit`. Giving up doesn't stop a check that
+/// has started (see [`run`]).
+pub async fn run_within<T, F>(home: Option<PathBuf>, limit: Duration, operation: F) -> Option<T>
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+{
+    bounded(home, CALLER_LOCK_WAIT, limit, operation).await
+}
+
+async fn bounded<T, F>(
+    home: Option<PathBuf>,
+    wait: Duration,
+    limit: Duration,
+    operation: F,
+) -> Option<T>
+where
+    T: Send + 'static,
+    F: Future<Output = T> + Send + 'static,
+{
+    let (admitted, started) = tokio::sync::oneshot::channel::<()>();
+    let check = run(home, async move {
+        let _ = admitted.send(());
+        operation.await
+    });
+    tokio::pin!(check);
+    // Dropping the check while it waits for the lock cancels it.
+    let ended = tokio::time::timeout(wait, async {
+        tokio::select! {
+            biased;
+            ended = &mut check => Some(ended),
+            // Started, or never will: either way the check ends on its own.
+            _ = started => None,
+        }
+    })
+    .await
+    .ok()?;
+    match ended {
+        Some(ended) => ended.ok(),
+        None => tokio::time::timeout(limit, check).await.ok()?.ok(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -154,6 +204,50 @@ mod tests {
         assert_eq!(check.await.unwrap().unwrap(), 42);
         std::fs::remove_dir_all(home).unwrap();
     }
+    /// Waiting for another check doesn't count against a check's own limit,
+    /// but the wait is bounded too, and so is the check once it starts.
+    #[tokio::test]
+    async fn a_checks_limit_starts_once_it_holds_the_lock() {
+        let home = home();
+        let folder = home.join(".ophio");
+        std::fs::create_dir_all(&folder).unwrap();
+        let lock = std::fs::File::create(folder.join("claude-check.lock")).unwrap();
+        lock.lock().unwrap();
+        let limit = Duration::from_millis(100);
+        let check = tokio::spawn(bounded(
+            Some(home.clone()),
+            Duration::from_secs(10),
+            limit,
+            async { 42 },
+        ));
+        tokio::time::sleep(limit * 3).await;
+        assert!(!check.is_finished());
+        drop(lock);
+        assert_eq!(check.await.unwrap(), Some(42));
+        // A wait past its allowance gives up, and the check never starts.
+        let lock = std::fs::File::open(folder.join("claude-check.lock")).unwrap();
+        lock.lock().unwrap();
+        let ran = Arc::new(AtomicUsize::new(0));
+        let gave_up = bounded(Some(home.clone()), limit, Duration::from_secs(10), {
+            let ran = ran.clone();
+            async move {
+                ran.fetch_add(1, Ordering::SeqCst);
+            }
+        })
+        .await;
+        assert_eq!(gave_up, None);
+        drop(lock);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(ran.load(Ordering::SeqCst), 0);
+        // A check that runs past its limit isn't waited for.
+        let slow = bounded(Some(home.clone()), Duration::from_secs(10), limit, async {
+            tokio::time::sleep(Duration::from_secs(1)).await;
+        })
+        .await;
+        assert_eq!(slow, None);
+        std::fs::remove_dir_all(home).unwrap();
+    }
+
     #[test]
     fn runtime_shutdown_waits_for_an_admitted_check_to_finish() {
         let home = home();

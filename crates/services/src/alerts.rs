@@ -72,6 +72,14 @@ impl CompanionHub {
         caller: &Caller,
         types: bool,
     ) -> Result<(Vec<Alert>, u64), ProtocolError> {
+        self.alerts_open_for(caller, types, false)
+    }
+    pub(crate) fn alerts_open_for(
+        &self,
+        caller: &Caller,
+        types: bool,
+        schedule_digest: bool,
+    ) -> Result<(Vec<Alert>, u64), ProtocolError> {
         self.read(|r| {
             let current = Self::current_caller(r, caller)?;
             let settings = Self::notification_settings(r)?;
@@ -85,7 +93,14 @@ impl CompanionHub {
                 if alerts.len() == MAX_OPEN_ALERTS {
                     break;
                 }
-                alerts.extend(Self::as_alert(r, &current, &settings, item, types)?);
+                alerts.extend(Self::as_alert(
+                    r,
+                    &current,
+                    &settings,
+                    item,
+                    types,
+                    schedule_digest,
+                )?);
             }
             alerts.reverse();
             Ok((alerts, head))
@@ -97,11 +112,20 @@ impl CompanionHub {
         attention_id: AttentionId,
         types: bool,
     ) -> Result<Option<Alert>, ProtocolError> {
+        self.alert_for_watcher(caller, attention_id, types, false)
+    }
+    pub(crate) fn alert_for_watcher(
+        &self,
+        caller: &Caller,
+        attention_id: AttentionId,
+        types: bool,
+        schedule_digest: bool,
+    ) -> Result<Option<Alert>, ProtocolError> {
         self.read(|r| {
             let current = Self::current_caller(r, caller)?;
             let settings = Self::notification_settings(r)?;
             match r.get::<AttentionItem>("attention", attention_id)? {
-                Some(item) => Self::as_alert(r, &current, &settings, item, types),
+                Some(item) => Self::as_alert(r, &current, &settings, item, types, schedule_digest),
                 None => Ok(None),
             }
         })
@@ -133,7 +157,8 @@ impl CompanionHub {
                 if item.resolved_at.is_some() || item.alert_handled_at.is_some() {
                     continue;
                 }
-                let sent = Self::as_alert(&tx.read(), &current, &settings, item.clone(), true)?;
+                let sent =
+                    Self::as_alert(&tx.read(), &current, &settings, item.clone(), true, true)?;
                 if sent.is_none() {
                     continue;
                 }
@@ -152,7 +177,52 @@ impl CompanionHub {
         settings: &NotificationSettings,
         item: AttentionItem,
         types: bool,
+        schedule_digest: bool,
     ) -> store::Result<Option<Alert>> {
+        if item.schedule_digest {
+            if !schedule_digest
+                || item.resolved_at.is_some()
+                || !Self::visible(r, caller, &Event::AttentionUpserted { item: item.clone() })?
+            {
+                return Ok(None);
+            }
+            let Some(digest) = crate::schedule_digest::digest(r, item.attention_id)? else {
+                return Ok(None);
+            };
+            let needs_you = digest
+                .runs
+                .iter()
+                .filter(|run| run.result == protocol::schedules::ScheduleDigestResult::NeedsYou)
+                .count() as u32;
+            return Ok(Some(Alert {
+                attention_id: item.attention_id,
+                kind: AttentionKind::Completed,
+                project_id: ProjectId(uuid::Uuid::nil()),
+                project: String::new(),
+                task_id: TaskId(uuid::Uuid::nil()),
+                task: String::new(),
+                harness: protocol::capability::HarnessKind::ClaudeCode,
+                created_at: item.created_at,
+                headline: None,
+                question: None,
+                topic: Some(AlertTopic::Finished),
+                quiet: quiet(&item, false),
+                bundle: false,
+                report: None,
+                sign_in: None,
+                agent_update: None,
+                new_version: None,
+                schedule_digest: Some(Box::new(protocol::alerts::ScheduleDigestAlert {
+                    runs: digest.runs.len() as u32,
+                    needs_you,
+                    daytime: digest.daytime,
+                })),
+                alert_type: Some(AlertType::ScheduleDigest),
+                project_tier: None,
+                schedule_digest_held: false,
+                follow: false,
+            }));
+        }
         if crate::report_inbox::is_inbox(&item) {
             if item.resolved_at.is_some()
                 || !Self::visible(r, caller, &Event::AttentionUpserted { item: item.clone() })?
@@ -176,10 +246,12 @@ impl CompanionHub {
                 bundle: false,
                 report: None,
                 sign_in: None,
+                schedule_digest: None,
                 agent_update: None,
                 new_version: None,
                 alert_type: AlertType::of(&item, false),
                 project_tier: None,
+                schedule_digest_held: false,
                 follow: false,
             }));
         }
@@ -217,9 +289,11 @@ impl CompanionHub {
                 alert_type: AlertType::of(&item, false),
                 report: Some(Box::new(report)),
                 sign_in: None,
+                schedule_digest: None,
                 agent_update: None,
                 new_version: None,
                 project_tier: None,
+                schedule_digest_held: false,
                 follow: false,
             }));
         }
@@ -258,8 +332,10 @@ impl CompanionHub {
                 report: None,
                 sign_in: None,
                 new_version: None,
+                schedule_digest: None,
                 agent_update: Some(Box::new(update)),
                 project_tier: None,
+                schedule_digest_held: false,
                 follow: false,
             }));
         }
@@ -290,11 +366,13 @@ impl CompanionHub {
                 alert_type: AlertType::of(&item, false),
                 report: None,
                 sign_in: None,
+                schedule_digest: None,
                 agent_update: None,
                 new_version: Some(Box::new(protocol::alerts::NewVersionAlert {
                     version: alert_text(version),
                 })),
                 project_tier: None,
+                schedule_digest_held: false,
                 follow: false,
             }));
         }
@@ -333,9 +411,11 @@ impl CompanionHub {
                     account_id: account_id.clone(),
                     service: service.into(),
                 })),
+                schedule_digest: None,
                 agent_update: None,
                 new_version: None,
                 project_tier: None,
+                schedule_digest_held: false,
                 follow: false,
             }));
         }
@@ -371,16 +451,19 @@ impl CompanionHub {
             None => task.harness,
         };
         let follow = task.notify_done && alert_type.is_some_and(AlertType::follows_task);
+        let deferred = schedule_digest && !follow && crate::schedule_digest::deferred(r, &item)?;
         Ok(Some(Alert {
             topic: item.topic(),
             quiet: quiet(
                 &item,
-                held_back(settings, project.project_id, alert_type, follow)
+                deferred
+                    || held_back(settings, project.project_id, alert_type, follow)
                     || (!types && off_by_default(settings, project.project_id, alert_type, follow)),
             ),
             alert_type,
             // A muted project says Off, whatever the type.
             project_tier: alert_type.and_then(|t| settings.project_tier(project.project_id, t)),
+            schedule_digest_held: deferred,
             follow,
             bundle: settings.bundles(project.project_id),
             attention_id: item.attention_id,
@@ -395,6 +478,7 @@ impl CompanionHub {
             question,
             report: None,
             sign_in: None,
+            schedule_digest: None,
             agent_update: None,
             new_version: None,
         }))

@@ -46,6 +46,7 @@ async fn agent_text_of_any_size_is_recorded_in_events_that_fit_one_frame() {
         },
         HarnessEvent::Activity {
             key: "read".into(),
+            evidence: None,
             tool: "Read".into(),
             summary: "Read finished".into(),
             status: ActivityStatus::Succeeded,
@@ -110,7 +111,7 @@ async fn agent_text_of_any_size_is_recorded_in_events_that_fit_one_frame() {
     assert!(items.iter().any(|i| matches!(&i.item,
         TimelineBody::Activity { detail: Some(detail), .. } if cut(detail))));
     assert!(items.iter().any(|i| matches!(&i.item,
-        TimelineBody::Note { text } if cut(text))));
+        TimelineBody::Note { text, .. } if cut(text))));
     let run: Run = f.hub.read(|r| r.require("run", run)).unwrap();
     assert!(cut(&run.children[0].label));
     f.close().await;
@@ -141,6 +142,7 @@ async fn timeline_pages_fit_one_frame_and_together_hold_every_item() {
                 run,
                 HarnessEvent::Activity {
                     key: format!("read-{n}"),
+                    evidence: None,
                     tool: "Read".into(),
                     summary: "Read finished".into(),
                     status: ActivityStatus::Succeeded,
@@ -259,7 +261,7 @@ async fn a_native_request_too_large_to_show_is_declined_and_not_recorded() {
         let size = serde_json::to_vec(&frame).unwrap().len();
         assert!(size <= FRAME, "{size} bytes");
         if matches!(&frame, ServerFrame::Event(e) if matches!(&e.event,
-            Event::TimelineAppended { item, .. } if matches!(&item.item, TimelineBody::Note { text } if text == "after")))
+            Event::TimelineAppended { item, .. } if matches!(&item.item, TimelineBody::Note { text, .. } if text == "after")))
         {
             break;
         }
@@ -289,7 +291,7 @@ async fn a_native_request_too_large_to_show_is_declined_and_not_recorded() {
         panic!("timeline")
     };
     assert!(items.iter().any(|i| matches!(&i.item,
-        TimelineBody::Note { text } if text.contains("too large to show"))));
+        TimelineBody::Note { text, .. } if text.contains("too large to show"))));
     f.close().await;
 }
 
@@ -311,6 +313,8 @@ async fn a_bridge_request_too_large_to_show_is_refused_at_once() {
         .await;
     let run = run_started(&f, task).await;
     let binding = BridgeBinding {
+        proposal_exposure: Default::default(),
+        helper_exposure: Default::default(),
         checks: false,
         run_id: run,
         target_id: None,

@@ -35,6 +35,8 @@ const account = (id: string) => accounts().view.accounts.find((a) => a.account_i
 const signedOut = (id: string) => Object.assign(account(id), { identity: null, state: { state: "signed_out" }, checked_at: null });
 /** A computer from before sign-in on the phone: Sign in goes to its own browser. */
 const olderComputer = () => app.session.state.set((s) => ({ ...s, capabilities: { ...s.capabilities!, features: s.capabilities!.features.filter((f) => f !== "sign_in_on_phone_v1") } }));
+/** A computer from before Google's December 2026 terms for Antigravity. */
+const personOnlyComputer = () => app.session.state.set((s) => ({ ...s, capabilities: { ...s.capabilities!, features: s.capabilities!.features.filter((f) => f !== "antigravity_unattended_v1") } }));
 const row = (name: string) => screen.getByRole("button", { name: new RegExp(`^${name}`) });
 const sheet = () => within(screen.getByRole("dialog"));
 
@@ -95,6 +97,18 @@ it("a sign-in short of a permission says so and offers Sign in again first", asy
   expect(sheet().getByRole("button", { name: "Sign in again" }).className).toContain("primary");
 });
 
+it("a double tap on the password manager card sends one request", async () => {
+  render(<Accounts route={route} />, { wrapper });
+  await advance(1000);
+  const sent = vi.spyOn(app.session, "command");
+  const done = screen.getByRole("button", { name: "It’s set up" });
+  fireEvent.click(done);
+  fireEvent.click(done);
+  await advance(1000);
+  expect(sent.mock.calls.filter(([body]) => body.command === "account")).toHaveLength(1);
+  expect(screen.queryByText("Password manager on this computer")).toBeNull();
+});
+
 it("Pause all pauses every active account and says so", async () => {
   render(<Accounts route={route} />, { wrapper });
   await advance(1000);
@@ -124,6 +138,32 @@ it("sets a key without keeping it on the phone", async () => {
   expect(JSON.stringify(localStorage)).not.toContain("sk-or-v1");
 });
 
+it("Antigravity says which sign-in it uses and can switch to a Gemini API key the phone never keeps", async () => {
+  render(<Accounts route={route} />, { wrapper });
+  await advance(1000);
+  fireEvent.click(row("Antigravity"));
+  await advance(100);
+  expect(sheet().getByText(/signed in with a Google account/)).toBeTruthy();
+  // Google's December 2026 terms let this computer run its own turns with it.
+  expect(sheet().queryByText(/only turns you start yourself/)).toBeNull();
+  // A computer from before then still runs only the person's own turns.
+  act(() => personOnlyComputer());
+  expect(sheet().getByText(/only turns you start yourself/)).toBeTruthy();
+  fireEvent.click(sheet().getByRole("button", { name: "Use a Gemini API key" }));
+  const field = sheet().getByLabelText("Gemini API key") as HTMLInputElement;
+  expect(field.type).toBe("password");
+  fireEvent.change(field, { target: { value: "AIzaSyFakeGeminiKey123456" } });
+  fireEvent.click(sheet().getByRole("button", { name: "Save key" }));
+  expect(field.value).toBe("");
+  await advance(1000);
+  expect(account("antigravity").sign_in_method).toBe("gemini_api_key");
+  expect(sheet().getByText(/using a Gemini API key/)).toBeTruthy();
+  expect(sheet().queryByText(/only turns you start yourself/)).toBeNull();
+  expect(sheet().getByRole("button", { name: "Replace the Gemini API key" })).toBeTruthy();
+  expect(JSON.stringify(app.session.state.get())).not.toContain("AIzaSyFake");
+  expect(JSON.stringify(localStorage)).not.toContain("AIzaSyFake");
+});
+
 it("a refused key keeps the sheet open with the computer's words", async () => {
   render(<Accounts route={route} />, { wrapper });
   await advance(1000);
@@ -135,7 +175,24 @@ it("a refused key keeps the sheet open with the computer's words", async () => {
   await advance(1000);
   expect(screen.getByText("That does not look like a key.")).toBeTruthy();
   expect(account("openrouter").state.state).toBe("signed_out");
-  expect(sheet().getByLabelText("OpenRouter key")).toBeTruthy();
+  // The pasted key comes back so it can be corrected rather than pasted again.
+  expect((sheet().getByLabelText("OpenRouter key") as HTMLInputElement).value).toBe("short");
+});
+
+it("Enter in the key field doesn't send the key again while a save is under way", async () => {
+  render(<Accounts route={route} />, { wrapper });
+  await advance(1000);
+  fireEvent.click(row("OpenRouter"));
+  await advance(100);
+  fireEvent.click(sheet().getByRole("button", { name: "Set key" }));
+  const sent = vi.spyOn(app.session, "command");
+  const field = sheet().getByLabelText("OpenRouter key");
+  fireEvent.change(field, { target: { value: "sk-or-v1-abcdef123456" } });
+  fireEvent.click(sheet().getByRole("button", { name: "Save key" }));
+  fireEvent.change(field, { target: { value: "sk-or-v1-abcdef123456" } });
+  fireEvent.submit(field.closest("form")!);
+  await advance(1000);
+  expect(sent.mock.calls.filter(([body]) => body.command === "account")).toHaveLength(1);
 });
 
 it("signing in follows the computer's browser in Desktop control", async () => {
@@ -277,6 +334,39 @@ it("adds a service the form describes, and the computer's refusal is shown", asy
   expect(account("groq")).toMatchObject({ kind: "api_key", variables: ["GROQ_API_KEY"], needs: "key" });
   expect(screen.getByText("Groq added")).toBeTruthy();
   expect(row("Groq")).toBeTruthy();
+});
+
+it("a service's variable must be named like a key that no agent or tool steers by", async () => {
+  render(<Accounts route={route} />, { wrapper });
+  await advance(1000);
+  fireEvent.click(screen.getByRole("button", { name: "Add a service" }));
+  await advance(100);
+  fireEvent.change(sheet().getByLabelText("Name"), { target: { value: "Thing" } });
+  for (const [variable, said] of [
+    ["PERL5OPT", "PERL5OPT changes how agents or tools run or connect, so a service cannot set it."],
+    ["ANTHROPIC_AUTH_TOKEN", "ANTHROPIC_AUTH_TOKEN changes how agents or tools run or connect, so a service cannot set it."],
+    ["THING_URL", "THING_URL doesn't look like a key's name. Use a name ending in _API_KEY, _KEY, _TOKEN or _SECRET, such as MY_SERVICE_KEY."],
+  ] as const) {
+    fireEvent.change(sheet().getByLabelText("Environment variable"), { target: { value: variable } });
+    fireEvent.click(sheet().getByRole("button", { name: "Add" }));
+    await advance(1000);
+    expect(screen.getByText(said)).toBeTruthy();
+  }
+  expect(accounts().view.accounts.some((a) => a.account_id === "thing")).toBe(false);
+});
+
+it("a device without the terminal grant can set keys but not add a service", async () => {
+  window.__sim!.permissions({ terminal: false });
+  await advance(3000);
+  render(<Accounts route={route} />, { wrapper });
+  await advance(1000);
+  expect(screen.getByRole("button", { name: "Add a service" })).toHaveProperty("disabled", true);
+  expect(screen.getByText("Adding a service also needs the Terminals permission", { exact: false })).toBeTruthy();
+  // An older phone that still sends it is refused plainly.
+  const sent = app.session.command({ command: "account", action: { action: "add_service", service: { name: "Groq", service: { kind: "api_key", variable: "GROQ_API_KEY", check_url: null, manage_url: null } } } }).catch((e: unknown) => e);
+  await advance(1000);
+  expect(await sent).toMatchObject({ message: "This device or chat wasn’t given permission for that" });
+  expect(accounts().view.accounts.some((a) => a.account_id === "groq")).toBe(false);
 });
 
 it("describes each kind of service only once its required fields are filled", () => {

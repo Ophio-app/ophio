@@ -49,16 +49,46 @@ class CompiledTrustTests(unittest.TestCase):
         )
 
     def test_rebuilds_when_the_selected_certificate_changes(self):
-        public, personal = release_common.companion_certificates()
+        with mock.patch.dict(os.environ, {"OPHIO_PERSONAL_SIGNING": "0"}):
+            public = release_common.release_certificate()
         for settings, expected in (
             ({}, public),
-            ({"OPHIO_PERSONAL_SIGNING": "1"}, personal),
-            ({"OPHIO_PERSONAL_SIGNING": "0", "OPHIO_PUBLIC_RELEASE": "1"}, public),
+            ({"OPHIO_PERSONAL_SIGNING": "1", "OPHIO_PERSONAL_CERT_SHA256": "a" * 64}, "a" * 64),
+            ({"OPHIO_PERSONAL_SIGNING": "1", "OPHIO_PERSONAL_CERT_SHA256": "b" * 64}, "b" * 64),
+            ({"OPHIO_PUBLIC_RELEASE": "1", "OPHIO_PERSONAL_CERT_SHA256": "a" * 64}, public),
         ):
             with self.subTest(settings=settings):
                 result = self.cargo(settings, "run")
                 self.assertEqual(result.returncode, 0, result.stderr)
                 self.assertEqual(result.stdout.strip(), expected)
+                executable = "trust-fixture.exe" if os.name == "nt" else "trust-fixture"
+                binary = (self.root / "target/debug" / executable).read_bytes()
+                self.assertIn(expected.encode(), binary)
+                self.assertNotIn((public if expected != public else "a" * 64).encode(), binary)
+
+    def test_public_release_omits_source_revision_even_when_inherited(self):
+        (self.root / "main.rs").write_text(
+            'fn main() { print!("{}", env!("OPHIO_SOURCE_COMMIT")); }\n', encoding="utf-8",
+        )
+        revision = "abcf" * 10
+        for public, expected in (("0", revision), ("1", ""), ("0", revision)):
+            result = self.cargo({"OPHIO_SOURCE_COMMIT": revision, "OPHIO_PUBLIC_RELEASE": public}, "run")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertEqual(result.stdout, expected)
+
+    def test_personal_builds_require_a_distinct_lowercase_fingerprint(self):
+        with mock.patch.dict(os.environ, {"OPHIO_PERSONAL_SIGNING": "0"}):
+            public = release_common.release_certificate()
+        for value in (None, "", "b" * 63, "b" * 65, "A" * 64, "z" * 64, "a" * 63 + "\n", public):
+            settings = {"OPHIO_PERSONAL_SIGNING": "1"}
+            if value is not None:
+                settings["OPHIO_PERSONAL_CERT_SHA256"] = value
+            with self.subTest(value=value), mock.patch.dict(os.environ, settings, clear=True):
+                result = self.cargo(settings, "check")
+                self.assertNotEqual(result.returncode, 0)
+                self.assertIn("OPHIO_PERSONAL_CERT_SHA256", result.stderr)
+                with self.assertRaisesRegex(release_common.ReleaseError, "OPHIO_PERSONAL_CERT_SHA256"):
+                    release_common.release_environment("android")
 
     def test_direct_cargo_refuses_conflicting_or_malformed_settings(self):
         for settings, message in (
@@ -92,7 +122,8 @@ class CompiledTrustTests(unittest.TestCase):
         )
         result = self.cargo({}, "run")
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(result.stdout.strip(), release_common.companion_certificates()[0])
+        with mock.patch.dict(os.environ, {"OPHIO_PERSONAL_SIGNING": "0"}):
+            self.assertEqual(result.stdout.strip(), release_common.release_certificate())
 
     def test_compiler_flags_cannot_override_public_trust(self):
         for settings in (

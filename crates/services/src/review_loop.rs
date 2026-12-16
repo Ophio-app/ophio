@@ -115,6 +115,10 @@ pub(crate) struct Verifying {
     /// The boot taking care of it: another leaves it to that one.
     #[serde(default)]
     pub claimed: Option<BootEpoch>,
+    /// What the verifier confirmed has gone to the pull request, so acting
+    /// on its end again doesn't post it a second time.
+    #[serde(default)]
+    pub posted: bool,
     pub at: Timestamp,
     pub batch: Batch,
 }
@@ -617,6 +621,7 @@ pub(crate) fn begin_verifying(
         command: None,
         verifier: None,
         claimed: Some(epoch),
+        posted: false,
         at: now,
         batch,
     };
@@ -1171,13 +1176,15 @@ pub(crate) struct Outcome {
 impl CompanionHub {
     /// For a review of pull request `number` in `project_id`: the remote
     /// branch it goes into and the files it changes, so its review rules
-    /// come from there. None when GitHub can't say, and the default
-    /// branch's rules apply.
+    /// come from there, and whether that list is whole. It isn't when the
+    /// pull request changes more files than are listed, and then the
+    /// rules of every folder on the branch apply. None when GitHub can't
+    /// say, and the default branch's rules apply.
     pub(crate) async fn pr_scope(
         &self,
         project_id: protocol::ProjectId,
         number: u64,
-    ) -> Option<(String, Vec<String>)> {
+    ) -> Option<(String, Vec<String>, bool)> {
         let gh = self.github().ok()?;
         let (owner, name) = self.on_github(project_id).await.ok()?;
         let base = format!("/repos/{owner}/{name}");
@@ -1189,16 +1196,18 @@ impl CompanionHub {
             return None;
         }
         let mut changed = Vec::new();
+        let mut whole = false;
         for page in 1..=crate::github_access::MAX_CONTENT_PAGES {
             let path = format!("{base}/pulls/{number}/files?per_page=100&page={page}");
             let files = gh.rest(Method::Get, &path, None).await.ok()?;
             let files = files.as_array().cloned().unwrap_or_default();
             changed.extend(files.iter().map(|f| text(&f["filename"])));
             if files.len() < 100 {
+                whole = true;
                 break;
             }
         }
-        Some((format!("origin/{branch}"), changed))
+        Some((format!("origin/{branch}"), changed, whole))
     }
 
     /// Records the commit a check is reading as the one its round covers,
@@ -1403,6 +1412,7 @@ impl CompanionHub {
             }
         };
         let command = Command::CreateTask {
+            goal: false,
             origin: None,
             from_chat: None,
             project_id: review.project_id,
@@ -1437,6 +1447,7 @@ impl CompanionHub {
             },
             agent_chosen: Some(true),
             conversation: None,
+            continue_outside: None,
             // A verifier reads no more than the review it checks.
             access: match mode {
                 TaskMode::Work => None,
@@ -1665,6 +1676,8 @@ impl CompanionHub {
                 account_id: None,
                 alert: None,
                 alert_handled_at: None,
+                schedule_digest: false,
+                schedule_digest_deferred: false,
                 agent_update: None,
                 new_version: None,
             };
@@ -1797,9 +1810,21 @@ impl CompanionHub {
     }
 
     /// The person has said how `task_id`'s run ended: a local review's
-    /// verifier starts, or what its verifier wrote is looked at, as when
-    /// the run ends by itself. Either is carried on after a restart too.
+    /// verifier starts, or what its verifier wrote is looked at, and a
+    /// GitHub verifier's end is acted on, as when the run ends by itself.
+    /// Each is carried on after a restart too.
     pub(crate) fn reconciled_locally(&self, task_id: TaskId) {
+        let after = self.read(|r| {
+            let Some(run) = r.get::<Task>("task", task_id)?.and_then(|t| t.current_run) else {
+                return Ok(None);
+            };
+            let pending: Option<After> = r.get(AFTER, run)?;
+            Ok(pending.map(|_| run))
+        });
+        if let Ok(Some(run)) = after {
+            let hub = self.clone();
+            self.spawn(async move { hub.github_after_run(run).await });
+        }
         let found = self.read(|r| {
             let Some(task) = r.get::<Task>("task", task_id)? else {
                 return Ok((false, None));
@@ -1988,6 +2013,37 @@ impl CompanionHub {
             now,
         )?;
         Ok(true)
+    }
+
+    /// Acting on verifier run `run_id`'s end failed: this boot lets go of
+    /// what it verifies, so the watcher's next sweep acts on that end again,
+    /// as a restart would.
+    pub(crate) fn verifier_end_failed(&self, run_id: RunId) {
+        let released = self.write(|tx| {
+            let Some(run) = tx.read().get::<Run>("run", run_id)? else {
+                return Ok(());
+            };
+            let Some(task) = tx.read().get::<Task>("task", run.task_id)? else {
+                return Ok(());
+            };
+            if !verifies(&task) || task.current_run != Some(run_id) {
+                return Ok(());
+            }
+            let Some(mut v) = verifying_for(&tx.read(), &task)? else {
+                return Ok(());
+            };
+            if matches!(v.batch, Batch::Local) {
+                return Ok(());
+            }
+            // If forgetting the end rolled back, its claim would still stop
+            // the next sweep. Remove it atomically with releasing this batch.
+            tx.delete(AFTER, run_id)?;
+            v.claimed = None;
+            tx.put(VERIFYING, v.review, &v)
+        });
+        if let Err(e) = released {
+            tracing::warn!(code = ?e.code, "letting go of a verifier's end failed");
+        }
     }
 
     /// A verifier started before a restart: if it has ended and its end
@@ -2224,7 +2280,7 @@ impl CompanionHub {
                 _ => aside.push(f),
             }
         }
-        if !confirmed.is_empty() {
+        if !confirmed.is_empty() && self.posting_once(v)? {
             let posted: Vec<String> = confirmed.iter().map(|(_, b)| b.clone()).collect();
             self.post_review(&check, number, checked_by, &posted.join("\n"))
                 .await;
@@ -2246,6 +2302,24 @@ impl CompanionHub {
                 r.findings = judged.clone()
             })?;
             self.finish_check(tx, &check, number, v.run_id, outcome, now)
+        })
+    }
+
+    /// Marks `v`'s confirmed findings as posted before they are: true if
+    /// they haven't been yet. Posting is best effort, so a failed post isn't
+    /// tried again, and a failure saving what came of the round, which the
+    /// watcher's sweep tries again every minute, doesn't post them again.
+    pub(crate) fn posting_once(&self, v: &Verifying) -> Result<bool, ProtocolError> {
+        self.write(|tx| {
+            let Some(mut kept) = tx.read().get::<Verifying>(VERIFYING, v.review)? else {
+                return Ok(false);
+            };
+            if kept.run_id != v.run_id || kept.posted {
+                return Ok(false);
+            }
+            kept.posted = true;
+            tx.put(VERIFYING, v.review, &kept)?;
+            Ok(true)
         })
     }
 

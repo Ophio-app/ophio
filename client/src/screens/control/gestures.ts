@@ -107,8 +107,8 @@ export function clampPan(
 }
 
 /** Touch: two taps this close in time and place are a double tap. */
-export const DOUBLE_TAP_MS = 300;
-export const DOUBLE_TAP_SLOP = 48;
+const DOUBLE_TAP_MS = 300;
+const DOUBLE_TAP_SLOP = 48;
 /** Touch: a finger that slides this soon after landing may be the first of
  * two, so its drag waits to see whether a second arrives. */
 export const DRAG_DELAY_MS = 100;

@@ -26,6 +26,7 @@ import { createServer } from "node:net";
 import { tmpdir } from "node:os";
 import { dirname, join } from "node:path";
 import { fileURLToPath } from "node:url";
+import { assess } from "./smoke/results.mjs";
 
 const client = join(dirname(fileURLToPath(import.meta.url)), "..");
 const out = process.argv[2] ?? mkdtempSync(join(tmpdir(), "ophio-smoke-"));
@@ -50,7 +51,7 @@ function run(args, label) {
     child.stdout.on("data", (d) => (log += d));
     child.stderr.on("data", (d) => (log += d));
     child.on("error", (e) => resolve({ status: 1, log: `${label}: ${e}\n` }));
-    child.on("close", (code, signal) => resolve({ status: code ?? (signal ? 1 : 0), log }));
+    child.on("close", (code, signal) => resolve({ status: code ?? signal ?? "unknown", log }));
   });
 }
 
@@ -101,14 +102,14 @@ async function main() {
 
     const canary = await run(["scripts/shots.mjs", "--strict", base, join(out, "canary"), "scripts/smoke/canary.json"], "canary");
     writeFileSync(join(out, "canary.log"), canary.log);
-    const names = JSON.parse(readFileSync(join(client, "scripts/smoke/canary.json"), "utf8")).map((s) => s.name);
-    const caught = names.filter((n) => new RegExp(`^FAIL ${n} `, "m").test(canary.log));
-    const missed = names.filter((n) => !caught.includes(n));
-    if (canary.status === 0 || missed.length) {
-      console.error(`The checks can't catch failures: ${missed.length ? `these canaries passed: ${missed.join(", ")}` : "the canary run exited 0"}.\n${canary.log}`);
+    const faults = JSON.parse(readFileSync(join(client, "scripts/smoke/canary.json"), "utf8"));
+    const checks = assess(faults, canary, true);
+    if (!checks.ok) {
+      console.error(["The screen checks did not catch every deliberate fault for the right reason.",
+        ...checks.problems, ...checks.missing.map((n) => `Not run: ${n}`), canary.log].join("\n"));
       return 1;
     }
-    console.log(`canaries: all ${names.length} failed, as they should`);
+    console.log(`canaries: all ${checks.passed} failed for the expected reason`);
 
     // The screen shapes run side by side; each has its own browser.
     const results = await Promise.all(
@@ -117,15 +118,22 @@ async function main() {
         writeFileSync(file, JSON.stringify(shots, null, 1));
         const r = await run(["scripts/shots.mjs", "--strict", base, join(out, suffix), file], suffix);
         writeFileSync(join(out, `${suffix}.log`), r.log);
-        return { suffix, ...r };
+        return { suffix, ...r, summary: assess(shots, r) };
       }),
     );
-    for (const r of results) process.stdout.write(r.log);
-    const failed = results.filter((r) => r.status !== 0);
-    const total = plan.reduce((n, v) => n + v.shots.length, 0);
-    const fails = results.reduce((n, r) => n + (r.log.match(/^FAIL /gm)?.length ?? 0), 0);
-    console.log(failed.length ? `smoke: ${fails} of ${total} failed (${failed.map((r) => r.suffix).join(", ")}); see ${out}` : `smoke: all ${total} passed; screenshots in ${out}`);
-    return failed.length ? 1 : 0;
+    for (const { log, summary, suffix } of results) {
+      process.stdout.write(log);
+      for (const problem of summary.problems) console.error(`${suffix}: ${problem}`);
+      if (summary.missing.length) console.error(`Not run: ${summary.missing.join(", ")}`);
+    }
+    const total = (count) => results.reduce((n, r) => n + count(r.summary), 0);
+    const passed = total((s) => s.passed);
+    if (results.every((r) => r.summary.ok)) {
+      console.log(`smoke: all ${passed} passed; screenshots in ${out}`);
+      return 0;
+    }
+    console.error(`smoke: ${passed} passed, ${total((s) => s.failed)} failed, ${total((s) => s.missing.length)} not run; see ${out}`);
+    return 1;
   } finally {
     vite.kill("SIGTERM");
     const timer = setTimeout(() => vite.kill("SIGKILL"), 5000);

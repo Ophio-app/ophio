@@ -6,7 +6,8 @@
 
 import type { AgentChoice } from "../../app/ui";
 import type { Tone } from "../../design/Chip";
-import type { AnnotationBundle, Command, ConversationAccess, HarnessInfo, QueueView, Run, Task, TaskStart } from "../../protocol/types";
+import type { AnnotationBundle, Command, ContinueOutside, ConversationAccess, HarnessInfo, QueueView, Run, Task, TaskStart } from "../../protocol/types";
+import { reportedDefaultModelId } from "./catalog";
 import { createTaskCommand } from "./intent";
 import type { SendRequest } from "./send";
 import { taskRowBadge } from "./TaskBar";
@@ -19,14 +20,12 @@ export const CONVERSATIONS_UPDATE = "Update Øphio on this computer to hold conv
 /** The draft a new conversation is written in, apart from a new task's. */
 export const NEW_CONVERSATION = "conversation";
 
-export const isConversation = (t: Task): boolean => !!t.conversation;
-
 /**
  * A conversation that has replied, or whose reply was stopped, is just there
  * between messages, so it shows no state, and one archived is in Archived; a
  * question for the person or a failure says so.
  */
-export function conversationAtRest(t: Task, reason: string | null): boolean {
+function conversationAtRest(t: Task, reason: string | null): boolean {
   return !!t.conversation && (t.state === "completed" || t.state === "interrupted" || t.state === "archived") && !reason;
 }
 
@@ -41,8 +40,9 @@ export function conversationBadge(t: Task, run: Run | undefined, queue: QueueVie
 
 /** A conversation starts at once, in Ask, with the person's first message,
  * or from an agent or skill. */
-export function startConversation(projectId: string, text: string, agent: AgentChoice, from: { start?: TaskStart; access?: ConversationAccess | null; bundle?: AnnotationBundle | null } = {}): Command {
-  return createTaskCommand({ projectId, prompt: text, title: null, agent, mode: "ask", placement: { mode: "start_now" }, mission: null, bundle: from.bundle ?? null, conversation: true, start: from.start, access: from.access });
+export function startConversation(projectId: string, text: string, agent: AgentChoice, from: { start?: TaskStart; access?: ConversationAccess | null; bundle?: AnnotationBundle | null; outside?: ContinueOutside; goal?: boolean } = {}): Extract<Command, { command: "create_task" }> {
+  const command = createTaskCommand({ projectId, prompt: text, title: null, agent, mode: "ask", placement: { mode: "start_now" }, mission: null, bundle: from.bundle ?? null, conversation: true, start: from.start, access: from.access });
+  return { ...command, ...(from.outside ? { continue_outside: from.outside } : {}), ...(from.goal ? { goal: true } : {}) };
 }
 
 /** The first message of a conversation started from an agent or skill: it
@@ -50,8 +50,8 @@ export function startConversation(projectId: string, text: string, agent: AgentC
 export const startWith = (name: string): string => `Start with ${name}.`;
 
 /** The model a conversation's replies use, as the agent reports models. */
-export function currentModel(task: Task, h: HarnessInfo | undefined): string | null {
-  return task.model ?? h?.models.find((m) => m.is_default)?.id ?? null;
+function currentModel(task: Task, h: HarnessInfo | undefined): string | null {
+  return task.model ?? reportedDefaultModelId(h);
 }
 
 /**
@@ -60,9 +60,9 @@ export function currentModel(task: Task, h: HarnessInfo | undefined): string | n
  * runs at that model's default, so a choice of the default effort names the
  * model too.
  */
-export function turnModel(task: Task, h: HarnessInfo | undefined, pick: AgentChoice | null | undefined): { model?: string; effort?: string } {
+function turnModel(task: Task, h: HarnessInfo | undefined, pick: AgentChoice | null | undefined): { model?: string; effort?: string } {
   if (!pick || pick.harness !== task.harness) return {};
-  const model = pick.model ?? currentModel(task, h);
+  const model = pick.model ?? reportedDefaultModelId(h);
   if (model !== currentModel(task, h)) return model ? { model, ...(pick.effort ? { effort: pick.effort } : {}) } : {};
   if (pick.effort === task.effort) return {};
   return pick.effort ? { effort: pick.effort } : model ? { model } : {};

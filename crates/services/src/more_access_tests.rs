@@ -13,15 +13,16 @@ pub(super) fn all_modes(f: &Fixture) {
     f.hub
         .write(|tx| {
             let mut infos: Vec<protocol::capability::HarnessInfo> =
-                tx.read().require("meta", "harnesses")?;
+                tx.read().require("meta", crate::CATALOG)?;
             for mode in [TaskMode::Work, TaskMode::Plan, TaskMode::Ask] {
                 infos[0].modes.push(protocol::capability::ModeSupport {
                     mode,
                     availability: protocol::capability::Availability::Available,
                     enforcement: "fixture".into(),
+                    update: None,
                 });
             }
-            tx.put("meta", "harnesses", &infos)
+            tx.put("meta", crate::CATALOG, &infos)
         })
         .unwrap();
 }
@@ -32,6 +33,7 @@ pub(super) fn create(
     access: Option<ConversationAccess>,
 ) -> CommandEnvelope {
     CommandEnvelope::new(Command::CreateTask {
+        goal: false,
         origin: None,
         from_chat: None,
         github: None,
@@ -54,6 +56,7 @@ pub(super) fn create(
         place: None,
         browser: None,
         conversation: access.is_some().then_some(true),
+        continue_outside: None,
         access,
         review: None,
     })

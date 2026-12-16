@@ -15,21 +15,22 @@ import { ReproductionReceipt } from "../annotate/ReproductionReview";
 import { ChevronDown, CircleCheck, CircleHelp, CircleSlash, CircleX, Paperclip, ReceiptText, ScrollText, ShieldCheck, ShieldQuestion, ShieldX } from "lucide-react";
 import { memo, useCallback, useEffect, useId, useMemo, useRef, useState } from "react";
 import { describeError, shallowEqual, useApp, useHost, useLink } from "../../app/context";
-import { projectFileLink } from "./fileLink";
+import { TaskMarkdown } from "./TaskMarkdown";
 import { Age } from "../../design/Age";
-import { ApprovalCard } from "../../design/ApprovalCard";
 import { Button } from "../../design/Button";
-import { Markdown } from "../../design/Markdown";
 import { Notice } from "../../design/Notice";
 import { StateLine, type DeliveryPhase } from "../../design/StateLine";
 import { clockTime, useNow } from "../../design/time";
-import type { Approval, DeliveryState, Project, QueueItem, Task, TaskMode } from "../../protocol/types";
-import { UnsavedAnswer, useApprovalDecision } from "../work/shared";
+import type { DeliveryState, Project, QueueItem, Task, TaskMode } from "../../protocol/types";
+import { InlineApprovalDecision } from "../work/shared";
 import { withoutOutcome } from "../../state/outcomeReport";
 import { isTaskRunning, liveTextForTask, pendingApprovals, taskRuns, timelineForTask } from "../../state/projection";
 import { HeldMessage } from "./HeldMessage";
 import { WorkCard } from "./WorkCard";
 import { ShownCard } from "./Shown";
+import { ChatResults } from "./ChatResults";
+import { chatResults, type ChatResultHistory } from "./resultItems";
+import { TaskReportCard } from "./TaskReportCard";
 import { useStore } from "../../state/store";
 import { handBackHistory, withHandBacks } from "./handBackHistory";
 import { NotAllowed, useMay } from "../../shell/NotAllowed";
@@ -38,7 +39,10 @@ import { agentLabel } from "./intent";
 import { CONVERSATION_SUMMARY_PROMPT } from "./conversation";
 import { SUMMARY_PROMPT } from "./summarize";
 import { SentFiles } from "./SentFiles";
+import { RunStruggle } from "../RunStruggle";
 import { bundleSummary, hasMarkup, keepUnchanged, NOT_RUN, rows, runEnd, stepSummary, stepsSummary, type ActivityItem, type Row, type Step } from "./timeline";
+import { UpdateButton } from "../../app/UpdateButton";
+import { updateRoute } from "../../app/updates";
 
 // Only plan steps need the earlier text; every other row keeps a stable prop so RowView stays memoized.
 const NO_PLANS: string[] = [];
@@ -81,7 +85,14 @@ export function Transcript({ task, agent }: { task: Task; agent: string }) {
   const project = useHost((s) => s.projects[task.project_id]);
   // Rows keep their identity until the timeline or runs change, so the clock and streamed text leave RowView memoized,
   // and a new item leaves every row it does not change as it was, so only that row renders.
-  const loadedItems = timeline?.loaded ? timeline.items : null;
+  // A reconnect marks every timeline for reloading, and keeps its items. A
+  // conversation already on screen stays as it was while its newest page
+  // comes back, rather than blanking to the loading dots and losing its place.
+  const shownTask = useRef<string | null>(null);
+  if (timeline?.loaded) shownTask.current = taskId;
+  const showing = !!timeline && (timeline.loaded || (shownTask.current === taskId && timeline.items.length > 0));
+  const loadedItems = showing ? timeline.items : null;
+  const history = useMemo(() => task.conversation && loadedItems ? chatResults(task, loadedItems, runs) : null, [loadedItems, runs, task]);
   const shownRows = useRef<Row[]>([]);
   const timelineRows = useMemo(() => shownRows.current = keepUnchanged(shownRows.current, loadedItems ? rows(loadedItems, runs, !!task.conversation) : []), [loadedItems, runs, task.conversation]);
   // Each reply names its agent only once two agents have replied here. The
@@ -123,7 +134,7 @@ export function Transcript({ task, agent }: { task: Task; agent: string }) {
     return () => { request.current++; };
   }, [load, allowed, online]);
 
-  if (!timeline?.loaded) {
+  if (!showing || !timeline) {
     return !allowed ? (
       <NotAllowed what="read or steer tasks" permission="tasks" />
     ) : error ? (
@@ -184,8 +195,10 @@ export function Transcript({ task, agent }: { task: Task; agent: string }) {
             {inlinePlan && i === planPosition && planMessage < 0 && <FinishedPlan task={task} plan={inlinePlan} showText />}
             <RowView row={r} carries={carries(r)} shownPlans={r.kind === "steps" && r.steps.some(st => st.item.tool === "ExitPlanMode") ? list.slice(0, i).flatMap(row => row.kind === "agent" ? [row.text] : []).concat(inlinePlan && i >= planPosition && planMessage < 0 ? [inlinePlan.text] : []) : NO_PLANS} showDelivery={r.kind === "user" && (i === lastUser || r.delivery === "failed" || r.delivery === "unknown" || r.delivery === "queued_for_boundary" || r.delivery === "cancelled")} agent={agent} taskId={taskId} conversation={!!task.conversation} showSpeaker={showSpeakers} replyModel={r.kind === "run_ended" ? switched.get(r.runId) : undefined} currentMode={r.kind === "run_ended" && r.runId === task.current_run ? task.mode ?? "work" : undefined} unstarted={i === firstUser && unstarted} queued={i === firstUser ? queued : undefined} />
             {inlinePlan && i === planPosition && planMessage >= 0 && <FinishedPlan task={task} plan={inlinePlan} showText={false} />}
-            {/* A chat's suggested work, under the turn that suggested it. */}
-            {task.conversation && project && r.kind === "run_ended" && <TurnWork task={task} runId={r.runId} project={project} />}
+            {history && r.kind === "run_ended" && <>
+              {r.struggle && <RunStruggle struggle={r.struggle} />}
+              <TurnWork task={task} runId={r.runId} project={project} history={history.get(r.runId)} />
+            </>}
           </li>
         ))}
         <LiveReplies taskId={taskId} showSpeaker={showSpeakers} />
@@ -198,9 +211,14 @@ export function Transcript({ task, agent }: { task: Task; agent: string }) {
 }
 
 /** The work card for one of a chat's turns, read from its run. */
-function TurnWork({ task, runId, project }: { task: Task; runId: string; project: Project }) {
+function TurnWork({ task, runId, project, history }: { task: Task; runId: string; project: Project | undefined; history?: ChatResultHistory }) {
   const run = useHost((s) => s.runs[runId]);
-  return run ? <WorkCard chat={task} run={run} project={project} /> : null;
+  // A scheduled run's suggestions start separate tasks, one at a time: never
+  // Do it here, which would continue the restricted scheduled task.
+  return run ? <>
+    {history && !!run.reported?.length && <TaskReportCard reported={run.reported} history={history} />}
+    {project && <WorkCard chat={task} run={run} project={project} scheduled={!!run.outcome?.report?.scheduled} />}
+  </> : null;
 }
 
 // Streamed text, live activity and the clock change many times a second; each
@@ -212,7 +230,7 @@ function LiveReplies({ taskId, showSpeaker }: { taskId: string; showSpeaker: boo
     <li key={l.key} className="talk-log__item talk-log__item--agent">
       <div className="talk-agent talk-agent--live" aria-live="off">
         {showSpeaker && <RunSpeaker runId={l.runId} />}
-        <Markdown text={withoutOutcome(l.text)} />
+        <TaskMarkdown text={withoutOutcome(l.text)} taskId={taskId} />
       </div>
     </li>
   ));
@@ -240,16 +258,8 @@ function Unstarted({ queued, computer }: { queued?: QueueItem; computer: string 
 /** A request Øphio words for the person: the bubble says what they asked, and opens to the words sent. */
 const ASKED: Record<string, string> = { [CONVERSATION_SUMMARY_PROMPT]: "Sum up so far", [SUMMARY_PROMPT]: "Summarize what happened" };
 
-const RowView = memo(function RowView({ row, carries, showDelivery, agent, taskId, conversation, showSpeaker, replyModel, currentMode, unstarted, queued, shownPlans }: { row: Row; carries?: string; showDelivery: boolean; agent: string; taskId: string; conversation: boolean; showSpeaker: boolean; replyModel?: string; currentMode?: TaskMode; unstarted: boolean; queued?: QueueItem; shownPlans: string[] }) {
-  const { profile, platform, ui } = useApp();
-  // A stable handler keeps Markdown memoized, so a reply is parsed again only when its text changes.
-  // A file in the project's folder opens in Ophio; anything else outside it.
-  const root = useHost((s) => s.libraryRoots.find((r) => r.kind === "project" && r.project_id === s.tasks[taskId]?.project_id));
-  const openLink = useCallback((href: string) => {
-    const path = projectFileLink(href, root);
-    if (path && root) ui.push({ screen: "file", rootId: root.root_id, path, taskId });
-    else void platform.openExternal(href);
-  }, [platform, root, ui, taskId]);
+export const RowView = memo(function RowView({ row, carries, showDelivery, agent, taskId, conversation, showSpeaker, replyModel, currentMode, unstarted, queued, shownPlans }: { row: Row; carries?: string; showDelivery: boolean; agent: string; taskId: string; conversation: boolean; showSpeaker: boolean; replyModel?: string; currentMode?: TaskMode; unstarted: boolean; queued?: QueueItem; shownPlans: string[] }) {
+  const { profile, ui } = useApp();
   switch (row.kind) {
     case "user": {
       // An annotation sent on its own is the whole message: it takes the bubble.
@@ -264,7 +274,7 @@ const RowView = memo(function RowView({ row, carries, showDelivery, agent, taskI
               <p>{row.text}</p>
             </details>
           ) : <p className="talk-user__text">{carried?.message ?? row.text}</p>)}
-          {carried && <PlanFigure carried={carried} />}
+          {carried && <PlanFigure carried={carried} taskId={taskId} />}
           {row.bundle && hasMarkup(row.bundle) && (
             <p className={`talk-user__attach${alone ? " talk-user__attach--alone" : ""}`}>
               <Paperclip aria-hidden strokeWidth={2.1} />
@@ -286,11 +296,11 @@ const RowView = memo(function RowView({ row, carries, showDelivery, agent, taskI
       return (
         <div className="talk-agent">
           {showSpeaker && <RunSpeaker runId={row.runId} />}
-          <Markdown text={row.text} onLink={openLink} />
+          <TaskMarkdown text={row.text} taskId={taskId} />
         </div>
       );
     case "steps":
-      return <Steps steps={row.steps} ended={row.ended} stopped={row.stopped} shownPlans={shownPlans} />;
+      return <Steps taskId={taskId} steps={row.steps} ended={row.ended} stopped={row.stopped} shownPlans={shownPlans} />;
     case "approval":
       return <InlineApproval approvalId={row.approvalId} runId={row.runId} agent={agent} />;
     case "run_started":
@@ -327,18 +337,23 @@ const RowView = memo(function RowView({ row, carries, showDelivery, agent, taskI
       );
     }
     case "note":
-      return <p className="talk-note">{row.text}</p>;
+      // A refusal that an update would fix leads to that update.
+      return updateRoute(row.update)
+        ? <div className="talk-note talk-note--update"><p>{row.text}</p><UpdateButton update={row.update} /></div>
+        : <p className="talk-note">{row.text}</p>;
+    case "results":
+      return <ChatResults items={row.items} chatId={taskId} fromTask={row.fromTask} />;
     case "shown":
       return <ShownCard shown={row.shown} taskId={taskId} at={row.at} />;
   }
 });
 
 /** An agent's plan sent with a message, quoted under its source so it never reads as the person's words. */
-export function PlanFigure({ carried }: { carried: { number: number; plan: string } }) {
+export function PlanFigure({ carried, taskId }: { carried: { number: number; plan: string }; taskId: string }) {
   return (
     <figure className="talk-user__plan">
       <figcaption>Plan from run {carried.number}</figcaption>
-      <blockquote className="plan-quote"><Markdown text={carried.plan} /></blockquote>
+      <blockquote className="plan-quote"><TaskMarkdown text={carried.plan} taskId={taskId} /></blockquote>
     </figure>
   );
 }
@@ -359,7 +374,7 @@ function StepIcon({ status, notRun, ended }: { status: ActivityItem["item"]["sta
   }
 }
 
-export function Steps({ steps, ended, stopped = false, shownPlans = [] }: { steps: Step[]; ended: boolean; stopped?: boolean; shownPlans?: string[] }) {
+export function Steps({ taskId, steps, ended, stopped = false, shownPlans = [] }: { taskId?: string; steps: Step[]; ended: boolean; stopped?: boolean; shownPlans?: string[] }) {
   const [open, setOpen] = useState(false);
   const id = useId();
   const summary = stepsSummary(steps, ended);
@@ -390,7 +405,7 @@ export function Steps({ steps, ended, stopped = false, shownPlans = [] }: { step
                 </p>
                 {st.item.detail && (planAlreadyShown(st, shownPlans)
                   ? <p className="talk-steps__detail">Plan shown above.</p>
-                  : <ToolInput tool={st.item.tool} detail={st.item.detail} />)}
+                  : <ToolInput tool={st.item.tool} detail={st.item.detail} taskId={taskId} />)}
                 {st.output && !planAlreadyShown(st, shownPlans, st.output) && <pre className="talk-steps__detail" aria-label="Result">{st.output}</pre>}
               </div>
             </li>
@@ -434,25 +449,13 @@ function InlineApproval({ approvalId, runId, agent }: { approvalId: string; runI
     void session.loadRun(runId).catch(() => undefined);
   }, [held, runId, readable, link.state, session]);
   if (!approval) return <p className="talk-note">An approval request that this device can’t see.</p>;
-  return <InlineDecision key={`${approval.approval_id}/${approval.requested_at}`} approval={approval} agent={actualAgent} />;
-}
-
-function InlineDecision({ approval, agent }: { approval: Approval; agent: string }) {
-  const { profile } = useApp();
-  const canDecide = useHost((s) => s.grants?.approvals ?? false);
-  const { card, saved } = useApprovalDecision(approval);
-  return (
-    <>
-      <ApprovalCard approval={approval} agent={agent} myDeviceId={profile.deviceId} canDecide={canDecide} {...card} />
-      {!saved && <UnsavedAnswer />}
-    </>
-  );
+  return <InlineApprovalDecision key={`${approval.approval_id}/${approval.requested_at}`} approval={approval} agent={actualAgent} />;
 }
 
 function FinishedPlan({ task, plan, showText }: { task: Task; plan: CarryPlan; showText: boolean }) {
   const { ui } = useApp();
   return <div className="talk-plan">
-    {showText && <Markdown text={plan.text} />}
+    {showText && <TaskMarkdown text={plan.text} taskId={task.task_id} />}
     <div className="talk-plan__actions" role="group" aria-label="Plan next steps">
       <Button variant="primary" onClick={() => planReviewSelection(ui).set({ taskId: task.task_id, send: true })}>Carry out this plan</Button>
       <Button variant="secondary" onClick={() => continuationSelection(ui).set({ taskId: task.task_id })}>Ask for changes</Button>

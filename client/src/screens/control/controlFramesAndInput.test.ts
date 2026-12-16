@@ -16,7 +16,7 @@ import {
   visibleRegion,
 } from "./gestures";
 import { keyChord, terminalKey } from "./keys";
-import { blitRgba, TileModel } from "./tiles";
+import { TileModel, type TileRect } from "./tiles";
 import {
   FRAME_STALE_MS,
   frameFresh,
@@ -54,6 +54,12 @@ const lease: LeaseView = {
   renewal_window_ms: 3000,
 };
 afterEach(() => vi.useRealTimers());
+
+/** Copies decoded tile pixels into a frame buffer, as a canvas would. */
+function blitRgba(buffer: Uint8ClampedArray, width: number, rect: TileRect, pixels: Uint8ClampedArray) {
+  for (let row = 0; row < rect.height; row++)
+    buffer.set(pixels.subarray(row * rect.width * 4, (row + 1) * rect.width * 4), ((rect.y + row) * width + rect.x) * 4);
+}
 
 describe("TDV1 composition", () => {
   it("composes a complete keyframe and a delta without disturbing unchanged pixels", () => {

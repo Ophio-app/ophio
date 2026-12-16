@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // What each result from the computer's contribution receiver means to the
-// person (CH-016's copy deck, fitted to this receiver). Every message says
+// person. Every message says
 // what happened, what didn't, and what to do next. Values from the handoff
 // itself are never put into a sentence: they are shown as data, apart from
 // the copy, so a handoff can't write Ophio's words for it.

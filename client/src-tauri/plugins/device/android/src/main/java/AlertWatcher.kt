@@ -1,7 +1,14 @@
 // SPDX-License-Identifier: Apache-2.0
 package app.ophio.device
 
+import android.Manifest
 import android.content.Context
+import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.NetworkCapabilities
+import android.net.RouteInfo
+import android.os.Build
+import java.net.InetAddress
 import org.json.JSONObject
 
 /**
@@ -22,14 +29,61 @@ object AlertWatcher {
     @Volatile private var notifications: Notifications? = null
     @Volatile private var context: Context? = null
 
+    @Synchronized
     fun attach(context: Context) {
         if (notifications != null) return
-        this.context = context.applicationContext
-        val shade = Notifications(context.applicationContext)
+        val app = context.applicationContext
+        this.context = app
+        initLocalNetwork()
+        val shade = Notifications(app)
         notifications = shade
+        PushAlerts.attach(app)
         // App lock turned on just before the app's last process ended may
         // have left alerts showing their details: they are hidden now.
         Thread { runCatching { shade.redact() } }.start()
+    }
+
+    // Give Rust the class while on a Java thread, before either the app or the
+    // background watcher can dial. Native threads cannot look it up by name.
+    @JvmStatic private external fun initLocalNetwork()
+
+    @JvmStatic
+    fun localNetworkAllowed(): Boolean =
+        Build.VERSION.SDK_INT < Build.VERSION_CODES.CINNAMON_BUN || try {
+            context?.checkSelfPermission(Manifest.permission.ACCESS_LOCAL_NETWORK) == PackageManager.PERMISSION_GRANTED
+        } catch (_: Exception) {
+            false
+        }
+
+    /** 0 leaves the decision to Rust, 1 is exempt, and 2 is a known local route. */
+    @JvmStatic
+    fun localNetworkRoute(address: ByteArray): Int {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.CINNAMON_BUN) return 0
+        return try {
+            val target = InetAddress.getByAddress(address)
+            val manager = context?.getSystemService(ConnectivityManager::class.java) ?: return 0
+            val network = manager.activeNetwork ?: return 0
+            val capabilities = manager.getNetworkCapabilities(network) ?: return 0
+            val links = manager.getLinkProperties(network) ?: return 0
+            // Select the longest matching prefix before checking the type: a
+            // more specific VPN exclusion can override a broader unicast route.
+            val route = links.routes.asSequence()
+                .filter { it.matches(target) }
+                .maxWithOrNull(compareBy<RouteInfo> { it.destination.prefixLength }
+                    .thenBy { it.type != RouteInfo.RTN_UNICAST }) ?: return 0
+            when {
+                route.type != RouteInfo.RTN_UNICAST -> 0
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_VPN) -> 1
+                capabilities.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR) -> 1
+                route.destination.prefixLength != 0 && (
+                    capabilities.hasTransport(NetworkCapabilities.TRANSPORT_WIFI) ||
+                        capabilities.hasTransport(NetworkCapabilities.TRANSPORT_ETHERNET)
+                    ) -> 2
+                else -> 0
+            }
+        } catch (_: Exception) {
+            0
+        }
     }
 
     /**
@@ -87,6 +141,31 @@ object AlertWatcher {
         }
 
     @JvmStatic external fun stop()
+
+    @JvmStatic
+    fun pushAvailable(): Boolean = runCatching { PushAlerts.available() }.getOrDefault(false)
+
+    @JvmStatic
+    fun pushRegister(instance: String, vapid: String) {
+        runCatching { PushAlerts.register(instance, vapid) }
+    }
+
+    @JvmStatic
+    fun pushRegistration(instance: String): String? = runCatching { PushAlerts.registration(instance) }.getOrNull()
+
+    @JvmStatic
+    fun pushForget(instance: String) {
+        runCatching { PushAlerts.forget(instance) }
+    }
+
+    @JvmStatic
+    fun pushOff() {
+        runCatching { PushAlerts.off() }
+    }
+
+    @JvmStatic external fun pushChanged()
+
+    @JvmStatic external fun pushed(dataDir: String, instance: String, content: ByteArray): Boolean
 
     /** The network changed: reconnect on the new one. */
     @JvmStatic external fun nudge()
@@ -221,6 +300,7 @@ object AlertWatcher {
      */
     @JvmStatic
     fun appUpdates(profileId: String, computer: String, offers: String) {
+        if (BuildConfig.PLAY_CHANNEL) return
         val context = this.context ?: return
         // Hashing the installed app can take a moment: off the watcher's thread.
         Thread {

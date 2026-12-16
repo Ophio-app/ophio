@@ -4,6 +4,8 @@
 //! starts nothing. It is kept for the turn and, when the turn ends, joins
 //! what the turn reported (`RunReport.new_work`), so the person sees it as a
 //! card and starts it with a tap, exactly as written (`work_card_binding`).
+//! The scheduler's original occurrence may also propose separate tasks, but
+//! not ordered sets or Run all. Its suggestions always need a person's tap.
 //!
 //! A project the person trusts may let what its chats' agents propose start
 //! without asking (`Project.auto_start`, theirs alone to set). Then, once a
@@ -18,27 +20,56 @@
 use crate::github::SETTINGS;
 use crate::github_watch::as_creator;
 use crate::{CompanionHub, error};
+use ports::bridge::ProposalExposure;
 use protocol::command::{Command, CommandEnvelope, TaskPlacement};
 use protocol::github::{GithubLink, GithubMode, GithubSettings};
 use protocol::model::{
     NewWork, Project, ReportStatus, Run, RunOutcome, RunReport, RunState, Task, TaskKind, TaskMode,
     TaskState,
 };
-use protocol::queue::{QueueAuthorization, QueueView};
+use protocol::queue::{QueueAuthorization, QueueItem, QueueItemState, QueueView};
+use protocol::time::Timestamp;
 use protocol::work_cards::{AutoStart, TaskOrigin};
-use protocol::{ErrorCode, ProjectId, ProtocolError, QueueItemId, RunId, TaskId};
+use protocol::{ErrorCode, ProtocolError, QueueItemId, RunId, TaskId};
 use serde_json::Value;
 
 /// What a turn proposed so far, by run.
-const PROPOSED: &str = "proposed";
+pub(crate) const PROPOSED: &str = "proposed";
 /// A start the computer makes on a project's go-ahead, by command: the only
 /// way a `CreateTask` whose origin says `auto` is let through.
 pub(crate) const AUTO_COMMAND: &str = "auto_start_command";
 /// At most this many suggestions one turn proposes, as a report holds.
-const MAX: usize = 8;
+pub(crate) const MAX: usize = 8;
 /// For each suggestion a turn proposed so far, by run, whether its agent was
 /// told it may start by itself. Only those may.
-const PROPOSED_ALONE: &str = "proposed_alone";
+pub(crate) const PROPOSED_ALONE: &str = "proposed_alone";
+
+pub(crate) const NOT_AVAILABLE: &str = "Only a chat or an actual scheduled run proposes work as cards. Say what you'd start in your summary instead.";
+
+/// Use a trusted marker for the occurrence, never its prompt, report or
+/// mutable task kind. A later turn of that task gets no schedule privilege.
+pub(crate) fn exposure(
+    r: &store::Read<'_>,
+    run: &Run,
+    task: &Task,
+    checklist_answers: bool,
+) -> store::Result<ProposalExposure> {
+    if checklist_answers || task.kind == TaskKind::ComputerUse || run.task_id != task.task_id {
+        return Ok(ProposalExposure::Off);
+    }
+    if crate::schedules::prompt::is_launch(r, task.task_id, run.run_id)? {
+        return Ok(ProposalExposure::Scheduled);
+    }
+    // A goal's turn does the work and says when it is done instead.
+    if task.conversation && task.github.is_none() && crate::goal::is_turn(r, run.run_id)? {
+        return Ok(ProposalExposure::Goal);
+    }
+    Ok(if task.conversation && task.github.is_none() {
+        ProposalExposure::Chat
+    } else {
+        ProposalExposure::Off
+    })
+}
 /// Turns the person started with their own message, by run: typed, a reply
 /// from a notification, their message waiting in Next up, or their Steer.
 /// Whatever Ophio starts itself (a wake-up, a helper's reply, a checklist's
@@ -98,7 +129,10 @@ pub(crate) fn may_start_alone(
     run: &Run,
     chat: &Task,
 ) -> store::Result<Option<AutoStart>> {
-    if !chat.conversation || run.task_id != chat.task_id {
+    if !chat.conversation
+        || run.task_id != chat.task_id
+        || crate::schedules::prompt::is_launch(r, chat.task_id, run.run_id)?
+    {
         return Ok(None);
     }
     let project: Project = r.require("project", chat.project_id)?;
@@ -151,12 +185,14 @@ pub(crate) fn merge(
         usage: None,
         report: None,
         verification: None,
+        struggle: None,
     });
     let report = outcome.report.get_or_insert_with(|| RunReport {
         status: ReportStatus::Done,
         questions: Vec::new(),
         remaining: Vec::new(),
         new_work: Vec::new(),
+        scheduled: None,
     });
     let key = |w: &NewWork| w.title.trim().to_lowercase();
     let count = proposed.len();
@@ -174,18 +210,18 @@ pub(crate) fn merge(
 }
 
 /// The queue item the suggestion at `index` of a set waits for: the one
-/// before it, `after`, titled `title`, started from the same turn. None when
-/// that one has finished, or it is in another project than `project_id`,
-/// where this one starts. Refused when it hasn't started, or when this one
-/// would start now while it is still going.
+/// before it, `after`, titled `title`, wherever that item waits. None when that
+/// one has finished and has no item. Refused when it hasn't been created,
+/// or when this one would start now while it is still going.
 pub(crate) fn follows(
-    r: &store::Read<'_>,
+    tx: &mut store::Write<'_>,
     origin: &TaskOrigin,
     after: u32,
     title: &str,
-    project_id: ProjectId,
     placement: &TaskPlacement,
+    now: Timestamp,
 ) -> store::Result<Option<QueueItemId>> {
+    let r = tx.read();
     let key = format!("{}/{}/{}", origin.chat, origin.run, after);
     let Some(before) = r.get::<TaskId>("task_origin", &key)? else {
         return Err(error(
@@ -195,13 +231,9 @@ pub(crate) fn follows(
         .into());
     };
     let task: Task = r.require("task", before)?;
-    // Moved to another project in Review, it can't wait in that project's
-    // Next up, so it starts only once the one before has finished.
-    let queue: Option<QueueView> = if task.project_id == project_id {
-        r.get("queue", project_id)?
-    } else {
-        None
-    };
+    // A prerequisite stays in the project where it was queued, even when the
+    // next step is routed to another project.
+    let queue: Option<QueueView> = r.get("queue", task.project_id)?;
     let item = queue.as_ref().and_then(|q| {
         (q.items.iter().rev())
             .find(|i| i.task_id == before)
@@ -213,12 +245,18 @@ pub(crate) fn follows(
             | TaskState::Dispatching
             | TaskState::Working
             | TaskState::AwaitingDecision
-    );
-    let now = matches!(placement, TaskPlacement::StartNow);
+            | TaskState::ReconciliationRequired
+    ) || match task.current_run {
+        Some(id) => r.history_run(id)?.is_some_and(|run| {
+            !run.state.is_terminal() || crate::runs::prerequisite_still_finishing(&run)
+        }),
+        None => false,
+    };
+    let starts_now = matches!(placement, TaskPlacement::StartNow);
     // What follows a step that didn't succeed doesn't start after it on its
     // own; started now, it is the person's own choice.
-    if !succeeded(r, &task)? {
-        if now {
+    if !succeeded(&r, &task)? {
+        if starts_now {
             return Ok(None);
         }
         return Err(error(
@@ -231,7 +269,7 @@ pub(crate) fn follows(
         .into());
     }
     match (item, going) {
-        (Some(_), true) | (None, true) if now => Err(error(
+        (Some(_), true) | (None, true) if starts_now => Err(error(
             ErrorCode::Conflict,
             format!(
                 "This follows “{}”, which hasn't finished. Put it in Next up to start after it.",
@@ -240,14 +278,45 @@ pub(crate) fn follows(
         )
         .into()),
         (Some(item), _) => Ok(Some(item)),
-        (None, true) => Err(error(
-            ErrorCode::Conflict,
-            format!(
-                "This follows “{}”, which is still going outside Next up. Start this once it has finished.",
-                task.title.trim()
-            ),
-        )
-        .into()),
+        (None, true) => {
+            // A task started immediately (including from Review on an old
+            // computer) has no queue item yet. Record its existing run as a
+            // started item, never as new work or a new start permission.
+            let run_id = task.current_run.ok_or_else(|| {
+                error(
+                    ErrorCode::Conflict,
+                    format!(
+                        "This follows “{}”, which hasn't started yet.",
+                        task.title.trim()
+                    ),
+                )
+            })?;
+            let mut queue = queue.ok_or_else(|| error(ErrorCode::NotFound, "Next up not found"))?;
+            let item_id = QueueItemId::new();
+            queue.items.insert(
+                0,
+                QueueItem {
+                    item_id,
+                    task_id: task.task_id,
+                    position: 0,
+                    depends_on: Vec::new(),
+                    authorization: QueueAuthorization::AskBeforeStart,
+                    state: QueueItemState::Started { run_id },
+                    added_by: task.created_by,
+                    added_at: task.created_at,
+                    request: None,
+                    authorization_expires_at: None,
+                },
+            );
+            for (position, item) in queue.items.iter_mut().enumerate() {
+                item.position = position as u32;
+            }
+            crate::runs::bump_queue_revision(tx, &mut queue)?;
+            tx.put("queue", queue.project_id, &queue)?;
+            crate::runs::sync_queue_attention(tx, &queue, now)?;
+            tx.emit(protocol::Event::QueueChanged { queue })?;
+            Ok(Some(item_id))
+        }
         (None, false) => Ok(None),
     }
 }
@@ -382,7 +451,7 @@ fn proposals(work: &[NewWork], count: usize) -> Vec<Vec<usize>> {
 }
 
 impl CompanionHub {
-    /// `ophio_propose`: keeps what run `run_id` of chat `task` proposes,
+    /// `ophio_propose`: keeps what run `run_id` of `task` proposes,
     /// for its card when the turn ends.
     pub(crate) fn propose(
         &self,
@@ -392,11 +461,18 @@ impl CompanionHub {
         in_order: bool,
         all_issues: bool,
     ) -> Result<String, ProtocolError> {
-        if !task.conversation {
-            return Err(error(
-                ErrorCode::PermissionDenied,
-                "Only a chat proposes work as cards. Say what you'd start in your summary instead.",
-            ));
+        match self.read(|r| {
+            let run: Run = r.require("run", run_id)?;
+            exposure(r, &run, task, crate::checklist::answers(r, task.task_id)?)
+        })? {
+            ProposalExposure::Off => return Err(error(ErrorCode::PermissionDenied, NOT_AVAILABLE)),
+            ProposalExposure::Scheduled if in_order || all_issues => {
+                return Err(error(
+                    ErrorCode::InvalidRequest,
+                    "Scheduled runs can only suggest independent tasks. Leave in_order and all_issues off.",
+                ));
+            }
+            _ => {}
         }
         let mut work = Vec::new();
         if all_issues {
@@ -424,6 +500,7 @@ impl CompanionHub {
                 refused: None,
                 after: None,
                 all_issues: true,
+                schedule: None,
             });
         } else {
             if tasks.is_empty() || tasks.len() > MAX {
@@ -432,13 +509,15 @@ impl CompanionHub {
                     format!("Propose between 1 and {MAX} tasks at a time."),
                 ));
             }
+            let projects = self.read(|r| r.list::<Project>("project"))?;
             for (n, v) in tasks.iter().enumerate() {
-                let w = crate::reported::work(v).ok_or_else(|| {
+                let mut w = crate::reported::work(v).ok_or_else(|| {
                     error(
                         ErrorCode::InvalidRequest,
                         format!("Task {} needs a title and a brief.", n + 1),
                     )
                 })?;
+                crate::reported::place(&mut w, task.project_id, &projects);
                 work.push(w);
             }
         }
@@ -447,16 +526,19 @@ impl CompanionHub {
             .filter_map(|(n, w)| (w.refused.as_ref()).map(|why| format!("Task {}: {why}", n + 1)))
             .collect();
         let github = self.inner.github.is_some();
-        let alone: Vec<bool> = self.read(|r| {
-            let run: Run = r.require("run", run_id)?;
-            let settings: GithubSettings = r.get(SETTINGS, task.project_id)?.unwrap_or_default();
-            let yes = may_start_alone(r, &run, task)?.is_some();
-            Ok((work.iter())
+        let auto = self.write(|tx| {
+            let read = tx.read();
+            let run: Run = read.require("run", run_id)?;
+            if run.state.is_terminal() {
+                return Err(error(ErrorCode::Expired, "Run is no longer active").into());
+            }
+            let settings: GithubSettings = read.get(SETTINGS, task.project_id)?.unwrap_or_default();
+            let yes = may_start_alone(&read, &run, task)?.is_some();
+            let alone: Vec<bool> = work
+                .iter()
                 .map(|w| yes && could_start_alone(w, &settings, github))
-                .collect())
-        })?;
-        let auto = alone.iter().any(|a| *a);
-        self.write(|tx| {
+                .collect();
+            let auto = alone.iter().any(|a| *a);
             let mut kept: Vec<NewWork> = tx.read().get(PROPOSED, run_id)?.unwrap_or_default();
             let mut told: Vec<bool> = tx.read().get(PROPOSED_ALONE, run_id)?.unwrap_or_default();
             told.resize(kept.len(), false);
@@ -488,7 +570,8 @@ impl CompanionHub {
                 }
                 kept.push(w);
             }
-            tx.put(PROPOSED, run_id, &kept)
+            tx.put(PROPOSED, run_id, &kept)?;
+            Ok(auto)
         })?;
         let mut said = vec![match (all_issues, count, in_order) {
             (true, _, _) => "Proposed fixing the open issues one by one with the person's own fixer and reviewer, as Run all does.".to_owned(),
@@ -613,6 +696,7 @@ impl CompanionHub {
                     _ => None,
                 };
                 let envelope = CommandEnvelope::new(Command::CreateTask {
+                    goal: false,
                     origin: Some(TaskOrigin {
                         chat: chat.task_id,
                         run: run_id,
@@ -644,6 +728,7 @@ impl CompanionHub {
                     },
                     agent_chosen: Some(true),
                     conversation: None,
+                    continue_outside: None,
                     access,
                     review: None,
                 });
@@ -683,6 +768,7 @@ mod tests {
             refused: None,
             after,
             all_issues: false,
+            schedule: None,
         }
     }
 

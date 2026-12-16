@@ -17,6 +17,7 @@ import type { CheckEdit } from "./CheckEdit";
 import type { CheckId } from "./CheckId";
 import type { CheckJobId } from "./CheckJobId";
 import type { ChildId } from "./ChildId";
+import type { ContinueOutside } from "./ContinueOutside";
 import type { ContributionApproval } from "./ContributionApproval";
 import type { ContributionInput } from "./ContributionInput";
 import type { ContributionWorkspaceChoice } from "./ContributionWorkspaceChoice";
@@ -35,6 +36,7 @@ import type { LeaseId } from "./LeaseId";
 import type { LibraryRootId } from "./LibraryRootId";
 import type { MessageDelivery } from "./MessageDelivery";
 import type { Mission } from "./Mission";
+import type { ModelToolRule } from "./ModelToolRule";
 import type { NewlineStyle } from "./NewlineStyle";
 import type { ObservedReply } from "./ObservedReply";
 import type { PreviewId } from "./PreviewId";
@@ -53,7 +55,10 @@ import type { ReportVerdict } from "./ReportVerdict";
 import type { ReusableKind } from "./ReusableKind";
 import type { ReviewRole } from "./ReviewRole";
 import type { RunId } from "./RunId";
+import type { ScheduleAction } from "./ScheduleAction";
+import type { ScheduleDigestSettings } from "./ScheduleDigestSettings";
 import type { Secret } from "./Secret";
+import type { StarPromptAnswer } from "./StarPromptAnswer";
 import type { TargetId } from "./TargetId";
 import type { TaskBranch } from "./TaskBranch";
 import type { TaskId } from "./TaskId";
@@ -63,6 +68,7 @@ import type { TaskOrigin } from "./TaskOrigin";
 import type { TaskPlace } from "./TaskPlace";
 import type { TaskPlacement } from "./TaskPlacement";
 import type { TaskStart } from "./TaskStart";
+import type { TemplateAction } from "./TemplateAction";
 import type { TerminalId } from "./TerminalId";
 import type { TransferDestination } from "./TransferDestination";
 import type { TransferId } from "./TransferId";
@@ -111,6 +117,13 @@ browser?: boolean,
  */
 conversation?: boolean, 
 /**
+ * An outside conversation on the computer this conversation carries
+ * on as a copy, in the same folder. Needs `conversation`, and
+ * `harness` must be the outside conversation's agent. Advertised as
+ * `outside_conversations_v1`.
+ */
+continue_outside?: ContinueOutside, 
+/**
  * What a conversation's agent may read, change and reach. Omission
  * is its own project, read-only, and the internet. Advertised as
  * `conversation_access_v1`.
@@ -136,7 +149,13 @@ agent_chosen?: boolean,
  * trusted review rules. Omission is an ordinary task, which never
  * gets them. Advertised as `review_rules_v1`.
  */
-review?: ReviewRole, } | { "command": "send_message", task_id: TaskId, text: string, bundle: AnnotationBundle | null, delivery: MessageDelivery, 
+review?: ReviewRole, 
+/**
+ * A conversation started as a goal: `prompt` is the goal, and the
+ * agent works on it until it says it is done or can't go on.
+ * Needs `conversation`. Advertised as `chat_goal_v1`.
+ */
+goal?: boolean, } | { "command": "send_message", task_id: TaskId, text: string, bundle: AnnotationBundle | null, delivery: MessageDelivery, 
 /**
  * Chat-only choices for a queued next turn. Never redirect a live turn.
  * Advertised as `chat_agent_switch_v1`. Omission keeps the running choice.
@@ -217,7 +236,23 @@ shown_in_task?: boolean, } | { "command": "cancel_transfer", transfer_id: Transf
  * Start the preview's server with its command when nothing answers,
  * as a terminal in the project's folder, and wait for it to answer.
  */
-start?: boolean, } | { "command": "rename_device", device_id: DeviceId, name: string, } | { "command": "rename_computer", name: string, } | { "command": "revoke_device", device_id: DeviceId, } | { "command": "set_device_grants", device_id: DeviceId, 
+start?: boolean, 
+/**
+ * With `start`, the command the person was shown. The server is
+ * started only while the preview's command is still this one, so an
+ * agent that changes it after they read it can't have its new one
+ * run. Older phones leave it out.
+ */
+shown?: string, 
+/**
+ * With `shown`, whether the phone also warned the person that an
+ * agent in a limited chat may have given that command, or that the
+ * computer didn't record whether one did. The server is started only
+ * while that warning is still the one due, so an agent that shows
+ * the page again from a limited chat after they read it can't have
+ * the same command run without it. Older phones leave it out.
+ */
+warned?: boolean, } | { "command": "rename_device", device_id: DeviceId, name: string, } | { "command": "rename_computer", name: string, } | { "command": "revoke_device", device_id: DeviceId, } | { "command": "set_device_grants", device_id: DeviceId, 
 /**
  * Grants the editor last saw; compared inside the service transaction.
  * Absent only in legacy stored commands; live requests must supply it.
@@ -231,10 +266,10 @@ task_id?: TaskId, } | { "command": "cancel_message", task_id: TaskId, message_se
  * Markup to go with the message. Advertised as `queue_markup_v1`;
  * omission sends only the words.
  */
-bundle?: AnnotationBundle, authorization: QueueAuthorization, } | { "command": "set_agent_updates", enabled: boolean, } | { "command": "set_agent_update_mode", mode: AgentUpdateMode, } | { "command": "check_agent_updates", } | { "command": "update_agent", harness: HarnessKind, } | { "command": "set_release_check", enabled: boolean, } | { "command": "set_agent_preferences", questions: boolean, } | { "command": "set_launch_defaults", defaults: Array<LaunchDefault>, } | { "command": "set_task_notify", task_id: TaskId, on: boolean, } | { "command": "set_notification_settings", off: Array<AlertTopic>, bundle: boolean, projects: Array<ProjectNotifications>, 
+bundle?: AnnotationBundle, authorization: QueueAuthorization, } | { "command": "set_agent_updates", enabled: boolean, } | { "command": "set_agent_update_mode", mode: AgentUpdateMode, } | { "command": "check_agent_updates", } | { "command": "update_agent", harness: HarnessKind, } | { "command": "set_release_check", enabled: boolean, } | { "command": "set_model_tool_rule", rule: ModelToolRule, } | { "command": "set_agent_preferences", questions: boolean, } | { "command": "answer_star_prompt", answer: StarPromptAnswer, } | { "command": "set_launch_defaults", defaults: Array<LaunchDefault>, } | { "command": "set_repeat_offers", on: boolean, } | { "command": "set_chat_reports", on: boolean, } | { "command": "set_task_notify", task_id: TaskId, on: boolean, } | { "command": "set_notification_settings", off: Array<AlertTopic>, bundle: boolean, projects: Array<ProjectNotifications>, 
 /**
  * The phone sends each project's choices by type in full. An
  * older phone sends none and doesn't know of them, so its save
  * keeps each project's as they were.
  */
-types?: boolean, } | { "command": "checklist_tick", project_id: ProjectId, item_id: string, step_id?: string, done: boolean, } | { "command": "checklist_answer", project_id: ProjectId, item_id: string, answer: string, } | { "command": "checklist_ask", project_id: ProjectId, item_id?: string, text: string, } | { "command": "checklist_deliver", project_id: ProjectId, sha256: string, } | { "command": "remove_checklist", project_id: ProjectId, } | { "command": "set_file_delivery", delivery: FileDelivery, } | { "command": "submit_report", bundle: ReportBundle, } | { "command": "answer_report_question", report_id: ReportId, question_id: ReportQuestionId, answer: ReportAnswer, } | { "command": "withdraw_report", report_id: ReportId, } | { "command": "set_report_verdict", report_id: ReportId, verdict: ReportVerdict, } | { "command": "look_into_report", report_id: ReportId, } | { "command": "start_report_task", report_id: ReportId, project_id?: ProjectId, } | { "command": "set_report_settings", sending: boolean, ring: ReleaseRing, } | { "command": "voice", operation: VoiceOperation, } | { "command": "set_voice", browser: boolean, desktop: boolean, } | { "command": "window_action", control: WindowControl, action: WindowAction, } | { "command": "stop_child", run_id: RunId, child_id: ChildId, } | { "command": "stop_observed_session", force?: boolean, observed_id: string, confirmed: boolean, } | { "command": "library_recovery_discard", root_id: LibraryRootId, recovery_id: string, } | { "command": "set_project_stage", project_id: ProjectId, stage: ProjectStage, note: string | null, } | { "command": "account", action: AccountAction, } | { "command": "agent_login", action: AgentLoginAction, } | { "command": "github", action: GithubAction, };
+types?: boolean, } | { "command": "set_schedule_digest_settings", settings: ScheduleDigestSettings, } | { "command": "mark_schedule_run_opened", task_id: TaskId, run_id: RunId, } | { "command": "checklist_tick", project_id: ProjectId, item_id: string, step_id?: string, done: boolean, } | { "command": "checklist_answer", project_id: ProjectId, item_id: string, answer: string, } | { "command": "checklist_ask", project_id: ProjectId, item_id?: string, text: string, } | { "command": "checklist_deliver", project_id: ProjectId, sha256: string, } | { "command": "remove_checklist", project_id: ProjectId, } | { "command": "set_file_delivery", delivery: FileDelivery, } | { "command": "submit_report", bundle: ReportBundle, } | { "command": "answer_report_question", report_id: ReportId, question_id: ReportQuestionId, answer: ReportAnswer, } | { "command": "withdraw_report", report_id: ReportId, } | { "command": "set_report_verdict", report_id: ReportId, verdict: ReportVerdict, } | { "command": "look_into_report", report_id: ReportId, } | { "command": "start_report_task", report_id: ReportId, project_id?: ProjectId, } | { "command": "set_report_settings", sending: boolean, ring: ReleaseRing, } | { "command": "voice", operation: VoiceOperation, } | { "command": "set_voice", browser: boolean, desktop: boolean, } | { "command": "window_action", control: WindowControl, action: WindowAction, } | { "command": "stop_child", run_id: RunId, child_id: ChildId, } | { "command": "stop_observed_session", force?: boolean, observed_id: string, confirmed: boolean, } | { "command": "library_recovery_discard", root_id: LibraryRootId, recovery_id: string, } | { "command": "set_project_stage", project_id: ProjectId, stage: ProjectStage, note: string | null, } | { "command": "account", action: AccountAction, } | { "command": "schedule", action: ScheduleAction, } | { "command": "reply_to_scheduled_run", task_id: TaskId, run_id: RunId, text: string, } | { "command": "schedule_template", action: TemplateAction, } | { "command": "approve_cleanup", run_id: RunId, candidate_ids: Array<string>, } | { "command": "agent_login", action: AgentLoginAction, } | { "command": "github", action: GithubAction, };

@@ -949,6 +949,10 @@ impl CompanionHub {
                     // A duplicate open never writes an existing project's queue.
                     rec.view.code = Code::Reopened;
                 } else {
+                    crate::health_facts::actions::ensure_location_idle(
+                        &tx.read(),
+                        std::path::Path::new(&manifest.binding.path),
+                    )?;
                     if dirty
                         || tx
                             .read()

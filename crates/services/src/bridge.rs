@@ -50,12 +50,6 @@ pub(crate) struct TokenRecord {
     pub(crate) epoch: BootEpoch,
 }
 
-pub async fn spawn_config(
-    hub: &CompanionHub,
-    run: RunId,
-) -> Result<ports::ToolBridge, ProtocolError> {
-    hub.spawn_config(run).await
-}
 impl CompanionHub {
     pub async fn spawn_config(&self, run_id: RunId) -> Result<ports::ToolBridge, ProtocolError> {
         let config = self
@@ -64,52 +58,63 @@ impl CompanionHub {
             .as_ref()
             .ok_or_else(|| unsupported("Local tool bridge"))?;
         let token = random_secret()?;
-        let (task, github, answers, read_only, checks, check_names) = self.write(|tx| {
-            let run: Run = tx.read().require("run", run_id)?;
-            let task: Task = tx.read().require("task", run.task_id)?;
-            let github = self.githubs(&tx.read(), &task)?;
-            let answers = crate::checklist::answers(&tx.read(), task.task_id)?;
-            let read_only = read_only(&run, &task, answers);
-            let checks = crate::checks_bridge::available(&task, answers);
-            let check_names = if checks {
-                tx.read().require::<Project>("project", task.project_id)?;
-                tx.read()
-                    .project_checks(task.project_id)?
-                    .into_iter()
-                    .flat_map(|approved| approved.checks)
-                    .filter(|check| {
-                        check.enabled && check.when == protocol::checks::CheckWhen::EveryTask
-                    })
-                    .map(|check| check.name)
-                    .collect()
-            } else {
-                Vec::new()
-            };
-            if run.state != RunState::Dispatching {
-                return Err(error(
-                    ErrorCode::Conflict,
-                    "Bridge credentials are issued only during dispatch",
-                )
-                .into());
-            }
-            if tx.read().get::<TokenRecord>("run_token", run_id)?.is_some() {
-                return Err(error(
-                    ErrorCode::Conflict,
-                    "Bridge credentials were already issued",
-                )
-                .into());
-            }
-            tx.put(
-                "run_token",
-                run_id,
-                &TokenRecord {
+        let (task, github, answers, read_only, checks, check_names, proposal_exposure) = self
+            .write(|tx| {
+                let run: Run = tx.read().require("run", run_id)?;
+                let task: Task = tx.read().require("task", run.task_id)?;
+                let github = self.githubs(&tx.read(), &task)?;
+                let answers = crate::checklist::answers(&tx.read(), task.task_id)?;
+                let read_only = read_only(&run, &task, answers);
+                let checks = crate::checks_bridge::available(&task, answers);
+                let proposal_exposure =
+                    crate::proposals::exposure(&tx.read(), &run, &task, answers)?;
+                let check_names = if checks {
+                    tx.read().require::<Project>("project", task.project_id)?;
+                    tx.read()
+                        .project_checks(task.project_id)?
+                        .into_iter()
+                        .flat_map(|approved| approved.checks)
+                        .filter(|check| {
+                            check.enabled && check.when == protocol::checks::CheckWhen::EveryTask
+                        })
+                        .map(|check| check.name)
+                        .collect()
+                } else {
+                    Vec::new()
+                };
+                if run.state != RunState::Dispatching {
+                    return Err(error(
+                        ErrorCode::Conflict,
+                        "Bridge credentials are issued only during dispatch",
+                    )
+                    .into());
+                }
+                if tx.read().get::<TokenRecord>("run_token", run_id)?.is_some() {
+                    return Err(error(
+                        ErrorCode::Conflict,
+                        "Bridge credentials were already issued",
+                    )
+                    .into());
+                }
+                tx.put(
+                    "run_token",
                     run_id,
-                    hash: hash(&token),
-                    epoch: self.inner.epoch,
-                },
-            )?;
-            Ok((task, github, answers, read_only, checks, check_names))
-        })?;
+                    &TokenRecord {
+                        run_id,
+                        hash: hash(&token),
+                        epoch: self.inner.epoch,
+                    },
+                )?;
+                Ok((
+                    task,
+                    github,
+                    answers,
+                    read_only,
+                    checks,
+                    check_names,
+                    proposal_exposure,
+                ))
+            })?;
         Ok(ports::ToolBridge {
             server_name: "computer".into(),
             command: config.executable.clone(),
@@ -125,8 +130,10 @@ impl CompanionHub {
             checklist_answers: answers,
             read_only,
             chat: task.conversation,
+            proposal_exposure,
             checks,
             check_names,
+            helper_exposure: self.read(|r| crate::model_tools::helper_exposure(r, run_id))?,
         })
     }
     async fn broker_request(
@@ -134,6 +141,31 @@ impl CompanionHub {
         binding: &BridgeBinding,
         request: BridgeRequest,
     ) -> Result<BridgeResponse, ProtocolError> {
+        // Reading schedules is a chat's, as proposing is, and checked the same way.
+        let schedules = matches!(
+            request,
+            BridgeRequest::Work {
+                action: WorkCall::Schedules
+                    | WorkCall::Propose {
+                        schedule: Some(_),
+                        ..
+                    }
+            }
+        );
+        let proposes = schedules
+            || matches!(
+                request,
+                BridgeRequest::Work {
+                    action: WorkCall::Propose { .. }
+                }
+            );
+        // Reporting on a goal is a goal turn's, checked the same way too.
+        let reports = matches!(
+            request,
+            BridgeRequest::Person {
+                action: PersonCall::Goal { .. }
+            }
+        );
         let task = self.read(|r| {
             let token: TokenRecord = r.require("run_token", binding.run_id)?;
             if token.epoch != self.inner.epoch {
@@ -149,6 +181,10 @@ impl CompanionHub {
                 || answers != binding.checklist_answers
                 || read_only(&run, &task, answers) != binding.read_only
                 || (binding.checks && !crate::checks_bridge::available(&task, answers))
+                || binding.helper_exposure != crate::model_tools::helper_exposure(r, run.run_id)?
+                || ((proposes || reports)
+                    && binding.proposal_exposure
+                        != crate::proposals::exposure(r, &run, &task, answers)?)
             {
                 return Err(error(ErrorCode::PermissionDenied, "Bridge binding mismatch").into());
             }
@@ -170,6 +206,59 @@ impl CompanionHub {
             return Err(error(
                 ErrorCode::PermissionDenied,
                 "This turn only reads the checklist and answers the person on it",
+            ));
+        }
+        // A goal's agent does the work itself and suggests none.
+        let goal = binding.proposal_exposure == ProposalExposure::Goal;
+        if goal
+            && (proposes
+                || matches!(
+                    request,
+                    BridgeRequest::Person {
+                        action: PersonCall::ChecklistAdd { .. }
+                    }
+                ))
+        {
+            return Err(error(
+                ErrorCode::PermissionDenied,
+                match proposes {
+                    true => crate::goal::NO_PROPOSALS,
+                    false => crate::goal::NO_CHECKLIST,
+                },
+            ));
+        }
+        if reports
+            && !binding
+                .proposal_exposure
+                .allows_goal(binding.computer_use, binding.checklist_answers)
+        {
+            return Err(error(
+                ErrorCode::PermissionDenied,
+                "This chat isn't working toward a goal",
+            ));
+        }
+        if proposes
+            && !binding.proposal_exposure.allows(
+                binding.computer_use,
+                binding.checklist_answers,
+                binding.github,
+            )
+        {
+            return Err(error(
+                ErrorCode::PermissionDenied,
+                crate::proposals::NOT_AVAILABLE,
+            ));
+        }
+        if schedules
+            && !binding.proposal_exposure.allows_schedules(
+                binding.computer_use,
+                binding.checklist_answers,
+                binding.github,
+            )
+        {
+            return Err(error(
+                ErrorCode::PermissionDenied,
+                crate::chat_schedules::NOT_AVAILABLE,
             ));
         }
         if binding.read_only
@@ -194,8 +283,9 @@ impl CompanionHub {
                     | BridgeRequest::Checks {
                         action: ChecksCall::Read
                     }
+                    | BridgeRequest::DelegateHelper { .. }
                     | BridgeRequest::Work {
-                        action: WorkCall::Propose { .. }
+                        action: WorkCall::Propose { .. } | WorkCall::Schedules
                     }
             )
         {
@@ -247,27 +337,45 @@ impl CompanionHub {
                 }
                 if tool_name == "AskUserQuestion"
                     && !binding.computer_use
-                    && !self.questions_on()?
+                    && !crate::goal::questions_allowed(&task, self.questions_on()?)
                 {
                     let asked = tool_approval(&tool_name, &shown);
-                    self.held_question(task.task_id, binding.run_id, &asked.title)?;
+                    self.held_question(
+                        task.task_id,
+                        binding.run_id,
+                        &asked.title,
+                        crate::carry_on::ApprovalHandoff::Declined {
+                            guidance: Some(protocol::model::DeliveryState::NativeDelivered),
+                        },
+                    )?;
                     let hold = ApprovalDecision::Deny {
-                        reason: Some(ports::harness::HOLD_QUESTIONS.into()),
+                        reason: Some(self.hold_questions(&task).into()),
                     };
                     return Ok(BridgeResponse::Permission {
                         decision: permission_reply(&tool_name, input, hold),
                     });
                 }
-                let decision = self
-                    .bridge_wait(
-                        binding.run_id,
-                        &task,
-                        tool_approval(&tool_name, &shown),
-                        Some(raw_request(&shown)),
-                        native_request_id.or(tool_use_id.clone()),
-                        tool_use_id,
-                    )
-                    .await?;
+                let mut approval = self.bridge_approval(
+                    ApprovalId::new(),
+                    binding.run_id,
+                    &task,
+                    asked,
+                    Some(raw_request(&shown)),
+                    native_request_id.or(tool_use_id.clone()),
+                )?;
+                // Started with its prompts off, Claude Code still asks about
+                // a few requests itself; the card says so first, so it isn't
+                // read as Øphio's own question.
+                if approval.kind != ApprovalKind::Question
+                    && self.read(|r| {
+                        let run: Run = r.require("run", binding.run_id)?;
+                        crate::runs::skips_prompts(r, &run, &task)
+                    })?
+                {
+                    approval.why_asked =
+                        Some(ports::tool_approval::why_claude_asks(&tool_name, &input));
+                }
+                let decision = self.bridge_wait_on(approval, tool_use_id).await?;
                 Ok(BridgeResponse::Permission {
                     decision: permission_reply(&tool_name, input, decision),
                 })
@@ -384,6 +492,20 @@ impl CompanionHub {
                     text: self
                         .access_request(binding.run_id, &task, needs, reason)
                         .await?,
+                })
+            }
+            BridgeRequest::DelegateHelper { slot, prompt } => {
+                if binding.helper_exposure != HelperExposure::Managed
+                    || binding.computer_use
+                    || binding.checklist_answers
+                {
+                    return Err(error(
+                        ErrorCode::PermissionDenied,
+                        "Ophio-managed helpers are not available for this run",
+                    ));
+                }
+                Ok(BridgeResponse::HelperResult {
+                    text: self.run_model_helper(binding.run_id, slot, prompt).await?,
                 })
             }
             BridgeRequest::Work { action } => {
@@ -539,12 +661,6 @@ impl CompanionHub {
             }
         }
     }
-    /// Opens the installed app `name` names, for a computer-use run holding
-    /// `target`'s agent lease: the same app list, matching and launcher as
-    /// voice control. The name only chooses among installed apps. Several
-    /// matches, none, or a power, session or removal tool are refused with
-    /// what to do instead; an unconfirmed launch ends the lease, as
-    /// unconfirmed input does.
     /// The installed app `name` names, and the launcher to open it with:
     /// the same app list and matching as voice control. Several matches,
     /// none, or a power, session or removal tool are refused with what to do
@@ -559,7 +675,7 @@ impl CompanionHub {
         ),
         ProtocolError,
     > {
-        use voice_control::apps::{Resolution, label, resolve, risky};
+        use voice_control::apps::{Resolution, label, resolve, risky, terminal};
         let launcher = self
             .voice_config()
             .map_err(|_| unsupported("Opening apps"))?
@@ -597,8 +713,22 @@ impl CompanionHub {
                 ),
             ));
         }
+        // What is typed in a terminal runs as the person, beyond what the
+        // run's own tools allow: the agent has its own tools for commands.
+        if terminal(&app) {
+            return Err(error(
+                ErrorCode::PermissionDenied,
+                format!(
+                    "Not opened: {} is a terminal, and what is typed there runs as the person. Run commands with your own tools, or ask the person with request_human to open it themselves.",
+                    app.name
+                ),
+            ));
+        }
         Ok((launcher, app))
     }
+    /// Opens `app`, chosen by `choose_app`, for a computer-use run holding
+    /// `target`'s agent lease, with the same launcher as voice control. An
+    /// unconfirmed launch ends the lease, as unconfirmed input does.
     async fn open_app(
         &self,
         run_id: RunId,
@@ -782,6 +912,19 @@ impl CompanionHub {
         native_id: Option<String>,
         tool_call: Option<String>,
     ) -> Result<ApprovalDecision, ProtocolError> {
+        let approval = self.bridge_approval(id, run_id, task, facts, raw, native_id)?;
+        self.bridge_wait_on(approval, tool_call).await
+    }
+    /// The approval [`Self::bridge_wait_as`] raises, before it is raised.
+    fn bridge_approval(
+        &self,
+        id: ApprovalId,
+        run_id: RunId,
+        task: &Task,
+        facts: ToolApproval,
+        raw: Option<String>,
+        native_id: Option<String>,
+    ) -> Result<Approval, ProtocolError> {
         let now = self.inner.clock.now();
         // A private question expires as a login does: its answer may only
         // go to the live question.
@@ -789,7 +932,7 @@ impl CompanionHub {
             crate::carry_on::carries_on(facts.kind) && !facts.questions.iter().any(|q| q.secret);
         let project: Option<Project> = self.read(|r| r.get("project", task.project_id))?;
         let facts_line = crate::glance::approval_facts(&facts.subject, project.as_ref());
-        let approval = Approval {
+        Ok(Approval {
             approval_id: id,
             run_id,
             task_id: task.task_id,
@@ -798,6 +941,7 @@ impl CompanionHub {
             kind: facts.kind,
             title: facts.title,
             headline: facts.headline,
+            why_asked: None,
             facts: facts_line,
             detail: facts.detail,
             detail_lines: facts.detail_lines,
@@ -816,8 +960,7 @@ impl CompanionHub {
                 .then(|| protocol::time::Timestamp(now.0.saturating_add(600_000))),
             resolved_by: None,
             resolved_at: None,
-        };
-        self.bridge_wait_on(approval, tool_call).await
+        })
     }
     /// Raises `approval` for its run's agent, which waits on the bridge, and
     /// waits for the person's decision.
@@ -1015,7 +1158,17 @@ impl BridgeHandler for CompanionHub {
                         github,
                         checklist_answers: answers,
                         read_only,
+                        proposal_exposure: crate::proposals::exposure(
+                            &tx.read(),
+                            &run,
+                            &task,
+                            answers,
+                        )?,
                         checks: crate::checks_bridge::available(&task, answers),
+                        helper_exposure: crate::model_tools::helper_exposure(
+                            &tx.read(),
+                            run.run_id,
+                        )?,
                     },
                     task,
                     project,
@@ -1032,7 +1185,17 @@ impl BridgeHandler for CompanionHub {
         Some(binding)
     }
     async fn handle(&self, binding: &BridgeBinding, request: BridgeRequest) -> BridgeResponse {
-        match self.broker_request(binding, request).await {
+        // Scheduled tasks and their Ask helpers cannot change GitHub: the
+        // account itself refuses. If the run cannot be read, assume the hold.
+        let scheduled = self
+            .read(|r| {
+                let run: Run = r.require("run", binding.run_id)?;
+                crate::asking::held_as_scheduled(r, run.task_id)
+            })
+            .unwrap_or(true);
+        let answered =
+            crate::reports::github::acting_for(scheduled, self.broker_request(binding, request));
+        match answered.await {
             Ok(r) => r,
             Err(e) => BridgeResponse::Refused { reason: e.message },
         }
@@ -1114,5 +1277,8 @@ impl voice_control::Authority for AgentAuthority {
             return Err(voice_control::Error::Stopped);
         }
         Ok(())
+    }
+    fn for_agent(&self) -> bool {
+        true
     }
 }

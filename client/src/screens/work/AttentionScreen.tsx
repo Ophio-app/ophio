@@ -16,6 +16,7 @@ import type { Approval, AttentionItem, DeclineReason, InboxReportCode, ReportVer
 import { declineWords } from "../../reports/words";
 import { REPORT_INBOX_FEATURE, REPORT_LOOK_INTO_FEATURE } from "../../diagnostics/constants";
 import { APPROVALS_NOT_GRANTED, UnsavedAnswer, useApprovalDecision } from "./shared";
+import { harnessLabel } from "./logic";
 import { QuestionReply } from "./QuestionReply";
 import "./work.css";
 import { useQueue, pendingQueueItems } from "./useQueue";
@@ -34,16 +35,18 @@ type Destination =
   | { kind: "queue"; task: Task }
   | { kind: "sign_in"; accountId: string }
   | { kind: "agent_update" }
+  | { kind: "schedule_digest" }
   | { kind: "missing"; reason: string };
 
 /** A problem report someone sent to the owner's intake, for the owner to read. */
-export function isInboxItem(item: AttentionItem): boolean {
+function isInboxItem(item: AttentionItem): boolean {
   return !!item.report_id && !item.task_id && item.kind === "waiting_for_you";
 }
 
 /** Never substitute the task's newest run for the immutable alert reference. */
 export function attentionDestination(item: AttentionItem | undefined, state: Pick<HostState, "tasks" | "runs" | "approvals" | "caughtUp"> & Partial<Pick<HostState, "grants">>, now: number): Destination {
   if (!item) return { kind: "missing", reason: state.caughtUp ? "This item is no longer available on the computer." : "Waiting for the computer’s current items…" };
+  if (item.schedule_digest && !item.task_id) return { kind: "schedule_digest" };
   if (item.agent_update) return item.resolved_at === null ? { kind: "agent_update" } : { kind: "missing", reason: "This agent update notice is closed." };
   if (isSignInItem(item)) return item.resolved_at === null ? { kind: "sign_in", accountId: item.account_id! } : { kind: "missing", reason: "This notice is closed: the agent was signed in again or the notice was put away." };
   // Keep an answered question where it was answered, including when its
@@ -78,7 +81,7 @@ export function attentionDestination(item: AttentionItem | undefined, state: Pic
 }
 
 /** Replace only the opened attention route; leave every unrelated stack intact. */
-export function placeAttention(ui: UiStore, attentionId: string, destination: Route): void {
+function placeAttention(ui: UiStore, attentionId: string, destination: Route): void {
   ui.set((s) => {
     const source = s.stacks[s.tab];
     const top = source.at(-1);
@@ -99,8 +102,6 @@ export function placeAttention(ui: UiStore, attentionId: string, destination: Ro
 export default function Attention({ route }: RouteProps<"attention">) {
   const { ui, platform, profile } = useApp();
   const { active } = useRoute();
-  // Opened, its notification has done its job.
-  useHandledOnScreen(platform, profile.profileId, [route.attentionId], active);
   const state = useHost((s) => ({ attention: s.attention, tasks: s.tasks, runs: s.runs, approvals: s.approvals, projects: s.projects, caughtUp: s.caughtUp, grants: s.grants }), shallowEqual);
   const link = useLink();
   const now = useNow();
@@ -108,6 +109,8 @@ export default function Attention({ route }: RouteProps<"attention">) {
   const task = item?.task_id ? state.tasks[item.task_id] : undefined;
   const destination = attentionDestination(item, state, now);
   const kind = destination.kind;
+  // A digest is handled only after its own screen has loaded the results.
+  useHandledOnScreen(platform, profile.profileId, [route.attentionId], active && kind !== "schedule_digest");
   const queuedTask = kind === "queue" ? destination.task : null;
   const { queue, error: queueError } = useQueue(queuedTask?.project_id ?? null);
   const front = pendingQueueItems(queue)[0];
@@ -117,7 +120,9 @@ export default function Attention({ route }: RouteProps<"attention">) {
   const projectId = kind === "talk" || kind === "queue" ? destination.task.project_id : null;
   useLayoutEffect(() => {
     if (!active || (item?.report_id && kind !== "report_fix")) return;
-    if (kind === "agent_update") {
+    if (kind === "schedule_digest") {
+      placeAttention(ui, route.attentionId, { screen: "schedule_digest", attentionId: route.attentionId });
+    } else if (kind === "agent_update") {
       placeAttention(ui, route.attentionId, { screen: "settings", section: "settings-agents" });
     } else if (kind === "queue" && taskId && projectId && queueItemId) {
       ui.contextProject(projectId);
@@ -142,7 +147,7 @@ export default function Attention({ route }: RouteProps<"attention">) {
           : !state.caughtUp && item && <Notice tone="unknown">Checking this item’s current state with the computer…</Notice>}
         {queuedTask && <Notice>{queueError ?? (queue ? "This queue item no longer needs a go-ahead at the front of Next up." : "Loading the queued request…")}</Notice>}
         {destination.kind === "missing" && <Notice>{destination.reason}</Notice>}
-        {request ? <AttentionApproval key={`${request.approval_id}:${request.requested_at}:${request.kind}`} approval={request} task={task} agent={task?.harness === "codex" ? "Codex" : task ? "Claude Code" : "The agent"} /> : item && <>
+        {request ? <AttentionApproval key={`${request.approval_id}:${request.requested_at}:${request.kind}`} approval={request} task={task} agent={task ? harnessLabel(task.harness) : "The agent"} /> : item && <>
           <h2 className="work-card-title">{item.title}</h2>
           {task && <p className="work-muted">{state.projects[task.project_id]?.name} · {task.title}</p>}
           <p className="work-caption">Received <Age at={item.created_at} suffix=" ago" /></p>

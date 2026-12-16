@@ -133,8 +133,20 @@ it("lets the person change in Review what a suggested question may reach, and st
   const command = vi.spyOn(app.session, "command");
   fireEvent.click(screen.getByRole("button", { name: "Internet", pressed: true })); await tick();
   expect(command.mock.calls.map((c) => c[0].command)).toEqual([]);
-  expect(screen.getByRole("button", { name: /^What the agent may reach\..*Internet off\./ })).toBeTruthy();
+  expect(screen.getByRole("button", { name: /^What the agent may reach\..*Internet: AI service only\./ })).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Start task" })); await tick(1500);
   const made = command.mock.calls.map((c) => c[0]).find((b) => b.command === "create_task");
   expect(made).toMatchObject({ mode: "ask", access: { read: [ids.pTide], write: [], internet: false } });
+});
+
+it("never offers Do it here or Start all on a scheduled run's suggestions in a chat", async () => {
+  // Doing it here would continue the scheduled task, whose turns stay restricted.
+  const run = app.session.state.get().runs[ids.rOneCard]!;
+  host().emit({ type: "run_upserted", run: { ...run, outcome: { ...run.outcome!, report: { ...run.outcome!.report!,
+    scheduled: { headline: "Two dependencies updated.", nothing_new: false, findings: [], actions: [] } } } } });
+  await open(reads);
+  expect(screen.getByRole("button", { name: /^Start/ })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /Do it here/ })).toBeNull();
+  expect(screen.queryByRole("button", { name: /Start all/ })).toBeNull();
+  expect(picker().queryByRole("button", { name: /Do it here instead/ })).toBeNull();
 });

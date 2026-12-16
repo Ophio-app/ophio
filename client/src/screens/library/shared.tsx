@@ -90,6 +90,8 @@ export function useFolder(rootId: string, path: string) {
       });
     return () => {
       cancelled = true;
+      // An unfinished read is dropped: going offline mustn't leave it spinning.
+      setLoading(false);
     };
   }, [session, profile.name, rootId, path, online, allowed, store, changes, refresh]);
   return {
@@ -147,6 +149,8 @@ export function useAgentFiles(enabled = true) {
       });
     return () => {
       cancelled = true;
+      // An unfinished read is dropped: going offline mustn't leave it spinning.
+      setLoading(false);
     };
   }, [session, profile.name, profile.profileId, online, allowed, roots, refresh, enabled]);
   return {
@@ -165,19 +169,33 @@ export function useFile(rootId: string, path: string, enabled = true) {
   const [error, setError] = useState<string | null>(null),
     [loading, setLoading] = useState(false),
     [refresh, setRefresh] = useState(0);
-  const latest = useHost((s) => s.libraryRevisions[libraryKey(rootId, path)]);
+  const key = libraryKey(rootId, path),
+    announced = useHost((s) => s.libraryRevisions[key]);
+  // The last change the computer announced before a read that came back.
+  const [read, setRead] = useState<{ key: string; announced: string | null | undefined; revision: string } | null>(null);
+  // Changes made while the computer's app wasn't watching are never
+  // announced, so a read can be newer than the last announcement. Until a
+  // newer one arrives, the read is the latest.
+  const latest =
+    announced !== undefined && read?.key === key && read.announced === announced
+      ? read.revision
+      : announced;
   const online = link.state === "online",
     allowed = useMay("library_read");
   // A live revision change must never replace the base the reader opened.
   useEffect(() => {
     if (!online || !enabled || !allowed) return;
     let cancelled = false;
+    const key = libraryKey(rootId, path),
+      announced = session.state.get().libraryRevisions[key];
     setLoading(true);
     setError(null);
     void session
       .query({ kind: "library_read", root_id: rootId, path })
       .then((r) => {
-        if (!cancelled) store.cacheFile(r.file);
+        if (cancelled) return;
+        store.cacheFile(r.file);
+        setRead({ key, announced, revision: r.file.revision });
       })
       .catch((e: unknown) => {
         if (!cancelled) setError(describeError(e, profile.name));
@@ -187,6 +205,8 @@ export function useFile(rootId: string, path: string, enabled = true) {
       });
     return () => {
       cancelled = true;
+      // An unfinished read is dropped: going offline mustn't leave it spinning.
+      setLoading(false);
     };
   }, [session, profile.name, rootId, path, online, enabled, allowed, store, refresh]);
   return {

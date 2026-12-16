@@ -43,6 +43,7 @@
 // The exit status is 1 when any shot failed.
 
 import { chromium } from "playwright";
+import { pageErrorNote, thrownShotReason } from "./smoke/results.mjs";
 import { mkdirSync, readFileSync } from "node:fs";
 import { join } from "node:path";
 
@@ -235,19 +236,18 @@ for (const shot of plan) {
     const covered = await page.evaluate(() => !!document.querySelector("dialog:modal")
       || [...document.querySelectorAll("h1")].some((h) => !h.closest("[inert]") && getComputedStyle(h).visibility === "hidden"));
     const misTitled = titles.length === 1 || (covered && !titles.length) ? "" : `${titles.length} page titles${titles.length ? ` (${titles.join(" | ")})` : ""}`;
-    const allowed = (shot.allowErrors ?? []).map((r) => new RegExp(r));
-    const unexpected = errors.filter((e) => !allowed.some((r) => r.test(e)));
-    const note = [unexpected.length ? `errors: ${unexpected.join(" | ")}` : "", overflow.length ? `overflow: ${overflow.join(", ")}` : "", misTitled]
+    const pageErrors = pageErrorNote(errors, shot.allowErrors);
+    const note = [pageErrors, overflow.length ? `overflow: ${overflow.join(", ")}` : "", misTitled]
       .filter(Boolean)
       .join("; ");
-    const failed = strict && (unexpected.length > 0 || (overflow.length > 0 && !shot.allowOverflow) || !!misTitled);
+    const failed = strict && (!!pageErrors || (overflow.length > 0 && !shot.allowOverflow) || !!misTitled);
     if (failed) failures++;
     console.log(`${failed ? "FAIL" : note ? "WARN" : "ok  "} ${shot.name}${note ? " — " + note : ""}`);
     if (failed) await page.screenshot({ path: join(out, `${shot.name}-fail.png`) }).catch(() => {});
   } catch (e) {
     failures++;
-    console.log(`FAIL ${shot.name} — ${String(e).split("\n")[0]}`);
     await page.screenshot({ path: join(out, `${shot.name}-fail.png`) }).catch(() => {});
+    console.log(`FAIL ${shot.name} — ${thrownShotReason(e, errors, shot.allowErrors)}`);
   }
   await ctx.close();
 }

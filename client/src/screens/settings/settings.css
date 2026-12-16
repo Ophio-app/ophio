@@ -1,4 +1,11 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+.settings-agent-mark {
+  display: inline-block;
+  width: 1em;
+  height: 1em;
+  margin-inline-end: 0.4em;
+  vertical-align: -0.12em;
+}
 .settings-stack {
   display: grid;
   gap: var(--s3);
@@ -46,11 +53,6 @@
 }
 .settings-saved__path {
   color: var(--ink);
-  overflow-wrap: anywhere;
-}
-.settings-url {
-  font-size: var(--text-sm);
-  color: var(--ink-2);
   overflow-wrap: anywhere;
 }
 .settings-facts {
@@ -140,11 +142,6 @@
 .settings-screen details[open] summary::before {
   content: "−";
   content: "−" / "";
-}
-.settings-project {
-  font-size: var(--text-md);
-  font-weight: 600;
-  padding-top: var(--s2);
 }
 fieldset.settings-stack {
   grid-template-columns: minmax(0, 1fr);

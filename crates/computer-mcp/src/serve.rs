@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 //! The listener on Ophio's side. Shutdown closes connections and unbinds every run.
 use crate::{BridgeError, framing};
-use ports::bridge::{BridgeBinding, BridgeHandler, BridgeRequest, BridgeResponse, ChecksCall};
+use ports::bridge::{
+    BridgeBinding, BridgeHandler, BridgeRequest, BridgeResponse, ChecksCall, ProposalExposure,
+    WorkCall,
+};
 use std::{future::Future, path::Path, sync::Arc, time::Duration};
 use tokio::{
     io::{AsyncRead, AsyncWrite, BufReader},
@@ -145,6 +148,8 @@ where
                 checklist_answers: binding.checklist_answers,
                 read_only: binding.read_only,
                 checks: binding.checks,
+                helper_exposure: binding.helper_exposure,
+                proposal_exposure: binding.proposal_exposure,
             },
         )
         .await?;
@@ -184,6 +189,21 @@ where
 /// Why the run bound as `binding` may not make `request`, if it may not.
 fn refusal(binding: &BridgeBinding, request: &BridgeRequest) -> Option<&'static str> {
     match request {
+        BridgeRequest::DelegateHelper { .. }
+            if binding.helper_exposure == ports::bridge::HelperExposure::Managed
+                && !binding.computer_use
+                && !binding.checklist_answers =>
+        {
+            None
+        }
+        BridgeRequest::DelegateHelper { .. } => {
+            Some("Ophio-managed helpers are not available for this run")
+        }
+        BridgeRequest::Work {
+            action: ports::bridge::WorkCall::Ask { .. },
+        } if !binding.helper_exposure.is_native() => {
+            Some("unrestricted helpers are off for this model")
+        }
         BridgeRequest::Checks { .. }
             if !binding.checks || binding.computer_use || binding.checklist_answers =>
         {
@@ -198,9 +218,61 @@ fn refusal(binding: &BridgeBinding, request: &BridgeRequest) -> Option<&'static 
         BridgeRequest::Browser { .. } => Some("the agent browser is not enabled for this task"),
         BridgeRequest::Github { .. } if binding.github && !binding.computer_use => None,
         BridgeRequest::Github { .. } => Some("this task is not linked to GitHub"),
+        BridgeRequest::Person {
+            action: ports::bridge::PersonCall::Goal { .. },
+        } if !binding
+            .proposal_exposure
+            .allows_goal(binding.computer_use, binding.checklist_answers) =>
+        {
+            Some("this chat isn't working toward a goal")
+        }
         BridgeRequest::Person { .. } if !binding.computer_use => None,
         BridgeRequest::Person { .. } => {
             Some("showing the person things is not available to the computer specialist")
+        }
+        BridgeRequest::Work {
+            action:
+                WorkCall::Propose {
+                    tasks,
+                    in_order,
+                    all_issues,
+                    schedule,
+                },
+        } => {
+            if schedule.is_some()
+                && !binding.proposal_exposure.allows_schedules(
+                    binding.computer_use,
+                    binding.checklist_answers,
+                    binding.github,
+                )
+            {
+                Some("suggesting schedules is only available in a chat")
+            } else if !binding.proposal_exposure.allows(
+                binding.computer_use,
+                binding.checklist_answers,
+                binding.github,
+            ) {
+                Some("suggesting work is not available for this run")
+            } else if binding.proposal_exposure == ProposalExposure::Scheduled
+                && (*in_order
+                    || *all_issues
+                    || !(1..=8).contains(&tasks.len())
+                    || tasks.iter().any(|task| !task.is_object()))
+            {
+                Some("scheduled runs can only save individual task suggestions")
+            } else {
+                None
+            }
+        }
+        BridgeRequest::Work {
+            action: WorkCall::Schedules,
+        } if !binding.proposal_exposure.allows_schedules(
+            binding.computer_use,
+            binding.checklist_answers,
+            binding.github,
+        ) =>
+        {
+            Some("reading schedules is only available in a chat")
         }
         BridgeRequest::Work { .. } if !binding.computer_use => None,
         BridgeRequest::Work { .. } => {
@@ -221,6 +293,8 @@ mod tests {
 
     fn binding(computer_use: bool, read_only: bool) -> BridgeBinding {
         BridgeBinding {
+            helper_exposure: Default::default(),
+            proposal_exposure: Default::default(),
             run_id: RunId::new(),
             target_id: None,
             computer_use,
@@ -255,6 +329,102 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn proposal_capability_is_enforced_on_the_socket() {
+        let proposal = |in_order, all_issues| BridgeRequest::Work {
+            action: WorkCall::Propose {
+                tasks: vec![serde_json::json!({"title":"Test","brief":"Run the tests"})],
+                in_order,
+                all_issues,
+                schedule: None,
+            },
+        };
+        let mut binding = binding(false, true);
+        assert!(refusal(&binding, &proposal(false, false)).is_some());
+        binding.proposal_exposure = ProposalExposure::Chat;
+        assert!(refusal(&binding, &proposal(true, false)).is_none());
+        binding.github = true;
+        assert!(refusal(&binding, &proposal(false, false)).is_some());
+        binding.proposal_exposure = ProposalExposure::Scheduled;
+        assert!(refusal(&binding, &proposal(false, false)).is_none());
+        assert!(refusal(&binding, &proposal(true, false)).is_some());
+        assert!(refusal(&binding, &proposal(false, true)).is_some());
+        binding.checklist_answers = true;
+        assert!(refusal(&binding, &proposal(false, false)).is_some());
+        binding.checklist_answers = false;
+        binding.computer_use = true;
+        assert!(refusal(&binding, &proposal(false, false)).is_some());
+
+        // Schedules are a chat's alone: never a scheduled run's or GitHub's.
+        let schedules = [
+            BridgeRequest::Work {
+                action: WorkCall::Schedules,
+            },
+            BridgeRequest::Work {
+                action: WorkCall::Propose {
+                    tasks: vec![],
+                    in_order: false,
+                    all_issues: false,
+                    schedule: Some(serde_json::json!({"action":"new"})),
+                },
+            },
+        ];
+        let mut binding = self::binding(false, true);
+        for (exposure, github, allowed) in [
+            (ProposalExposure::Off, false, false),
+            (ProposalExposure::Chat, false, true),
+            (ProposalExposure::Chat, true, false),
+            (ProposalExposure::Scheduled, false, false),
+        ] {
+            binding.proposal_exposure = exposure;
+            binding.github = github;
+            for request in &schedules {
+                assert_eq!(
+                    refusal(&binding, request).is_none(),
+                    allowed,
+                    "{exposure:?}"
+                );
+            }
+        }
+    }
+
+    /// Only a goal's turn reports on its goal, and it suggests nothing.
+    #[test]
+    fn only_a_goal_turn_reports_on_it_and_it_suggests_nothing() {
+        let report = BridgeRequest::Person {
+            action: ports::bridge::PersonCall::Goal {
+                done: true,
+                note: "Done".into(),
+            },
+        };
+        let propose = BridgeRequest::Work {
+            action: WorkCall::Propose {
+                tasks: vec![],
+                in_order: false,
+                all_issues: false,
+                schedule: None,
+            },
+        };
+        let mut binding = binding(false, false);
+        for exposure in [
+            ProposalExposure::Off,
+            ProposalExposure::Chat,
+            ProposalExposure::Scheduled,
+        ] {
+            binding.proposal_exposure = exposure;
+            assert!(refusal(&binding, &report).is_some(), "{exposure:?}");
+        }
+        binding.proposal_exposure = ProposalExposure::Goal;
+        assert!(refusal(&binding, &report).is_none());
+        assert!(refusal(&binding, &propose).is_some());
+        // Not the computer specialist's, nor a checklist answer's.
+        binding.computer_use = true;
+        assert!(refusal(&binding, &report).is_some());
+        binding.computer_use = false;
+        binding.checklist_answers = true;
+        assert!(refusal(&binding, &report).is_some());
     }
 
     #[test]

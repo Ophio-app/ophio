@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useEffect, useRef, type ReactNode } from "react";
+import { useEffect, useRef, type ButtonHTMLAttributes, type ReactNode } from "react";
 import { Mic, Square } from "lucide-react";
 import { useApp } from "../../app/context";
 import { announce } from "../../design/Announcer";
@@ -8,11 +8,13 @@ import { Button } from "../../design/Button";
 import { TextArea } from "../../design/Field";
 import { Empty, Section } from "../../design/ListRow";
 import { CapabilityNote, Notice } from "../../design/Notice";
+import { PicturePreview } from "../../design/PictureViewer";
 import { StateLine } from "../../design/StateLine";
 import type { VoiceOperation, VoiceSessionView } from "../../protocol/types";
 import { Screen } from "../../shell/Screen";
 import { useVoiceVisible } from "./VoiceState";
-import { useVoiceSession } from "./useVoiceSession";
+import { MICROPHONE_DENIED } from "./VoiceSpeech";
+import { useVoiceSession, type VoiceSessionState } from "./useVoiceSession";
 import { VoiceHandOff, handOffs } from "./VoiceHandOff";
 import { useStore } from "../../state/store";
 import "./voice.css";
@@ -38,10 +40,49 @@ export function VoiceEnded({ value, action }: { value: VoiceSessionView; action?
 export function VoiceSteps({ value, last }: { value: VoiceSessionView; last: number }) {
   return <ol className="voice-log">{value.steps.slice(-last).reverse().map((step, i) => <li key={`${step.utterance_id}-${i}`}><strong>{step.transcript}</strong><p>{step.detail}</p><span className="fine"><Age at={step.at} suffix=" ago" />{step.jev_usage ? ` · Jev: ${step.jev_usage.input_tokens ?? "Unknown"} input, ${step.jev_usage.output_tokens ?? "Unknown"} output tokens` : " · Jev usage not reported"}</span></li>)}</ol>;
 }
+/** Shared by regular and full-screen controls. A virtual click toggles the
+ * microphone; pointer input only finishes the hold it actually started. */
+export function useVoiceTalkButton(voice: VoiceSessionState) {
+  const pointer = useRef<number | null>(null);
+  const listening = voice.speechPhase === "listening";
+  useEffect(() => { if (!listening) pointer.current = null; }, [listening]);
+  const finishing = voice.speechPhase === "finishing";
+  const label = listening ? "Listening… release to finish" : finishing ? "Finishing…" : "Hold to talk";
+  const endPointer = (pointerId: number, released: boolean) => {
+    if (pointer.current !== pointerId) return;
+    pointer.current = null;
+    if (released) voice.finishSpeech(true);
+    else voice.cancelSpeech();
+  };
+  const props: ButtonHTMLAttributes<HTMLButtonElement> = {
+    "aria-label": listening ? "Release to finish speaking" : label,
+    "aria-pressed": listening,
+    disabled: !voice.usable || voice.stopping || voice.microphoneDenied || voice.view?.speech.state !== "available",
+    style: { touchAction: "none" },
+    onPointerDown: e => {
+      if (e.button !== 0 || e.isPrimary === false || pointer.current !== null) return;
+      if (!voice.startSpeech()) return;
+      pointer.current = e.pointerId;
+      e.currentTarget.setPointerCapture?.(e.pointerId);
+    },
+    onPointerUp: e => endPointer(e.pointerId, true),
+    onPointerCancel: e => endPointer(e.pointerId, false),
+    onLostPointerCapture: e => endPointer(e.pointerId, false),
+    onClick: e => { if (e.detail === 0) { if (listening) voice.finishSpeech(); else voice.startSpeech(); } },
+  };
+  return { props, label, listening, finishing };
+}
+
+export function VoiceSpeechFeedback({ voice }: { voice: VoiceSessionState }) {
+  const feedback = voice.microphoneDenied ? MICROPHONE_DENIED : voice.speechFeedback;
+  return <div role="status">{feedback && <Notice tone="unknown" report={false}>{feedback}</Notice>}</div>;
+}
+
 export default function VoiceSession({ sessionId }: { sessionId: string }) {
   const { ui } = useApp();
   const voice = useVoiceSession(sessionId, useVoiceVisible());
-  const { view, value, online, usable, busy, stopping, listening, heard, text, save, send, sendTyped, startSpeech, finishSpeech, closeSpeech, stop } = voice;
+  const talk = useVoiceTalkButton(voice);
+  const { view, value, online, usable, busy, stopping, heard, text, save, send, sendTyped, stop } = voice;
   const error = voice.error ?? voice.queryError;
   return <Screen title={value?.target === "desktop" ? "Desktop voice control" : "Browser voice control"} footer={<div className="voice-stop"><Button block variant="stop" icon={Square} className="intervention" pending={stopping} disabled={!online || !!value?.ended} onClick={() => void stop()}>Stop voice control</Button></div>}>
     <div className="voice-stack">
@@ -52,11 +93,26 @@ export default function VoiceSession({ sessionId }: { sessionId: string }) {
       {value ? <>
         <VoicePrompt value={value} disabled={!usable || busy} send={o => void send(o)} />
         {(value.phase === "refused") && <Button onClick={() => ui.push({ screen: "desktop", targetId: value.target_id })}>Open remote keyboard</Button>}
-        <Section title="Latest picture"><figure className="voice-picture">{value.picture ? <><img src={`data:image/png;base64,${value.picture.png_base64}`} alt="Last picture reported by the computer" /><figcaption>{online ? "Picture from " : "Last picture · "}<Age at={value.picture.at} suffix=" ago" /></figcaption></> : <Empty title="No picture received">The computer has not supplied a picture for this session.</Empty>}</figure><Button onClick={() => ui.push({ screen: "desktop", targetId: value.target_id })}>Watch live desktop</Button></Section>
+        <Section title="Latest picture">
+          <figure className="voice-picture">
+            {value.picture ? <>
+              <PicturePreview
+                src={`data:image/png;base64,${value.picture.png_base64}`}
+                alt="Last picture reported by the computer"
+                title="Latest picture"
+                buttonClassName="voice-picture__preview"
+                imageClassName="voice-picture__still"
+              />
+              <figcaption>{online ? "Picture from " : "Last picture · "}<Age at={value.picture.at} suffix=" ago" /></figcaption>
+            </> : <Empty title="No picture received">The computer has not supplied a picture for this session.</Empty>}
+          </figure>
+          <Button onClick={() => ui.push({ screen: "desktop", targetId: value.target_id })}>Watch live desktop</Button>
+        </Section>
       </> : <Empty title="Checking the session…">The computer has not confirmed its current state.</Empty>}
       <Section title="Give a command"><div className="voice-stack">
         {view && <CapabilityNote what="Speech" availability={view.speech} action={<Button onClick={() => ui.push({ screen: "settings", section: "settings-voice" })}>Set up local speech</Button>} />}
-        <Button icon={Mic} block aria-label={listening ? "Release to finish speaking" : "Hold to talk"} aria-pressed={listening} disabled={!usable || view?.speech.state !== "available"} onPointerDown={e => { e.currentTarget.setPointerCapture(e.pointerId); startSpeech(); }} onPointerUp={finishSpeech} onPointerCancel={closeSpeech} onClick={e => { if (e.detail === 0) listening ? finishSpeech() : startSpeech(); }}>{listening ? "Listening… release to finish" : "Hold to talk"}</Button>
+        <Button icon={Mic} block {...talk.props}>{talk.label}</Button>
+        <VoiceSpeechFeedback voice={voice} />
         <p className="fine">With a keyboard or screen reader, activate once to start and again to finish.</p>
         {(heard || value?.transcript) && <p className="voice-transcript" aria-label="Live transcript">{heard || value?.transcript}</p>}
         <TextArea label="Typed command" value={text} onChange={save} placeholder={value?.target === "desktop" ? "Open the browser, or press Super Enter" : "Click Sign in, or type “hello”"} rows={3} />

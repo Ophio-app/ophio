@@ -15,6 +15,8 @@ export async function seedShown(
   run: Run,
   projectId: string,
   picture: Blob,
+  /** ?cards=1&results=1 also delivers a mixed batch to the release chat. */
+  alternate?: Blob,
 ): Promise<void> {
   const add = async (blob: Blob, name: string) => {
     const bytes = new Uint8Array(await blob.arrayBuffer());
@@ -24,11 +26,15 @@ export async function seedShown(
       { task_id: run.task_id, run_id: run.run_id, annotation: null, role: "shown" },
     ]);
   };
-  const show = (shown: Shown, at: number) => host.emit({
-    type: "timeline_appended",
-    task_id: run.task_id,
-    item: { seq: host.seq + 1, at, run_id: run.run_id, item: { kind: "shown", shown } },
-  });
+  const chatId = alternate && host.tasks.find(t => t.task_id === run.task_id)?.from_chat;
+  const show = (shown: Shown, at: number) => {
+    host.emit({ type: "timeline_appended", task_id: run.task_id,
+      item: { seq: host.seq + 1, at, run_id: run.run_id, item: { kind: "shown", shown } } });
+    if (chatId && (shown.what === "media" || shown.what === "preview")) {
+      host.emit({ type: "timeline_appended", task_id: chatId,
+        item: { seq: host.seq + 1, at, run_id: null, item: { kind: "shown", shown, from_task: run.task_id } } });
+    }
+  };
   const media = (a: ArtifactMeta, path: string, caption: string, invite: "draw" | "talk" | null): Shown =>
     ({ what: "media", artifact_id: a.artifact_id, media_type: a.media_type, path, caption, invite });
   const at = (minutes: number) => run.admitted_at + minutes * 60_000;
@@ -36,6 +42,10 @@ export async function seedShown(
   const after = await add(picture, "checkout-after.png");
   show(media(after, "screenshots/checkout-after.png", "The heading has room above it now. Mark anything that still looks cramped.", "draw"), at(14));
 
+  if (alternate) {
+    const narrow = await add(alternate, "checkout-narrow.png");
+    show(media(narrow, "screenshots/checkout-narrow.png", "Here’s the layout on a narrower screen.", null), at(14) + 500);
+  }
   const clip = await walkthrough().catch(() => null);
   if (clip) {
     const video = await add(clip, "checkout-walkthrough.webm");

@@ -5,6 +5,7 @@
 
 import { useId, useState } from "react";
 import { Eye } from "lucide-react";
+import { ANTIGRAVITY_UNATTENDED_FEATURE } from "../../app/antigravityUnattended";
 import { useApp, useHost } from "../../app/context";
 import { choiceOf, lastRole, useGithubIssuesSupported } from "../../app/github";
 import type { AgentChoice } from "../../app/ui";
@@ -21,13 +22,20 @@ import { asAgent } from "./common";
 function useReviewerDefault(project: Project, worker: AgentChoice | null): AgentChoice | null {
   const { profile } = useApp();
   const harnesses = useHost((s) => s.harnesses);
+  const unattended = useHost((s) => !!s.capabilities?.features.includes(ANTIGRAVITY_UNATTENDED_FEATURE));
   const last = lastRole(profile.profileId, project.project_id, "review");
   if (last) return resolveAgent(project, harnesses, asAgent(last));
-  const other = worker && harnesses.find((h) => h.kind !== worker.harness && ready(h));
+  const others = worker ? harnesses.filter((h) => h.kind !== worker.harness && ready(h)) : [];
+  const other = others.find((h) => h.kind !== "antigravity") ?? (unattended ? others[0] : undefined);
   return other ? { harness: other.kind, model: null, effort: null } : worker;
 }
 
-// A review runs in Plan, so a default has to be able to.
+// A review runs in Plan, so a default has to be able to. Another tool is
+// preferred, so the default doesn't move to Antigravity for people who had a
+// different reviewer suggested before. Øphio starts the review itself, which
+// a computer from before Google's December 2026 terms refuses for Antigravity
+// on a Google sign-in, so there Antigravity reviews only when the person
+// chooses it.
 const ready = (h: HarnessInfo) =>
   canStart(h) && h.account.state === "signed_in" && modeSupport(h, "plan").availability.state === "available";
 

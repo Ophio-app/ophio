@@ -8,6 +8,7 @@ import Settings from "./Settings";
 vi.mock("../../app/context", () => ({
   useApp: () => ({ session: { query: vi.fn(), state: { set() {} } }, ui: { push() {} } }),
   useLink: () => ({ state: "offline" }),
+  useHost: () => false,
 }));
 vi.mock("../../shell/Screen", () => ({ Screen: ({ children }: { children: unknown }) => children }));
 vi.mock("./AgentsAndAccounts", () => ({ AgentsAndAccounts: () => null }));

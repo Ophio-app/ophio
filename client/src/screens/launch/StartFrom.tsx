@@ -79,7 +79,7 @@ export function StartFromSheet({ open, onClose, projectId, onChoose, only }: {
         <p className="fine">No {group === "agent" ? "agent" : "skill"} matches “{query.trim()}”.</p>
       ) : shown.length === 0 ? (
         <Empty icon={group === "agent" ? Bot : Sparkles} title={group === "agent" ? "No agents yet" : "No skills found"}>
-          {group === "agent" ? "Make one in Library." : "Skills are folders with a SKILL.md in Claude Code’s or Codex’s skills folders."}
+          {group === "agent" ? "Make one in Library." : "Skills are folders with a SKILL.md in an agent app’s skills folder."}
         </Empty>
       ) : (
         <div className="group">

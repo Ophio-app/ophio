@@ -10,8 +10,9 @@ Below 64 pixels the tiles carry a small cut: that bold ring and cord in colour,
 over a few broad gills.
 
 Needs rsvg-convert. Run from anywhere; it rewrites source.svg, icon.png, the
-Android rasters and packaging/icons in place. With --site DIR it also writes
-the website's icons into DIR, the site's public folder.
+Android rasters, opaque iOS icons and packaging/icons in place. With --ios-only
+it only writes iOS icons. With --site DIR it also writes the website's icons
+into DIR, the site's public folder.
 """
 import argparse
 import math
@@ -343,10 +344,35 @@ def site(public):
     (public / "art/mark.svg").write_text(emblem() + "\n")
 
 
+def ios():
+    """Tauri's iPhone/iPad icon names, including the 1024-pixel store icon.
+
+    Render directly rather than rounding the desktop tile or leaving an alpha
+    channel in the generated PNGs. Apple applies the final corner mask itself.
+    """
+    source = tile("full")
+    render(source, HERE / "ios-source.png", 1024)
+    names = {
+        "20x20": (1, 2, 3), "29x29": (1, 2, 3), "40x40": (1, 2, 3),
+        "60x60": (2, 3), "76x76": (1, 2), "83.5x83.5": (2,), "512": (2,),
+    }
+    for name, scales in names.items():
+        for scale in scales:
+            render(source, HERE / f"ios/AppIcon-{name}@{scale}x.png",
+                   round(float(name.split("x")[0]) * scale))
+        if name in ("20x20", "29x29", "40x40"):
+            render(source, HERE / f"ios/AppIcon-{name}@2x-1.png",
+                   round(float(name.split("x")[0]) * 2))
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     parser.add_argument("--site", type=Path, help="also write the website's icons here")
+    parser.add_argument("--ios-only", action="store_true", help="only write the opaque iOS icon source")
     args = parser.parse_args()
+    ios()
+    if args.ios_only:
+        return
     square = tile("square")
     (HERE / "source.svg").write_text(generated(square))
     render(square, HERE / "icon.png", 512)

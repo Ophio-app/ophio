@@ -9,6 +9,8 @@ import type { NotRun } from "./NotRun";
 import type { RunId } from "./RunId";
 import type { RunState } from "./RunState";
 import type { Shown } from "./Shown";
+import type { TaskId } from "./TaskId";
+import type { UpdateNeeded } from "./UpdateNeeded";
 
 export type TimelineBody = { "kind": "user_message", text: string, bundle: AnnotationBundle | null, delivery: DeliveryState, 
 /**
@@ -45,4 +47,17 @@ key?: string,
  * A failed call that never ran, and why: the failure is then the
  * person's decision, not the tool's.
  */
-not_run?: NotRun, } | { "kind": "approval", approval_id: ApprovalId, } | { "kind": "run_started", run_id: RunId, } | { "kind": "run_ended", run_id: RunId, state: RunState, } | { "kind": "receipt", receipt: InterventionReceipt, } | { "kind": "note", text: string, } | { "kind": "shown", shown: Shown, };
+not_run?: NotRun, 
+/**
+ * What the adapter could identify without interpreting the tool's prose.
+ */
+call?: { command_id?: string, command_label?: string, check: boolean, not_executed: boolean, excerpt?: string, }, } | { "kind": "approval", approval_id: ApprovalId, } | { "kind": "run_started", run_id: RunId, } | { "kind": "run_ended", run_id: RunId, state: RunState, 
+/**
+ * Embedded for Chat, which has the timeline but may not hold this run.
+ */
+struggle?: { failed_calls: number, failures: Array<{ label: string, count: number, excerpt?: string, }>, }, } | { "kind": "receipt", receipt: InterventionReceipt, } | { "kind": "note", text: string, 
+/**
+ * The note says something was refused until this is updated, so
+ * Chat offers a way to that update.
+ */
+update?: UpdateNeeded, } | { "kind": "shown", shown: Shown, from_task?: TaskId, };

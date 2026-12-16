@@ -8,6 +8,8 @@ pub(super) struct Followup {
     pub run_id: RunId,
     pub seq: u64,
     #[serde(default)]
+    pub started_by: RunStarter,
+    #[serde(default)]
     pub choice: Option<queue_completion::AgentChoice>,
 }
 
@@ -15,11 +17,15 @@ impl CompanionHub {
     pub(crate) fn admit_followup(
         &self,
         tx: &mut store::Write<'_>,
-        command_id: CommandId,
+        trigger: RunTrigger,
         task: &Task,
         text: &str,
         bundle: Option<&AnnotationBundle>,
     ) -> store::Result<()> {
+        let RunTrigger {
+            command_id,
+            started_by,
+        } = trigger;
         let id = task
             .current_run
             .ok_or_else(|| error(ErrorCode::Conflict, "No active run"))?;
@@ -46,7 +52,7 @@ impl CompanionHub {
             tx,
             task.task_id,
             seq,
-            self.is_from_person(command_id),
+            started_by == RunStarter::Person,
         )?;
         tx.put(
             "followup",
@@ -54,6 +60,7 @@ impl CompanionHub {
             &Followup {
                 run_id: id,
                 seq,
+                started_by,
                 choice: Some(queue_completion::AgentChoice::of(task)),
             },
         )?;
@@ -102,4 +109,51 @@ pub(crate) fn fail_undispatched_followup(
         },
     })?;
     Ok(())
+}
+
+/// Whether words admitted into a running turn under `command_id` may have
+/// reached its agent: `None` when nothing was admitted under it, `Some(false)`
+/// only when they are known never to have been written to the agent (still
+/// undispatched, or settled as failed or cancelled).
+pub(crate) fn steered_followup(
+    r: &store::Read<'_>,
+    command_id: CommandId,
+) -> store::Result<Option<bool>> {
+    let Some(message) = r.get::<Followup>("followup", command_id)? else {
+        return Ok(None);
+    };
+    let messages: Vec<InFlightMessage> = r
+        .get("message_delivery", message.run_id)?
+        .unwrap_or_default();
+    if let Some(tracked) = messages
+        .iter()
+        .find(|m| m.message_ref == Some(MessageRef(command_id)))
+    {
+        return Ok(Some(!tracked.undispatched));
+    }
+    // Settled: the latest delivery note for these words says how.
+    let task_id = r.require::<Run>("run", message.run_id)?.task_id;
+    let mut before = None;
+    loop {
+        let (items, more) = r.timeline(task_id, before, 200)?;
+        for item in items.iter().rev() {
+            if item.seq <= message.seq {
+                return Ok(Some(true));
+            }
+            if let TimelineBody::Delivery {
+                message_seq, state, ..
+            } = &item.item
+                && *message_seq == message.seq
+            {
+                return Ok(Some(!matches!(
+                    state,
+                    DeliveryState::Failed | DeliveryState::Cancelled
+                )));
+            }
+        }
+        match items.first() {
+            Some(oldest) if more => before = Some(oldest.seq),
+            _ => return Ok(Some(true)),
+        }
+    }
 }

@@ -7,7 +7,7 @@ import { signedOutWords } from "../../app/signInFeature";
 export const COMPUTER_TOOLS = ["See the screen", "Move the pointer", "Press keys", "Type", "Scroll", "Open apps", "Ask you"] as const;
 /** The agent computer use falls back to when the one new work goes to can't
  * use a computer: Codex. */
-export const PREFERRED_COMPUTER_AGENT = "codex";
+const PREFERRED_COMPUTER_AGENT = "codex";
 /** Codex has no specialist of its own: its run has only the computer tools. */
 export const usesComputerItself = (kind: string) => kind === "codex";
 /** The agent chosen for computer use until the person picks one: the one new
@@ -27,7 +27,7 @@ export function agentUnavailable(agent: HarnessInfo, signInOn?: string | null): 
   if (agent.account.state !== "signed_in") return agent.account.state === "signed_out" ? signedOutWords(agent, signInOn) : agent.account.reason;
   return null;
 }
-export function targetUnavailable(target: ControlTarget): string | null {
+function targetUnavailable(target: ControlTarget): string | null {
   for (const availability of [target.capture, target.input]) {
     if (availability.state !== "available") return availabilityText(availability).detail ?? "Target unavailable";
   }
@@ -54,11 +54,11 @@ export function restorePreviousGoal(key: string, attemptId: string, before: stri
 }
 /** Fills in the goal an agent suggested, unless the person has a goal of
  * their own there already or one is being started. */
-export function suggestGoal(profileId: string, projectId: string, goal: string) {
+export function suggestGoal(profileId: string, projectId: string, goal: string, targetId?: string) {
   const key = goalKey(profileId, projectId);
   try {
     const draft = JSON.parse(localStorage.getItem(key) ?? "null") as { goal?: unknown; attempt?: unknown } | null;
     if (draft?.attempt || (typeof draft?.goal === "string" && draft.goal.trim())) return;
-    localStorage.setItem(key, JSON.stringify({ target: "", harness: "", model: "", ...draft, goal }));
+    localStorage.setItem(key, JSON.stringify({ target: "", harness: "", model: "", ...draft, ...(targetId && { target: targetId }), goal }));
   } catch { /* The goal can still be typed if local storage is unreadable. */ }
 }

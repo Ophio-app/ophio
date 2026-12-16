@@ -215,7 +215,7 @@ async fn uncertain_or_stopped_helpers_explain_why_checks_did_not_run() {
                 .is_empty()
         );
         assert!(timeline(&f, task_id).iter().any(|item| matches!(&item.item,
-            TimelineBody::Note { text } if text.contains("Not checked:"))));
+            TimelineBody::Note { text, .. } if text.contains("Not checked:"))));
         f.close().await;
     }
 }

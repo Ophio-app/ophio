@@ -10,7 +10,7 @@ import { RouteProvider } from "../../shell/Screen";
 import { stopStore } from "../control/stops";
 import Talk from "./Talk";
 import { appLock, unavailableLock } from "../../platform/lock";
-import { CHAT_AGENT_SWITCH_FEATURE } from "./conversation";
+import { CHAT_AGENT_SWITCH_FEATURE, turnAgent } from "./conversation";
 import { readEffortMemory } from "./effortMemory";
 import { claudeModels } from "../../dev/sim/modelCatalog";
 
@@ -49,7 +49,8 @@ async function choose(name: string, running = false) {
   await tick();
   const sheet = within(screen.getByRole("dialog", { name: "Agent for your next message" }));
   expect(sheet.getByText(running ? "After this reply, in this chat only." : "In this chat only.")).toBeTruthy();
-  fireEvent.click(within(sheet.getByRole("group", { name: "Agent" })).getByRole("button", { name }));
+  const model = name === "Codex" || name === "Claude Code" ? `Default model · ${name}` : name;
+  fireEvent.click(sheet.getByRole("button", { name: model }));
   fireEvent.click(sheet.getByRole("button", { name: "Use from the next message" }));
   await tick();
 }
@@ -94,7 +95,7 @@ it("restores each provider's model and effort after switching, remounting the ap
   await tick();
   let sheet = within(screen.getByRole("dialog", { name: "Agent for your next message" }));
   fireEvent.click(sheet.getByRole("button", { name: "All models" }));
-  fireEvent.click(sheet.getByRole("button", { name: "Haiku 4.5" }));
+  fireEvent.click(sheet.getByRole("button", { name: "Claude Haiku 4.5" }));
   fireEvent.click(within(sheet.getByRole("group", { name: "Effort" })).getByRole("button", { name: "Low" }));
   fireEvent.click(sheet.getByRole("button", { name: "Use from the next message" }));
   await tick();
@@ -119,15 +120,14 @@ it("restores each provider's model and effort after switching, remounting the ap
   fireEvent.click(screen.getByRole("button", { name: /^Agent for your next message:/ }));
   await tick();
   sheet = within(screen.getByRole("dialog", { name: "Agent for your next message" }));
-  const agents = within(sheet.getByRole("group", { name: "Agent" }));
-  fireEvent.click(agents.getByRole("button", { name: "Claude Code" }));
-  expect(sheet.getByRole("button", { name: "Haiku 4.5" }).getAttribute("aria-pressed")).toBe("true");
+  fireEvent.click(sheet.getByRole("button", { name: "Claude Haiku 4.5" }));
+  expect(sheet.getByRole("button", { name: "Claude Haiku 4.5" }).getAttribute("aria-pressed")).toBe("true");
   expect(within(sheet.getByRole("group", { name: "Effort" })).getByRole("button", { name: "Low" }).getAttribute("aria-pressed")).toBe("true");
-  fireEvent.click(agents.getByRole("button", { name: "Codex" }));
+  fireEvent.click(sheet.getByRole("button", { name: "Default model · Codex" }));
   fireEvent.click(sheet.getByRole("button", { name: "Use from the next message" }));
   await tick();
   expect(app.ui.draft(ids.pTide, id)?.agent).toMatchObject({ harness: "codex", ...codex });
-  await choose("Claude Code");
+  await choose("Claude Haiku 4.5");
   const command = vi.spyOn(app.session, "command");
   await say("Use the earlier small model again.");
   expect(command).toHaveBeenCalledWith(expect.objectContaining({ command: "resume_task", task_id: id, harness: "claude_code", model: "haiku4.5", effort: "low" }), expect.anything());
@@ -192,6 +192,21 @@ it("disables Send if the selected destination becomes unavailable", async () => 
   expect(screen.getByText("Codex is unavailable")).toBeTruthy();
 });
 
+it("blocks a new reply when the reviewed tool default becomes hidden", async () => {
+  await begin();
+  await choose("Codex");
+  act(() => app.session.state.set(s => ({ ...s, harnesses: s.harnesses.map(h => {
+    if (h.kind !== "codex") return h;
+    const id = h.catalog!.default_model!;
+    return { ...h, model_identities: { ...h.model_identities, [id]: { ...h.model_identities![id]!, show_route: false } } };
+  }) })));
+  fireEvent.change(composer(), { target: { value: "Do not send to the hidden route." } });
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send" }).disabled).toBe(true);
+  expect(screen.getByText(/turned off in Library/)).toBeTruthy();
+  await choose("GPT-6-Sol");
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send" }).disabled).toBe(false);
+});
+
 it("leaves one-agent chats unlabeled across replies, model changes and a pending switch", async () => {
   await begin();
   await say("Keep explaining.");
@@ -230,7 +245,8 @@ it("keeps old companions model-only and sends no agent override", async () => {
   fireEvent.click(screen.getByRole("button", { name: /^Model for your next message:/ }));
   await tick();
   const sheet = within(screen.getByRole("dialog", { name: "Model for your next message" }));
-  expect(sheet.queryByRole("group", { name: "Agent" })).toBeNull();
+  expect(sheet.queryByRole("group", { name: "Runs in" })).toBeNull();
+  expect(sheet.queryByRole("button", { name: /Codex/ })).toBeNull();
   fireEvent.click(sheet.getByRole("button", { name: "Use from the next message" }));
   await tick();
   const command = vi.spyOn(app.session, "command");
@@ -238,6 +254,9 @@ it("keeps old companions model-only and sends no agent override", async () => {
   const resumed = command.mock.calls.find(([c]) => c.command === "resume_task")?.[0];
   expect(resumed).toBeTruthy();
   expect(resumed).not.toHaveProperty("harness");
+  const catalog = app.session.state.get().harnesses;
+  expect(turnAgent({ ...task(), model: "fable" }, catalog, { harness: "claude_code", model: null, effort: null }, false))
+    .toEqual({ model: "claude-opus-5-5" });
 });
 
 it("names the replying agent apart only when the next message changes it", async () => {

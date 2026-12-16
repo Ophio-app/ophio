@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { App } from "../../app/context";
-import type { Platform, TransferLink } from "../../host/link";
-import { HostSession } from "../../host/session";
+import type { Platform, TransferEvent, TransferLink } from "../../host/link";
+import { HostSession, OutcomeUnknownError } from "../../host/session";
 import { TransferError, upload, download } from "../../host/transfer";
 import { TransferManager, type TransferJob } from "./manager";
 import { transferBytes } from "./storage";
@@ -11,6 +11,7 @@ vi.mock("./storage", () => ({
   transferBytes: {
     put: vi.fn().mockResolvedValue(undefined),
     get: vi.fn().mockResolvedValue(null),
+    removeMany: vi.fn().mockResolvedValue(undefined),
   },
 }));
 vi.mock("../../host/transfer", async (original) => {
@@ -49,7 +50,19 @@ function setup() {
     platform,
     session,
   } as App;
-  return { manager: new TransferManager(app), close, send, session };
+  return { manager: new TransferManager(app), close, send, session, platform };
+}
+function uploadRecord(transfer_id: string, state: TransferRecord["state"]): TransferRecord {
+  return {
+    transfer_id, direction: "phone_to_host", name: "notes.md", size: 5,
+    sha256: "expected-sha", transferred: state.state === "completed" ? 5 : 0,
+    state, destination: { kind: "inbox" },
+    host_path: state.state === "completed" ? "/Inbox/notes.md" : null,
+    created_at: 0, updated_at: 1,
+  };
+}
+function observeUpload(session: HostSession, record: TransferRecord) {
+  session.state.set({ ...session.state.get(), transfers: { [record.transfer_id]: record } });
 }
 beforeEach(() => {
   localStorage.clear();
@@ -152,6 +165,29 @@ describe("transfer lifetime and pause", () => {
     );
     await expect(manager.cancel(id)).rejects.toThrow("already finished");
     expect(manager.get().jobs[id]?.phase).toBe("completed");
+  });
+  it("lets go of a sent file's bytes once the computer has verified it", async () => {
+    const { manager } = setup();
+    vi.mocked(upload).mockResolvedValueOnce({ transferId: "t5", sha256: "verified", artifactId: null });
+    const id = manager.startUpload("n.md", new Blob(["notes"]), { kind: "inbox" });
+    await vi.waitFor(() => expect(manager.get().jobs[id]?.phase).toBe("completed"));
+    await vi.waitFor(() => expect(transferBytes.removeMany).toHaveBeenCalledWith([`p:${id}`]));
+    expect(await manager.blob(id)).toBeNull();
+  });
+  it("lets go of bytes earlier versions kept for sent files, but keeps downloads and unsent files", async () => {
+    const job = (id: string, direction: "upload" | "download", phase: TransferJob["phase"]): TransferJob => ({
+      id, name: `${id}.md`, direction, size: 5, destination: { kind: "inbox" }, source: null,
+      createdAt: 1, updatedAt: 1, transferred: 5, phase, transferId: `t-${id}`, sha256: "verified",
+      artifactId: null, hostPath: null, error: null, storageError: null, resumable: false,
+    });
+    localStorage.setItem("transfers.v1.p", JSON.stringify({
+      sent: job("sent", "upload", "completed"),
+      failed: job("failed", "upload", "failed"),
+      fetched: job("fetched", "download", "completed"),
+    }));
+    setup();
+    await vi.waitFor(() => expect(transferBytes.removeMany).toHaveBeenCalledWith(["p:sent"]));
+    expect(transferBytes.removeMany).toHaveBeenCalledTimes(1);
   });
   it("reconciles a lost upload receipt before cancel and retains its destination", async () => {
     const { manager, session } = setup();
@@ -601,5 +637,123 @@ describe("saved history that can't be read", () => {
     session.link.set({ state: "connecting", attempt: 1 });
     expect(manager.get().jobs.old?.phase).toBe("completed");
     expect(manager.get().storageError).toBeNull();
+  });
+});
+
+describe("upload receipts and cancellation races", () => {
+  beforeEach(() => vi.useFakeTimers());
+  afterEach(() => {
+    vi.clearAllTimers();
+    vi.useRealTimers();
+  });
+  const tick = (ms = 0) => vi.advanceTimersByTimeAsync(ms);
+
+  it("observes a completed upload without opening Transfers", async () => {
+    const { manager, session } = setup();
+    vi.mocked(upload).mockRejectedValueOnce(new TransferError("Lost final receipt", "t5", true));
+    const id = manager.startUpload("notes.md", new Blob(["notes"]), { kind: "inbox" });
+    await tick();
+    expect(manager.get().jobs[id]?.phase).toBe("paused");
+    const complete = uploadRecord("t5", { state: "completed" });
+    observeUpload(session, { ...complete, sha256: "different-bytes" });
+    expect(manager.get().jobs[id]?.phase).toBe("paused");
+    observeUpload(session, complete);
+    await tick(15_000);
+    expect(manager.get().jobs[id]).toMatchObject({ phase: "completed", hostPath: complete.host_path });
+    expect(upload).toHaveBeenCalledTimes(1);
+  });
+
+  it("recovers a lost receipt from the data link alone without resending bytes", async () => {
+    const { manager, session, platform } = setup();
+    const idOnHost = "already-saved";
+    const command = vi.spyOn(session, "command").mockResolvedValueOnce({
+      command_id: "declare", status: "accepted", seq: 1, error: null,
+      result: { kind: "transfer", transfer: uploadRecord(idOnHost, { state: "pending" }) },
+    });
+    const real = await vi.importActual<typeof import("../../host/transfer")>("../../host/transfer");
+    vi.mocked(upload).mockImplementationOnce(real.upload).mockImplementationOnce(real.upload);
+    let connections = 0, stored = 0;
+    const chunk = vi.fn(async (data: Uint8Array) => { stored += data.length; return true; });
+    const requests: string[] = [];
+    platform.transfer = () => {
+      const attempt = ++connections;
+      let emit: (e: TransferEvent) => void = () => {};
+      return {
+        listen(listener) {
+          emit = listener;
+          emit({ type: "state", state: { state: "online", since: 0 } });
+          return () => {};
+        },
+        send(frame) {
+          requests.push(`${frame.type}:${frame.transfer_id}`);
+          if (frame.type === "upload")
+            emit({ type: "text", frame: { type: "resume_at", transfer_id: idOnHost, offset: stored } });
+          if (frame.type === "finish") {
+            if (attempt > 1) {
+              emit({ type: "text", frame: { type: "completed", transfer_id: "wrong-transfer", sha256: "not-ours", artifact_id: null } });
+              emit({ type: "text", frame: { type: "completed", transfer_id: idOnHost, sha256: "expected-sha", artifact_id: null } });
+            }
+            // The first ack is lost; on retry the completion and close can arrive in one batch.
+            emit({ type: "state", state: { state: "offline", since: 0, reason: "Connection closed", retryAt: null } });
+          }
+          return true;
+        },
+        chunk,
+        close() {},
+      };
+    };
+    const id = manager.startUpload("notes.md", new Blob(["notes"]), { kind: "inbox" });
+    await tick();
+    expect(manager.get().jobs[id]).toMatchObject({ phase: "paused", interrupted: true });
+    await tick(150_000);
+    expect(session.state.get().transfers).toEqual({});
+    expect(manager.get().jobs[id]).toMatchObject({ phase: "completed", transferred: 5, interrupted: false, resumable: false });
+    expect(connections).toBe(2);
+    expect(command).toHaveBeenCalledTimes(1);
+    expect(chunk).toHaveBeenCalledTimes(1);
+    expect(requests).toEqual([`upload:${idOnHost}`, `finish:${idOnHost}`, `upload:${idOnHost}`, `finish:${idOnHost}`]);
+  });
+
+  it.each(["completed", "cancelled", "reconciliation_required"] as const)("does not overwrite %s with a late data-link failure", async (phase) => {
+    const { manager, session } = setup();
+    let fail!: (error: TransferError) => void;
+    vi.mocked(upload).mockImplementationOnce(async (_ctx, o) => {
+      await o.onDeclared?.("race");
+      o.onProgress?.(5, 5);
+      return new Promise((_resolve, reject) => { fail = reject; });
+    });
+    const id = manager.startUpload("notes.md", new Blob(["notes"]), { kind: "inbox" });
+    await tick();
+    const terminal = phase === "reconciliation_required" ? { state: phase, reason: "Publication interrupted" } as const : { state: phase };
+    const record = uploadRecord("race", terminal);
+    if (phase === "reconciliation_required") record.publication = { root: "/Inbox", path: "notes.md" };
+    observeUpload(session, record);
+    fail(new TransferError("Late link failure", "race", true));
+    await tick(150_000);
+    expect(manager.get().jobs[id]).toMatchObject({ phase, interrupted: false, resumable: false });
+    expect(setup().manager.get().jobs[id]).toMatchObject({ phase, ...(record.publication && { publication: record.publication }) });
+    expect(upload).toHaveBeenCalledTimes(1);
+  });
+
+  it.each([true, false])("does not restart while cancellation is pending or its reply is lost (completion record: %s)", async (completed) => {
+    const { manager, session } = setup();
+    let refuse!: (error: OutcomeUnknownError) => void;
+    const command = vi.spyOn(session, "command").mockImplementationOnce(() => new Promise((_resolve, reject) => { refuse = reject; }));
+    vi.mocked(upload).mockRejectedValueOnce(new TransferError("Lost final receipt", "cancel-race", true));
+    const id = manager.startUpload("notes.md", new Blob(["notes"]), { kind: "inbox" });
+    await tick();
+    const cancellation = manager.cancel(id);
+    const finished = expect(cancellation).rejects.toBeInstanceOf(OutcomeUnknownError);
+    expect(command).toHaveBeenCalledWith({ command: "cancel_transfer", transfer_id: "cancel-race" }, expect.anything());
+    manager.continue(id);
+    await tick(15_000);
+    expect(upload).toHaveBeenCalledTimes(1);
+    if (completed) observeUpload(session, uploadRecord("cancel-race", { state: "completed" }));
+    refuse(new OutcomeUnknownError("cancel"));
+    await finished;
+    expect(manager.get().jobs[id]).toMatchObject({ phase: completed ? "completed" : "unknown", resumable: false, interrupted: false });
+    manager.continue(id);
+    await tick(150_000);
+    expect(upload).toHaveBeenCalledTimes(1);
   });
 });

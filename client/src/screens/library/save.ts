@@ -3,8 +3,9 @@ import { commandResult } from "../../host/commandResult";
 import { CommandError, MAX_FRAME_BYTES, type HostSession } from "../../host/session";
 import type { FileContent } from "../../protocol/types";
 import { announce } from "../../design/Announcer";
-import { forSave, READ_LIMIT } from "./model";
-import type { FileDraft, LibraryStore } from "./drafts";
+import { forSave, lf, READ_LIMIT } from "./model";
+import { draftStart, type FileDraft, type LibraryStore } from "./drafts";
+import { mergeMarkersLeft } from "./diff";
 
 /** A merged draft must stay reopenable in the editor and fit a save command,
  * including JSON escaping. Reserve room for the command envelope. */
@@ -30,20 +31,53 @@ function saveCommand(base: FileContent, text: string) {
 export type SaveResult =
   | { kind: "saved"; file: FileContent }
   | { kind: "conflict" }
-  | { kind: "unknown" };
+  | { kind: "unknown" }
+  | { kind: "superseded" | "rebased" };
+
+/** Another open editor can still be composing text it hasn't reported yet.
+ * Rebase it without destroying its view when the initiating editor closes. */
+function finishSaved(store: LibraryStore, draft: FileDraft, file: FileContent, keepOpen?: () => boolean) {
+  if (!draft.movedTo && keepOpen?.()) {
+    store.saveDraft({
+      base: file, text: lf(file.text), phase: "draft",
+      startedAt: draft.startedAt, updatedAt: Date.now(),
+    });
+  } else store.removeDraft(draft.base.root_id, draft.base.path);
+}
+
 export async function saveDraft(
   session: HostSession,
   store: LibraryStore,
   draft: FileDraft,
+  keepOpen?: () => boolean,
 ): Promise<SaveResult> {
   if (!session.online)
     throw new Error(
       "Connect to the computer before saving. Your draft stays on this device.",
     );
-  draft = { ...draft, saveAttemptAt: Date.now() };
-  const base = draft.base,
-    text = forSave(draft.text, base.newline, base.text);
-  store.saveDraft({ ...draft, phase: "sending" });
+  const base = draft.base;
+  const current = () => store.draft(base.root_id, base.path);
+  const reviewed = current();
+  // A review only approves the exact draft it showed. An overlapping save,
+  // close or edit in another pane must not write these now-stale bytes.
+  if (!reviewed || reviewed.phase !== "draft" || reviewed.movedTo ||
+      reviewed.startedAt !== draft.startedAt || reviewed.base.revision !== base.revision ||
+      reviewed.saveAttemptAt !== draft.saveAttemptAt || reviewed.text !== draft.text ||
+      mergeMarkersLeft(reviewed.text, reviewed.base.text, reviewed.mergeMarkers === true))
+    return { kind: "superseded" };
+  const saveAttemptAt = draftStart();
+  const text = forSave(reviewed.text, base.newline, base.text);
+  const pending = () => {
+    const latest = current();
+    return latest?.phase === "sending" && latest.saveAttemptAt === saveAttemptAt ? latest : undefined;
+  };
+  const finish = (patch: Partial<FileDraft>) => {
+    const latest = pending();
+    if (!latest) return false;
+    store.saveDraft({ ...latest, ...patch });
+    return true;
+  };
+  store.saveDraft({ ...reviewed, saveAttemptAt, submittedText: undefined, recoveryId: undefined, phase: "sending" });
   try {
     const receipt = await session.command(
       {
@@ -59,12 +93,8 @@ export async function saveDraft(
     );
     const result = await commandResult(session, receipt);
     if (result?.kind !== "saved") {
-      store.saveDraft({
-        ...draft,
-        phase: "unknown",
-        recoveryId: receipt.command_id,
-      });
-      return { kind: "unknown" };
+      return finish({ phase: "unknown", recoveryId: receipt.command_id })
+        ? { kind: "unknown" } : { kind: "superseded" };
     }
     const outcome = result.outcome;
     if (outcome.outcome === "saved") {
@@ -75,17 +105,26 @@ export async function saveDraft(
         size: new TextEncoder().encode(text).length + (base.has_bom ? 3 : 0),
         modified_at: null,
       };
-      store.cacheFile(file);
-      store.removeDraft(base.root_id, base.path);
+      const activeSave = pending();
+      if (!activeSave) return { kind: "superseded" };
+      if (!activeSave.movedTo) store.cacheFile(file);
+      const latest = pending();
+      if (!latest) return { kind: "superseded" };
+      if (forSave(latest.text, base.newline, base.text) !== text) {
+        store.saveDraft({
+          ...unconflicted(latest), base: file, submittedText: undefined,
+          recoveryId: undefined, saveAttemptAt: undefined,
+        });
+        announce("The earlier save is confirmed. Your newer edits are kept on this device.");
+        return { kind: "rebased" };
+      }
+      finishSaved(store, latest, file, keepOpen);
       announce("Saved on computer");
       return { kind: "saved", file };
     }
     if (outcome.outcome === "uncertain") {
-      store.saveDraft({
-        ...draft,
-        phase: "unknown",
-        recoveryId: outcome.recovery_id,
-      });
+      if (!finish({ phase: "unknown", recoveryId: outcome.recovery_id }))
+        return { kind: "superseded" };
       announce("The computer hasn’t confirmed this save");
       return { kind: "unknown" };
     }
@@ -95,22 +134,25 @@ export async function saveDraft(
         ? (outcome.current ?? (await currentFile(session, base)))
         : null;
     // The computer's current file is the latest read, as it is for checkSave.
-    if (current && current !== "too_large") store.cacheFile(current);
-    store.saveDraft({
-      ...draft,
+    const activeSave = pending();
+    if (!activeSave) return { kind: "superseded" };
+    if (!activeSave.movedTo && current && current !== "too_large") store.cacheFile(current);
+    if (!finish({
       phase: "conflict",
+      submittedText: undefined,
       current: current === "too_large" ? null : current,
       currentTooLarge: current === "too_large" || undefined,
       currentAt: Date.now(),
-    });
+    })) return { kind: "superseded" };
     announce("The file changed on the computer. Your draft is kept.");
     return { kind: "conflict" };
   } catch (e) {
+    if (!pending()) return { kind: "superseded" };
     if (e instanceof CommandError && e.error.code !== "outcome_unknown") {
-      store.saveDraft({ ...draft, phase: "draft" });
+      finish({ phase: "draft", submittedText: undefined });
       throw e;
     }
-    const pending = Object.values(session.commands.get())
+    const command = Object.values(session.commands.get())
       .filter(
         (c) =>
           c.body.command === "library_save" &&
@@ -118,10 +160,9 @@ export async function saveDraft(
           c.body.path === base.path,
       )
       .at(-1);
-    store.saveDraft({
-      ...draft,
+    finish({
       phase: "unknown",
-      recoveryId: e instanceof CommandError ? e.command?.id : pending?.id,
+      recoveryId: e instanceof CommandError ? e.command?.id : command?.id,
     });
     announce("The computer hasn’t confirmed this save");
     return { kind: "unknown" };
@@ -167,6 +208,7 @@ function unconflicted(draft: FileDraft): FileDraft {
   return {
     ...draft,
     phase: "draft",
+    submittedText: undefined,
     current: undefined,
     currentTooLarge: undefined,
     currentAt: undefined,
@@ -200,7 +242,8 @@ export async function checkSave(
   session: HostSession,
   store: LibraryStore,
   draft: FileDraft,
-): Promise<SaveResult | { kind: "unchanged" } | { kind: "superseded" | "rebased" }> {
+  keepOpen?: () => boolean,
+): Promise<SaveResult | { kind: "unchanged" }> {
   const file = await currentFile(session, draft.base);
   const latest = stillCurrent(store, draft);
   if (!latest) return { kind: "superseded" };
@@ -210,12 +253,12 @@ export async function checkSave(
       file.text === forSave(latest.text, latest.base.newline, latest.base.text) &&
       file.has_bom === latest.base.has_bom
     ) {
-      store.removeDraft(file.root_id, file.path);
+      finishSaved(store, latest, file, keepOpen);
       announce("The computer confirms the saved text.");
       return { kind: "saved", file };
     }
     if (
-      file.text === forSave(draft.text, draft.base.newline, draft.base.text) &&
+      file.text === forSave(draft.submittedText ?? draft.text, draft.base.newline, draft.base.text) &&
       file.has_bom === draft.base.has_bom
     ) {
       store.saveDraft({

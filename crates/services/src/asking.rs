@@ -23,6 +23,8 @@ use std::collections::HashSet;
 
 /// Who asked, by the task asked.
 const CONSULT: &str = "consult";
+/// GitHub restrictions inherited from an asking task, kept even after the answer.
+const SCHEDULED_HELPER: &str = "scheduled_helper";
 /// How long Ophio waits for an answer before it wakes the asking agent
 /// anyway.
 const WAIT_MS: i64 = 24 * 3_600_000;
@@ -42,6 +44,128 @@ struct Consult {
     title: String,
     /// The agent asked, as the asking agent reads it.
     by: String,
+}
+
+/// Who is asking, saved with the helper in the transaction that admits it.
+pub(crate) struct AskLink {
+    /// The task whose agent asks.
+    pub(crate) caller: TaskId,
+    /// The asking agent's turn.
+    run_id: RunId,
+    /// The asking agent's generation when it asked.
+    generation: u64,
+    title: String,
+    /// The agent asked, as the asking agent reads it.
+    by: String,
+}
+
+impl AskLink {
+    /// Links `helper` to the asking task, and has that task wait for its
+    /// answer. Refuses when the asking agent changed since it asked: the
+    /// helper is then not admitted either.
+    pub(crate) fn keep(
+        &self,
+        tx: &mut store::Write<'_>,
+        helper: TaskId,
+        now: Timestamp,
+    ) -> store::Result<()> {
+        let AskLink {
+            caller: asker,
+            run_id,
+            generation,
+            title,
+            by,
+        } = self;
+        let changed = || {
+            error(
+                ErrorCode::Expired,
+                "The asking agent changed while its helper was starting",
+            )
+            .into()
+        };
+        if crate::carry_on::agent_generation(&tx.read(), *asker)? != *generation {
+            return Err(changed());
+        }
+        let original: Run = tx.read().require("run", run_id)?;
+        let caller_now: Task = tx.read().require("task", asker)?;
+        if original.harness != caller_now.harness {
+            return Err(changed());
+        }
+        let consult = Consult {
+            caller: *asker,
+            generation: *generation,
+            title: title.clone(),
+            by: by.clone(),
+        };
+        tx.put(CONSULT, helper, &consult)?;
+        if let Some(mut asked) = tx.read().get::<Task>("task", helper)? {
+            asked.asked_by = Some(*asker);
+            tx.put("task", helper, &asked)?;
+            tx.emit(Event::TaskUpserted { task: asked })?;
+        }
+        let mut caller = caller_now;
+        // A wake it asked for stays: that wakes it anyway.
+        if caller.wake.is_none() {
+            let at = Timestamp(now.0.saturating_add(WAIT_MS));
+            let text = format!(
+                "At least a day ago you asked {by} “{title}”, and Ophio has had no answer. Look at its task in Tasks, or carry on without it."
+            );
+            Followup::wake(*asker, text, at, now).put(tx)?;
+            caller.wake = Some(TaskWake {
+                at,
+                reason: format!("{by}’s answer to “{title}”"),
+                person_reason: None,
+                answer: true,
+            });
+            caller.updated_at = now;
+            tx.put("task", caller.task_id, &caller)?;
+            tx.emit(Event::TaskUpserted { task: caller })?;
+        }
+        tx.emit(Event::TimelineAppended {
+            task_id: *asker,
+            item: TimelineItem {
+                seq: 0,
+                at: now,
+                run_id: Some(*run_id),
+                item: TimelineBody::Note {
+                    text: format!("Asked {by}: “{title}”. Its answer comes back here."),
+                    update: None,
+                },
+            },
+        })?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+impl AskLink {
+    /// A link from an asking agent that has since been switched.
+    pub(crate) fn stale(caller: TaskId, run_id: RunId) -> Self {
+        AskLink {
+            caller,
+            run_id,
+            generation: u64::MAX,
+            title: "Unlinked".into(),
+            by: "Claude Code".into(),
+        }
+    }
+}
+
+/// Whether a task shares the GitHub restrictions of scheduled work.
+pub(crate) fn held_as_scheduled(r: &store::Read<'_>, task_id: TaskId) -> store::Result<bool> {
+    Ok(crate::schedules::started_by(r, task_id)?.is_some()
+        || r.get::<bool>(SCHEDULED_HELPER, task_id)?.unwrap_or(false))
+}
+
+pub(crate) fn inherit_schedule_hold(
+    tx: &mut store::Write<'_>,
+    asker: TaskId,
+    helper: TaskId,
+) -> store::Result<()> {
+    if held_as_scheduled(&tx.read(), asker)? {
+        tx.put(SCHEDULED_HELPER, helper, &true)?;
+    }
+    Ok(())
 }
 
 fn belongs_to_current_agent(r: &store::Read<'_>, consult: &Consult) -> store::Result<bool> {
@@ -88,6 +212,15 @@ impl CompanionHub {
         if self.run_stopped(run_id)? {
             return Err(error(ErrorCode::Expired, "Run is no longer active"));
         }
+        if self
+            .read(|r| crate::model_tools::launch_helpers(r, run_id))?
+            .is_some()
+        {
+            return Err(error(
+                ErrorCode::PermissionDenied,
+                "The owner has turned off unrestricted helpers for this model in Library.",
+            ));
+        }
         let choice = self.chosen_agent(task, Some(agent))?;
         let by = via(choice.harness, choice.model.as_deref());
         let asker = self.this_run(run_id, task)?;
@@ -111,6 +244,7 @@ impl CompanionHub {
             task.title
         );
         let envelope = CommandEnvelope::new(Command::CreateTask {
+            goal: false,
             origin: None,
             from_chat: None,
             project_id: task.project_id,
@@ -134,72 +268,43 @@ impl CompanionHub {
             placement: TaskPlacement::StartNow,
             agent_chosen: None,
             conversation: None,
+            continue_outside: None,
             // Asked by a conversation held to its access, it reads no more.
             access: crate::access::held_to(crate::access::held(task), true),
             review: None,
         });
-        self.take_planned(run_id, Allowance::Ask)?;
-        let receipt = self.admit(&as_creator(task), envelope).await;
-        let helper = match (receipt.error, receipt.result) {
-            (None, Some(CommandResult::TaskCreated { task_id, .. })) => task_id,
-            (e, _) => {
-                self.give_back_planned(run_id, Allowance::Ask);
-                return Err(e.unwrap_or_else(|| error(ErrorCode::Internal, "Nobody was asked")));
-            }
+        let link = AskLink {
+            caller: task.task_id,
+            run_id,
+            generation,
+            title: title.clone(),
+            by: by.clone(),
         };
-        let now = self.inner.clock.now();
-        self.write(|tx| {
-            if crate::carry_on::agent_generation(&tx.read(), task.task_id)? != generation {
-                return Err(error(ErrorCode::Expired, "The asking agent changed while its helper was starting").into());
-            }
-            let original: Run = tx.read().require("run", run_id)?;
-            let caller_now: Task = tx.read().require("task", task.task_id)?;
-            if original.harness != caller_now.harness {
-                return Err(error(ErrorCode::Expired, "The asking agent changed while its helper was starting").into());
-            }
-            let consult = Consult {
-                caller: task.task_id,
-                generation,
-                title: title.clone(),
-                by: by.clone(),
-            };
-            tx.put(CONSULT, helper, &consult)?;
-            if let Some(mut asked) = tx.read().get::<Task>("task", helper)? {
-                asked.asked_by = Some(task.task_id);
-                tx.put("task", helper, &asked)?;
-                tx.emit(Event::TaskUpserted { task: asked })?;
-            }
-            let mut caller: Task = tx.read().require("task", task.task_id)?;
-            // A wake it asked for stays: that wakes it anyway.
-            if caller.wake.is_none() {
-                let at = Timestamp(now.0.saturating_add(WAIT_MS));
-                let text = format!(
-                    "At least a day ago you asked {by} “{title}”, and Ophio has had no answer. Look at its task in Tasks, or carry on without it."
-                );
-                Followup::wake(task.task_id, text, at, now).put(tx)?;
-                caller.wake = Some(TaskWake {
-                    at,
-                    reason: format!("{by}’s answer to “{title}”"),
-                    person_reason: None,
-                    answer: true,
-                });
-                caller.updated_at = now;
-                tx.put("task", caller.task_id, &caller)?;
-                tx.emit(Event::TaskUpserted { task: caller })?;
-            }
-            tx.emit(Event::TimelineAppended {
-                task_id: task.task_id,
-                item: TimelineItem {
-                    seq: 0,
-                    at: now,
-                    run_id: Some(run_id),
-                    item: TimelineBody::Note {
-                        text: format!("Asked {by}: “{title}”. Its answer comes back here."),
-                    },
+        self.take_planned(run_id, Allowance::Ask)?;
+        // The link to the asking agent is saved with the helper itself, so a
+        // helper never runs with nobody waiting for its answer.
+        let receipt = self
+            .admit_with_context(
+                &as_creator(task),
+                envelope,
+                self.inner.clock.now(),
+                None,
+                crate::commands::AdmissionContext {
+                    started_by: ports::RunStarter::Agent,
+                    ask_helper_for: Some(link),
+                    ..Default::default()
                 },
-            })?;
-            Ok(())
-        })?;
+            )
+            .await;
+        if !matches!(
+            (&receipt.error, &receipt.result),
+            (None, Some(CommandResult::TaskCreated { .. }))
+        ) {
+            self.give_back_planned(run_id, Allowance::Ask);
+            return Err(receipt
+                .error
+                .unwrap_or_else(|| error(ErrorCode::Internal, "Nobody was asked")));
+        }
         self.wake_guard();
         Ok(format!(
             "Asked {by} in “{title}”. It reads the project and changes nothing. Its answer comes to you as a message from Ophio once it's done: keep working meanwhile, or end your turn if you have nothing else to do, and Ophio starts your next turn with it. Don't wait, sleep or poll for it."

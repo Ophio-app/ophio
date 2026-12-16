@@ -6,7 +6,7 @@ import { AppProvider, type App } from "../../app/context";
 import { fixAllPrompt, fixOnePrompt, reviewPrompt } from "../../app/findings";
 import { UiStore, type Route } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
-import { ids } from "../../dev/sim/scenario";
+import { findings, ids } from "../../dev/sim/scenario";
 import { Toasts } from "../../design/Toast";
 import { HostSession } from "../../host/session";
 import type { Task, TaskState } from "../../protocol/types";
@@ -95,6 +95,34 @@ it("lists FINDINGS.md, open first, and fixes one finding at a time", async () =>
   expect(creates()[0]).not.toHaveProperty("github");
 });
 
+it("opens a finding’s evidence link through the phone’s external opener", async () => {
+  const href = "https://example.invalid/review-reference#evidence";
+  const opened = vi.spyOn(app.platform, "openExternal").mockResolvedValue(undefined);
+  const saved = findings[ids.pGarden]!;
+  findings[ids.pGarden] = saved.replace("removeBed drops the bed", [
+    `[Review reference](${href})`,
+    "[Local file](file:///home/sam/private.md)",
+    "[Relative path](docs/evidence.md)",
+    "[Unsupported scheme](javascript:alert(1))",
+    "[User info](https://member:password@example.invalid)",
+    "removeBed drops the bed",
+  ].join(" "));
+  try {
+    await hub();
+    fireEvent.click(screen.getByRole("button", { name: /^2\./ }));
+    const sheet = within(screen.getByRole("dialog", { name: /^2\./ }));
+    expect(opened).not.toHaveBeenCalled();
+    for (const label of ["Local file", "Relative path", "Unsupported scheme", "User info"]) {
+      expect(sheet.queryByRole("link", { name: label })).toBeNull();
+      fireEvent.click(sheet.getByText(label));
+    }
+    expect(fireEvent.click(sheet.getByRole("link", { name: "Review reference" }))).toBe(false);
+    expect(opened).toHaveBeenCalledExactlyOnceWith(href);
+  } finally {
+    findings[ids.pGarden] = saved;
+  }
+});
+
 it("keeps a fix's typed direction through Defaults in Settings, and has it back on Back", async () => {
   const route = { screen: "findings", projectId: ids.pGarden } as const;
   // The shell hides Find & fix, without unmounting it, while Settings is in front.
@@ -137,6 +165,18 @@ it("shows a finding's code example as written, with no row or fix for the headin
     expect(sheet.querySelector("pre code")!.textContent).toBe(sample);
     expect(within(sheet).getByText(/removeBed drops the bed/)).toBeTruthy();
     expect(within(sheet).getByText("src/beds/store.ts:88", { exact: false })).toBeTruthy();
+  } finally { findings[ids.pGarden] = saved; }
+});
+
+it("opens the finding that was tapped where a file repeats a number", async () => {
+  const saved = findings[ids.pGarden]!;
+  try {
+    findings[ids.pGarden] = `${saved}\n## [ ] 2. Bed names can be blank\nSeverity: low\nWhere: src/beds/form.ts\n\nNothing stops an empty name.\n`;
+    await hub();
+    const open = within(screen.getByRole("heading", { name: "Open" }).closest("section")!);
+    expect(open.getAllByRole("button").map((b) => b.textContent)).toEqual([expect.stringMatching(/^2\. Deleting a bed/), expect.stringMatching(/^2\. Bed names can be blank/)]);
+    fireEvent.click(open.getByRole("button", { name: /^2\. Bed names/ })); await tick();
+    expect(within(screen.getByRole("dialog", { name: "2. Bed names can be blank" })).getByText("Nothing stops an empty name.")).toBeTruthy();
   } finally { findings[ids.pGarden] = saved; }
 });
 

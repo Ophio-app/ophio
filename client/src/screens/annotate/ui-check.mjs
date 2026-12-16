@@ -1,10 +1,32 @@
 // SPDX-License-Identifier: Apache-2.0
 // Run against the headless simulated client. No real desktop or microphone is used.
 import assert from "node:assert/strict";
+import { createHash } from "node:crypto";
+import { mkdir } from "node:fs/promises";
+import { join } from "node:path";
 import { chromium } from "playwright";
 
+const base = process.argv[2] ?? "http://127.0.0.1:5804";
+const screenshots = process.argv[3];
 const browser = await chromium.launch({ headless: true });
-const page = await browser.newPage({ viewport: { width: 390, height: 844 } });
+const page = await browser.newPage({
+  viewport: { width: 390, height: 844 },
+  colorScheme: "dark",
+  reducedMotion: "reduce",
+});
+const shot = async (name) => {
+  if (!screenshots) return;
+  await mkdir(screenshots, { recursive: true });
+  await page.waitForFunction(
+    () => document.documentElement.dataset.theme === "dark",
+  );
+  await page.evaluate(() => document.fonts.ready.then(() => undefined));
+  await page.screenshot({
+    path: join(screenshots, `${name}.png`),
+    animations: "disabled",
+  });
+};
+page.setDefaultTimeout(12000);
 const errors = [];
 page.on("pageerror", (e) => errors.push(String(e)));
 page.on("console", (e) => {
@@ -12,9 +34,7 @@ page.on("console", (e) => {
 });
 const button = (name) => page.getByRole("button", { name, exact: true });
 try {
-  await page.goto(process.argv[2] ?? "http://127.0.0.1:5804", {
-    waitUntil: "networkidle",
-  });
+  await page.goto(base, { waitUntil: "networkidle" });
   const id = await page.evaluate(async () => {
     localStorage.clear();
     const { seedAnnotation } = await import("/src/dev/sim/annotate.ts");
@@ -49,7 +69,10 @@ try {
     );
   await button("Add source").click();
   await button("Capture the computer").click();
-  await page.locator("#an-capture-targets").getByRole("button", { name: /DP-1/ }).click();
+  await page
+    .locator("#an-capture-targets")
+    .getByRole("button", { name: /DP-1/ })
+    .click();
   await page.locator(".an-canvas image").waitFor();
   await button("Box").click();
   for (let n = 0; n < 3; n++) {
@@ -115,15 +138,28 @@ try {
   );
   // The mark list is in the Draft sheet.
   await page.locator(".an-draft").click();
-  await page
-    .getByRole("dialog")
+  const markDraft = page.getByRole("dialog");
+  await markDraft
     .getByRole("button", { name: "Delete B", exact: true })
     .click();
+  await markDraft
+    .getByText("These comments will go as general comments:", { exact: true })
+    .waitFor();
   await button("Delete mark B").click();
+  const deleted = await draft();
+  assert.equal(deleted.marks.find((m) => m.label === "B")?.deleted, true);
+  assert.equal(deleted.comments[1].text, "Increase contrast");
   await page.locator(".an-draft").click();
+  await page
+    .getByRole("dialog")
+    .getByText("Increase contrast", { exact: true })
+    .waitFor();
   assert.equal(
-    await page.getByText("Unresolved · B", { exact: true }).count(),
-    1,
+    await page
+      .getByRole("dialog")
+      .getByText(/unresolved/i)
+      .count(),
+    0,
   );
   await page.keyboard.press("Escape");
   await button("Undo").click();
@@ -152,8 +188,9 @@ try {
   console.log("ok IndexedDB source and draft recovery after reload");
 
   const derived = await page.evaluate(async (id) => {
-    const { annotationStore, blobs, toBundle } =
-      await import("/src/state/annotations.ts");
+    const { annotationStore, blobs, toBundle } = await import(
+      "/src/state/annotations.ts"
+    );
     const { deriveStill } = await import("/src/screens/annotate/sources.ts");
     const store = annotationStore("sim-studio"),
       source = store.get()[id].sources[0];
@@ -215,6 +252,203 @@ try {
     "ok decoded PNG redaction is opaque, outgoing bundle excludes original, crop keeps derivation",
   );
 
+  // Stage an existing simulator Chat. All attachment and send interactions below use the UI.
+  const chatUrl = new URL(base);
+  chatUrl.searchParams.set("cards", "1");
+  await page.goto(chatUrl.href, { waitUntil: "networkidle" });
+  const chatId = await page.evaluate(async () => {
+    const { ids } = await import("/src/dev/sim/scenario.ts");
+    const { UiStore } = await import("/src/app/ui.ts");
+    const ui = new UiStore("sim-studio");
+    ui.selectTask(ids.pTide, ids.tOneCard);
+    ui.selectTab("talk");
+    ui.persistNow();
+    return ids.tOneCard;
+  });
+  await page.reload({ waitUntil: "networkidle" });
+  const fixture = await page.evaluate(async () => {
+    const { captureTarget } = await import("/src/dev/sim/annotate.ts");
+    const { ids } = await import("/src/dev/sim/scenario.ts");
+    const { UiStore } = await import("/src/app/ui.ts");
+    window.__pictureSendOpenedReview = false;
+    for (const method of ["push", "swap"]) {
+      const original = UiStore.prototype[method];
+      UiStore.prototype[method] = function (route, ...args) {
+        if (route.screen === "review") window.__pictureSendOpenedReview = true;
+        return original.call(this, route, ...args);
+      };
+    }
+    const host = window.__sim.host;
+    const { artifact } = await captureTarget(host, ids.tgDp1);
+    return [...host.artifactBytes.get(artifact.artifact_id)];
+  });
+  const picture = Buffer.from(fixture);
+  const attachPicture = async () => {
+    await button("Attach").click();
+    const pickerReady = page.waitForEvent("filechooser");
+    await page
+      .getByRole("button", { name: /^Images From this device/ })
+      .click();
+    const picker = await pickerReady;
+    await picker.setFiles({
+      name: "dashboard.png",
+      mimeType: "image/png",
+      buffer: picture,
+    });
+    await page.locator(".an-canvas image").waitFor();
+  };
+  await attachPicture();
+  const directSend = page
+    .locator(".an-screen")
+    .getByRole("button", { name: "Send", exact: true });
+  await directSend.waitFor();
+  await shot("01-picture-ready-to-send");
+  await directSend.click();
+  await page
+    .locator(".talk-user__attach")
+    .getByText("1 image", { exact: true })
+    .waitFor();
+  assert.equal(await page.locator(".review-screen").count(), 0);
+  assert.equal(
+    await page.evaluate(() => window.__pictureSendOpenedReview),
+    false,
+  );
+  const sent = await page.evaluate((taskId) => {
+    const host = window.__sim.host;
+    return host.journal.flatMap(({ event }) => {
+      if (event.type !== "timeline_appended" || event.task_id !== taskId)
+        return [];
+      const item = event.item.item;
+      if (item.kind !== "user_message" || !item.bundle) return [];
+      return [{ ...item, seq: event.item.seq }];
+    });
+  }, chatId);
+  assert.equal(sent.length, 1);
+  assert.equal(sent[0].text, "");
+  assert.equal(sent[0].bundle.sources.length, 1);
+  const [source] = sent[0].bundle.sources;
+  assert.equal(source.media_type, "image/png");
+  assert.deepEqual(source.origin, {
+    kind: "phone_import",
+    original_name: "dashboard.png",
+  });
+  assert.equal(
+    source.sha256,
+    createHash("sha256").update(picture).digest("hex"),
+  );
+  assert.equal(
+    await page.evaluate(async (id) => {
+      const { sha256Hex } = await import("/src/host/transfer.ts");
+      const bytes = window.__sim.host.artifactBytes.get(id);
+      return bytes ? sha256Hex(new Blob([bytes])) : null;
+    }, source.artifact_id),
+    source.sha256,
+  );
+  await page.waitForFunction(
+    ({ taskId, seq }) =>
+      window.__sim.host.journal.some(
+        ({ event }) =>
+          event.type === "timeline_appended" &&
+          event.task_id === taskId &&
+          event.item.item.kind === "delivery" &&
+          event.item.item.message_seq === seq &&
+          event.item.item.state === "native_delivered",
+      ),
+    { taskId: chatId, seq: sent[0].seq },
+  );
+  await shot("02-picture-sent-to-chat");
+  console.log(
+    "ok Attach → Images → Send delivered the original image to Chat without opening Review",
+  );
+
+  // Make one general spoken comment using the simulator's speech channel. It never opens a real microphone.
+  await page.waitForFunction(
+    (taskId) =>
+      window.__sim.host.tasks.find((t) => t.task_id === taskId)?.state ===
+      "completed",
+    chatId,
+  );
+  await attachPicture();
+  await directSend.waitFor();
+  await button("Speak").click();
+  await button("Start recording").click();
+  await page.getByText(/Transcribed on studio · whisper/).waitFor();
+  await button("Stop recording").click();
+  await button("Speak").waitFor();
+  await page.locator(".an-draft").click();
+  const sheet = page.getByRole("dialog", { name: "Draft" });
+  const edit = sheet.getByRole("button", { name: /^Edit comment 1:/ });
+  const remove = sheet.getByRole("button", { name: /^Delete comment 1:/ });
+  await edit.waitFor();
+  await remove.waitFor();
+  await sheet.getByText("Spoken comment", { exact: true }).waitFor();
+  assert.equal(await sheet.getByText(/unresolved/i).count(), 0);
+  const imageAndSteps = sheet.getByRole("button", { name: /^Image and steps/ });
+  assert.equal(await imageAndSteps.getAttribute("aria-expanded"), "false");
+  const spoken = await page.evaluate(() => {
+    const drafts = Object.values(
+      JSON.parse(localStorage.getItem("annotations.sim-studio")),
+    );
+    const draft = drafts.find((d) =>
+      d.comments.some((c) => c.origin.kind === "spoken"),
+    );
+    if (!draft) return null;
+    return { id: draft.id, comments: draft.comments, marks: draft.marks };
+  });
+  assert.ok(spoken);
+  assert.deepEqual(spoken.marks, []);
+  assert.equal(spoken.comments.length, 1);
+  assert.deepEqual(spoken.comments[0].mark_ids, []);
+  assert.equal(spoken.comments[0].origin.segment_ids.length, 1);
+  await shot("03-spoken-draft");
+  await edit.click();
+  const words = sheet.getByRole("textbox", { name: "Comment text" });
+  assert.equal(
+    await words.inputValue(),
+    "Give the heading and cards more breathing room.",
+  );
+  await words.fill("Give the heading more breathing room.");
+  await sheet.getByRole("button", { name: "Save", exact: true }).click();
+  await sheet
+    .getByText("Give the heading more breathing room.", { exact: true })
+    .waitFor();
+  await sheet.getByText("Your edited wording", { exact: true }).waitFor();
+  await remove.click();
+  await sheet
+    .getByText("Give the heading more breathing room.", { exact: true })
+    .waitFor({ state: "hidden" });
+  assert.deepEqual(
+    await page.evaluate((id) => {
+      const { comments, deletedSpeechSegments } = JSON.parse(
+        localStorage.getItem("annotations.sim-studio"),
+      )[id];
+      return { comments, deletedSpeechSegments };
+    }, spoken.id),
+    {
+      comments: [],
+      deletedSpeechSegments: spoken.comments[0].origin.segment_ids,
+    },
+  );
+  console.log(
+    "ok spoken Draft shows Edit and Delete, saves edited wording, and removes the spoken segment",
+  );
+
+  // Send while still recording: the last words arrive only after Finish.
+  await sheet.getByRole("button", { name: "Close", exact: true }).click();
+  await button("Speak").click();
+  await button("Start recording").click();
+  await page.getByText(/Transcribed on studio · whisper/).waitFor();
+  await directSend.click();
+  await button("Finishing recording").waitFor();
+  await page.waitForFunction((taskId) => window.__sim.host.journal.some(({ event }) =>
+    event.type === "timeline_appended" && event.task_id === taskId &&
+    event.item.item.kind === "user_message" && event.item.item.bundle?.comments.some(
+      (c) => c.text === "Give the heading and cards more breathing room."
+    )
+  ), chatId);
+  assert.equal(await page.evaluate(() => window.__pictureSendOpenedReview), false);
+  console.log("ok Send finishes an active recording and includes the final words in Chat");
+
   await page.evaluate(async () => {
     const { UiStore } = await import("/src/app/ui.ts");
     new UiStore("sim-studio").push({ screen: "connections" });
@@ -232,7 +466,10 @@ try {
   await page.getByLabel("Chat link code").fill("123-456");
   await button("Check code").click();
   await button("Approve Robin Park").click();
-  await page.getByRole("heading", { name: "Robin Park", exact: true }).first().waitFor();
+  await page
+    .getByRole("heading", { name: "Robin Park", exact: true })
+    .first()
+    .waitFor();
   await button("Revoke Old tablet").click();
   await page
     .locator("dialog[open]")

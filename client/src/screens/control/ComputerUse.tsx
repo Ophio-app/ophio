@@ -14,6 +14,7 @@ import { announce } from "../../design/Announcer";
 import { Screen } from "../../shell/Screen";
 import type { RouteProps } from "../types";
 import { LivePicture } from "./LivePicture";
+import { LiveCorrection } from "./LiveCorrection";
 import { useMedia } from "./useMedia";
 import { useControl, useVisible } from "./useControl";
 import { SafetyActions } from "./SafetyStrip";
@@ -71,6 +72,10 @@ export default function ComputerUse({ route }: RouteProps<"computer_use">) {
   const [resumeError, setResumeError] = useState<string | null>(null);
   const inputReason = inputBlocker(caps, target, control.view, grants);
   const privateStep = control.view?.private_step;
+  const observation = control.view?.model_observation;
+  // Another task can take this same display. Its count and consent are not ours.
+  const pictures = observation && observation.run_id === task?.current_run && observation.target_id === target?.target_id
+    ? observation : null;
   const privateReview = useRef<HTMLDivElement>(null);
   useEffect(() => {
     if (visible && privateStep) {
@@ -113,6 +118,13 @@ export default function ComputerUse({ route }: RouteProps<"computer_use">) {
   const footer = task && (
     <div className="control-footer">
       {inputReason && <Notice>{inputReason}</Notice>}
+      {task.kind === "computer_use" && task.current_run && !accessUnavailable && !lockReason && !privateStep &&
+        grants?.tasks && grants.computer_use && grants.view && grants.control_input && (
+          <LiveCorrection
+            key={JSON.stringify([profile.profileId, task.task_id, task.current_run, task.target_id, task.harness])}
+            task={task} picture={media.latest} watching={visible && control.reconciled && !control.leaving}
+          />
+        )}
       <SafetyActions
         target={target}
         human={control.mine && !accessUnavailable}
@@ -225,7 +237,8 @@ export default function ComputerUse({ route }: RouteProps<"computer_use">) {
               <div>
                 <dt>Pictures for the agent</dt>
                 <dd>
-                  {observationWords[control.view?.model_observation?.state ?? "unknown"]}
+                  {observationWords[pictures?.state ?? "unknown"]}
+                  {pictures && <p>{pictures.delivered_count} {pictures.delivered_count === 1 ? "screenshot" : "screenshots"} shared in this run.</p>}
                 </dd>
               </div>
             </dl>

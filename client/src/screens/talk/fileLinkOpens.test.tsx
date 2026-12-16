@@ -34,9 +34,11 @@ afterEach(async () => {
   await advance(20); vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks();
 });
 
-it.each([
+it.each<[hostPath: string, href: string, path?: string]>([
   ["/home/sam/Projects/tidewater-api", "/home/sam/Projects/tidewater-api/docs/retry-policy.md:12"],
-  [String.raw`C:\Users\sam\site`, "C:/Users/sam/site/docs/retry-policy.md"],
+  ["/home/sam/Projects/tidewater-api", "docs/Plan%201.md", "docs/Plan 1.md"],
+  ["/home/sam/Projects/tidewater-api", "docs/Plan%20%231.md#L12", "docs/Plan #1.md"],
+  [String.raw`C:\Users\sam\site`, "c:/Users/sam/site/docs/retry-policy.md"],
   [String.raw`C:\Users\sam\site`, String.raw`C:\Users\sam\site\docs\retry-policy.md`],
   [String.raw`C:\Users\sam\site`, "C:/Users/sam/site/docs/retry-policy.md:12:5"],
   [String.raw`C:\Users\sam\site`, String.raw`C:\Users\sam\site\docs\retry-policy.md:12-20`],
@@ -47,6 +49,7 @@ it.each([
   [String.raw`C:\_work`, String.raw`C:\_work\.config.md:12`, ".config.md"],
 ])("reads the Markdown file an agent links in %s at %s", async (hostPath, href, path = "docs/retry-policy.md") => {
   const { session } = app;
+  const external = vi.spyOn(app.platform, "openExternal").mockResolvedValue(undefined);
   vi.spyOn(session, "loadTimeline").mockResolvedValue();
   const files = window.__sim!.host.files[ids.rootInstr]!;
   files[path] = files["docs/retry-policy.md"]!;
@@ -59,12 +62,13 @@ it.each([
   const { unmount } = render(<Transcript task={task} agent="Codex" />, { wrapper });
   await advance(0);
   fireEvent.click(screen.getByRole("link", { name: "the policy" }));
-  const route = app.ui.get().stacks.talk.at(-1);
-  expect(route).toEqual({ screen: "file", rootId: ids.rootInstr, path, taskId: ids.tHeaders });
+  const route = { screen: "file", rootId: ids.rootInstr, path, taskId: ids.tHeaders } as const;
+  expect(app.ui.get().stacks.talk.at(-1)).toEqual(route);
+  expect(external).not.toHaveBeenCalled();
   unmount();
 
   const query = vi.spyOn(session, "query");
-  render(<File route={route as Extract<typeof route, { screen: "file" }>} />, { wrapper });
+  render(<File route={route} />, { wrapper });
   await advance(1000);
   expect(query).toHaveBeenCalledWith({ kind: "library_read", root_id: ids.rootInstr, path });
   expect(screen.getByRole("heading", { name: "Retry policy" })).toBeTruthy();

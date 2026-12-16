@@ -42,6 +42,29 @@ function endedTask() {
   host.emit({ type: "project_upserted", project: free });
   return { host, task, project: free, harness: app.session.state.get().harnesses.find((h) => h.kind === task.harness)! };
 }
+it("puts the struggle note under the finished Chat turn, with that turn’s own failures", async () => {
+  const { host, task } = endedTask();
+  // The phone can read the note from the timeline even when the older run
+  // isn't in its snapshot and there is no need to fetch the whole Receipt.
+  for (const { event } of host.journal) {
+    if (event.type === "timeline_appended" && event.item.item.kind === "run_ended" && event.item.run_id === ids.rHeaders) {
+      event.item.item.struggle = { failed_calls: 5, failures: [{ label: "Command", count: 4, excerpt: "Connection refused" }] };
+    }
+  }
+  app.session.state.set(s => ({ ...s, runs: Object.fromEntries(Object.entries(s.runs).filter(([id]) => id !== ids.rHeaders)) }));
+  const readRun = vi.spyOn(app.session, "loadRun");
+  const loaded = app.session.loadTimeline(task.task_id);
+  await tick(); await loaded;
+  view(<Transcript task={{ ...task, conversation: true }} agent="Codex" />);
+  const line = screen.getByText("5 steps failed along the way");
+  expect(within(line.closest("li")!).getByRole("button", { name: "What happened" })).toBeTruthy();
+  fireEvent.click(line);
+  const list = within(line.closest("details")!).getByRole("list", { name: "Failed steps" });
+  expect(within(list).getByText("Connection refused")).toBeTruthy();
+  expect(within(list).getByText("1 other failure")).toBeTruthy();
+  expect(readRun).not.toHaveBeenCalled();
+});
+
 it("real Composer Continue carries the displayed revision and survives a pace change", async () => {
   const { host, task, project, harness } = endedTask();
   app.ui.saveDraft(task.project_id, task.task_id, { text: "Check the updated tests" });

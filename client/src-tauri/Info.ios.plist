@@ -6,8 +6,10 @@
 <dict>
 	<key>CFBundleDisplayName</key>
 	<string>Øphio</string>
+	<!-- No assumed encryption exemption. scripts/sign_ios.py prepare adds the
+	     release's explicit App Store Connect export-compliance answer. -->
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Øphio listens only while you record a message, and sends it to your own computer.</string>
+	<string>Øphio uses the microphone when you choose a voice feature and sends the recording to your computer.</string>
 	<key>NSCameraUsageDescription</key>
 	<string>Øphio uses the camera to scan the pairing code your computer shows.</string>
 	<key>NSFaceIDUsageDescription</key>

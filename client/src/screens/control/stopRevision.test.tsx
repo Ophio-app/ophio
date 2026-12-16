@@ -100,3 +100,40 @@ it("Stop refused because a later run began is not sent again to that run", async
   expect(vi.mocked(host.command).mock.calls.filter(([env]) => env.body.command === "stop_task")).toHaveLength(1);
   expect(app.session.state.get().runs["later-run"]?.state).toBe("working");
 });
+
+it("Retry Stop while waiting to see the computer's newer revision does not resend at the old one", async () => {
+  const host = window.__sim!.host;
+  const task = app.session.state.get().tasks[ids.tFlaky]!;
+  const original = host.command.bind(host);
+  let stepped = false;
+  vi.spyOn(host, "command").mockImplementation(async (env: CommandEnvelope) => {
+    const body = env.body;
+    if (body.command !== "stop_task") return original(env);
+    const current = host.tasks.find(t => t.task_id === body.task_id)!;
+    if (!stepped) {
+      // The agent took a step the phone has not been told about yet.
+      stepped = true;
+      host.tasks = host.tasks.map(t => t.task_id === current.task_id ? { ...current, revision: current.revision + 1, updated_at: Date.now() } : t);
+    }
+    const now = host.tasks.find(t => t.task_id === body.task_id)!;
+    if (env.expected_revision !== null && env.expected_revision !== now.revision)
+      return { command_id: env.command_id, status: "rejected", seq: null, result: null,
+        error: { code: "stale_revision", message: "A current revision is required", detail: now.revision } };
+    return original(env);
+  });
+  const stops = () => vi.mocked(host.command).mock.calls.filter(([env]) => env.body.command === "stop_task");
+  render(<AppProvider app={app}><StopTask task={task} /></AppProvider>);
+  fireEvent.click(screen.getByRole("button", { name: /^Stop ·/ }));
+  await advance(500);
+  expect(stops()).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: /^Retry Stop ·/ }));
+  await advance(500);
+  // Sent again at the revision already refused, it could only be refused again.
+  expect(stops()).toHaveLength(1);
+  const next = host.tasks.find(t => t.task_id === task.task_id)!;
+  host.emit({ type: "task_upserted", task: next });
+  await advance(500);
+  expect(stops()).toHaveLength(2);
+  expect(stops()[1]![0].expected_revision).toBe(next.revision);
+  expect(screen.queryByText(/A current revision is required/)).toBeNull();
+});

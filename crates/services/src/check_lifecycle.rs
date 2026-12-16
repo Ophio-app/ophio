@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Snapshot-based admission and uninterrupted writer ownership across task checks.
+use crate::check_execution::{fill_missing_results, finish_open_proof};
 use crate::{CompanionHub, error};
 use check_runner::snapshot::{DEFAULT_RETENTION_DAYS, Manifest, SnapshotDiff, SnapshotStore};
 use protocol::{
@@ -31,6 +32,17 @@ pub(crate) struct DeferredEnd {
     pub outcome: Option<RunOutcome>,
     pub helpers_running: bool,
     pub why: Option<String>,
+}
+
+impl DeferredEnd {
+    /// The private deferred end keeps the whole report for finalization. A
+    /// provisional Receipt must not present a still-unverified summary.
+    fn provisional_outcome(mut self) -> Option<RunOutcome> {
+        if let Some(report) = self.outcome.as_mut().and_then(|o| o.report.as_mut()) {
+            report.scheduled = None;
+        }
+        self.outcome
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -228,7 +240,7 @@ impl CompanionHub {
         transfer_writer(tx, task.project_id, run.run_id, RunId(first_id.0))?;
         run.state = end.state;
         run.ended_at = Some(now);
-        run.outcome = end.outcome;
+        run.outcome = end.provisional_outcome();
         run.holds_writer = false;
         // Older phones recognize a terminal run with pending cleanup as still
         // stoppable. The check job, not this run, owns the actual writer.
@@ -391,7 +403,7 @@ impl CompanionHub {
         tx.put(HELPERS_END, run.run_id, &end)?;
         run.state = end.state;
         run.ended_at = Some(self.inner.clock.now());
-        run.outcome = end.outcome;
+        run.outcome = end.provisional_outcome();
         run.cleanup_pending = true;
         tx.put("run", run.run_id, run)?;
         tx.emit(Event::RunUpserted {
@@ -552,29 +564,12 @@ impl CompanionHub {
                 {
                     return Ok(None);
                 }
-                for check in &job.checks {
-                    if !job
-                        .results
-                        .iter()
-                        .any(|result| result.check_id == check.check_id)
-                    {
-                        job.results.push(result_for(check, CheckOutcome::Stopped));
-                    }
-                }
+                fill_missing_results(tx, &mut job, CheckOutcome::Stopped)?;
                 job.state = CheckJobState::Finished;
                 job.finished_at = Some(now);
                 job.message = Some(STOPPED.into());
                 tx.put_check_job(&job)?;
-                if let CheckJobPurpose::DraftProof { draft_id } = job.purpose
-                    && tx.read().checks_draft(draft_id)?.is_some_and(|draft| {
-                        matches!(
-                            draft.state,
-                            ChecksDraftState::Proving | ChecksDraftState::Stale
-                        )
-                    })
-                {
-                    tx.finish_checks_proof(draft_id, job.results.clone())?;
-                }
+                finish_open_proof(tx, &job)?;
             }
             deferred.end.why = Some(match deferred.end.why.take() {
                 Some(why) if !why.contains(STOPPED) => format!("{why}\n\n{STOPPED}"),
@@ -596,20 +591,13 @@ impl CompanionHub {
                     })
                 {
                     let reason = "The suggested checks were discarded before their proof could run";
-                    for check in &job.checks {
-                        if !job
-                            .results
-                            .iter()
-                            .any(|result| result.check_id == check.check_id)
-                        {
-                            job.results.push(result_for(
-                                check,
-                                CheckOutcome::CouldNotRun {
-                                    reason: reason.into(),
-                                },
-                            ));
-                        }
-                    }
+                    fill_missing_results(
+                        tx,
+                        &mut job,
+                        CheckOutcome::CouldNotRun {
+                            reason: reason.into(),
+                        },
+                    )?;
                     job.state = CheckJobState::Finished;
                     job.finished_at = Some(now);
                     job.message = Some(reason.into());
@@ -744,6 +732,7 @@ fn empty_outcome() -> RunOutcome {
         usage: None,
         report: None,
         verification: None,
+        struggle: None,
     }
 }
 

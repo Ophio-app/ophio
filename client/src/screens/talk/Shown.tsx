@@ -11,6 +11,7 @@ import { describeError, useApp, useHost, useLink } from "../../app/context";
 import { draftKey } from "../../app/ui";
 import { Button } from "../../design/Button";
 import { Notice } from "../../design/Notice";
+import { PicturePreview } from "../../design/PictureViewer";
 import { clockTime } from "../../design/time";
 import type { PersonAction, Shown } from "../../protocol/types";
 import { annotationStore } from "../../state/annotations";
@@ -25,14 +26,14 @@ import "./shown.css";
 
 type Media = Extract<Shown, { what: "media" }>;
 
-export function ShownCard({ shown, taskId, at }: { shown: Shown; taskId: string; at: number }) {
+export function ShownCard({ shown, taskId, at, fromTask }: { shown: Shown; taskId: string; at: number; fromTask?: string }) {
   const projectId = useHost((s) => s.tasks[taskId]?.project_id ?? null);
   if (!projectId) return null;
   switch (shown.what) {
     case "media":
-      return <ShownMedia shown={shown} taskId={taskId} projectId={projectId} at={at} />;
+      return <ShownMedia shown={shown} taskId={taskId} projectId={projectId} at={at} compact={!!fromTask} />;
     case "preview":
-      return <ShownPreview shown={shown} taskId={taskId} projectId={projectId} at={at} />;
+      return <ShownPreview shown={shown} taskId={fromTask ?? taskId} projectId={projectId} at={at} feedbackChatId={fromTask ? taskId : undefined} />;
     case "invitation":
       return <Invitation action={shown.action} note={shown.note} goal={shown.goal} taskId={taskId} projectId={projectId} at={at} />;
     case "checklist":
@@ -88,7 +89,7 @@ export function useAnswerOver(taskId: string, projectId: string) {
   return { open, busy, error };
 }
 
-function ShownMedia({ shown, taskId, projectId, at }: { shown: Media; taskId: string; projectId: string; at: number }) {
+function ShownMedia({ shown, taskId, projectId, at, compact }: { shown: Media; taskId: string; projectId: string; at: number; compact: boolean }) {
   const video = shown.media_type.startsWith("video/");
   const [watching, setWatching] = useState(false);
   const picture = usePicture(!video || watching ? shown.artifact_id : undefined);
@@ -99,17 +100,19 @@ function ShownMedia({ shown, taskId, projectId, at }: { shown: Media; taskId: st
   const answerButton = <Button size="sm" icon={video ? Mic : Pencil} variant={shown.invite ? "primary" : "secondary"}
     pending={answer.busy} disabled={answer.busy} onClick={() => void answer.open(artifact)}>{video ? "Talk over it" : "Draw on it"}</Button>;
   return (
-    <figure className="talk-shown">
+    <figure className={`talk-shown${compact && video && !watching ? " talk-shown--play" : ""}`}>
       {picture.error ? (
         <Notice tone="unknown" action={!picture.gone && <Button size="sm" onClick={picture.retry}>Try again</Button>}>{picture.error}</Notice>
       ) : video && !watching ? (
-        <button type="button" className="talk-shown__poster" onClick={() => setWatching(true)} aria-label={`Watch ${name}`}>
-          <Play aria-hidden strokeWidth={2.1} />
+        <button type="button" className="talk-shown__poster" onClick={() => setWatching(true)}
+          aria-label={compact ? `Watch video: ${name}` : `Watch ${name}`}>
+          <Play aria-hidden strokeWidth={2.1} />{compact && "Watch video"}
         </button>
       ) : picture.picture ? (
         video
           ? <video className="talk-shown__media" src={picture.picture.url} controls playsInline autoPlay />
-          : <img className="talk-shown__media" src={picture.picture.url} alt={shown.caption ?? name} />
+          : <PicturePreview src={picture.picture.url} alt={shown.caption || name} title={name}
+              buttonClassName="talk-shown__picture" imageClassName="talk-shown__media" />
       ) : (
         <div className="talk-shown__poster" role="status" aria-label="Loading">
           <span className="stateline__spinner" aria-hidden />
@@ -117,7 +120,7 @@ function ShownMedia({ shown, taskId, projectId, at }: { shown: Media; taskId: st
       )}
       <figcaption className="talk-shown__caption">
         {shown.caption && <span className="talk-shown__text">{shown.caption}</span>}
-        <span className="talk-shown__meta">{`${video ? "Video" : "Picture"} from the agent · ${name} · ${clockTime(at)}`}</span>
+        <span className="talk-shown__meta">{compact ? `${name} · ${clockTime(at)}` : `${video ? "Video" : "Picture"} from the agent · ${name} · ${clockTime(at)}`}</span>
       </figcaption>
       {!picture.gone && <div className="talk-shown__actions">{answerButton}</div>}
       {answer.error && <Notice tone="stop">{answer.error}</Notice>}
@@ -125,7 +128,11 @@ function ShownMedia({ shown, taskId, projectId, at }: { shown: Media; taskId: st
   );
 }
 
-function ShownPreview({ shown, taskId, projectId, at }: { shown: Extract<Shown, { what: "preview" }>; taskId: string; projectId: string; at: number }) {
+/** Answers belong to the task that asked. A new drawing belongs to the
+ * conversation the person opened the page from. */
+function ShownPreview({ shown, taskId, projectId, at, feedbackChatId }: {
+  shown: Extract<Shown, { what: "preview" }>; taskId: string; projectId: string; at: number; feedbackChatId?: string;
+}) {
   const { session } = useApp();
   const asked = usePreviewAsked(taskId, at, shown.questions ?? []);
   const link = useLink();
@@ -150,10 +157,10 @@ function ShownPreview({ shown, taskId, projectId, at }: { shown: Extract<Shown, 
         {shown.note && <span className="talk-shown__text">{shown.note}</span>}
         <span className="talk-shown__meta">{`Preview from the agent · ${shown.label} · ${clockTime(at)}`}</span>
       </p>
-      {endpoint ? <PreviewCard preview={endpoint} ask={asked.ask} /> : loaded && (
+      {endpoint ? <PreviewCard preview={endpoint} ask={asked.ask} compact={!!feedbackChatId} feedbackChatId={feedbackChatId} /> : loaded && (
         <p className="fine">{`${shown.url} is no longer one of this project’s previews.`}</p>
       )}
-      {asked.questions.length > 0 && <PreviewAsked asked={asked} taskId={taskId} label={shown.label} />}
+      {asked.questions.length > 0 && <PreviewAsked asked={asked} taskId={taskId} label={shown.label} fromChat={!!feedbackChatId} />}
     </div>
   );
 }

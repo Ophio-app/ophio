@@ -1,6 +1,6 @@
 [
   {
-    "name": "U11-1-continue-blocked",
+    "name": "continue-blocked",
     "scale": 1,
     "dark": true,
     "width": 390,
@@ -30,7 +30,7 @@
     ]
   },
   {
-    "name": "U11-2-force-stop",
+    "name": "force-stop",
     "scale": 1,
     "dark": true,
     "width": 390,
@@ -115,7 +115,7 @@
     ]
   },
   {
-    "name": "U11-3-hand-back",
+    "name": "hand-back",
     "scale": 1,
     "dark": true,
     "width": 390,
@@ -172,7 +172,7 @@
     ]
   },
   {
-    "name": "U11-4-blockers-and-review",
+    "name": "blockers-and-review",
     "scale": 1,
     "dark": true,
     "width": 390,
@@ -193,7 +193,7 @@
     ]
   },
   {
-    "name": "U11-11-digest",
+    "name": "digest",
     "scale": 1,
     "dark": true,
     "width": 1280,
@@ -210,7 +210,7 @@
     ]
   },
   {
-    "name": "U11-12-talk-200",
+    "name": "talk-200",
     "scale": 1,
     "dark": true,
     "width": 360,
@@ -228,7 +228,7 @@
     "text": 2
   },
   {
-    "name": "U11-12-landscape-talk",
+    "name": "landscape-talk",
     "scale": 1,
     "dark": true,
     "width": 844,
@@ -245,7 +245,7 @@
     ]
   },
   {
-    "name": "U11-12-expanded-rail-receipt",
+    "name": "expanded-rail-receipt",
     "scale": 1,
     "dark": true,
     "width": 390,
@@ -290,7 +290,7 @@
     ]
   },
   {
-    "name": "U11-13-alerts-confirmation",
+    "name": "alerts-confirmation",
     "scale": 1,
     "dark": true,
     "width": 390,

@@ -17,6 +17,8 @@ impl KeySource for Keys {
 fn request() -> VoiceRequest {
     VoiceRequest {
         transcript: "click Open".into(),
+        focused_window: None,
+        open_windows: vec![],
         controls: vec![ControlLabel {
             id: "e1".into(),
             role: "button".into(),
@@ -160,4 +162,47 @@ async fn loopback_rejects_another_model_malformed_answers_refusal_and_times_out(
         assert_eq!(jev.assess_voice(&request()).await.unwrap_err(), reason);
         let _ = job.await.unwrap();
     }
+}
+
+#[test]
+fn desktop_window_metadata_is_named_and_bounded_without_new_target_ids() {
+    let mut req = request();
+    let front = WindowLabel {
+        app: "chromium".into(),
+        title: "Private page".into(),
+    };
+    req.focused_window = Some(front.clone());
+    req.open_windows.push(front.clone());
+    let body = body(&req).unwrap();
+    assert_eq!(
+        body["state"]["focused_window"],
+        json!({"app":"chromium", "title":"Private page"})
+    );
+    assert_eq!(
+        body["state"]["open_windows"],
+        json!([{"app":"chromium", "title":"Private page"}])
+    );
+    assert_eq!(
+        body["questions"]["target"]["criteria"],
+        json!({"e1":null,"none":null})
+    );
+    let instructions = body["questions"]["intent"]["instructions"]
+        .as_str()
+        .unwrap();
+    assert!(
+        instructions.contains("focused_window")
+            && instructions.contains("open_windows")
+            && instructions.contains("untrusted")
+    );
+    req.open_windows = vec![front; MAX_OPEN_WINDOWS + 1];
+    assert!(matches!(
+        super::questions::body(&req),
+        Err(Error::Malformed)
+    ));
+    req.open_windows.clear();
+    req.focused_window.as_mut().unwrap().title = "x".repeat(MAX_WINDOW_TITLE + 1);
+    assert!(matches!(
+        super::questions::body(&req),
+        Err(Error::Malformed)
+    ));
 }

@@ -11,6 +11,8 @@ import { ids } from "../../dev/sim/scenario";
 import { HostSession } from "../../host/session";
 import { RouteProvider } from "../../shell/Screen";
 import type { QueueView } from "../../protocol/types";
+import { CommandError } from "../../host/session";
+import { Toasts } from "../../design/Toast";
 import Work from "./Work";
 
 let app: App;
@@ -39,7 +41,7 @@ function queueChange(patch: Partial<QueueView>) {
 /** Work, showing Running. */
 async function work() {
   const route = { screen: "work" } as const;
-  render(<AppProvider app={app}><RouteProvider value={{ tab: "work", route, depth: 0, active: true }}><Work route={route} /></RouteProvider></AppProvider>);
+  render(<AppProvider app={app}><RouteProvider value={{ tab: "work", route, depth: 0, active: true }}><Work route={route} /><Toasts /></RouteProvider></AppProvider>);
   await advance();
   fireEvent.click(screen.getByRole("radio", { name: /^Open/ }));
 }
@@ -67,6 +69,21 @@ it("shows a paused queue in Open, after Running, with why it waits and Resume qu
 
   fireEvent.click(nextUp().getByRole("button", { name: `Open Next up: ${title}` }));
   expect(app.ui.get().stacks.work.at(-1)).toEqual({ screen: "next_up" });
+});
+
+it("resumes a paused queue from Work at once, and puts it back with a toast if the computer refuses", async () => {
+  queueChange({ paused: true, pause_reason: "Next up starts paused. Resume it to let tasks start." });
+  await work();
+  const refused = vi.spyOn(app.session, "command").mockImplementationOnce(() => new Promise((_, reject) => {
+    setTimeout(() => reject(new CommandError({ code: "conflict", message: "Next up changed on the computer." }, null)), 400);
+  }));
+  fireEvent.click(nextUp().getByRole("button", { name: "Resume queue" }));
+  expect(nextUp().queryByRole("button", { name: "Resume queue" })).toBeNull();
+  expect(refused.mock.calls.at(-1)?.[0]).toEqual({ command: "queue_resume", project_id: ids.pTide });
+  await advance(900);
+  expect(screen.getByText(/Next up changed on the computer/).closest(".toast")?.className).toContain("toast--stop");
+  expect(nextUp().getByRole("button", { name: "Resume queue" })).toBeTruthy();
+  expect(app.session.state.get().queues[ids.pTide]?.paused).toBe(true);
 });
 
 it("keeps Next up in Open, after Running, saying how tasks get there, when nothing is queued", async () => {

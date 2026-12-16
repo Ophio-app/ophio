@@ -136,7 +136,9 @@ pub async fn connect() -> Result<IndicatorSession, PlatformError> {
                     }
                 }
                 "ok" => {
-                    let _ = acknowledge.send(()).await;
+                    // Never wait here: unclaimed replies left by timed-out
+                    // requests must not hold up a "stop" behind them.
+                    let _ = acknowledge.try_send(());
                 }
                 _ => {}
             }

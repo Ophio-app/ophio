@@ -25,6 +25,32 @@ impl CompanionHub {
         preferences.revision += 1;
         tx.put("meta", "agent_preferences", &preferences)
     }
+    /// Whether Øphio offers to schedule what the person keeps asking for.
+    pub(crate) fn set_repeat_offers(
+        &self,
+        tx: &mut store::Write<'_>,
+        on: bool,
+        revision: Option<u64>,
+    ) -> store::Result<()> {
+        let mut preferences = Self::agent_preferences(&tx.read())?;
+        domain::revision(revision, preferences.revision)?;
+        preferences.repeat_offers = on;
+        preferences.revision += 1;
+        tx.put("meta", "agent_preferences", &preferences)
+    }
+    /// Whether a chat's agent reports back on the work the chat started.
+    pub(crate) fn set_chat_reports(
+        &self,
+        tx: &mut store::Write<'_>,
+        on: bool,
+        revision: Option<u64>,
+    ) -> store::Result<()> {
+        let mut preferences = Self::agent_preferences(&tx.read())?;
+        domain::revision(revision, preferences.revision)?;
+        preferences.chat_reports = on;
+        preferences.revision += 1;
+        tx.put("meta", "agent_preferences", &preferences)
+    }
     pub(crate) fn set_launch_defaults(
         &self,
         tx: &mut store::Write<'_>,

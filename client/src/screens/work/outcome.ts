@@ -12,7 +12,7 @@ import { readOnlyLink } from "../../app/github";
 import type { CheckResult, NewWork, Run, Shown, Task, TaskWake, TimelineItem } from "../../protocol/types";
 import { runDoubts } from "./logic";
 
-export type OutcomeKind = "waiting" | "needs_you" | "watching" | "unfinished" | "stopped" | "failed" | "done";
+type OutcomeKind = "waiting" | "needs_you" | "watching" | "unfinished" | "stopped" | "failed" | "done";
 
 export interface Outcome {
   kind: OutcomeKind;
@@ -110,13 +110,14 @@ export interface RunShown {
 }
 
 /** What a run showed the person, oldest first: each picture, preview or ask
- * once, where it was last shown. */
-export function runShown(items: TimelineItem[], runId: string): RunShown[] {
+ * once, where it was last shown. Chat reports stop at the report time and
+ * match each share of a preview separately: its questions may have changed. */
+export function runShown(items: TimelineItem[], runId: string, reportAt?: number): RunShown[] {
   const latest = new Map<string, RunShown>();
   for (const it of items) {
-    if (it.run_id !== runId || it.item.kind !== "shown") continue;
+    if (it.run_id !== runId || it.item.kind !== "shown" || (reportAt !== undefined && it.at > reportAt)) continue;
     const s = it.item.shown;
-    const id = s.what === "media" ? `m${s.artifact_id}` : s.what === "preview" ? `p${s.preview_id}`
+    const id = s.what === "media" ? `m${s.artifact_id}` : s.what === "preview" ? `p${reportAt === undefined ? "" : it.at}:${s.preview_id}`
       : s.what === "checklist" ? `c${s.title}` : `a${s.action}`;
     latest.delete(id);
     latest.set(id, { key: `s${it.seq}`, at: it.at, shown: s });

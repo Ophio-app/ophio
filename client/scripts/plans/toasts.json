@@ -1427,11 +1427,23 @@
    ],
    [
     "wait",
+    300
+   ],
+   [
+    "click",
+    "Terminals",
+    {
+     "role": "radio",
+     "starts": true
+    }
+   ],
+   [
+    "wait",
     500
    ],
    [
     "clickSel",
-    "section:has(#control-terminals) .btn:has-text('New')"
+    ".control-part .btn:has-text('New terminal')"
    ],
    [
     "wait",
@@ -1481,11 +1493,23 @@
    ],
    [
     "wait",
+    300
+   ],
+   [
+    "click",
+    "Terminals",
+    {
+     "role": "radio",
+     "starts": true
+    }
+   ],
+   [
+    "wait",
     500
    ],
    [
     "clickSel",
-    "section:has(#control-terminals) .btn:has-text('New')"
+    ".control-part .btn:has-text('New terminal')"
    ],
    [
     "wait",
@@ -1535,11 +1559,23 @@
    ],
    [
     "wait",
+    300
+   ],
+   [
+    "click",
+    "Terminals",
+    {
+     "role": "radio",
+     "starts": true
+    }
+   ],
+   [
+    "wait",
     500
    ],
    [
     "clickSel",
-    "section:has(#control-terminals) .btn:has-text('New')"
+    ".control-part .btn:has-text('New terminal')"
    ],
    [
     "wait",
@@ -1589,11 +1625,23 @@
    ],
    [
     "wait",
+    300
+   ],
+   [
+    "click",
+    "Terminals",
+    {
+     "role": "radio",
+     "starts": true
+    }
+   ],
+   [
+    "wait",
     500
    ],
    [
     "clickSel",
-    "section:has(#control-terminals) .btn:has-text('New')"
+    ".control-part .btn:has-text('New terminal')"
    ],
    [
     "wait",
@@ -1643,11 +1691,23 @@
    ],
    [
     "wait",
+    300
+   ],
+   [
+    "click",
+    "Terminals",
+    {
+     "role": "radio",
+     "starts": true
+    }
+   ],
+   [
+    "wait",
     500
    ],
    [
     "clickSel",
-    "section:has(#control-terminals) .btn:has-text('New')"
+    ".control-part .btn:has-text('New terminal')"
    ],
    [
     "wait",

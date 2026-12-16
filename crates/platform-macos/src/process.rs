@@ -1,15 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
-//! What the system says about running programs. Identities and counters only:
-//! never command lines, environments or memory.
+//! What the system says about running programs. Process listings include only
+//! identities and counters. The local peer check can inspect arguments on demand.
 #![allow(unsafe_code)]
 // libc keeps these Mach declarations but points people at another crate for them.
 #![allow(deprecated)]
 
 use std::{
-    ffi::CStr,
+    ffi::{CStr, OsString},
     io,
     mem::{size_of, zeroed},
     net::{IpAddr, Ipv4Addr, Ipv6Addr},
+    os::unix::ffi::OsStringExt,
     path::PathBuf,
 };
 
@@ -21,6 +22,11 @@ const VNODE_PATH_INFO: libc::c_int = 9;
 const VNODE_PATH_INFO_SIZE: usize = 2352;
 const VNODE_INFO_SIZE: usize = 152;
 const PATH_SIZE: usize = 1024;
+/// `PROC_PIDFDVNODEPATHINFO` in <sys/proc_info.h>, and the layout of what it
+/// fills: a `proc_fileinfo`, then the file's `vnode_info` and path.
+const FD_VNODE_PATH_INFO: libc::c_int = 2;
+const FILE_INFO_SIZE: usize = 24;
+const FD_VNODE_PATH_INFO_SIZE: usize = FILE_INFO_SIZE + VNODE_INFO_SIZE + PATH_SIZE;
 /// `PROC_PIDFDSOCKETINFO` in <sys/proc_info.h>.
 const FD_SOCKET_INFO: libc::c_int = 3;
 /// The parts of `struct socket_fdinfo` that are read, by their place in it,
@@ -140,6 +146,11 @@ pub fn read(pid: i32) -> Option<Process> {
 /// A program's parent, which can be read for any program, as the rest of what
 /// [`read`] says can't be for another user's.
 pub fn parent(pid: i32) -> Option<u32> {
+    parent_and_uid(pid).map(|(parent, _)| parent)
+}
+
+/// The parent and effective user of a process, even for system processes.
+pub fn parent_and_uid(pid: i32) -> Option<(u32, u32)> {
     // SAFETY: an all-zero proc_bsdshortinfo is valid: it holds only integers and
     // byte arrays.
     let mut info: libc::proc_bsdshortinfo = unsafe { zeroed() };
@@ -153,7 +164,7 @@ pub fn parent(pid: i32) -> Option<u32> {
             c_size::<libc::proc_bsdshortinfo>(),
         )
     };
-    (read == c_size::<libc::proc_bsdshortinfo>()).then_some(info.pbsi_ppid)
+    (read == c_size::<libc::proc_bsdshortinfo>()).then_some((info.pbsi_ppid, info.pbsi_uid))
 }
 
 /// The file a program runs from.
@@ -167,6 +178,59 @@ pub fn executable(pid: i32) -> Option<PathBuf> {
     }
     buffer.truncate(usize::try_from(written).ok()?);
     Some(PathBuf::from(String::from_utf8(buffer).ok()?))
+}
+
+/// Read the arguments of a process of our own user. The kernel also puts its
+/// environment after the arguments; return only the number of strings in argc.
+pub fn arguments(pid: i32) -> io::Result<Vec<OsString>> {
+    let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
+    // SAFETY: sysconf takes only a selector. It returns -1 on failure.
+    let max = unsafe { libc::sysconf(libc::_SC_ARG_MAX) };
+    let max = usize::try_from(max).map_err(io::Error::other)?;
+    let mut buf = vec![0u8; max];
+    let mut len = buf.len();
+    // SAFETY: mib has three entries. The output buffer has len bytes for
+    // sysctl to write, and there is no input buffer.
+    let result = unsafe {
+        libc::sysctl(
+            mib.as_mut_ptr(),
+            3,
+            buf.as_mut_ptr().cast(),
+            &mut len,
+            std::ptr::null_mut(),
+            0,
+        )
+    };
+    if result != 0 {
+        return Err(io::Error::last_os_error());
+    }
+    buf.truncate(len);
+    let unreadable = || io::Error::other("unreadable process arguments");
+    let (count, rest) = buf.split_first_chunk::<4>().ok_or_else(unreadable)?;
+    let argc = usize::try_from(i32::from_ne_bytes(*count)).map_err(io::Error::other)?;
+    // The executable path and padding come before argv[0].
+    let path_end = rest
+        .iter()
+        .position(|byte| *byte == 0)
+        .ok_or_else(unreadable)?;
+    let rest = &rest[path_end + 1..];
+    let start = rest
+        .iter()
+        .position(|byte| *byte != 0)
+        .ok_or_else(unreadable)?;
+    let args: Vec<_> = rest[start..]
+        .split_inclusive(|b| *b == 0)
+        .take(argc)
+        .map(|arg| {
+            arg.strip_suffix(b"\0")
+                .map(|arg| OsString::from_vec(arg.to_vec()))
+        })
+        .collect::<Option<_>>()
+        .ok_or_else(unreadable)?;
+    if argc == 0 || args.len() != argc {
+        return Err(unreadable());
+    }
+    Ok(args)
 }
 
 /// The folder a program works in.
@@ -248,9 +312,9 @@ fn listening_from(info: &[u8]) -> Option<ListeningSocket> {
     Some(ListeningSocket { address, port, id })
 }
 
-/// The TCP sockets a program listens on. A program that goes meanwhile, or
-/// that this user may not look at, has none.
-pub fn listening(pid: i32) -> Vec<ListeningSocket> {
+/// A program's open files, sockets and the rest. A program that goes
+/// meanwhile, or that this user may not look at, has none.
+fn descriptors(pid: i32) -> Vec<libc::proc_fdinfo> {
     let mut files = vec![libc::proc_fdinfo {
         proc_fd: 0,
         proc_fdtype: 0,
@@ -284,8 +348,57 @@ pub fn listening(pid: i32) -> Vec<ListeningSocket> {
             },
         );
     };
+    files.truncate(count);
+    files
+}
+
+/// The paths of the files and folders a program has open. A program that goes
+/// meanwhile, or that this user may not look at, has none.
+pub fn open_files(pid: i32) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for file in descriptors(pid) {
+        if file.proc_fdtype.cast_signed() != libc::PROX_FDTYPE_VNODE {
+            continue;
+        }
+        let mut info = [0u8; FD_VNODE_PATH_INFO_SIZE];
+        let Ok(room) = libc::c_int::try_from(info.len()) else {
+            continue;
+        };
+        // SAFETY: the pointer and size describe `info`, which outlives the call.
+        let read = unsafe {
+            libc::proc_pidfdinfo(
+                pid,
+                file.proc_fd,
+                FD_VNODE_PATH_INFO,
+                info.as_mut_ptr().cast(),
+                room,
+            )
+        };
+        if read != room {
+            continue;
+        }
+        let at = FILE_INFO_SIZE + VNODE_INFO_SIZE;
+        if let Some(path) = info.get(at..at + PATH_SIZE)
+            && let Ok(path) = CStr::from_bytes_until_nul(path)
+            && let Ok(path) = path.to_str()
+            && !path.is_empty()
+        {
+            paths.push(PathBuf::from(path));
+        }
+    }
+    paths
+}
+
+/// The computer's host name, as programs on it are told it.
+pub fn host_name() -> Option<String> {
+    sysctl_text(c"kern.hostname")
+}
+
+/// The TCP sockets a program listens on. A program that goes meanwhile, or
+/// that this user may not look at, has none.
+pub fn listening(pid: i32) -> Vec<ListeningSocket> {
     let mut sockets = Vec::new();
-    for file in files.iter().take(count) {
+    for file in descriptors(pid) {
         if file.proc_fdtype.cast_signed() != libc::PROX_FDTYPE_SOCKET {
             continue;
         }
@@ -439,6 +552,33 @@ mod tests {
         let client = std::net::TcpStream::connect(server.local_addr().unwrap()).unwrap();
         let own_port = client.local_addr().unwrap().port();
         assert!(listening(me()).iter().all(|socket| socket.port != own_port));
+    }
+
+    #[test]
+    fn open_files_name_the_files_a_program_holds() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("held");
+        std::fs::write(&path, "kept open").unwrap();
+        let held = std::fs::File::open(&path).unwrap();
+        let canonical = path.canonicalize().unwrap();
+        assert!(open_files(me()).contains(&canonical));
+        drop(held);
+        assert!(!open_files(me()).contains(&canonical));
+        let mut child = std::process::Command::new("/usr/bin/true").spawn().unwrap();
+        let pid = i32::try_from(child.id()).unwrap();
+        child.wait().unwrap();
+        assert!(open_files(pid).is_empty());
+    }
+
+    #[test]
+    fn the_host_name_is_the_one_programs_are_told() {
+        let mut name = [0 as libc::c_char; 256];
+        // SAFETY: the pointer and size describe `name`, which outlives the call.
+        assert_eq!(
+            unsafe { libc::gethostname(name.as_mut_ptr(), name.len()) },
+            0
+        );
+        assert_eq!(host_name().as_deref(), Some(text(&name).as_str()));
     }
 
     #[test]

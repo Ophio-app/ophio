@@ -8,11 +8,7 @@ use crate::{
 use jev::questions::VoiceAnswer;
 use ports::Clock;
 use protocol::voice::*;
-use std::{
-    collections::HashSet,
-    sync::Arc,
-    time::{Duration, Instant},
-};
+use std::{collections::HashSet, sync::Arc, time::Instant};
 
 pub struct Session {
     pub view: VoiceSessionView,
@@ -239,10 +235,7 @@ impl Session {
                 .ok()
                 .and_then(|apps| apps.iter().find(|a| a.id == id))
                 .ok_or(Error::StaleTarget)?;
-            action.app = Some(VoiceApp {
-                id: app.id.clone(),
-                name: app.name.clone(),
-            });
+            policy::select_app(&mut action, app, &snapshot, &self.text);
         } else {
             action.target = Some(target);
         }
@@ -321,6 +314,7 @@ impl Session {
         &mut self,
         action: &VoiceAction,
         outcome: Result<(), Error>,
+        before: &Snapshot,
         fresh: Option<Snapshot>,
     ) {
         let (result, detail) = match outcome {
@@ -330,13 +324,14 @@ impl Session {
             ),
             Ok(()) => (
                 VoiceOutcome::Applied,
-                "The computer confirmed the input".to_owned(),
+                applied_detail(self.view.target, action, before, fresh.as_ref()),
             ),
+            Err(e @ Error::OpenRefused(_)) => (VoiceOutcome::Refused, e.user_message()),
             Err(Error::StaleTarget) => (VoiceOutcome::StaleTarget, Error::StaleTarget.to_string()),
             Err(e @ (Error::OutcomeUnknown | Error::LaunchUnstopped)) => {
                 (VoiceOutcome::Unknown, e.to_string())
             }
-            Err(e) => (VoiceOutcome::Failed, e.to_string()),
+            Err(e) => (VoiceOutcome::Failed, e.user_message()),
         };
         if let Some(step) = self.view.steps.last_mut() {
             step.outcome = result;
@@ -344,10 +339,15 @@ impl Session {
         }
         self.view.phase = match result {
             VoiceOutcome::Unknown => VoicePhase::OutcomeUnknown,
-            VoiceOutcome::Failed | VoiceOutcome::StaleTarget => VoicePhase::Refused,
+            VoiceOutcome::Refused | VoiceOutcome::Failed | VoiceOutcome::StaleTarget => {
+                VoicePhase::Refused
+            }
             _ => VoicePhase::Ready,
         };
-        self.view.understood = format!("{} · {detail}", policy::describe(action));
+        self.view.understood = match result {
+            VoiceOutcome::Applied | VoiceOutcome::Refused => detail,
+            _ => format!("{} · {detail}", policy::describe(action)),
+        };
         self.pending = None;
         self.view.choices.clear();
         // Only an action aimed at a control can stall: opening an app, a key
@@ -376,14 +376,19 @@ impl Session {
     }
     pub fn fail(&mut self, e: &Error) {
         self.view.phase = VoicePhase::Refused;
-        self.view.understood = e.to_string();
-        self.record(VoiceOutcome::Failed, e.to_string(), None);
+        self.view.understood = e.user_message();
+        self.record(VoiceOutcome::Failed, e.user_message(), None);
     }
     fn record(&mut self, outcome: VoiceOutcome, detail: String, action: Option<VoiceAction>) {
         // 0.1.1 can't read a step that opened an app, and a journal event it
         // can't read stops a phone catching up after going back to it. The
         // step's words still say what was asked; nothing reads the action back.
-        let action = action.filter(|a| a.kind != VoiceActionKind::Launch);
+        let action = action
+            .filter(|a| a.kind != VoiceActionKind::Launch)
+            .map(|mut a| {
+                a.window_id = None;
+                a
+            });
         if self.view.steps.last().is_some_and(|step| {
             outcome != VoiceOutcome::Assessed
                 && step.utterance_id == self.utterance
@@ -414,11 +419,66 @@ impl Session {
             jev_usage: answer.map(|a| a.usage),
         });
     }
-    pub fn silence_remaining(&self) -> Duration {
-        SILENCE.saturating_sub(
-            self.clock
-                .monotonic()
-                .saturating_duration_since(self.changed),
-        )
+}
+
+fn applied_detail(
+    target: VoiceTarget,
+    action: &VoiceAction,
+    before: &Snapshot,
+    after: Option<&Snapshot>,
+) -> String {
+    let app = before.focused_app_name().unwrap_or_else(|| match target {
+        VoiceTarget::Browser => "the browser".into(),
+        VoiceTarget::Desktop => "the app in front".into(),
+    });
+    let window_app = || {
+        action
+            .window_id
+            .as_deref()
+            .and_then(|id| before.window_by_id(id))
+            .and_then(|w| before.app_name(&w.app))
+    };
+    match action.kind {
+        VoiceActionKind::Type => format!("Sent text to {app}."),
+        VoiceActionKind::Back if target == VoiceTarget::Browser => {
+            "Asked the browser to go back.".into()
+        }
+        VoiceActionKind::Forward if target == VoiceTarget::Browser => {
+            "Asked the browser to go forward.".into()
+        }
+        VoiceActionKind::SwitchTab if target == VoiceTarget::Browser => {
+            "Asked the browser to switch tabs.".into()
+        }
+        VoiceActionKind::PressKey
+        | VoiceActionKind::SwitchTab
+        | VoiceActionKind::Back
+        | VoiceActionKind::Forward => {
+            format!("Sent the keys to {app}.")
+        }
+        // A desktop address goes through the computer's address opener,
+        // which picks the browser; nothing here confirms which one opened it.
+        VoiceActionKind::Navigate => match target {
+            VoiceTarget::Browser => "Asked the browser to open the address.".into(),
+            VoiceTarget::Desktop => "Asked the computer to open the address.".into(),
+        },
+        VoiceActionKind::Launch if action.window_id.is_some() => {
+            let focused = after
+                .and_then(Snapshot::focused_window)
+                .is_some_and(|w| Some(w.window_id.as_str()) == action.window_id.as_deref());
+            match (focused, window_app()) {
+                (true, Some(name)) => format!("{name} is in front."),
+                (true, None) => "The window is in front.".into(),
+                (false, Some(name)) => format!("Asked the computer to switch to {name}."),
+                (false, None) => "Asked the computer to switch to the window.".into(),
+            }
+        }
+        VoiceActionKind::Launch => format!(
+            "Asked the computer to open {}.",
+            action.app.as_ref().map_or("the app", |a| a.name.as_str())
+        ),
+        VoiceActionKind::Click => "Sent the click.".into(),
+        VoiceActionKind::Focus => "Asked the computer to focus the control.".into(),
+        VoiceActionKind::Scroll => "Sent the scroll.".into(),
+        VoiceActionKind::Cancel | VoiceActionKind::None => "No input sent.".into(),
     }
 }

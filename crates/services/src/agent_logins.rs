@@ -51,8 +51,12 @@ impl CompanionHub {
             // keeping other tasks from them.
             AgentLoginAction::Edit { login_id, details } => {
                 let sites = login_sites(&*logins, login_id).await?;
+                // As the login will save them: `https://www.example.com/x`
+                // keeps `example.com`.
                 let kept: Vec<String> = (details.sites.iter())
-                    .map(|s| s.trim().to_lowercase())
+                    .map(|s| {
+                        ::accounts::logins::site(s).unwrap_or_else(|_| s.trim().to_lowercase())
+                    })
                     .collect();
                 let left: Vec<String> = (sites.iter())
                     .filter(|s| !kept.contains(s))

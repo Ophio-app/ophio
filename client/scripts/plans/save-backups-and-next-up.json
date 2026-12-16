@@ -1,6 +1,6 @@
 [
   {
-    "name": "U17-1-confirmed-save-home",
+    "name": "confirmed-save-home",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -54,7 +54,7 @@
     ]
   },
   {
-    "name": "U17-2-removed-blank-line",
+    "name": "removed-blank-line",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -88,7 +88,7 @@
     ]
   },
   {
-    "name": "U17-3-recent-human-decision",
+    "name": "recent-human-decision",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -121,7 +121,7 @@
     ]
   },
   {
-    "name": "U17-5-next-up-paused-1280",
+    "name": "next-up-paused-1280",
     "width": 1280,
     "height": 800,
     "dark": true,
@@ -159,7 +159,7 @@
     ]
   },
   {
-    "name": "U17-5-next-up-running-1280",
+    "name": "next-up-running-1280",
     "width": 1280,
     "height": 800,
     "dark": true,
@@ -197,7 +197,7 @@
     ]
   },
   {
-    "name": "U17-5-next-up-paused-390",
+    "name": "next-up-paused-390",
     "width": 390,
     "height": 844,
     "dark": true,
@@ -235,7 +235,7 @@
     ]
   },
   {
-    "name": "U17-5-next-up-running-390",
+    "name": "next-up-running-390",
     "width": 390,
     "height": 844,
     "dark": true,

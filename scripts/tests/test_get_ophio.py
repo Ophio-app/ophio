@@ -129,6 +129,15 @@ class GetOphioTests(unittest.TestCase):
         self.assertRegex(self.installed(), r"^installed 9\.9\.9 from .*/ophio-9\.9\.9-x86_64-linux with \[\]\n$")
         self.assertEqual(self.leftovers(), [], "the download and unpacked files are removed")
 
+    def test_a_temporary_folder_with_a_quote_in_its_path_is_still_removed(self):
+        # The exit trap once pasted the path between single quotes.
+        quoted = self.root / "o'brien tmp"
+        quoted.mkdir()
+        result = self.run_script(TMPDIR=str(quoted))
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("Syntax error", result.stderr)
+        self.assertEqual(sorted(p.name for p in quoted.iterdir()), [])
+
     def test_says_how_to_put_ophio_on_the_path(self):
         result = self.run_script(SHELL="/bin/zsh")
         self.assertIn(f"echo 'export PATH=\"$HOME/.local/bin:$PATH\"' >> {self.home}/.zshrc", result.stdout)
@@ -366,6 +375,15 @@ function Expand-Archive {
         result = self.run_script()
         self.assertIn("already installed", result.stdout)
         self.assertNotIn("Downloading", result.stdout)
+
+    def test_windows_printed_commands_survive_an_apostrophe_in_the_path(self):
+        # A Windows user folder may be named O'Brien; the hint must paste back.
+        self.local = self.root / "O'Brien"
+        self.local.mkdir()
+        self.installed = self.local / "Programs/Ophio/ophio.exe"
+        result = self.run_script(OPHIO_NO_SETUP="1")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertRegex(result.stdout, r"run: & '[^'\n]*O''Brien[^'\n]*' setup")
 
     def test_windows_bad_checksum_never_installs(self):
         (self.root / f"{self.name}.zip").write_bytes(b"tampered")

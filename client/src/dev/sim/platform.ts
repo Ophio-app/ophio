@@ -1,5 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { githubActionAllowed } from "./githubGrants";
+import { toast } from "../../design/Toast";
+import { DEMO_DIGEST_ID } from "./schedules";
 import { PRODUCT_NAME } from "../../brand";
 import { parseHostVariant } from "./variants";
 //
@@ -42,6 +44,8 @@ import type {
   TerminalLink,
 } from "../../host/link";
 import { SimHost, allGrants } from "./host";
+import { templateActionAllowed } from "./scheduleTemplates";
+import { readableCleanupRun } from "./cleanup";
 import { fixtureHandoff } from "./contribution";
 import { handoffs } from "../../screens/contribute/handoffs";
 import * as fx from "./scenario";
@@ -102,7 +106,7 @@ export interface SimControls {
   /** The computer's owner. Unless held, they confirm each request at once. */
   pairing: { hold(): void; confirm(): void; refuse(): void; expire(): void };
   /** The computer reports this agent signed out; raises the "isn't signed in" notice if this phone may manage accounts. */
-  signedOut(accountId: "claude" | "codex"): void;
+  signedOut(accountId: "claude" | "codex" | "antigravity"): void;
   /** Completes the sign-in on the phone that is running now. */
   finishSignIn(): void;
   /** A fixture handoff from Clankerhub, as a transport would deliver it; its id. */
@@ -212,9 +216,14 @@ class SimControlLink implements ControlLink {
         this.#detach?.();
         // As the computer: notices about an account only to an app that shows them.
         const accountItems = frame.account_items === true;
+        const digest = frame.schedule_digest === true && this.env.grants.tasks;
         const pass = (f: Parameters<Parameters<typeof host.attach>[0]>[0]) => {
-          if (!accountItems && f.type === "event" && f.event.type === "attention_upserted" && f.event.item.account_id) return;
-          this.#frame(f);
+          if (f.type === "event" && f.event.type === "schedule_changed" && !this.env.grants.tasks) return;
+          if (f.type === "event" && f.event.type === "attention_upserted" &&
+            ((!accountItems && f.event.item.account_id) || (!digest && f.event.item.schedule_digest))) return;
+          this.#frame(f.type === "event" && f.event.type === "run_upserted" && !this.env.grants.admin
+            ? { ...f, event: { ...f.event, run: readableCleanupRun(f.event.run, this.env.grants) } }
+            : f);
         };
         host.replayAfter(frame.after_seq, pass);
         this.#detach = host.attach(pass);
@@ -227,7 +236,11 @@ class SimControlLink implements ControlLink {
         const refused = queryAllowed(this.env.grants, query)
           ? null
           : Promise.reject({ code: "permission_denied", message: "This device or chat wasn’t given permission for that" });
-        void (refused ?? host.query(query)).then(
+        // When a phone cannot manage the computer, no run read gives it Clean-up item names.
+        const readsRun = query.kind === "snapshot" || query.kind === "run" || query.kind === "task" || query.kind === "task_history";
+        const read = () => query.kind === "schedule_templates" || query.kind === "star_prompt" || query.kind === "snapshot" || (readsRun && !this.env.grants.admin)
+          ? host.query(query, this.env.grants) : host.query(query);
+        void (refused ?? read()).then(
           (data) => this.#later(this.env.latencyMs + 60, () => this.#frame({ type: "query_result", query_id, result: { Ok: data } })),
           (e) => this.#later(this.env.latencyMs + 60, () => this.#frame({ type: "query_result", query_id, result: { Err: e } })),
         );
@@ -250,7 +263,9 @@ class SimControlLink implements ControlLink {
             ? "contribution_manage_required"
           : ["create_agent", "copy_setup_skill", "choose_setup_skill_version", "set_disabled_in_ophio"].includes(body.command) && !this.env.grants.library_write
             ? "This device or chat wasn’t given permission for that"
-            : body.command === "account" && (!this.env.grants.accounts || (body.action.action === "add_service" && body.action.service.service.kind === "cli" && !this.env.grants.terminal))
+            : body.command === "schedule_template" && !templateActionAllowed(this.env.grants, body.action)
+            ? "This device or chat wasn’t given permission for that"
+            : body.command === "account" && (!this.env.grants.accounts || (body.action.action === "add_service" && !this.env.grants.terminal))
             ? "This device or chat wasn’t given permission for that"
             : body.command === "agent_login" && !(body.action.action === "answer_code" ? this.env.grants.approvals : this.env.grants.accounts)
             ? "This device or chat wasn’t given permission for that"
@@ -758,7 +773,12 @@ class SimEnv {
   }
   incompatible = false;
   grants: Grants = { ...allGrants };
-  host = new SimHost({ variant: parseHostVariant(new URLSearchParams(location.search).get("host")), indicator: new URLSearchParams(location.search).get("indicator") !== "missing", cards: new URLSearchParams(location.search).get("cards") === "1", checks: new URLSearchParams(location.search).get("checks") === "1" });
+  host: SimHost;
+  constructor(scheduleDigest = false) {
+    const params = new URLSearchParams(location.search);
+    this.host = new SimHost({ variant: parseHostVariant(params.get("host")), indicator: params.get("indicator") !== "missing",
+      cards: params.get("cards") === "1", checks: params.get("checks") === "1", scheduleDigest });
+  }
   links = new Set<SimControlLink>();
   forcedOffline = false;
   offlineReason = "Can't reach studio";
@@ -789,9 +809,8 @@ function localNames(): Record<string, string> {
 }
 
 export function createSimPlatform(): Platform {
-  const env = new SimEnv();
-  const device = simulatedDevice();
   const params = new URLSearchParams(location.search);
+  const env = new SimEnv(params.get("schedule-digest") === "1");
   reportPhone.detection = params.has("report-phone");
   reportPhone.capture = params.has("report-picture");
   if (params.has("report-crash")) env.host.reports.crash();
@@ -809,6 +828,10 @@ export function createSimPlatform(): Platform {
       certSha256: "c29e04b7a1f35d6e8c0b2a4f6d8e1c3b5a7f9e0d2c4b6a8f1e3d5c7b9a0f2e4d", pairedAt: PROFILE.pairedAt - 90 * 24 * 3600_000 }
     : secondProfile(PROFILE);
   const laptop = new SimEnv(), laptopProfile = thirdProfile(PROFILE);
+  const paired = params.has("three-computers") ? [PROFILE, otherProfile, laptopProfile]
+    : params.has("two-computers") || params.has("same-name") ? [PROFILE, otherProfile] : [PROFILE];
+  const pairedProfiles = () => localStorage.getItem(PAIRED_KEY) === "1" ? paired : [];
+  const device = simulatedDevice(() => pairedProfiles().map((p) => p.profileId));
   // Each other computer has only its own projects and work (none in the
   // reinstalled `same-name` one). Every array is fresh: the simulated computer
   // and the phone must never share an object.
@@ -816,6 +839,7 @@ export function createSimPlatform(): Platform {
     const now = Date.now();
     other.host.host = { ...other.host.host, host_id: profile.hostId, name: profile.name };
     other.host.projects = projects;
+    other.host.schedules.clearFixtures();
     other.host.tasks = work?.tasks ?? []; other.host.runs = work?.runs ?? [];
     other.host.approvals = work?.approvals ?? []; other.host.attention = work?.attention ?? [];
     other.host.control = []; other.host.targets = [];
@@ -834,6 +858,26 @@ export function createSimPlatform(): Platform {
   if (offlineName) for (const [other, profile] of [[env, PROFILE], [spare, otherProfile], [laptop, laptopProfile]] as const)
     if (profile.name === offlineName) other.forcedOffline = true;
   const environment = (profileId: string) => profileId === otherProfile.profileId ? spare : profileId === laptopProfile.profileId ? laptop : env;
+
+  const demoNotificationId = `${PROFILE.profileId}/${DEMO_DIGEST_ID}`;
+  let showDigestToast: ((text: string) => void) | undefined;
+  // The simulated phone shade hears about newly delivered digests even if the
+  // screen hasn't connected yet. Restoring a saved digest emits no such event.
+  const listenForDigest = (host: SimHost) => {
+    if (!host.scheduleDigestDemo) return;
+    host.attach(frame => {
+      if (frame.type !== "event" || frame.event.type !== "attention_upserted") return;
+      const notice = frame.event.item;
+      if (!notice.schedule_digest || notice.attention_id !== DEMO_DIGEST_ID || notice.alert_handled_at != null ||
+        !env.grants.tasks || localStorage.getItem(PAIRED_KEY) !== "1") return;
+      const body = notice.body ?? "Open overnight results.";
+      void Promise.resolve(device.capabilities.notify!({ id: demoNotificationId, title: notice.title, body,
+        category: "finished", alertType: "schedule_digest", want: "silent", silent: true,
+        route: { kind: "schedule_digest", profileId: PROFILE.profileId, attentionId: notice.attention_id } }))
+        .then(() => showDigestToast?.(`${notice.title}: ${body}.`)).catch(() => {});
+    });
+  };
+  listenForDigest(env.host);
 
   const drills = controlDrills(() => env.host);
   const owner = simulatedOwner();
@@ -912,7 +956,7 @@ export function createSimPlatform(): Platform {
       return handoffs().receive(packetJson, handoffJson)?.id ?? null;
     },
     restart() {
-      const next = new SimHost({ variant: env.host.variant, indicator: env.host.indicator, cards: env.host.cards, checks: env.host.checksDemo });
+      const next = new SimHost({ variant: env.host.variant, indicator: env.host.indicator, cards: env.host.cards, checks: env.host.checksDemo, scheduleDigest: env.host.scheduleDigestDemo });
       next.terminals = [];
       env.host.dispose();
       env.host = next;
@@ -920,6 +964,8 @@ export function createSimPlatform(): Platform {
       controls.library = next.library;
       controls.work = next.work;
       env.loseAll("Simulated computer restarted");
+      listenForDigest(next);
+      next.schedules.deliverDigest();
     },
   };
   window.__sim = controls;
@@ -928,15 +974,29 @@ export function createSimPlatform(): Platform {
 
   return {
     kind: "simulated",
-    preview: (id, preview, _path, changed) => simulatedPreview(environment(id), preview, changed),
+    preview: (id, preview, _sourceUrl, changed) => simulatedPreview(environment(id), preview, changed),
     ...device.capabilities,
     ...lifecycle.capabilities,
+    notify(notification) {
+      // The demo shade already posts this alert, so don't post it again from
+      // the app's live subscription to the same attention item.
+      if (env.host.scheduleDigestDemo && notification.id === demoNotificationId) return;
+      return device.capabilities.notify!(notification);
+    },
+    onNotificationOpen(listener) {
+      const off = device.capabilities.onNotificationOpen!(listener);
+      if (!env.host.scheduleDigestDemo) return off;
+      let hide: (() => void) | undefined;
+      const show = (text: string) => {
+        hide = toast(text, { action: { label: "Open digest", run: () => device.controls.open(demoNotificationId) } });
+      };
+      showDigestToast = show;
+      return () => { if (showDigestToast === show) showDigestToast = undefined; hide?.(); off(); };
+    },
     async appInfo() { return { ...await device.capabilities.appInfo!(), protocol: { major: 1, minor: 0 } }; },
     async profiles() {
       const names = localNames();
-      const paired = params.has("three-computers") ? [PROFILE, otherProfile, laptopProfile]
-        : params.has("two-computers") || params.has("same-name") ? [PROFILE, otherProfile] : [PROFILE];
-      return localStorage.getItem(PAIRED_KEY) === "1" ? paired.map((p) => ({ ...p, name: names[p.profileId] ?? p.name })) : [];
+      return pairedProfiles().map((p) => ({ ...p, name: names[p.profileId] ?? p.name }));
     },
     parsePairingLink,
     async pair(offer: PairingOffer, _deviceName: string, replace: boolean, waiting: (code: string) => void): Promise<PairingResult> {
@@ -946,6 +1006,7 @@ export function createSimPlatform(): Platform {
       waiting(SIM_PAIRING_CODE);
       await owner.answer();
       localStorage.setItem(PAIRED_KEY, "1");
+      device.pairedChanged();
       return {
         profile: { ...PROFILE, name: offer.host_name, hostId: offer.host_id, certSha256: offer.cert_sha256, pairedAt: Date.now() },
         response: { device_id: fx.ids.device, host_id: offer.host_id, host_name: offer.host_name, grants: allGrants },
@@ -964,6 +1025,7 @@ export function createSimPlatform(): Platform {
     },
     async forget() {
       localStorage.setItem(PAIRED_KEY, "0");
+      device.pairedChanged();
       localStorage.removeItem(NAMES_KEY);
       localStorage.removeItem(SIM_OUTBOX_KEY);
     },
@@ -1061,10 +1123,16 @@ export function simPairingLink(): string {
 /** The computer's query grants (`domain::grants::query`). */
 function queryAllowed(g: Grants, q: Query): boolean {
   switch (q.kind) {
+    case "schedules":
+    case "schedule":
+    case "schedule_preview":
+    case "schedule_templates":
+    case "schedule_digest":
     case "checks_list":
     case "checks_history":
     case "task_checks":
     case "check_job": return g.tasks;
+    case "harnesses":
     case "project_stages":
       return g.tasks || g.admin;
     case "snapshot":
@@ -1074,17 +1142,20 @@ function queryAllowed(g: Grants, q: Query): boolean {
     case "task_history":
     case "task":
     case "run":
-    case "harnesses":
     case "previews":
     case "project_branches":
     case "findings":
     case "queue":
     case "observed_sessions":
+    case "outside_conversations":
+    case "outside_conversation":
     case "catalog":
+    case "star_prompt":
     case "github_project":
     case "github_items":
     case "github_pr":
       return g.tasks;
+    case "schedule_digest_settings":
     case "control_targets":
     case "windows":
     case "system_stats":
@@ -1094,8 +1165,10 @@ function queryAllowed(g: Grants, q: Query): boolean {
     case "notification_settings":
     case "reports":
     case "report":
-    case "report_preview":
       return g.view;
+    case "report_preview":
+      return g.view && (q.extras.length === 0 || g.tasks);
+    case "model_tool_rules":
     case "inbox_report_code":
     case "report_task_project":
       return g.admin;
@@ -1124,6 +1197,7 @@ function queryAllowed(g: Grants, q: Query): boolean {
     case "file_delivery":
       return g.tasks || g.admin;
     case "readiness":
+    case "health_facts":
     case "contribution_delivery":
     case "contribution_capabilities":
     case "contribution_policy":

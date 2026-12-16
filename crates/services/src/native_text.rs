@@ -55,12 +55,14 @@ pub(crate) fn fitted(event: HarnessEvent) -> HarnessEvent {
             summary,
             status,
             detail,
+            evidence,
         } => HarnessEvent::Activity {
             key,
             tool,
             summary,
             status,
             detail: detail.map(|detail| fit(detail, DETAIL)),
+            evidence,
         },
         HarnessEvent::Child {
             lifetime,

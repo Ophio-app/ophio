@@ -18,9 +18,9 @@ pub(super) struct FakeAccounts {
     fail: Mutex<Option<String>>,
     /// Why the next run may not start, as a paused agent account refuses it.
     refuse: Mutex<Option<String>>,
-    ended: Mutex<Vec<TaskId>>,
-    /// Tasks given the account, as `renew` checks.
-    given: Mutex<Vec<TaskId>>,
+    ended: Mutex<Vec<RunId>>,
+    /// Runs given the account, as `renew` checks.
+    given: Mutex<Vec<RunId>>,
     /// Every value held, as a key set while a run goes adds one.
     seen: Mutex<Arc<Vec<String>>>,
     /// When set, `renew` waits here, as a provider slow to answer.
@@ -64,23 +64,28 @@ impl Accounts for FakeAccounts {
             None => Ok(()),
         }
     }
-    async fn for_run(
+    async fn for_run_without(
         &self,
         _harness: HarnessKind,
-        task: TaskId,
+        _task: TaskId,
+        run: RunId,
+        without: &[&str],
     ) -> Result<RunAccounts, AccountsError> {
         if let Some(why) = self.refuse.lock().unwrap().take() {
             return Err(AccountsError::NotReady(why));
         }
-        self.given.lock().unwrap().push(task);
+        if without.contains(&"github") {
+            return Ok(RunAccounts::default());
+        }
+        self.given.lock().unwrap().push(run);
         Ok(RunAccounts {
             env: RunEnv(vec![("GH_TOKEN".into(), TOKEN.into())]),
             secrets: vec![TOKEN.into()],
             files: Vec::new(),
         })
     }
-    async fn renew(&self, task: TaskId, account: &str) -> Result<String, AccountsError> {
-        if account != "github" || !self.given.lock().unwrap().contains(&task) {
+    async fn renew(&self, run: RunId, account: &str) -> Result<String, AccountsError> {
+        if account != "github" || !self.given.lock().unwrap().contains(&run) {
             return Err(AccountsError::NotFound("This task wasn't given it.".into()));
         }
         let slow = self.slow.lock().unwrap().clone();
@@ -93,8 +98,8 @@ impl Accounts for FakeAccounts {
     fn secrets(&self) -> Arc<Vec<String>> {
         self.seen.lock().unwrap().clone()
     }
-    fn run_ended(&self, task: TaskId) {
-        self.ended.lock().unwrap().push(task);
+    fn run_ended(&self, run: RunId) {
+        self.ended.lock().unwrap().push(run);
     }
     fn changed(&self) -> watch::Receiver<u64> {
         self.changed.subscribe()
@@ -254,6 +259,7 @@ async fn a_run_is_given_its_accounts_and_never_shows_their_values() {
         },
         HarnessEvent::Activity {
             key: "env".into(),
+            evidence: None,
             tool: "Bash".into(),
             summary: "printenv GH_TOKEN".into(),
             status: ActivityStatus::Succeeded,
@@ -272,7 +278,7 @@ async fn a_run_is_given_its_accounts_and_never_shows_their_values() {
     while more() && fake.ended.lock().unwrap().is_empty() {
         tokio::task::yield_now().await;
     }
-    assert_eq!(*fake.ended.lock().unwrap(), vec![task]);
+    assert_eq!(*fake.ended.lock().unwrap(), vec![run]);
     let QueryData::TaskTimeline { items, .. } = f
         .hub
         .query(
@@ -299,6 +305,60 @@ async fn a_run_is_given_its_accounts_and_never_shows_their_values() {
     // Once the run has ended its credential renews nothing.
     let refused = f.hub.renew_for_run(credential, "github").await.unwrap_err();
     assert_eq!(refused.code, ErrorCode::PermissionDenied);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn an_agents_own_approval_shows_no_value_in_its_headline_or_facts() {
+    let (f, _fake) = with_accounts().await;
+    let owner = Caller::local_owner();
+    let project = f.project().await;
+    let (task, _) = f
+        .task(project, TaskPlacement::StartNow, &owner, false)
+        .await;
+    let run = run_started(&f, task).await;
+    f.harness
+        .emit(
+            run,
+            HarnessEvent::ApprovalRequested(ports::NativeApproval {
+                headline: Some(format!("Check the token {TOKEN} still works")),
+                subject: ports::request_facts::Subject::Command {
+                    command: format!("cat /etc/{TOKEN}"),
+                    cwd: None,
+                },
+                native_request_id: "masked".into(),
+                kind: protocol::model::ApprovalKind::Command,
+                title: "Run a command".into(),
+                detail: None,
+                detail_lines: Vec::new(),
+                questions: Vec::new(),
+                raw_request: None,
+                scope: "Once".into(),
+                shortened: false,
+                tool_call: None,
+            }),
+        )
+        .await;
+    let mut more = waiting();
+    let approval = loop {
+        let approvals = f
+            .hub
+            .read(|r| r.list::<protocol::model::Approval>("approval"))
+            .unwrap();
+        if let Some(a) = approvals.into_iter().find(|a| a.run_id == run) {
+            break a;
+        }
+        assert!(more(), "no approval");
+        tokio::task::yield_now().await;
+    };
+    let shown = serde_json::to_string(&approval).unwrap();
+    assert!(!shown.contains(TOKEN), "{shown}");
+    assert!(approval.headline.unwrap().contains(MASK));
+    assert!(
+        approval.facts.iter().any(|fact| fact.text.contains(MASK)),
+        "{:?}",
+        approval.facts
+    );
     f.close().await;
 }
 
@@ -628,6 +688,8 @@ async fn a_tool_asking_approval_shows_no_value_but_gets_its_own_input_back() {
         };
         tokio::spawn(async move {
             let binding = BridgeBinding {
+                proposal_exposure: Default::default(),
+                helper_exposure: Default::default(),
                 checks: false,
                 run_id: run,
                 target_id: None,
@@ -711,7 +773,7 @@ async fn a_paused_agent_account_keeps_the_task_from_starting() {
         panic!("timeline")
     };
     assert!(items.iter().any(|i| matches!(&i.item,
-        TimelineBody::Note { text } if text == "The agent didn’t start. Claude Code is paused in Accounts.")));
+        TimelineBody::Note { text, .. } if text == "The agent didn’t start. Claude Code is paused in Accounts.")));
     f.close().await;
 }
 

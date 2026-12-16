@@ -21,6 +21,9 @@ abstract class BuildTask : DefaultTask() {
     @Input
     var release: Boolean? = null
 
+    @Input
+    var androidChannel: String = "direct"
+
     @TaskAction
     fun assemble() {
         val executable = """npm""";
@@ -60,6 +63,8 @@ abstract class BuildTask : DefaultTask() {
         execOperations.exec {
             workingDir(File(projectDir, rootDirRel))
             executable(executable)
+            // Forward the resolved Gradle property even when it came from -P.
+            environment("OPHIO_ANDROID_CHANNEL", androidChannel)
             args(args)
             if (logger.isEnabled(LogLevel.DEBUG)) {
                 args("-vv")

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-alerts-push"
+description = "Enables the alerts_push command without any pre-configured scope."
+commands.allow = ["alerts_push"]
+
+[[permission]]
+identifier = "deny-alerts-push"
+description = "Denies the alerts_push command without any pre-configured scope."
+commands.deny = ["alerts_push"]

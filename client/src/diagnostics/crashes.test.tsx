@@ -3,6 +3,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { CrashRegistry, DiagnosticsBoundary, ownFrames } from "./crashes";
 import { MAX_FRAMES } from "./constants";
+import { reportContext, reportRequest } from "../reports/request";
 
 beforeEach(() => localStorage.clear());
 afterEach(() => { cleanup(); vi.restoreAllMocks(); });
@@ -35,6 +36,18 @@ it("records render errors and provides the calm reload fallback", () => {
   expect(registry.pending()[0]?.kind).toBe("render");
   expect(screen.getByText("Something went wrong")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Reload" })); expect(reload).toHaveBeenCalledOnce();
+});
+it("around one screen, offers Go back and reports from that screen, not from startup", () => {
+  vi.spyOn(console, "error").mockImplementation(() => {});
+  const registry = new CrashRegistry(), back = vi.fn();
+  const off = reportContext(() => ({ screen: "/work/next_up" }));
+  function Broken(): never { throw new Error("broken"); }
+  render(<DiagnosticsBoundary registry={registry} screen back={back}><Broken /></DiagnosticsBoundary>);
+  expect(screen.getByText("Something went wrong")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Go back" })); expect(back).toHaveBeenCalledOnce();
+  fireEvent.click(screen.getByRole("button", { name: "Report" }));
+  expect(reportRequest.get()?.context).toMatchObject({ screen: "/work/next_up", error: { code: "render_error" } });
+  reportRequest.set(null); off();
 });
 it("merges native sources once, tolerates source failures and acknowledges only sent crashes", async () => {
   const registry = new CrashRegistry(); registry.capture("first");

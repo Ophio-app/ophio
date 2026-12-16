@@ -121,7 +121,8 @@ pub enum Event {
         roots: Vec<LibraryRoot>,
     },
     /// A file under a root changed on disk (by anyone). `revision` is `None`
-    /// when the file no longer exists.
+    /// when the file no longer exists. With an empty `path` (and no
+    /// revision), the computer missed changes under the root: list it again.
     LibraryFileChanged {
         root_id: LibraryRootId,
         path: String,
@@ -137,6 +138,11 @@ pub enum Event {
     PreviewsChanged {
         project_id: ProjectId,
         previews: Vec<PreviewEndpoint>,
+    },
+    /// A schedule was made, changed, ran or was deleted; read them with
+    /// `Query::Schedules`.
+    ScheduleChanged {
+        schedule_id: crate::ScheduleId,
     },
     /// A project's checklist was made, changed or put away; read it with
     /// `Query::Checklist`.

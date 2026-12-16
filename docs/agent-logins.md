@@ -23,7 +23,7 @@ At the computer, `ophio agent-logins enable` shows the same notice and turns
 it on when you type `yes`; anything else leaves it off, and the command ends
 with an error. `ophio setup` offers it under Extras.
 
-The notice, version 1:
+The notice, version 2:
 
 > **Before you give agents logins**
 >
@@ -35,7 +35,9 @@ The notice, version 1:
 >
 > - It doesn't send your passwords to the AI model or its provider. Øphio
 >   types them into the page itself, and only on the sites you set.
-> - It stores them encrypted on this computer, so the model can't read them.
+> - It keeps passwords and setup keys on this computer. If secure storage is
+>   unavailable, it may use an unencrypted file that programs running as you
+>   can read.
 >
 > This is how Øphio is designed, not a guarantee. We've taken every reasonable
 > measure to make it secure, but no software is perfectly secure. A website, a
@@ -106,7 +108,7 @@ Tapping a login shows its sites, who may use it, its history and:
   restarts for it first, so every task's tabs close, on any site, and a
   request a page already sent is stopped; no page is left to put the session
   back. The next task to use it signs in again.
-- **Delete permanently,** which removes the password and key from the keyring
+- **Delete permanently,** which removes the stored password and setup key
   and signs the agent browser out of its sites. If the sign-out fails, the
   login is kept and the delete says why.
 
@@ -238,7 +240,9 @@ happened while the app was closed is in the history, not announced later.
 
 ## Where things are kept
 
-- Passwords and setup keys are in the computer's keyring, with Accounts' keys.
+- Passwords and setup keys use the same storage as Accounts. Where possible
+  this is the computer's keyring. Otherwise it can be a private file. Øphio
+  does not encrypt that file. Check the storage notice in **Agent logins**.
   The database keeps only names, sites, usernames, notes, rules and history.
 - The agent browser is a Chromium-family browser found on the computer, run
   headless with no network debugging port. Its profile is in Ophio's data
@@ -247,8 +251,8 @@ happened while the app was closed is in the history, not announced later.
   addresses it has loaded (the latest 20,000), so signing out can clear what
   each of them stored. `ophio uninstall-data` removes it.
 
-An agent running as you could deliberately dig the keyring or the browser
-profile out of your account, as with Accounts. The design keeps the normal
+An agent running as you may be able to read the private file, access the
+keyring or use the browser profile. The design keeps the normal
 path from ever showing an agent a password, and keeps pages from steering one
 to the wrong site. It can't stop an agent from posting or buying once it is
 signed in: **Ask me first**, the notes and keeping payment accounts out are the

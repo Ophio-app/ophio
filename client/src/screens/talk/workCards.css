@@ -201,3 +201,26 @@
 /* A set's step whose agent the set's chip says: its Start beside its title. */
 .work-card-item--setchip { grid-template-columns: minmax(0, 1fr) auto; align-items: center; column-gap: var(--s2); }
 .work-card-item--setchip > .work-card-item__go { justify-self: end; justify-content: flex-end; }
+
+.work-cards--scheduled {
+  display: grid;
+  gap: var(--s3);
+  padding: 0;
+  background: none;
+  border: 0;
+  box-shadow: none;
+}
+.work-cards--scheduled > .work-card-item {
+  padding: var(--s3) var(--s4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--surface-raised);
+}
+.work-card-item__number { color: var(--ink-3); }
+.work-card-item__brief {
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  white-space: pre-line;
+  /* Briefs can carry full commit hashes and branch names. */
+  overflow-wrap: anywhere;
+}

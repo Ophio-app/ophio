@@ -10,6 +10,9 @@ pub(crate) fn run(repo: &Path, args: &[&str]) -> Result<Vec<u8>> {
     let mut child = Command::new("git")
         .arg("--no-pager")
         .arg("--no-replace-objects")
+        // A file name such as `:(top)x` or `*.rs` is a path, never pathspec
+        // magic, so a per-file diff shows exactly that file's lines.
+        .arg("--literal-pathspecs")
         .arg("-C")
         .arg(repo)
         .args([

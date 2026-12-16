@@ -8,11 +8,12 @@ be opened, install your distribution's PipeWire client library and
 libxkbcommon (on Ubuntu, `libpipewire-0.3-0t64` and `libxkbcommon0`; on Arch,
 `libpipewire` and `libxkbcommon`).
 
-Archives built from earlier revisions of this version were installed, used
-and uninstalled by a new user on GNOME 46 on Ubuntu 24.04, and on KDE
-Plasma 6.7 and Hyprland 0.56 on Arch Linux, all in x86_64 virtual machines
-with software rendering. Later changes are covered by automated tests, not by
-another such install. Other distributions and desktops have not been tested.
+The 0.4.0 Linux programs were tested in an Ubuntu 24.04 virtual machine
+running GNOME. The tests covered installation, an update from 0.3.0, a
+rollback and a reinstall with test data. Earlier versions were also tried on
+KDE Plasma and Hyprland on Arch Linux. Those older tests do not establish
+that every desktop or display driver works with 0.4.0. See the
+[Linux and Android test results](https://github.com/Ophio-app/ophio/blob/v0.4.0/docs/qualification/linux.md#040-checks).
 
 The quickest way to install is one command, run as your ordinary user in a
 terminal. It downloads the newest release, checks it against the release's
@@ -22,18 +23,18 @@ terminal. It downloads the newest release, checks it against the release's
 curl -fsSL https://raw.githubusercontent.com/ophio-app/ophio/main/scripts/get-ophio.sh | sh
 ```
 
-It is [scripts/get-ophio.sh](../../scripts/get-ophio.sh) in the source.
+It is [scripts/get-ophio.sh](https://github.com/Ophio-app/ophio/blob/v0.4.0/scripts/get-ophio.sh) in the source.
 `sh -s -- --version 0.3.0` in place of `sh` installs a chosen release, and
 `--no-setup` skips setup.
 
 To install by hand, unpack the archive, enter the folder it makes, and run the
-installer as your ordinary user. The 0.2.0 archive is `ophio-0.2.0-x86_64-linux.tar.gz` and
-unpacks to `ophio-0.2.0-x86_64-linux`; use the name of the file you
-downloaded. In the folder you downloaded it to:
+installer as your ordinary user. The 0.4.0 archive is
+`ophio-0.4.0-x86_64-linux.tar.gz` and unpacks to `ophio-0.4.0-x86_64-linux`;
+use the name of the file you downloaded. In the folder you downloaded it to:
 
 ```sh
-tar -xzf ophio-0.2.0-x86_64-linux.tar.gz
-cd ophio-0.2.0-x86_64-linux
+tar -xzf ophio-0.4.0-x86_64-linux.tar.gz
+cd ophio-0.4.0-x86_64-linux
 sh install.sh
 ```
 
@@ -261,10 +262,16 @@ consent, so enabling portal sharing again asks for consent on the desktop.
 
 ## Updating
 
+0.4.0 keeps the database format and makes no automatic backup. Before you
+update, stop Øphio after work has finished and make separate private copies
+of `~/.local/share/ophio` and `~/.config/ophio`. They may contain passwords.
+0.3.0 can't open some new records, including tasks that used Antigravity.
+See [Going back to 0.3.0](https://github.com/Ophio-app/ophio/blob/v0.4.0/docs/upgrading.md#going-back-to-030) for the steps.
+
 Download the new archive and give it to the installed Øphio:
 
 ```sh
-ophio update ~/Downloads/ophio-1.2.4-x86_64-linux.tar.gz
+ophio update ~/Downloads/ophio-0.4.0-x86_64-linux.tar.gz
 ```
 
 Running the extracted archive's `install.sh` or `./ophio install` does the
@@ -308,11 +315,12 @@ update; `docs/upgrading.md` in Øphio's source walks through it. The device
 needs the File transfers permission. The first app with this updater has to be
 installed by `ophio phone install` or by hand.
 
-Øphio 0.2.0 carries a new phone app, `ophio-0.2.0-arm64.apk` on the release
-page. Once this computer runs 0.2.0, a phone with the 0.1.0 app from the
+Øphio 0.4.0 carries a new phone app, `ophio-0.4.0-arm64.apk` on the release
+page. Once this computer runs 0.4.0, a phone with the 0.3.0 app from the
 release is offered the new one as above. Update the computer first: the new
 app works with an older computer, but leaves out what that computer can't
-do yet.
+do yet. On Android 17 and later, the new app also asks whether it may reach
+your local network; allow it if the phone reaches this computer over Wi‑Fi.
 
 ## Uninstalling
 

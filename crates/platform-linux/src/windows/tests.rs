@@ -29,6 +29,16 @@ fn recorded_hyprland_sway_kwin_and_ewmh_replies() {
     assert_eq!(x.info.title, "Notes");
     assert_eq!(x.pid, Some(42));
     assert!(x.info.focused);
+    // As xprop prints them: WM_CLASS is instance then class, and quotes in
+    // a title are escaped.
+    let x = parse_x11(
+        "0x14",
+        "_NET_WM_NAME(UTF8_STRING) = \"Say \\\"hi\\\" \\\\ bye\"\nWM_CLASS(STRING) = \"google-chrome\", \"Google-chrome\"\n_NET_WM_DESKTOP(CARDINAL) = 1",
+        false,
+    );
+    assert_eq!(x.info.title, r#"Say "hi" \ bye"#);
+    assert_eq!(x.info.app, "Google-chrome");
+    assert_eq!(x.info.workspace.as_deref(), Some("1"));
 }
 #[test]
 fn desktop_entry_discovery_overrides_hidden_entries_and_revalidates_contents() {
@@ -116,4 +126,22 @@ fn focused_window_and_its_place_from_hyprland_and_sway() {
         (sway.id.as_str(), sway.app.as_str(), sway.y, sway.height),
         ("8", "kitty", 30., 1050.)
     );
+}
+#[test]
+fn hyprland_lua_configs_get_the_lua_window_actions() {
+    // Recorded from Hyprland 0.57.2 with a Lua config, 2026-11-18.
+    let refused = "error: 3 [string \"return hl.dispatch(focuswindow address:0x1)\"]:1: ')' expected near 'address'\n";
+    assert!(hyprland_lua_refused(refused));
+    assert!(!hyprland_lua_refused("ok"));
+    assert!(!hyprland_lua_refused("Invalid dispatcher"));
+    assert_eq!(
+        hyprland_lua_dispatch(false, "0x55f3438c8540"),
+        "hl.dsp.focus({window='address:0x55f3438c8540'})"
+    );
+    assert_eq!(
+        hyprland_lua_dispatch(true, "0xAB"),
+        "hl.dsp.window.close({window='address:0xAB'})"
+    );
+    // Only checked hex addresses ever reach the Lua string.
+    assert!(!hex_id("0x1'}) os.execute('x"));
 }

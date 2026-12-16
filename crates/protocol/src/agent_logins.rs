@@ -14,14 +14,14 @@ use serde::{Deserialize, Serialize};
 
 /// The disclaimer's wording, by version. Accepting one version does not
 /// accept the next.
-pub const DISCLAIMER_VERSION: u32 = 1;
+pub const DISCLAIMER_VERSION: u32 = 2;
 pub const DISCLAIMER_TITLE: &str = "Before you give agents logins";
 /// Paragraphs; a line starting with "- " is one item of a list.
 pub const DISCLAIMER: &[&str] = &[
     "Agents can use the logins you add here to sign in to websites and act as you there. That includes posting, sending messages, buying, and changing or deleting things.",
     "Øphio is built to keep these passwords away from the AI:",
     "- It doesn't send your passwords to the AI model or its provider. Øphio types them into the page itself, and only on the sites you set.",
-    "- It stores them encrypted on this computer, so the model can't read them.",
+    "- It keeps passwords and setup keys on this computer. If secure storage is unavailable, it may use an unencrypted file that programs running as you can read.",
     "This is how Øphio is designed, not a guarantee. We've taken every reasonable measure to make it secure, but no software is perfectly secure. A website, a bug, or an agent working around Øphio could still expose a password. We also can't control what an agent does once it's signed in.",
     "Agent logins is provided as is, without any guarantee. You use it at your own risk. Øphio and its contributors aren't responsible for what agents do with your logins, or for any loss that results.",
     "Only add logins you're willing to let an agent use, and keep bank and payment accounts out.",

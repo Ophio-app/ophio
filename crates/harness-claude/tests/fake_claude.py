@@ -30,10 +30,16 @@ def after_turn(result):
 def send(value):
     print(json.dumps(value, separators=(",", ":")), flush=True)
 
+def record_check_cwd(kind):
+    root = Path(__file__).parent
+    if (root / "record-check-cwd").exists():
+        (root / (kind + "-cwd.json")).write_text(json.dumps(str(Path.cwd())))
+
 if "--help" in sys.argv:
+    record_check_cwd("help")
     with open(Path(__file__).with_name("help-calls"), "a") as calls:
         calls.write("--help\n")
-    print("--agents --agent --forward-subagent-text --restricted --setting-sources --settings --allowedTools --disable-slash-commands --no-chrome")
+    print("--agents --agent --forward-subagent-text --setting-sources --settings --allowedTools --no-chrome")
     print("  --model <model> alias 'opus', 'fable', 'sonnet' or full name 'claude-fable-5'")
     print("  --effort <level> (low, medium, high, xhigh, max)")
     plan = "" if Path(__file__).with_name("no-plan").exists() else ', "plan"'
@@ -42,9 +48,13 @@ if "--help" in sys.argv:
         print('  --dangerously-skip-permissions')
     print('  --tools <tools...>')
     print('  --safe-mode')
+    if not Path(__file__).with_name("no-restricted").exists():
+        print('  --restricted')
     print('  --append-system-prompt <prompt>')
     print('  --system-prompt-snapshot <on|off>')
     print('  --disallowedTools <tools...>')
+    if not Path(__file__).with_name("no-helper-controls").exists():
+        print('  --disable-slash-commands')
     print('  --strict-mcp-config')
     print('  --mcp-config <configs...>')
     print('  --permission-prompts <target> (choices: "host", "none")')
@@ -53,6 +63,7 @@ if "--version" in sys.argv:
     print("2.1.280 (Claude Code fixture)")
     sys.exit(0)
 if sys.argv[1:3] == ["auth", "status"]:
+    record_check_cwd("auth")
     send({"loggedIn": True, "authMethod": "api_key" if Path(__file__).with_name("api-auth").exists() else "claude.ai", "subscriptionType": "fixture"})
     sys.exit(0)
 if "--settings" in sys.argv:
@@ -92,6 +103,10 @@ if os.environ.get("ANTHROPIC_API_KEY") == "ophio-relay-not-a-key":
     Path("relay-checked").touch()
 Path("argv.json").write_text(json.dumps(sys.argv[1:]))
 Path("environ.json").write_text(json.dumps(sorted(os.environ)))
+if "--disable-slash-commands" in sys.argv and "--disallowedTools" in sys.argv:
+    denies = sys.argv[sys.argv.index("--disallowedTools") + 1].split(",")
+    if "Agent" in denies:
+        assert os.environ.get("CLAUDE_CODE_DISABLE_WORKFLOWS") == "1"
 Path("no-model-fallback.json").write_text(json.dumps(os.environ.get("CLAUDE_CODE_NO_MODEL_FALLBACK")))
 if "--mcp-config" in sys.argv:
     arg = sys.argv[sys.argv.index("--mcp-config") + 1]
@@ -148,7 +163,12 @@ for line in sys.stdin:
             sys.exit(7)
         model_path = Path("reported-model.json") if Path("reported-model.json").exists() else Path("applied-model.json")
         model = json.loads(model_path.read_text()) if model_path.exists() else "native-model"
-        send({"type": "system", "subtype": "init", "session_id": "native-session", "model": model})
+        init = {"type": "system", "subtype": "init", "session_id": "native-session", "model": model}
+        if "--fork-session" in sys.argv and Path("fork-init.json").exists():
+            override = json.loads(Path("fork-init.json").read_text())
+            init = {**init, **override} if override is not None else None
+        if init is not None:
+            send(init)
         Path("fixture.pid").write_text(str(os.getpid()))
         if value["message"]["content"][0]["text"].startswith("later "):
             # Go on only after a pause, as when the phone's app is closed meanwhile.

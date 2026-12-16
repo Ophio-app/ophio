@@ -105,8 +105,9 @@ async fn remove_unused(profiles: Vec<PathBuf>) -> Vec<PathBuf> {
         .unwrap_or(checked)
 }
 
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod unused {
+    use super::os;
     use std::{
         os::unix::ffi::OsStrExt,
         path::{Path, PathBuf},
@@ -141,17 +142,8 @@ mod unused {
         let Some((host, pid)) = target.rsplit_once('-') else {
             return true;
         };
-        let this_host = std::fs::read_to_string("/proc/sys/kernel/hostname").unwrap_or_default();
-        host != this_host.trim() || pid.parse::<u32>().map_or(true, alive)
-    }
-
-    /// A browser that crashed stays a zombie until Ophio reaps it; a zombie
-    /// holds no files.
-    fn alive(pid: u32) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-            stat.rsplit_once(')')
-                .is_some_and(|(_, fields)| !fields.trim_start().starts_with(['Z', 'X']))
-        })
+        let this_host = os::host_name().unwrap_or_default();
+        host != this_host.trim() || pid.parse::<u32>().map_or(true, os::alive)
     }
 
     /// For each profile, whether any process names it on its command line,
@@ -161,7 +153,7 @@ mod unused {
         if profiles.is_empty() {
             return Vec::new();
         }
-        let Ok(processes) = std::fs::read_dir("/proc") else {
+        let Some(processes) = os::processes() else {
             return vec![true; profiles.len()];
         };
         let canonical: Vec<PathBuf> = profiles
@@ -169,39 +161,116 @@ mod unused {
             .map(|profile| profile.canonicalize().unwrap_or_else(|_| profile.clone()))
             .collect();
         let mut used = vec![false; profiles.len()];
-        for process in processes.flatten() {
-            if !process
-                .file_name()
-                .as_bytes()
-                .iter()
-                .all(u8::is_ascii_digit)
-            {
-                continue;
-            }
-            let dir = process.path();
-            let cmdline = std::fs::read(dir.join("cmdline")).unwrap_or_default();
-            let mut open: Vec<PathBuf> = std::fs::read_link(dir.join("cwd")).into_iter().collect();
-            if let Ok(files) = std::fs::read_dir(dir.join("fd")) {
-                open.extend(
-                    files
-                        .flatten()
-                        .filter_map(|file| std::fs::read_link(file.path()).ok()),
-                );
-            }
+        for process in processes {
+            let (command_line, open) = os::uses(process);
             for ((profile, canonical), used) in profiles.iter().zip(&canonical).zip(&mut used) {
                 *used = *used
                     || [profile, canonical]
                         .iter()
-                        .any(|path| names(&cmdline, path))
+                        .any(|path| names(&command_line, path))
                     || open.iter().any(|path| path.starts_with(canonical));
             }
         }
         used
     }
 
-    fn names(cmdline: &[u8], path: &Path) -> bool {
+    fn names(command_line: &[u8], path: &Path) -> bool {
         let path = path.as_os_str().as_bytes();
-        cmdline.windows(path.len()).any(|window| window == path)
+        command_line
+            .windows(path.len())
+            .any(|window| window == path)
+    }
+}
+
+/// What the system says about its processes, read from `/proc`.
+#[cfg(target_os = "linux")]
+mod os {
+    use std::{os::unix::ffi::OsStrExt, path::PathBuf};
+
+    pub(super) fn host_name() -> Option<String> {
+        std::fs::read_to_string("/proc/sys/kernel/hostname").ok()
+    }
+
+    /// A browser that crashed stays a zombie until Ophio reaps it; a zombie
+    /// holds no files.
+    pub(super) fn alive(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(')')
+                .is_some_and(|(_, fields)| !fields.trim_start().starts_with(['Z', 'X']))
+        })
+    }
+
+    /// Every process, or `None` when they can't be listed.
+    pub(super) fn processes() -> Option<Vec<PathBuf>> {
+        let processes = std::fs::read_dir("/proc").ok()?;
+        Some(
+            processes
+                .flatten()
+                .filter(|process| {
+                    process
+                        .file_name()
+                        .as_bytes()
+                        .iter()
+                        .all(u8::is_ascii_digit)
+                })
+                .map(|process| process.path())
+                .collect(),
+        )
+    }
+
+    /// A process's command line, and the folder it works in and the files
+    /// it holds.
+    pub(super) fn uses(process: PathBuf) -> (Vec<u8>, Vec<PathBuf>) {
+        let command_line = std::fs::read(process.join("cmdline")).unwrap_or_default();
+        let mut open: Vec<PathBuf> = std::fs::read_link(process.join("cwd"))
+            .into_iter()
+            .collect();
+        if let Ok(files) = std::fs::read_dir(process.join("fd")) {
+            open.extend(
+                files
+                    .flatten()
+                    .filter_map(|file| std::fs::read_link(file.path()).ok()),
+            );
+        }
+        (command_line, open)
+    }
+}
+
+/// What the system says about its processes, as the Mac tells it.
+#[cfg(target_os = "macos")]
+mod os {
+    use platform_macos::process;
+    use std::{os::unix::ffi::OsStrExt, path::PathBuf};
+
+    pub(super) fn host_name() -> Option<String> {
+        process::host_name()
+    }
+
+    /// A browser that crashed stays a zombie until Ophio reaps it; a zombie
+    /// holds no files. One this user may not look at isn't its browser.
+    pub(super) fn alive(pid: u32) -> bool {
+        i32::try_from(pid)
+            .ok()
+            .and_then(process::read)
+            .is_some_and(|process| !process.zombie)
+    }
+
+    /// Every process, or `None` when they can't be listed.
+    pub(super) fn processes() -> Option<Vec<i32>> {
+        process::all().ok()
+    }
+
+    /// A process's arguments, and the folder it works in and the files it
+    /// holds. Another user's process shows none of them.
+    pub(super) fn uses(pid: i32) -> (Vec<u8>, Vec<PathBuf>) {
+        let mut command_line = Vec::new();
+        for argument in process::arguments(pid).unwrap_or_default() {
+            command_line.extend_from_slice(argument.as_bytes());
+            command_line.push(0);
+        }
+        let mut open = process::open_files(pid);
+        open.extend(process::working_folder(pid));
+        (command_line, open)
     }
 }
 
@@ -235,7 +304,7 @@ mod unused {
 }
 
 /// Without a way to tell which processes use a profile, it is kept.
-#[cfg(not(any(target_os = "linux", windows)))]
+#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
 mod unused {
     use std::path::{Path, PathBuf};
 
@@ -249,7 +318,7 @@ mod unused {
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 mod tests {
     use super::*;
     use std::{
@@ -260,10 +329,7 @@ mod tests {
     };
 
     fn host() -> String {
-        std::fs::read_to_string("/proc/sys/kernel/hostname")
-            .unwrap()
-            .trim()
-            .to_owned()
+        os::host_name().unwrap().trim().to_owned()
     }
 
     fn profile(data: &Path, name: &str, lock: Option<String>) -> PathBuf {
@@ -284,8 +350,7 @@ mod tests {
         exited.wait().unwrap();
         // A crashed browser nobody has reaped yet.
         let mut zombie = Command::new("true").spawn().unwrap();
-        let stat = format!("/proc/{}/stat", zombie.id());
-        while !std::fs::read_to_string(&stat).unwrap().contains(") Z") {
+        while os::alive(zombie.id()) {
             tokio::time::sleep(Duration::from_millis(10)).await;
         }
         profile(data.path(), "closed", None);

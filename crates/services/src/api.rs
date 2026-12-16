@@ -188,7 +188,7 @@ pub trait UploadSink: Send {
     /// Offset the client must resume from.
     fn resume_at(&self) -> u64;
     async fn write(&mut self, chunk: &[u8]) -> Result<(), ProtocolError>;
-    /// Verify size and SHA-256 and publish to the destination.
+    /// Verify and publish the upload, or return its existing completion receipt.
     async fn finish(self: Box<Self>) -> Result<UploadDone, ProtocolError>;
 }
 
@@ -300,6 +300,19 @@ pub trait Hub: Send + Sync + 'static {
         request: PairRequest,
         code: String,
     ) -> Result<PairingClaim, ProtocolError>;
+    /// When the open pairing window closes, while one is open, and whether
+    /// a device is waiting in it (local owner only).
+    async fn pairing_window(
+        &self,
+        _caller: &Caller,
+    ) -> Result<Option<(Timestamp, bool)>, ProtocolError> {
+        Ok(None)
+    }
+    /// Whether an agent holds a display's input now: what is typed on the
+    /// computer, in the person's own terminal too, may then be the agent's.
+    async fn agent_drives_screen(&self) -> bool {
+        false
+    }
     /// The request waiting for the local owner, if any (local owner only).
     async fn waiting_pairing(
         &self,
@@ -377,6 +390,12 @@ pub trait Hub: Send + Sync + 'static {
     /// Why a command asked from inside a run is refused: it would read or
     /// change a file the person disabled in Ophio.
     async fn agent_refusal(&self, _command: &protocol::Command) -> Option<ProtocolError> {
+        None
+    }
+    /// What only the person may do that `command`, from an agent, would:
+    /// write where only they write, such as their scheduled-task templates
+    /// folder. Its words follow "it can't" in the refusal.
+    async fn person_only_place(&self, _command: &protocol::Command) -> Option<&'static str> {
         None
     }
     async fn subscribe(
@@ -457,6 +476,24 @@ pub trait Hub: Send + Sync + 'static {
             protocol::ErrorCode::Unsupported,
             "Background alerts are unavailable",
         ))
+    }
+    /// As above, with optional support for morning digests on the watcher.
+    async fn open_alerts_with_digest(
+        &self,
+        caller: &Caller,
+        types: bool,
+        _schedule_digest: bool,
+    ) -> Result<(Vec<protocol::alerts::Alert>, u64), ProtocolError> {
+        self.open_alerts(caller, types).await
+    }
+    async fn alert_with_digest(
+        &self,
+        caller: &Caller,
+        attention_id: protocol::AttentionId,
+        types: bool,
+        _schedule_digest: bool,
+    ) -> Result<Option<protocol::alerts::Alert>, ProtocolError> {
+        self.alert(caller, attention_id, types).await
     }
     /// One of `caller`'s devices handled these alerts' notifications. Each
     /// open alert `caller` could be sent is marked handled, at most

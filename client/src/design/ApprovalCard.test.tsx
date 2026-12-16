@@ -151,6 +151,19 @@ it("marks the risky part of what a request does, in words as well as colour", ()
   expect(glance.querySelector("svg")?.getAttribute("aria-hidden")).toBe("true");
 });
 
+it("says first when Claude Code itself is asking, above what the request would do", () => {
+  const why = "Claude Code itself asks before some deletions, such as deleting the folder it is working in, even when Øphio tells it not to ask. Øphio's access settings can't change that.";
+  const approval: Approval = { ...approvals(Date.now())[0]!, headline: "Delete headgame", why_asked: why, facts: [{ text: "deletes /home/sam/scratch/headgame", risky: true }] };
+  render(<ApprovalCard approval={approval} agent="Claude Code" myDeviceId={null} canDecide onDecide={async () => {}} />);
+  const line = screen.getByText(why);
+  const glance = document.querySelector(".approval__glance")!;
+  expect(line.compareDocumentPosition(glance) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  cleanup();
+  const { why_asked: _, ...plain } = approval;
+  render(<ApprovalCard approval={plain} agent="Claude Code" myDeviceId={null} canDecide onDecide={async () => {}} />);
+  expect(document.querySelector(".approval__asker")).toBeNull();
+});
+
 it("shows the start of the request where an older computer says nothing about what it does", () => {
   const approval = approvals(Date.now())[0]!;
   const { headline: _, facts: __, ...older } = approval;

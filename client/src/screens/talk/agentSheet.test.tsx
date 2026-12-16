@@ -11,7 +11,8 @@ import { HostSession } from "../../host/session";
 import { AgentSheet } from "./AgentSheet";
 import { readEffortMemory, saveEffortMemory } from "./effortMemory";
 import { pickerModelLabel } from "./modelPicker";
-import type { Task } from "../../protocol/types";
+import { readModelRouteMemory } from "./modelRoutes";
+import type { HarnessInfo, Task } from "../../protocol/types";
 
 let app: App;
 beforeEach(async () => {
@@ -26,7 +27,7 @@ beforeEach(async () => {
   app = { platform, profile, session, profiles: [profile], ui: new UiStore(profile.profileId), switchTo() {}, pairAnother() {}, async rename() {}, async forget() {} };
   session.start();
   await vi.advanceTimersByTimeAsync(900);
-  session.state.set(s => ({ ...s, harnesses: s.harnesses.map(h => h.kind === "claude_code" ? { ...h, models: structuredClone(claudeModels) } : h) }));
+  session.state.set(s => ({ ...s, harnesses: s.harnesses.map(h => h.kind === "claude_code" ? { ...h, models: structuredClone(claudeModels) } : { ...h, installed: { state: "unsupported", reason: "Not installed for this fixture" } }) }));
 });
 afterEach(() => {
   cleanup();
@@ -42,7 +43,8 @@ const visibleFixedExplanations = () => screen.queryAllByText(fixedExplanation).f
 const models = () => within(screen.getByRole("group", { name: "Model" }));
 const efforts = () => within(screen.getByRole("group", { name: "Effort" }));
 const modelNames = () => models().getAllByRole("button").map(button => button.textContent);
-const selectedModel = (name: string) => expect(models().getByRole("button", { name }).getAttribute("aria-pressed")).toBe("true");
+const modelButton = (name: string) => ({ name: name.startsWith("Claude ") ? new RegExp(`^(Claude )?${name.slice(7).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}$`) : name });
+const selectedModel = (name: string) => expect(models().getByRole("button", modelButton(name)).getAttribute("aria-pressed")).toBe("true");
 
 function mountSheet(options: Partial<ComponentProps<typeof AgentSheet>> = {}) {
   const onChange = vi.fn();
@@ -63,10 +65,10 @@ function mountSheet(options: Partial<ComponentProps<typeof AgentSheet>> = {}) {
 }
 
 function chooseModel(name: string) {
-  const visible = models().queryByRole("button", { name });
+  const visible = models().queryByRole("button", modelButton(name));
   if (visible) { fireEvent.click(visible); return; }
   if (!screen.queryByRole("group", { name: "More models" })) fireEvent.click(screen.getByRole("button", { name: "All models" }));
-  fireEvent.click(within(screen.getByRole("group", { name: "More models" })).getByRole("button", { name }));
+  fireEvent.click(within(screen.getByRole("group", { name: "More models" })).getByRole("button", modelButton(name)));
 }
 
 it("starts with the agent default and four current choices, without fixed-version explanation", () => {
@@ -175,7 +177,7 @@ it("restores effort separately for a shortlisted model and an exact model", asyn
 it("applies compact picks immediately and keeps them after closing without saving profile memory", async () => {
   const { onChange, onClose } = mountSheet({ compact: true });
   chooseModel("Opus 5.5 · fixed");
-  expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ model: "claude-opus-5-5", effort: "high" }));
+  expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ model: "claude-opus-5-5", effort: null }));
   fireEvent.click(efforts().getByRole("button", { name: "Maximum" }));
   expect(onChange).toHaveBeenLastCalledWith(expect.objectContaining({ model: "claude-opus-5-5", effort: "max" }));
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
@@ -221,11 +223,11 @@ it("still saves full-picker project defaults and the chosen permission prompts w
 });
 
 it("a next-message pick never changes saved model, effort or project defaults", async () => {
-  app.session.state.set(s => ({ ...s, harnesses: s.harnesses.map(h => h.kind === "codex" ? { ...h, modes: s.harnesses.find(x => x.kind === "claude_code")!.modes } : h) }));
+  app.session.state.set(s => ({ ...s, harnesses: s.harnesses.map(h => h.kind === "codex" ? { ...h, installed: { state: "available" as const }, modes: s.harnesses.find(x => x.kind === "claude_code")!.modes } : h) }));
   const before = readEffortMemory(app.profile.profileId);
   const command = vi.spyOn(app.session, "command");
   const { onChange } = mountSheet({ nextMessage: true, launchFlags: false, mode: "ask" });
-  fireEvent.click(within(screen.getByRole("group", { name: "Agent" })).getByRole("button", { name: "Codex" }));
+  chooseModel("GPT-6-Astra");
   expect(screen.queryByRole("button", { name: /Also use this agent/ })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Use this agent" }));
   await tick();
@@ -235,10 +237,9 @@ it("a next-message pick never changes saved model, effort or project defaults", 
 });
 
 it("lists an unavailable conversation agent with its reason and disables it", () => {
-  app.session.state.set(s => ({ ...s, harnesses: s.harnesses.map(h => h.kind === "codex" ? { ...h, account: { state: "signed_out" as const, remedy: "Sign in again on the computer." } } : h) }));
+  app.session.state.set(s => ({ ...s, harnesses: s.harnesses.map(h => h.kind === "codex" ? { ...h, installed: { state: "available" as const }, account: { state: "signed_out" as const, remedy: "Sign in again on the computer." } } : h) }));
   mountSheet({ nextMessage: true, launchFlags: false, mode: "ask" });
-  const codex = within(screen.getByRole("group", { name: "Agent" })).getByRole("button", { name: "Codex" });
-  expect(codex.hasAttribute("disabled")).toBe(true);
+  expect(screen.queryByRole("button", { name: "GPT-6-Astra" })).toBeNull();
   expect(screen.getByText(/Codex: Not signed in/)).toBeTruthy();
 });
 
@@ -250,52 +251,39 @@ function savedConversation(model: string | null = "haiku4.5", effort: string | n
   const current = { ...templateRun, task_id: task.task_id, run_id: "latest-codex", harness: "codex" as const, requested_model: task.model, requested_effort: task.effort, admitted_at: 30 };
   const earlier = { ...templateRun, task_id: task.task_id, run_id: "earlier-claude", harness: "claude_code" as const, requested_model: model, requested_effort: effort, actual_model: "claude-opus-5-5", actual_effort: "high", admitted_at: 20 };
   app.session.state.set(s => ({ ...s,
-    harnesses: s.harnesses.map(h => h.kind === "codex" ? { ...h, modes: s.harnesses.find(x => x.kind === "claude_code")!.modes } : h),
+    harnesses: s.harnesses.map(h => h.kind === "codex" ? { ...h, installed: { state: "available" as const }, modes: s.harnesses.find(x => x.kind === "claude_code")!.modes } : h),
     runs: { ...s.runs, [current.run_id]: current, [earlier.run_id]: earlier },
   }));
   return task;
 }
-const chooseAgent = (name: string) => fireEvent.click(within(screen.getByRole("group", { name: "Agent" })).getByRole("button", { name }));
-
-it("restores a chat's Haiku and effort after a cold picker and again when reconnect history omits that provider", async () => {
+it("recovers a conversation's exact model effort when reconnect history omits its earlier run", async () => {
   const chat = savedConversation();
   saveEffortMemory(app.profile.profileId, { models: { claude_code: "opus" }, efforts: { "claude_code/opus": "max" } });
   const options = { nextMessage: true, launchFlags: false, mode: "ask" as const, conversationTask: chat, value: { harness: chat.harness, model: chat.model, effort: chat.effort } };
   const first = mountSheet(options);
-  chooseAgent("Claude Code");
-  selectedModel("Haiku 4.5");
+  chooseModel("Claude Haiku 4.5");
+  selectedModel("Claude Haiku 4.5");
   expect(efforts().getByRole("button", { name: "Low" }).getAttribute("aria-pressed")).toBe("true");
-  chooseAgent("Codex");
-  selectedModel("GPT-6-Astra");
+  chooseModel("GPT-6-Astra");
   expect(efforts().getByRole("button", { name: "High" }).getAttribute("aria-pressed")).toBe("true");
   first.unmount();
   act(() => app.session.state.set(s => ({ ...s, runs: { "latest-codex": s.runs["latest-codex"]! } })));
   const cold = mountSheet(options);
-  chooseAgent("Claude Code");
-  selectedModel("Haiku 4.5");
+  chooseModel("Claude Haiku 4.5");
   fireEvent.click(screen.getByRole("button", { name: "Use this agent" }));
   await tick();
   expect(cold.onChange).toHaveBeenLastCalledWith(expect.objectContaining({ harness: "claude_code", model: "haiku4.5", effort: "low" }));
   expect(readEffortMemory(app.profile.profileId).models.claude_code).toBe("opus");
+  expect(readModelRouteMemory(app.profile.profileId)).toEqual({});
 });
 
 it("keeps an explicit current model and effort ahead of saved history while switching away and back", () => {
   const chat = savedConversation();
   mountSheet({ nextMessage: true, launchFlags: false, mode: "ask", conversationTask: chat, value: { harness: "claude_code", model: "sonnet", effort: "medium" } });
-  chooseAgent("Codex");
-  chooseAgent("Claude Code");
-  selectedModel("Sonnet 5.5");
+  chooseModel("GPT-6-Astra");
+  chooseModel("Claude Sonnet 5.5");
+  selectedModel("Claude Sonnet 5.5");
   expect(efforts().getByRole("button", { name: "Medium" }).getAttribute("aria-pressed")).toBe("true");
-});
-
-it("explains a removed historical model instead of claiming to restore it", () => {
-  const chat = savedConversation("removed-model", "max");
-  mountSheet({ nextMessage: true, launchFlags: false, mode: "ask", conversationTask: chat, value: { harness: chat.harness, model: chat.model, effort: chat.effort } });
-  chooseAgent("Claude Code");
-  selectedModel("Agent’s default");
-  expect(efforts().getByRole("button", { name: "Agent’s default" }).getAttribute("aria-pressed")).toBe("true");
-  expect(screen.getByText(/previous model \(removed-model\) is unavailable.*default model and effort/)).toBeTruthy();
-  expect(screen.queryByText(/restoring your choice/)).toBeNull();
 });
 
 it("keeps an invalid explicit current selection visible and blocked instead of silently replacing it", () => {
@@ -303,50 +291,161 @@ it("keeps an invalid explicit current selection visible and blocked instead of s
   mountSheet({ nextMessage: true, launchFlags: false, mode: "ask", conversationTask: chat, value: { harness: "claude_code", model: "explicit-removed-model", effort: "low" } });
   expect(screen.getByText(/selected model \(explicit-removed-model\) is unavailable/)).toBeTruthy();
   expect(screen.getByRole("button", { name: "Use this agent" }).hasAttribute("disabled")).toBe(true);
-  expect(models().getByRole("button", { name: "Agent’s default" }).getAttribute("aria-pressed")).toBe("false");
+  expect(models().getByRole("button", { name: "Default model · Claude Code" }).getAttribute("aria-pressed")).toBe("false");
 });
 
-it("restores an explicit default model and effort rather than the previous native model", () => {
+it("keeps a conversation's explicit native model and effort defaults independent of its other choices", () => {
   const chat = savedConversation(null, null);
   mountSheet({ nextMessage: true, launchFlags: false, mode: "ask", conversationTask: chat, value: { harness: chat.harness, model: chat.model, effort: chat.effort } });
-  chooseAgent("Claude Code");
-  selectedModel("Agent’s default");
+  chooseModel("Default model · Claude Code");
+  selectedModel("Default model · Claude Code");
   expect(efforts().getByRole("button", { name: "Agent’s default" }).getAttribute("aria-pressed")).toBe("true");
 });
 
 it("explains an unsupported historical effort while retaining its model", () => {
   const chat = savedConversation("haiku4.5", "removed-effort");
   mountSheet({ nextMessage: true, launchFlags: false, mode: "ask", conversationTask: chat, value: { harness: chat.harness, model: chat.model, effort: chat.effort } });
-  chooseAgent("Claude Code");
-  selectedModel("Haiku 4.5");
+  chooseModel("Claude Haiku 4.5");
+  selectedModel("Claude Haiku 4.5");
   expect(efforts().getByRole("button", { name: "Agent’s default" }).getAttribute("aria-pressed")).toBe("true");
   expect(screen.getByText(/doesn’t offer Removed-effort effort.*default/)).toBeTruthy();
 });
 
-it("labels an unknown provider choice honestly and does not borrow another chat's or profile's model", () => {
-  const chat = savedConversation();
-  app.session.state.set(s => ({ ...s, runs: { "latest-codex": s.runs["latest-codex"]! } }));
-  saveEffortMemory(app.profile.profileId, { models: { claude_code: "opus" }, efforts: { "claude_code/opus": "max" } });
-  mountSheet({ nextMessage: true, launchFlags: false, mode: "ask", conversationTask: { ...chat, task_id: "fresh-other-chat" }, value: { harness: chat.harness, model: chat.model, effort: chat.effort } });
-  chooseAgent("Claude Code");
-  selectedModel("Agent’s default");
-  expect(screen.getByText(/No earlier model choice is available.*in this chat.*default model/)).toBeTruthy();
-  expect(screen.queryByText(/restoring your choice/)).toBeNull();
-});
-
-it("resets disclosure when switching agents and when reopening the sheet", () => {
+it("resets disclosure when reopening the sheet", () => {
   mountSheet();
   fireEvent.click(screen.getByRole("button", { name: "All models" }));
   expect(screen.getByRole("group", { name: "More models" })).toBeTruthy();
-  const agents = within(screen.getByRole("group", { name: "Agent" }));
-  fireEvent.click(agents.getByRole("button", { name: "Codex" }));
-  expect(screen.queryByRole("group", { name: "More models" })).toBeNull();
-  fireEvent.click(agents.getByRole("button", { name: "Claude Code" }));
-  expect(screen.queryByRole("group", { name: "More models" })).toBeNull();
-  expect(screen.getByRole("button", { name: "All models" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "All models" }));
   fireEvent.click(screen.getByRole("button", { name: "Close" }));
   fireEvent.click(screen.getByRole("button", { name: "Open agent picker" }));
   expect(screen.queryByRole("group", { name: "More models" })).toBeNull();
   expect(screen.getByRole("button", { name: "All models" })).toBeTruthy();
+});
+
+function addSharedRoute(showRoute: boolean | null = null, hidden = false) {
+  const state = app.session.state.get();
+  const maker = state.harnesses.find(h => h.kind === "claude_code")!;
+  const model = maker.models.find(m => m.id === "claude-opus-5-5")!;
+  const identity = { key: "opus-fixed", maker_tool: maker.kind, hidden_by_default: false, show_route: null };
+  const alternative: HarnessInfo = {
+    ...maker, kind: "codex", display_name: "Alternate tool",
+    models: [{ ...model, id: "remote/opus", details: { alias: false, default_effort: "medium", efforts: [{ id: "medium", label: "Medium" }] } }],
+    model_identities: { "remote/opus": { ...identity, hidden_by_default: hidden, show_route: showRoute } },
+  };
+  app.session.state.set(s => ({ ...s, harnesses: [alternative, { ...maker, model_identities: { ...maker.model_identities, [model.id]: identity } }] }));
+}
+const runsIn = () => within(screen.getByRole("group", { name: "Runs in" }));
+
+it("groups verified identities, prefers the maker, and remembers the last chosen route", async () => {
+  addSharedRoute();
+  const mounted = mountSheet();
+  expect(screen.queryByRole("group", { name: "Runs in" })).toBeNull();
+  chooseModel("Claude Opus 5.5 · fixed");
+  expect(runsIn().getByRole("button", { name: "Claude Code" }).getAttribute("aria-pressed")).toBe("true");
+  fireEvent.click(efforts().getByRole("button", { name: "Low" }));
+  fireEvent.click(within(screen.getByRole("group", { name: "Permission prompts" })).getByRole("button", { name: "Accept edits" }));
+  fireEvent.click(runsIn().getByRole("button", { name: "Alternate tool" }));
+  fireEvent.click(efforts().getByRole("button", { name: "Medium" }));
+  fireEvent.click(runsIn().getByRole("button", { name: "Claude Code" }));
+  expect(efforts().getByRole("button", { name: "Low" }).getAttribute("aria-pressed")).toBe("true");
+  expect(within(screen.getByRole("group", { name: "Permission prompts" })).getByRole("button", { name: "Accept edits" }).getAttribute("aria-pressed")).toBe("true");
+  fireEvent.click(runsIn().getByRole("button", { name: "Alternate tool" }));
+  expect(efforts().getByRole("button", { name: "Medium" }).getAttribute("aria-pressed")).toBe("true");
+  fireEvent.click(screen.getByRole("button", { name: "Use this agent" }));
+  await tick();
+  expect(mounted.onChange).toHaveBeenCalledWith(expect.objectContaining({ harness: "codex", model: "remote/opus", effort: "medium" }));
+  mounted.unmount();
+  mountSheet();
+  chooseModel("Claude Opus 5.5 · fixed");
+  expect(runsIn().getByRole("button", { name: "Alternate tool" }).getAttribute("aria-pressed")).toBe("true");
+});
+
+it("does not turn automatically choosing a maker into a saved tool preference", async () => {
+  addSharedRoute();
+  const { onChange } = mountSheet();
+  chooseModel("Claude Opus 5.5 · fixed");
+  expect(runsIn().getByRole("button", { name: "Claude Code" }).getAttribute("aria-pressed")).toBe("true");
+  fireEvent.click(screen.getByRole("button", { name: "Use this agent" }));
+  await tick();
+  expect(onChange).toHaveBeenCalledWith(expect.objectContaining({ harness: "claude_code", model: "claude-opus-5-5" }));
+  expect(readModelRouteMemory(app.profile.profileId)).toEqual({});
+});
+
+it("keeps reasoning effort and permission prompts separate for two models on the same tool", () => {
+  mountSheet({ value: { harness: "claude_code", model: "opus", effort: "high", launchPolicy: "standard" } });
+  const permissions = () => within(screen.getByRole("group", { name: "Permission prompts" }));
+  fireEvent.click(permissions().getByRole("button", { name: "Accept edits" }));
+  chooseModel("Sonnet 5.5");
+  expect(efforts().getByRole("button", { name: "Agent’s default" }).getAttribute("aria-pressed")).toBe("true");
+  expect(permissions().getByRole("button", { name: "Accept edits" }).getAttribute("aria-pressed")).toBe("false");
+  fireEvent.click(permissions().getByRole("button", { name: "Ask for approval" }));
+  fireEvent.click(efforts().getByRole("button", { name: "Medium" }));
+  chooseModel("Opus 5.5");
+  expect(efforts().getByRole("button", { name: "High" }).getAttribute("aria-pressed")).toBe("true");
+  expect(permissions().getByRole("button", { name: "Accept edits" }).getAttribute("aria-pressed")).toBe("true");
+  chooseModel("Sonnet 5.5");
+  expect(efforts().getByRole("button", { name: "Medium" }).getAttribute("aria-pressed")).toBe("true");
+  expect(permissions().getByRole("button", { name: "Ask for approval" }).getAttribute("aria-pressed")).toBe("true");
+});
+
+it("does not select a hidden route but labels an existing hidden choice", () => {
+  addSharedRoute(null, true);
+  const mounted = mountSheet({ value: { harness: "codex", model: "remote/opus", effort: null } });
+  expect(screen.getByText(/current choice/)).toBeTruthy();
+  expect(screen.getByText(/turned off in Library/)).toBeTruthy();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Use this agent" }).disabled).toBe(true);
+  expect(screen.queryByRole("group", { name: "Runs in" })).toBeNull();
+  chooseModel("Claude Opus 5.5 · fixed");
+  expect(screen.queryByText(/current choice/)).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Use this agent" }).disabled).toBe(false);
+  mounted.unmount();
+  addSharedRoute(true, true);
+  mountSheet();
+  chooseModel("Claude Opus 5.5 · fixed");
+  expect(runsIn().getByRole("button", { name: "Alternate tool" })).toBeTruthy();
+});
+
+it("does not count a tool that cannot run this task mode as an alternate route", () => {
+  addSharedRoute();
+  app.session.state.set(s => ({ ...s, harnesses: s.harnesses.map(h => h.kind === "codex" ? {
+    ...h,
+    modes: [{ mode: "plan", availability: { state: "unsupported", reason: "The alternate tool can’t plan here." }, enforcement: "Unavailable" }],
+  } : h) }));
+  mountSheet({ mode: "plan" });
+  chooseModel("Claude Opus 5.5 · fixed");
+  expect(screen.queryByRole("group", { name: "Runs in" })).toBeNull();
+  expect(screen.getByText(/The alternate tool can’t plan here/)).toBeTruthy();
+});
+
+function readyAntigravity() {
+  app.session.state.set(s => ({ ...s, harnesses: s.harnesses.map(h => h.kind === "antigravity" ? { ...h, installed: { state: "available" } } : h.kind === "claude_code" ? {
+    ...h,
+    models: [...h.models, { id: "claude-sonnet-4-6", label: "Claude Sonnet 4.6", suggested_for_computer_use: false, is_default: false, details: { alias: false, default_effort: "high", efforts: [{ id: "high", label: "High" }] } }],
+    model_identities: { ...h.model_identities, "claude-sonnet-4-6": { key: "anthropic:claude-sonnet-4-6", maker_tool: "claude_code", hidden_by_default: false, show_route: null } },
+  } : h) }));
+}
+
+it("offers Antigravity’s own models and keeps its Claude routes hidden until Library shows them", async () => {
+  readyAntigravity();
+  const mounted = mountSheet();
+  fireEvent.click(screen.getByRole("button", { name: "All models" }));
+  const everyModel = () => [...modelNames(), ...within(screen.getByRole("group", { name: "More models" })).getAllByRole("button").map(button => button.textContent)];
+  expect(everyModel()).toContain("Default model · Antigravity");
+  expect(everyModel()).toContain("GPT-OSS 120B (Medium)");
+  expect(everyModel().filter(name => /Thinking/.test(name ?? ""))).toEqual([]);
+  chooseModel("Claude Sonnet 4.6 · fixed");
+  expect(screen.queryByRole("group", { name: "Runs in" })).toBeNull();
+  chooseModel("Gemini 3.8 Flash");
+  expect(efforts().getAllByRole("button").map(button => button.textContent)).toEqual(expect.arrayContaining(["Low", "Medium", "High"]));
+  fireEvent.click(efforts().getByRole("button", { name: "Low" }));
+  fireEvent.click(screen.getByRole("button", { name: "Use this agent" }));
+  await tick();
+  expect(mounted.onChange).toHaveBeenCalledWith(expect.objectContaining({ harness: "antigravity", model: "gemini-3.8-flash", effort: "low" }));
+  mounted.unmount();
+  app.session.state.set(s => ({ ...s, harnesses: s.harnesses.map(h => h.kind === "antigravity" ? {
+    ...h, model_identities: { ...h.model_identities, "claude-sonnet-4-6": { ...h.model_identities!["claude-sonnet-4-6"]!, show_route: true } },
+  } : h) }));
+  mountSheet();
+  chooseModel("Claude Sonnet 4.6 · fixed");
+  expect(runsIn().getByRole("button", { name: "Claude Code" }).getAttribute("aria-pressed")).toBe("true");
+  expect(runsIn().getByRole("button", { name: "Antigravity" })).toBeTruthy();
 });

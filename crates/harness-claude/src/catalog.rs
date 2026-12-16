@@ -37,14 +37,15 @@ const LISTING: &str = "ophio-models";
 /// or tools.
 pub(crate) async fn listed(binary: &Path) -> Option<Vec<Listed>> {
     let binary = binary.to_owned();
-    let check = ports::claude_checks::run(crate::io::check_home(&binary), async move {
-        listed_owned(&binary).await
-    });
-    tokio::time::timeout(Duration::from_secs(10), check)
-        .await
-        .ok()?
-        .ok()
-        .flatten()
+    // Ten seconds from when the listing starts, not counting a wait for
+    // another check to finish.
+    ports::claude_checks::run_within(
+        crate::io::check_home(&binary),
+        Duration::from_secs(10),
+        async move { listed_owned(&binary).await },
+    )
+    .await
+    .flatten()
 }
 
 async fn listed_owned(binary: &Path) -> Option<Vec<Listed>> {

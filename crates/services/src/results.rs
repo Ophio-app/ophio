@@ -282,30 +282,39 @@ impl CompanionHub {
     }
 }
 
-async fn git_read(path: &str, args: &[&str]) -> Option<(bool, Vec<u8>)> {
+/// What a read-only `git` command printed.
+enum GitRead {
+    /// It finished, successfully or not, printing these bytes.
+    Done(bool, Vec<u8>),
+    /// It printed more than the limit, and was stopped.
+    Longer,
+}
+
+async fn git_read(path: &str, args: &[&str], limit: usize) -> Option<GitRead> {
     use tokio::io::AsyncReadExt;
-    let mut command = crate::git::read_only(path);
+    let repository = crate::git::Repository::open(path.as_ref()).await?;
+    let mut command = repository.command();
     command.args(args);
     let mut child = containment::inherit::tokio_spawn(&mut command).ok()?;
     let mut stdout = child.stdout.take()?;
     let result = tokio::time::timeout(std::time::Duration::from_secs(2), async {
         let mut bytes = Vec::new();
         (&mut stdout)
-            .take(4097)
+            .take(limit as u64 + 1)
             .read_to_end(&mut bytes)
             .await
             .ok()?;
-        if bytes.len() > 4096 {
-            return None;
+        if bytes.len() > limit {
+            return Some(GitRead::Longer);
         }
         let status = child.wait().await.ok()?;
-        Some((status.success(), bytes))
+        Some(GitRead::Done(status.success(), bytes))
     })
     .await
     .ok()
     .flatten();
-    // Also reap a process whose output was truncated or whose deadline elapsed.
-    if result.is_none() {
+    // Also reap a process whose output was cut short or whose deadline elapsed.
+    if !matches!(result, Some(GitRead::Done(..))) {
         let _ = child.kill().await;
         let _ = child.wait().await;
     }
@@ -315,7 +324,11 @@ pub(crate) async fn repository_revision(
     path: &str,
     at: protocol::time::Timestamp,
 ) -> Option<RepositoryRevision> {
-    let (success, bytes) = git_read(path, &["rev-parse", "--verify", "HEAD"]).await?;
+    let Some(GitRead::Done(success, bytes)) =
+        git_read(path, &["rev-parse", "--verify", "HEAD"], 4096).await
+    else {
+        return None;
+    };
     let commit = std::str::from_utf8(&bytes).ok()?.trim();
     if !success
         || !matches!(commit.len(), 40 | 64)
@@ -323,12 +336,18 @@ pub(crate) async fn repository_revision(
     {
         return None;
     }
+    // A single file named is enough: a tree with thousands of changes is
+    // dirty, not of unknown state.
     let mut dirty = Some(false);
     for args in [&crate::git::CHANGED[..], &crate::git::UNTRACKED] {
-        dirty = match (dirty, git_read(path, args).await) {
-            (Some(earlier), Some((true, bytes))) => Some(earlier || !bytes.is_empty()),
+        dirty = match git_read(path, args, 0).await {
+            Some(GitRead::Longer) => Some(true),
+            Some(GitRead::Done(true, _)) => dirty,
             _ => None,
         };
+        if dirty != Some(false) {
+            break;
+        }
     }
     Some(RepositoryRevision {
         commit: commit.into(),

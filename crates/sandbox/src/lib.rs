@@ -10,6 +10,10 @@ use std::path::PathBuf;
 #[cfg(target_os = "linux")]
 use std::sync::{Arc, OnceLock};
 
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod antigravity;
+#[cfg(target_os = "linux")]
+mod antigravity_sign_in;
 #[cfg(target_os = "linux")]
 mod disk;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
@@ -43,6 +47,10 @@ pub fn program_paths(
     }
 }
 #[cfg(any(target_os = "linux", target_os = "macos"))]
+mod backoff;
+mod leftovers;
+pub use leftovers::sweep_leftovers;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
 mod own;
 #[cfg(any(target_os = "linux", target_os = "macos"))]
 mod program;
@@ -60,24 +68,71 @@ mod sign_in;
 #[allow(unsafe_code)]
 mod sys;
 
+/// T3 Code stores its databases, secrets and server state under userdata or
+/// dev, and its provider cache under caches. Leave worktrees as ordinary code.
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+fn t3_private_paths(home: &std::path::Path, configured: Option<&str>) -> Vec<PathBuf> {
+    let mut roots = vec![home.join(".t3")];
+    if let Some(path) = configured.map(str::trim).filter(|path| !path.is_empty()) {
+        if path == "~" {
+            roots.push(home.to_owned());
+        } else if let Some(rest) = path.strip_prefix("~/").or_else(|| path.strip_prefix("~\\")) {
+            roots.push(home.join(rest));
+        } else if let Ok(path) = std::path::absolute(path) {
+            roots.push(path);
+        }
+    }
+    // A T3 home set to the person's home itself would hide ordinary folders
+    // such as ~/dev, so only a dedicated folder is masked.
+    roots.retain(|root| root != home);
+    roots.sort();
+    roots.dedup();
+    roots
+        .into_iter()
+        .flat_map(|root| ["userdata", "dev", "caches"].map(|folder| root.join(folder)))
+        .collect()
+}
+
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
+mod t3_tests {
+    use std::path::Path;
+
+    #[test]
+    fn a_t3_home_set_to_the_persons_home_does_not_hide_their_folders() {
+        let home = Path::new("/home/you");
+        let paths = super::t3_private_paths(home, Some("~"));
+        assert_eq!(paths.len(), 3);
+        assert!(paths.iter().all(|path| path.starts_with("/home/you/.t3")));
+        assert!(!paths.contains(&home.join("dev")));
+        let custom = super::t3_private_paths(home, Some("~/t3-data"));
+        assert!(custom.contains(&home.join("t3-data/dev")));
+    }
+}
+
 pub mod checks;
 
 mod on_windows;
 pub use on_windows::NoWindowsSandbox;
 
-/// Install the shim alongside the ophio program, or supply its absolute path.
+/// Runs agents in bubblewrap. [`Bubblewrap::new`] takes the shim's absolute
+/// path; the shim is installed alongside the ophio program.
 #[cfg(target_os = "linux")]
 #[derive(Debug)]
 pub struct Bubblewrap {
     shim: PathBuf,
+    /// The shim as it was when the companion started, which is the one the
+    /// computer itself runs: see [`linux::LinuxSandbox::holding_shim`].
+    held_shim: Option<Arc<std::fs::File>>,
     probe: OnceLock<Availability>,
     disk: Option<Arc<DiskBudget>>,
 }
 #[cfg(target_os = "linux")]
 impl Bubblewrap {
     pub fn new(shim: impl Into<PathBuf>) -> Self {
+        let shim = shim.into();
         Self {
-            shim: shim.into(),
+            held_shim: std::fs::File::open(&shim).ok().map(Arc::new),
+            shim,
             probe: OnceLock::new(),
             disk: None,
         }
@@ -88,19 +143,40 @@ impl Bubblewrap {
     }
 }
 #[cfg(target_os = "linux")]
-impl Default for Bubblewrap {
-    fn default() -> Self {
-        let path = std::env::current_exe()
-            .unwrap_or_default()
-            .with_file_name("ophio-sandbox-shim");
-        Self::new(path)
-    }
-}
-#[cfg(target_os = "linux")]
 #[async_trait::async_trait]
 impl Sandboxes for Bubblewrap {
     fn availability(&self) -> Availability {
         self.probe.get_or_init(|| probe(&self.shim)).clone()
+    }
+    fn helper_availability(&self, harness: protocol::capability::HarnessKind) -> Availability {
+        let sandbox = self.availability();
+        if !sandbox.is_available() {
+            return sandbox;
+        }
+        // Antigravity's helper is given part of the person's Google sign-in
+        // as it starts, as a limited chat is, so there is no file to find.
+        if harness != protocol::capability::HarnessKind::Antigravity
+            && linux::helper_login(harness).is_err()
+        {
+            return Availability::Unsupported { reason: "Sign in to the native tool using its local sign-in file to use it for read-only helpers.".into() };
+        }
+        Availability::Available
+    }
+    fn create_helper(&self, spec: SandboxSpec) -> Result<Arc<dyn Sandbox>, HarnessError> {
+        if !self.helper_availability(spec.harness).is_available() {
+            return Err(error("read-only helper sandbox unavailable"));
+        }
+        Ok(Arc::new(
+            linux::LinuxSandbox::helper(spec, self.shim.clone(), self.disk.clone())?
+                .holding_shim(self.held_shim.clone()),
+        ))
+    }
+    fn sweep(&self, states: &std::path::Path) {
+        linux::sweep(states);
+        leftovers::sweep_states(states);
+    }
+    fn settle(&self, state: &std::path::Path) -> std::io::Result<()> {
+        linux::settle(state)
     }
     fn create(&self, spec: SandboxSpec) -> Result<Arc<dyn Sandbox>, HarnessError> {
         if spec.reach.unrestricted() {
@@ -112,11 +188,10 @@ impl Sandboxes for Bubblewrap {
                 self.availability()
             )));
         }
-        Ok(Arc::new(linux::LinuxSandbox::with_disk_budget(
-            spec,
-            self.shim.clone(),
-            self.disk.clone(),
-        )?))
+        Ok(Arc::new(
+            linux::LinuxSandbox::with_disk_budget(spec, self.shim.clone(), self.disk.clone())?
+                .holding_shim(self.held_shim.clone()),
+        ))
     }
 }
 fn error(message: impl ToString) -> HarnessError {

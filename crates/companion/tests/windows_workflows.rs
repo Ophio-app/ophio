@@ -503,6 +503,8 @@ async fn workflow(use_pipe: bool) {
         Command::CheckPreview {
             preview_id,
             start: false,
+            shown: None,
+            warned: None,
         },
     )
     .await;
@@ -861,6 +863,7 @@ async fn phone_project_roundtrip(client: &mut support::Client, project: &std::pa
         Query::Snapshot {
             reads_withheld: Some(true),
             account_items: true,
+            schedule_digest: false,
         },
     )
     .await
@@ -883,6 +886,7 @@ async fn phone_project_roundtrip(client: &mut support::Client, project: &std::pa
         Query::Snapshot {
             reads_withheld: Some(true),
             account_items: true,
+            schedule_digest: false,
         },
     )
     .await
@@ -1030,6 +1034,7 @@ async fn fat32_phone_workflow() {
         Query::Snapshot {
             reads_withheld: Some(true),
             account_items: true,
+            schedule_digest: false,
         },
     )
     .await

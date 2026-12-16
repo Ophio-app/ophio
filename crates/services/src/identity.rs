@@ -218,6 +218,26 @@ impl CompanionHub {
             answer: receiver,
         })
     }
+    /// When the open window closes, while one is open, and whether a request
+    /// waits in it.
+    pub(crate) fn open_window(
+        &self,
+        caller: &Caller,
+    ) -> Result<Option<(Timestamp, bool)>, ProtocolError> {
+        owner_answers(caller)?;
+        let now = self.inner.clock.now();
+        let Some(ticket) = self.read(|r| r.get::<Ticket>("meta", "pairing"))? else {
+            return Ok(None);
+        };
+        if ticket.expires <= now {
+            return Ok(None);
+        }
+        let waiting = self
+            .waiting_pairing()
+            .as_ref()
+            .is_some_and(|w| !w.lapsed(now));
+        Ok(Some((ticket.expires, waiting)))
+    }
     pub(crate) fn pairing_prompt(
         &self,
         caller: &Caller,

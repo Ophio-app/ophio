@@ -3,6 +3,74 @@
 Each public release of Øphio is listed here, newest first. A release's version
 matches the `vX.Y.Z` tag on the commit it was built from.
 
+## 0.4.0 — scheduled tasks, Chat results and help with the screen
+
+Ask for a weekly check once, or start several tasks in a chat and come back
+there for the results. [What's new](docs/whats-new.md) shows where to find
+these features.
+
+**Before updating from 0.3.0**, [back up the computer's data and
+settings](docs/upgrading.md#going-back-to-030) so you have a way back.
+0.3.0 can't read some records made when you use Antigravity. Update the
+computer first, then choose **Settings › Versions › Update now** on Android.
+[The upgrade guide](docs/upgrading.md#updating-to-040) explains what works
+while the versions differ.
+
+### New
+
+- **[Scheduled tasks](docs/scheduled-tasks.md).** Repeat a finished task,
+  choose a template or review a schedule suggested in Chat. Check a project's
+  dependencies every Monday or get a morning briefing. Each run has a receipt.
+  Øphio groups overnight results into one morning alert, but still tells you
+  right away when a run needs an answer. The computer must be awake, and
+  runs that use an agent count toward that agent's usage.
+- **Results in Chat.** Start [tasks across projects](docs/suggested-work.md)
+  in order. Pictures, clips and live pages appear in the conversation as
+  they're ready. When the work ends, the agent reports what it finished and
+  what still needs you. You can also give a chat a goal to pursue until it
+  finishes or you stop it.
+- **Continue from the computer.** Pick up a Claude Code or Codex conversation
+  from **On your computer** in Chat. Øphio works on a copy; later messages in
+  the original don't change that copy.
+- **More choice of agents.** Use Google's [Antigravity](docs/accounts.md#antigravity)
+  for Chat and tasks. Install it separately. **Library › Models and helpers**
+  lets you choose which models appear and which helpers each may use.
+- **[Show me](docs/desktop-help.md).** Review a screenshot before asking
+  where to click. While an agent works on your desktop, correct it by voice
+  or text without stopping the run. A correction isn't a pause: keep watching
+  and take over if you need to.
+- **[Alerts when away](docs/alerts-when-away.md).** Android can receive
+  encrypted alerts through a UnifiedPush server you choose when it can't
+  reach the computer directly. This is off by default. The server can see
+  delivery information but not the contents of the alert.
+
+### Improved and fixed
+
+- Receipts highlight repeated failures even when the final step succeeded.
+  Chat keeps your place when reconnecting and saves drafts more reliably
+  when Android closes the app. A failed share no longer blocks later sends.
+- Android web previews support motion readings and screen orientation locks.
+  When a phone and computer need different versions, **Check updates** takes
+  you to the right computer. Android 17 asks for local network access when
+  connecting over Wi-Fi.
+- Updated how Øphio reads Git projects and protects settings in Library,
+  file transfers and browser downloads. Limited chats separate sign-in
+  files from the originals. More actions that require a person's decision
+  are refused to programs started by agents.
+- Updated libraries used to read web addresses, handle structured messages,
+  check signatures and encrypt alerts. No new pairing or keys are needed.
+- **Agent logins** asks you to accept a [revised notice](docs/agent-logins.md)
+  before agents can use saved logins again. The logins are kept. When secure
+  storage is unavailable, Øphio may keep passwords and setup keys in an
+  unencrypted file. Pairing now explains that **Tasks** can give an agent
+  full access to your computer, even without **Terminal** permission.
+
+### Availability
+
+The beta targets Android on 64-bit ARM and Linux on x86-64. Windows 11 on
+x86-64 and Apple silicon Macs remain experimental. There is no iPhone or
+app store download in this release. See [support and testing limits](SUPPORT.md).
+
 ## 0.3.0 — chat across projects, checks after each task, split view
 
 This release is for Android and Linux, with an experimental,

@@ -9,6 +9,23 @@ use std::{
     time::Duration,
 };
 
+/// Whether the intake ever said it had report `id`.
+fn reached_intake(r: &store::Read<'_>, id: ReportId) -> store::Result<bool> {
+    Ok(r.get::<ReportSummary>(SUMMARY, id)?.is_some_and(|summary| {
+        // The release feed can mark even a queued report Fixed. A receipt
+        // or poll is conclusive, as are intake-only states on older reports.
+        summary.checked_at.is_some()
+            || summary.history.iter().any(|change| {
+                !matches!(
+                    change.status,
+                    ReportProgress::Queued
+                        | ReportProgress::Fixed { .. }
+                        | ReportProgress::Withdrawn
+                )
+            })
+    }))
+}
+
 pub(super) fn base_url(value: &str) -> Result<url::Url, ProtocolError> {
     let url = url::Url::parse(value)
         .map_err(|_| error(ErrorCode::InvalidRequest, "Invalid report intake URL"))?;
@@ -32,6 +49,8 @@ pub(super) fn base_url(value: &str) -> Result<url::Url, ProtocolError> {
 enum Failure {
     Unreachable,
     Paused,
+    /// The intake has no such report from this computer.
+    NotFound,
 }
 impl CompanionHub {
     fn reporter_key(&self) -> Result<ed25519_dalek::SigningKey, Failure> {
@@ -146,6 +165,9 @@ impl CompanionHub {
                         .is_some_and(|v| v.get("paused") == Some(&true.into()))
             {
                 return Err(Failure::Paused);
+            }
+            if status == reqwest::StatusCode::NOT_FOUND {
+                return Err(Failure::NotFound);
             }
             return Err(Failure::Unreachable);
         }
@@ -374,22 +396,27 @@ impl CompanionHub {
                                 self.write(|tx| {
                                     let mut summary: ReportSummary =
                                         tx.read().require(SUMMARY, report_id)?;
-                                    if summary.status() != ReportProgress::Withdrawn
-                                        && summary.status() != receipt.status
-                                    {
+                                    // Even if the person withdrew while we were sending,
+                                    // remember the receipt without reopening the report.
+                                    summary.checked_at = Some(self.inner.clock.now());
+                                    let changed = summary.status() != ReportProgress::Withdrawn
+                                        && summary.status() != receipt.status;
+                                    if changed {
                                         summary.history.push(StatusChange {
                                             status: receipt.status,
                                             at: now,
                                         });
-                                        tx.put(SUMMARY, report_id, &summary)?;
+                                    }
+                                    tx.put(SUMMARY, report_id, &summary)?;
+                                    if changed {
                                         sync_attention(
                                             tx,
                                             &summary,
                                             now,
                                             summary.status().alerts(),
                                         )?;
-                                        tx.emit(Event::ReportsChanged {})?;
                                     }
+                                    tx.emit(Event::ReportsChanged {})?;
                                     Ok(())
                                 })?;
                                 Ok(())
@@ -414,6 +441,13 @@ impl CompanionHub {
                     match self.post::<StatusResponse>(PATH_WITHDRAW, withdraw).await {
                         Ok(r) => {
                             self.apply_report_updates(r)?;
+                            Ok(())
+                        }
+                        // A report the intake never acknowledged and doesn't
+                        // have never left this computer: nothing to withdraw.
+                        Err(Failure::NotFound)
+                            if !self.read(|r| reached_intake(r, withdraw.report_id))? =>
+                        {
                             Ok(())
                         }
                         Err(e) => Err(e),

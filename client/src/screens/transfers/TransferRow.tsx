@@ -9,7 +9,7 @@ import {
   X,
 } from "lucide-react";
 import type { TransferRecord } from "../../protocol/types";
-import type { TransferJob } from "./manager";
+import { transferPhase, type TransferJob } from "./manager";
 import { Button } from "../../design/Button";
 import { Age } from "../../design/Age";
 import { Notice } from "../../design/Notice";
@@ -65,11 +65,8 @@ export function TransferRow({
       job?.direction ??
       (record?.direction === "phone_to_host" ? "upload" : "download"),
     Icon = direction === "upload" ? ArrowUpFromLine : ArrowDownToLine;
-  // The computer's record decides this one: nothing on the phone can.
-  const checking = record?.state.state === "reconciliation_required";
-  const phase = checking
-      ? "reconciliation_required"
-      : (job?.phase ?? record?.state.state ?? "unknown"),
+  const phase = transferPhase(job, record),
+    checking = phase === "reconciliation_required",
     complete = phase === "completed",
     name = transferName(
       job?.name ?? record?.name,
@@ -90,9 +87,8 @@ export function TransferRow({
     "pending",
   ].includes(phase);
   const hostPath = record?.host_path ?? job?.hostPath;
-  const published = record?.publication
-    ? publicationPath(record.publication)
-    : null;
+  const publication = record?.publication ?? job?.publication;
+  const published = publication ? publicationPath(publication) : null;
   const cleared = phase === "cancelled" && !!published;
   // An upload its connection interrupted continues by itself.
   const status = job?.interrupted

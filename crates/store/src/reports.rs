@@ -8,6 +8,8 @@ pub const SUMMARY: &str = "report_summary";
 pub const BUNDLE: &str = "report_bundle";
 pub const QUEUE: &str = "report_queue";
 pub const META: &str = "reports";
+/// Who sent each report, by its id: the `Principal` that submitted it.
+pub const FILER: &str = "report_filer";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum Delivery {

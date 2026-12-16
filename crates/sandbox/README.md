@@ -33,12 +33,30 @@ namespace, obtained with `NS_GET_USERNS`. Bubblewrap's final user namespace may
 be a child of that owner; entering it instead makes mount changes fail with
 EPERM. Agent processes have no mount capabilities in the owning namespace.
 
+The agent owns the empty folders bubblewrap builds around its mounts, so it
+can rename them and leave links behind. A change therefore never looks a mount
+up by its path, and never runs a program inside the sandbox. Once bubblewrap
+has finished building the sandbox (it reports its pid first, so the companion
+waits until that process has dropped its last capability) and before the agent
+is let go, the companion holds open the folder each changeable candidate is
+mounted in. A change is a forked copy of the companion that joins the
+namespaces and makes one `umount2` or `mount_setattr` call on that held folder
+and the mount's own name, without following links. A mount point can't itself
+be renamed or replaced while it is mounted.
+
 For disjoint candidates, uncovering a read grant and toggling read/write happen
 in the same mount namespace, without replacing the agent or its current turn.
+The change reaches every mount below the candidate, so a candidate the sandbox
+placed something of its own inside (a file shown read-only, the agent's
+settings folder or a program under Home) changes only when the turn ends:
+those keep the access they were given.
 The CONNECT proxy applies internet changes to new and existing tunnels. It
-refuses loopback, private and link-local destinations even when internet is on.
-Internet off admits only the configured provider hosts, on port 443. Network
-access that bypasses the proxy has no route out of the private network namespace.
+refuses loopback and link-local destinations. Access to private networks
+also requires the local network grant. **Internet off is not offline**: the
+proxy still permits the selected provider's hosts on port 443. Programs in
+the chat can use those connections too. The proxy checks destinations, not
+what data is sent. Network isolation also depends on the operating system
+and does not cover requests made on a program's behalf by another service.
 
 Read revocation, whole-computer changes, newly registered folders, nested mount
 changes and an open writer preventing a read-only remount return `NeedsRestart`.
@@ -53,10 +71,66 @@ This is filesystem and network isolation, not a VM or a defense against kernel
 vulnerabilities. Runtime system directories (`/usr`, libraries, `/etc`, and
 package metadata used by executable wrappers), synthetic `/dev` and `/proc`,
 temporary space, the conversation's scratch directory, explicitly required
-executable files, and its own provider credential file are available in addition
-to project grants. A hidden candidate appears empty; its name is not secret.
+executable files, and supported provider credential files are available in
+addition to project grants. A hidden candidate appears empty; its name is not secret.
 Read-only mounts prevent writes; they do not prevent an interpreter from reading
 and executing code. No semantic claim about arbitrary computation is made.
+
+On Linux the person's Claude Code or Codex sign-in file is never mounted into
+the sandbox. A run is given a copy, owner-only, in the conversation's own
+settings folder (`src/sign_in.rs`), of only the part its agent signs in with:
+Codex's whole `auth.json`, and Claude Code's own sign-in from
+`.credentials.json` without the sign-ins it keeps there for MCP servers and
+other services. Every second while the run lasts, a chat's or a managed
+helper's, Øphio brings the copy and the person's file into step. A renewal the
+run made goes back, under a lock on the person's folder and only while the
+person's file still holds, in the run's own part, the sign-in the run was last
+given; the rest of that file may have changed meanwhile and stays as it is
+now. It goes only into the part it renews (`src/sign_in_shape.rs`): a Codex
+renewal must name the same ChatGPT account and person as the person's file, in
+the file and in its tokens, and bring a new access token with a new renewal
+token (the id token may stay, as Codex keeps the old one when a renewal brings
+none), and a Claude Code renewal must be a whole Claude sign-in.
+Anything else the run leaves there is refused and logged, and a copy changed
+only outside its sign-in is taken as it is. Claude Code's file names no
+account, so a run could still put in its place a Claude sign-in for another
+account. Codex's renewal token names none either, and its tokens are read
+without checking OpenAI's signature, so an agent that set out to could pair a
+made-up access token naming the person's account with a renewal token for
+another account. The rest of the person's file can't be changed. A sign-in the
+person's file gained meanwhile, from the person or another conversation's run,
+replaces the copy, so runs at once never hold a renewal token another run
+has already used; a helper's answer is cleared of every sign-in its copy held,
+kept in memory so its state folder can go first. The end of the run carries the
+last renewal back and removes the copy. If Øphio stops first, or a helper's
+renewal can't go back as it ends, the note `state/sign-in-given` (digests of the
+run's part of the person's file and of the copy, and the person's file's path)
+lets Øphio's next start carry the renewal back from `state/native`, where a chat
+and a helper alike keep the copy, and remove it. A helper's state folder is kept
+until then, but no longer than a week after the helper last changed it: a
+person's sign-in file that can't be read or replaced for that long needs a new
+sign-in anyway.
+
+On Linux an agent can't connect to a Unix socket made outside its sandbox,
+such as Docker's, an SSH or GnuPG agent's, or SSH connection sharing's, even
+where it can read the folder that holds it: the program listening there would
+act as the person. Where the kernel has Landlock ABI 9 or later, the shim
+starts the agent with Landlock's `RESOLVE_UNIX` right handled
+(`src/sys_sockets.rs`), so the kernel refuses every pathname socket made
+outside the agent's own processes, while sockets the agent's programs make
+still work. Sockets Øphio puts in the sandbox on purpose, such as the tool
+bridge's, stay reachable, and the shim's own forwarding to the relay runs
+outside that limit. The same rules grant moving and linking files between
+folders everywhere, which Landlock would otherwise refuse, so builds and
+`git mv` work as before. On older kernels the folders that commonly hold such
+sockets (`~/.ssh`, `~/.gnupg`, `~/.docker`, `~/.colima`, `~/.lima`, `~/.rd`,
+`~/.1password`, and LXD's and Incus's) are hidden, and sockets right in the
+home folder (such as Bitwarden's SSH agent's) are covered, wherever the run
+could read them, unless the person granted one of them, or a folder inside
+one, on its own. A socket elsewhere, or made during the run in a folder not
+hidden, is reachable on those kernels. `/run` and
+`/tmp` are the sandbox's own, and abstract sockets stay behind its separate
+network.
 
 Ophio data and configuration are masked. Only this run's explicit scratch/files
 are restored. Each conversation has isolated provider configuration, databases
@@ -64,10 +138,11 @@ and history; global hooks, plugins, MCP configuration and other conversations'
 transcripts are not mounted. The person's own instructions and skills
 (`src/setup.rs`: Claude Code's `CLAUDE.md`, `rules/` and `skills/` but not
 `skills/synced/`; Codex's `AGENTS.md`, `AGENTS.override.md` and `skills/` but
-not `.system`) are shared read-only into that configuration: bind mounts on
+not `.system`; Antigravity's `GEMINI.md`, `AGENTS.md`, `config/skills/` and an
+exclusions-only `config/skills.json`) are shared read-only into that configuration: bind mounts on
 Linux, links the Seatbelt profile reads through on a Mac. A source is resolved
 through at most one link, must be the right kind of thing, and must not be,
-hold or sit inside anything private, either agent's settings folder (other
+hold or sit inside anything private, a provider's settings folder (other
 than its own place there), `/`, the home folder or a folder above the working
 folder. It is checked by `O_NOFOLLOW` opens and held open for the run; on Linux
 the shim compares device and inode at each mount point before it starts the
@@ -99,10 +174,90 @@ placed, and the agent then reads its own content under that name. Seatbelt's
 real-path rules guarantee only that it can read nothing it wasn't already
 allowed to. Names with control characters,
 and a settings path that isn't plain text, are refused so the check list
-stays exact. Refusals are skipped and logged once, by name only. Only a requested native session is imported, and
-only the reported session's transcript is exported after containment ends, so
-later unrestricted turns can resume it. Host credential contents are never
-inspected or copied by the sandbox.
+stays exact. Refusals are skipped and logged once, by name only. For Claude
+Code and Codex, only a requested native session is imported, and only the
+reported session's transcript is exported after containment ends, so later
+unrestricted turns can resume it.
+
+Antigravity chats with folder and internet limits run on Linux with the
+person's Google sign-in. agy keeps that sign-in in the desktop keyring
+(`service=gemini`, `username=antigravity`), or in
+`antigravity-cli/antigravity-oauth-token` in its settings folder when it finds
+no keyring. The sandbox never has the session bus: `DBUS_SESSION_BUS_ADDRESS`
+is unset and `/run` is empty inside, so neither the keyring nor any other
+program on the desktop can be reached. Instead `src/antigravity_sign_in.rs`
+reads the one item outside, only for a run under the account's own home, and
+gives the run an owner-only copy in the conversation's `state/native`, where
+agy looks for its file. The copy holds the access token alone, with its type
+and expiry: never the renewal (refresh) token, which would outlast the chat
+and, with the scopes agy asks for, reach more of the person's Google account
+than the chat needs. A link, a second name or a folder planted there is moved
+aside or replaced, never followed. The keyring is only read, never written,
+and never asked to unlock: a locked keyring refuses the run with a reason
+rather than raising a prompt.
+
+An access token lasts an hour, and agy renews one only once it has run out,
+so the keyring's token is often close to its end. When less than 55 minutes
+are left, the sandbox renews it before the run starts, outside the sandbox,
+the way agy itself does: it runs agy's own account check (`agy acp
+--disable-telemetry`, starting a session and stopping it, no prompt) against a
+private folder that holds the full sign-in marked as expired, with
+the home pointed there, no session bus (its address is a path under
+`/dev/null`, short and impossible to listen on, as the private folder is too
+deep for a socket path to be sure to fit), no self-update and only the network
+settings of Øphio's environment. agy renews the token in that file, the
+sandbox takes the new access token from it and deletes the folder. The folder
+is made in the conversation's state folder, so one Øphio stopped before
+deleting is removed when it next starts. Nothing
+is cached and nothing goes back: the keyring and the person's own file stay
+as they were, and Google keeps the renewal token the same (checked with agy
+1.5.13), so the next run renews afresh. `agy models` would also renew, but
+it has no switch for telemetry, so it isn't used. If the renewal fails, a
+token with a few minutes left is still given; otherwise the run is refused
+with a reason. An access token that runs out during a turn makes agy refuse
+its next request; the chat says the sign-in ran out and that sending the
+message again renews it, and doesn't tell the person to sign in again.
+
+The copy is removed when the run ends, when it fails to start (whatever the
+reason, including refused settings), and before a new one is written; the
+companion also sweeps copies an unfinished run left when it starts. With the
+internet off the proxy allows only the model hosts: the sandbox has no use
+for Google's renewal host, `oauth2.googleapis.com`, and it is refused. agy
+also reaches `www.googleapis.com`, `aicode.googleapis.com` and
+`lh3.googleusercontent.com` by itself (the account's email and picture, and
+its feature switches); those are refused without telling the person, as the
+session works without them. That also means a command in the chat that tries
+those hosts is refused without a notice. The sign-in page, telemetry and
+self-update hosts stay out.
+
+The adapter checks agy's settings in the conversation's own folder before each
+run (the sandbox names it in `OPHIO_AGY_SANDBOX_GEMINI_STATE`, since inside it
+sits at the person's `~/.gemini`), as well as the person's own, and refuses a
+run set to proceed without asking. A limited chat is launched with "don't
+ask", as Claude Code and Codex are there: the adapter answers agy's
+permission requests itself, since the sandbox holds what they can do. Its
+questions still go to the person. Whenever a sandbox is attached, in any mode
+(answering a checklist runs as Ask with the sandbox too), the internet setting
+as it is now decides: with it off a request to fetch a page is declined, and a
+web search agy ran at Google, which no proxy sees, stops the turn. If agy asks
+to reach the internet with no way to decline just that once, the turn stops
+with a reason rather than the question going to the person. With the internet
+on, agy may search at Google: the chat's access already lets it reach the
+internet. Turning the internet on or off during a turn takes effect at its
+next request. agy's own "proceed in sandbox"
+setting isn't used; it names agy's sandbox, not Øphio's.
+
+Still refused, each with its reason: Antigravity with a Gemini API key in a
+limited chat, and limited Antigravity chats on a Mac. A Gemini API key reaches
+every command Antigravity runs. agy 1.5.13 takes the key only from
+`GEMINI_API_KEY`; its ACP `authenticate` also accepts one in `_meta.apiKey`, but
+then sets `GEMINI_API_KEY` in its own process environment, and no part of agy
+removes it before starting a tool, hook or MCP server. It reads no key file.
+Claude Code and Codex keep their keys out of a limited chat's commands, so
+Antigravity with a key isn't run there. Outside limits Øphio leaves the key in
+agy's environment, and the Accounts screen says that the commands it runs can
+read it. On a Mac the sandbox can't yet give agy its sign-in from the login
+keychain. Windows has no sandbox, so a limited chat never starts there.
 
 A receipt leaves out a file the agent writes only in this copy of its
 settings folder (`Sandbox::own_settings_file`, decided in `src/own.rs`), since
@@ -114,9 +269,12 @@ shared items, the transcript that is exported and Codex's `sessions/` stay
 listed, as does anything before the sandbox is built. This changes only what
 the receipt shows, not what the agent can reach.
 
-Restricted conversations do not receive the companion's host tool bridge.
+Restricted conversations can use companion tools when authorised. The
+companion applies the chat's access limits to those requests separately from
+filesystem and network isolation. Model relay runs do not get that bridge.
 Provider-hosted search and cloud connectors are disabled: those would execute
-outside the host namespace. Local shell network tools use the live proxy policy.
+outside the host namespace. Antigravity's search at Google can't be turned off
+from here; with the internet off it is declined, and stops the turn if it ran. Local shell network tools use the live proxy policy.
 Blocks reported by the proxy and absolute denied paths in native tool results
 become `Task.access_blocked` with a project match and `TaskUpserted`. Tool-output
 recognition is best effort, not a kernel audit stream.
@@ -184,7 +342,15 @@ On Linux, `cargo test -p sandbox` covers policy, history isolation and mount con
 `cargo test -p sandbox --test live -- --ignored --nocapture` additionally requires
 real user namespaces and tests nested/home masks, namespace escape attempts,
 open writers and read revocation. Run through `systemd-run --user` where the
-calling shell cannot create namespaces.
+calling shell cannot create namespaces. With `OPHIO_LIVE_AGY_BIN` set to agy,
+`the_real_antigravity_is_signed_in_in_a_limited_chat` checks that agy reports
+itself signed in inside a limited chat with the internet off, using the
+keyring's sign-in, and that its copy holds no renewal token. With
+`OPHIO_LIVE_AGY_MODE=renew` it starts from an expired access token in a home
+of its own and checks the renewal happens outside the sandbox and leaves the
+person's file as it was; with `OPHIO_LIVE_AGY_MODE=lapsed` it swaps the copy
+for an expired token and checks agy refuses at once rather than hanging. It
+sends no prompt.
 
 The services regression checks the sandbox attached to a dispatched review
 with native shell reads against synthetic permitted and private files, and
@@ -242,8 +408,9 @@ network namespaces, which makes six things different from Linux:
   an agent serves directly.
 - Nothing can be mounted over the agent's own folder. It runs with `CLAUDE_CONFIG_DIR`
   or `CODEX_HOME` set to the conversation's `native` folder, with links to its
-  history and its sign-in file. A sign-in file an agent replaces, rather than writes
-  into, is carried back when the run ends. Claude Code keeps its sign-in in the
+  history and its sign-in file. For Antigravity, the adapter passes this folder
+  with `--gemini-dir`; host history and sign-in are not shared. A sign-in file
+  an agent replaces, rather than writes into, is carried back when the run ends. Claude Code keeps its sign-in in the
   login keychain, which a sandboxed program can't reach, so it is copied into that
   folder, owner-only, for the run, and a renewed one goes back to the keychain.
   If Øphio stops before the run ends (a restart, an update, a crash), the next run

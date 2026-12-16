@@ -92,6 +92,7 @@ async fn stop_during_file_work(download: bool) {
         .submit(
             &owner,
             CommandEnvelope::new(Command::CreateTask {
+                goal: false,
                 origin: None,
                 from_chat: None,
                 project_id,
@@ -112,6 +113,7 @@ async fn stop_during_file_work(download: bool) {
                 place: None,
                 browser: None,
                 conversation: None,
+                continue_outside: None,
                 access: None,
                 github: None,
                 agent_chosen: None,

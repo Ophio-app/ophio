@@ -15,9 +15,9 @@ import zipfile
 
 from release_common import ROOT, ReleaseError, apk_signers, digest
 
-# This certificate has authenticated personal builds. It must never become the
-# protected public identity merely by copying its fingerprint into the policy.
-PERSONAL_CERTIFICATE = "a4b1d0fb6bb576729111ef5ddd6d333dfa76275710606fbfdb574ced0d9741bf"
+# Independent of the policy file and the companion: neither can substitute a
+# development certificate (or any other signer) for the official release key.
+PUBLIC_CERTIFICATE = "2df838f528a3edf7e6450eeac2b584e86820640876448cb5e2844c1cdd4b9516"
 POLICY = Path("packaging/android/public-signing.json")
 
 
@@ -32,10 +32,10 @@ def public_certificate(policy: Path) -> str:
     if not isinstance(data, dict) or data.get("schema") != 1:
         raise ReleaseError("Unsupported public signing policy")
     if data.get("certificate_sha256") is None:
-        raise ReleaseError("Public signing is not configured; complete the owner signing ceremony")
+        raise ReleaseError("Public signing is not configured; check the official certificate policy")
     certificate = sha256(data["certificate_sha256"])
-    if certificate == PERSONAL_CERTIFICATE:
-        raise ReleaseError("The personal signing certificate is forbidden for public releases")
+    if certificate != PUBLIC_CERTIFICATE:
+        raise ReleaseError("Public policy differs from the official Android release certificate")
     return certificate
 
 
@@ -47,9 +47,12 @@ def public_mode() -> bool:
 
 
 def public_build_check(root: Path) -> bool:
-    if not public_mode():
-        return False
     from release_common import personal_signing, release_certificate
+
+    if not public_mode():
+        if personal_signing():
+            release_certificate(root)  # Validate even when there is no bundled APK.
+        return False
 
     certificate = public_certificate(root / POLICY)
     if personal_signing():

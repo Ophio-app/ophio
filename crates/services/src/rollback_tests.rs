@@ -485,8 +485,15 @@ async fn version_0_2_reads_everything_this_version_stores_after_any_settings_cha
 }
 
 #[test]
-fn version_0_2_reads_suggested_work_with_needs_and_refusal() {
+fn version_0_2_reads_suggested_work_with_needs_refusal_and_scheduled_summary() {
     let report = protocol::model::RunReport {
+        scheduled: Some(protocol::model::ScheduledRunSummary {
+            headline: "Found work".into(),
+            findings: vec!["An old export is still in use".into()],
+            actions: vec![],
+            nothing_new: false,
+            cleanup: None,
+        }),
         status: protocol::model::ReportStatus::Done,
         questions: Vec::new(),
         remaining: Vec::new(),
@@ -503,6 +510,7 @@ fn version_0_2_reads_suggested_work_with_needs_and_refusal() {
             refused: Some("This cannot start as written.".into()),
             after: None,
             all_issues: false,
+            schedule: None,
         }],
     };
     let value = serde_json::to_value(report).unwrap();

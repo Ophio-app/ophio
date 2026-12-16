@@ -38,6 +38,12 @@ Plain newer versions produce no notification until this computer has been behind
 
 These notices have their own **Agent updates and new models** type in Settings › Notifications, recommended **Silent**. Tapping opens Agent apps. See [Notifications](notifications.md) for phone background behavior. Ophio does not infer that tasks are blocked from generic error text: no reliable maker-provided minimum-version signal is currently used.
 
+## When something is too old
+
+Some refusals go away once something is updated: an agent’s own program that is too old for a mode, a launch flag or a feature; Ophio on the computer that is too old for a request this device makes; or this app, when the computer won’t accept it until it is updated. Those refusals carry a marker that says which of the three needs the update. The words of the error are never read to decide this.
+
+Wherever such a refusal shows (a toast, the note in Chat when an agent didn’t start, the composer’s “Not sent” notice, Review, or the mode choices), it offers **Open updates**. For an agent, that opens Agent apps, where the agent can be updated. For Ophio on the computer or for this app, it opens Versions. Other errors keep their usual **Report** button. A computer older than this app sends no marker, so its refusals look as they did before.
+
 ## Privacy and limits
 
 Checks request public npm version documents. When a newer version is found during a check, Ophio may also request the maker’s public release notes. These requests contain no account details, task text, project names or model choices. Normal network information, including the computer’s Internet address, is visible to those services. Checking does not download an agent program or launch one to ask its version; it uses versions already observed by Ophio.

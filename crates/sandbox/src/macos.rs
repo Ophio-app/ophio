@@ -6,8 +6,8 @@
 //! internet goes through the same proxy as on Linux, whose policy can change at
 //! any time.
 use crate::{
-    error,
-    history::History,
+    antigravity, error,
+    history::{History, HistoryOutcome},
     program,
     proxy::{Policy, Proxy},
     relay::Relay,
@@ -133,6 +133,9 @@ impl ports::sandbox::Sandboxes for Seatbelt {
     fn availability(&self) -> Availability {
         self.probe.get_or_init(probe).clone()
     }
+    fn sweep(&self, states: &Path) {
+        crate::leftovers::sweep_states(states);
+    }
     fn create(&self, spec: SandboxSpec) -> Result<Arc<dyn Sandbox>, HarnessError> {
         if spec.reach.unrestricted() {
             return Err(error("unrestricted runs must not create a sandbox"));
@@ -176,17 +179,91 @@ fn canonical(path: &Path) -> Result<PathBuf, HarnessError> {
     path.canonicalize()
         .map_err(|e| error(format!("{}: {e}", path.display())))
 }
-fn normalize(mut reach: Reach) -> Result<Reach, HarnessError> {
-    reach.read = reach
-        .read
-        .iter()
-        .map(|p| canonical(p))
-        .collect::<Result<_, _>>()?;
-    reach.write = reach
-        .write
-        .iter()
-        .map(|p| canonical(p))
-        .collect::<Result<_, _>>()?;
+/// Where `path` really is, as a profile must name it: rules are matched
+/// against real paths. Only the computer's own links on the way are followed,
+/// such as `/tmp` and `/var`, which belong to its administrator and lie in
+/// no place a run may change. A run that may change a folder may also remove
+/// it and leave a link in its place, in this turn or in another chat's, which
+/// would otherwise take the next turn's rules wherever it leads, such as the
+/// person's home folder. Folders Ophio is given are real when they are
+/// chosen, so a link of the person's own is refused too. A place named this
+/// way can't be moved later either: a link made at it afterwards leads where
+/// the rule doesn't reach.
+fn pinned(path: &Path, writable: &[PathBuf]) -> Result<PathBuf, HarnessError> {
+    use std::os::unix::fs::MetadataExt;
+    use std::path::Component;
+    if !path.is_absolute() {
+        return Err(error("sandbox paths must be absolute"));
+    }
+    // What is left to walk, last first. A link followed puts where it leads
+    // in its place, which is walked by the same rule.
+    fn push(left: &mut Vec<std::ffi::OsString>, path: &Path) {
+        for component in path.components().rev() {
+            match component {
+                Component::Normal(name) => left.push(name.to_owned()),
+                Component::ParentDir => left.push("..".into()),
+                _ => {}
+            }
+        }
+    }
+    let mut left = Vec::new();
+    push(&mut left, path);
+    let mut here = PathBuf::from("/");
+    let mut links = 0;
+    while let Some(name) = left.pop() {
+        if name == ".." {
+            here.pop();
+            continue;
+        }
+        let next = here.join(&name);
+        let metadata = std::fs::symlink_metadata(&next)
+            .map_err(|e| error(format!("{}: {e}", path.display())))?;
+        if !metadata.file_type().is_symlink() {
+            here = next;
+            continue;
+        }
+        if metadata.uid() != 0 || writable.iter().any(|place| next.starts_with(place)) {
+            return Err(error(format!(
+                "{} has been replaced by a link, so Ophio won't start the chat there",
+                next.display()
+            )));
+        }
+        links += 1;
+        if links > 32 {
+            return Err(error(format!("{}: too many links", path.display())));
+        }
+        let target =
+            std::fs::read_link(&next).map_err(|e| error(format!("{}: {e}", path.display())))?;
+        if target.is_absolute() {
+            here = PathBuf::from("/");
+        }
+        push(&mut left, &target);
+    }
+    Ok(here)
+}
+
+/// The places a run may change, pinned, then every place its profile names
+/// pinned against those, so none of them is reached through a link a run
+/// could have made in any of them.
+fn pinned_all<'a>(
+    writable: impl Iterator<Item = &'a PathBuf>,
+    named: &mut [&mut Vec<PathBuf>],
+) -> Result<(), HarnessError> {
+    let writable = writable
+        .map(|path| pinned(path, &[]))
+        .collect::<Result<Vec<_>, _>>()?;
+    for paths in named {
+        **paths = paths
+            .iter()
+            .map(|path| pinned(path, &writable))
+            .collect::<Result<_, _>>()?;
+    }
+    Ok(())
+}
+
+fn normalize(mut reach: Reach, always: &[PathBuf]) -> Result<Reach, HarnessError> {
+    let writable: Vec<PathBuf> = reach.write.iter().chain(always).cloned().collect();
+    pinned_all(writable.iter(), &mut [&mut reach.read, &mut reach.write])?;
     reach.read.sort();
     reach.read.dedup();
     reach.write.sort();
@@ -226,6 +303,8 @@ struct Profile<'a> {
     write: Vec<&'a Path>,
     /// Application data, kept from even a run that may read everything.
     private: Vec<&'a Path>,
+    /// T3 Code's state, never restored by run-specific read rules.
+    t3_private: Vec<&'a Path>,
     /// Patterns for application data that may appear later under a name that
     /// isn't known yet.
     families: Vec<String>,
@@ -238,12 +317,18 @@ struct Profile<'a> {
     own: Vec<&'a Path>,
     /// Given back after `private`, to read only.
     visible: Vec<&'a Path>,
+    /// Sockets it may connect to, and do nothing else with: not remove one,
+    /// nor put another in its place for other runs to reach.
+    sockets: Vec<&'a Path>,
     /// The proxy's port, the only place on the network it may reach.
     proxy: Option<u16>,
     /// This computer's own servers too, along with the person's networks.
     loopback: bool,
     /// Model-only runs may neither reach Unix sockets nor serve host connections.
     model_only: bool,
+    /// A name only this run's profile lets a program look up, by which the
+    /// system tells which processes this run's sandbox holds.
+    marker: Option<&'a str>,
 }
 
 impl Profile<'_> {
@@ -251,6 +336,11 @@ impl Profile<'_> {
     /// and only this run's own files are given again after that.
     fn text(&self) -> String {
         let mut text = String::from(BASE);
+        if let Some(marker) = self.marker {
+            text.push_str("(allow mach-lookup (global-name ");
+            text.push_str(&quoted(Path::new(marker)));
+            text.push_str("))\n");
+        }
         let rule = |text: &mut String, rule: &str, paths: &[&Path], form: &str| {
             if !paths.is_empty() {
                 text.push('(');
@@ -299,8 +389,20 @@ impl Profile<'_> {
         );
         if !self.model_only {
             rule(&mut text, "allow network-outbound", &self.own, "subpath");
+            rule(
+                &mut text,
+                "allow network-outbound",
+                &self.sockets,
+                "literal",
+            );
         }
         rule(&mut text, "allow file-read*", &self.visible, "subpath");
+        rule(
+            &mut text,
+            "deny file-read* file-write*",
+            &self.t3_private,
+            "subpath",
+        );
         if self.whole_read {
             let mut whole = String::from("(allow file-read*)\n");
             if self.whole_write {
@@ -379,6 +481,7 @@ struct Run {
     /// What the running profile lets it reach on this computer's loopback.
     loopback: bool,
     history: Option<History>,
+    history_diverged_on_finish: bool,
     session: Option<String>,
     /// A sign-in copied for this run, and where it goes back to if it changes.
     keychain: Option<Keychain>,
@@ -416,6 +519,8 @@ struct Keychain {
 #[derive(Debug)]
 pub(crate) struct MacSandbox {
     spec: SandboxSpec,
+    /// What this run's profile names it by: see [`Sandbox::process_marker`].
+    marker: String,
     proxy: Option<Proxy>,
     relay: Option<Relay>,
     temp: tempfile::TempDir,
@@ -425,23 +530,28 @@ pub(crate) struct MacSandbox {
 
 impl MacSandbox {
     pub(crate) fn new(mut spec: SandboxSpec) -> Result<Self, HarnessError> {
-        if !matches!(spec.harness, HarnessKind::ClaudeCode | HarnessKind::Codex) {
-            return Err(error(
-                "only Claude Code and Codex provider policies are supported",
-            ));
+        if !matches!(
+            spec.harness,
+            HarnessKind::ClaudeCode | HarnessKind::Codex | HarnessKind::Antigravity
+        ) {
+            return Err(error("unsupported provider"));
         }
-        spec.cwd = canonical(&spec.cwd)?;
-        spec.reach = normalize(spec.reach)?;
+        let writable: Vec<PathBuf> = spec
+            .reach
+            .write
+            .iter()
+            .chain(&spec.always)
+            .cloned()
+            .collect();
+        let mut cwd = vec![spec.cwd.clone()];
+        pinned_all(writable.iter(), &mut [&mut cwd, &mut spec.always])?;
+        spec.cwd = cwd.pop().expect("one folder");
+        spec.reach = normalize(spec.reach, &spec.always)?;
         if spec.reach.unrestricted() {
             return Err(error("unrestricted runs must bypass sandbox creation"));
         }
         crate::sys::directories(&spec.state).map_err(error)?;
         spec.state = canonical(&spec.state)?;
-        spec.always = spec
-            .always
-            .iter()
-            .map(|p| canonical(p))
-            .collect::<Result<_, _>>()?;
         spec.candidates.extend(spec.reach.read.iter().cloned());
         spec.candidates.extend(spec.reach.write.iter().cloned());
         spec.candidates.push(spec.cwd.clone());
@@ -456,9 +566,11 @@ impl MacSandbox {
             return Err(error("candidate grants must be directories"));
         }
         if let Some(relay) = &mut spec.relay {
-            if (relay.provider == RelayProvider::Anthropic)
-                != (spec.harness == HarnessKind::ClaudeCode)
-            {
+            if !matches!(
+                (spec.harness, relay.provider),
+                (HarnessKind::ClaudeCode, RelayProvider::Anthropic)
+                    | (HarnessKind::Codex, RelayProvider::OpenAi)
+            ) {
                 return Err(error("relay provider does not match the harness"));
             }
             if spec.reach.whole_read || spec.reach.whole_write {
@@ -534,6 +646,7 @@ impl MacSandbox {
             reach: spec.reach.clone(),
             loopback,
             history: None,
+            history_diverged_on_finish: false,
             session: None,
             keychain: None,
             credentials: None,
@@ -543,6 +656,7 @@ impl MacSandbox {
         };
         Ok(Self {
             spec,
+            marker: marker()?,
             proxy,
             relay,
             temp,
@@ -551,7 +665,26 @@ impl MacSandbox {
         })
     }
 
-    fn build(&self, request: WrapRequest<'_>, run: &mut Run) -> Result<Wrapped, HarnessError> {
+    fn wrap_history(
+        &self,
+        request: WrapRequest<'_>,
+        fork: Option<&str>,
+    ) -> Result<Wrapped, HarnessError> {
+        let mut run = self.run.lock().unwrap();
+        if run.wrapped {
+            return Err(error("a sandbox is single-use; create one per run"));
+        }
+        let wrapped = self.build(request, &mut run, fork)?;
+        run.wrapped = true;
+        Ok(wrapped)
+    }
+
+    fn build(
+        &self,
+        request: WrapRequest<'_>,
+        run: &mut Run,
+        fork: Option<&str>,
+    ) -> Result<Wrapped, HarnessError> {
         let reach = run.reach.clone();
         let env = |key: &str| {
             request
@@ -569,13 +702,24 @@ impl MacSandbox {
         let (variable, default) = match self.spec.harness {
             HarnessKind::ClaudeCode => ("CLAUDE_CONFIG_DIR", ".claude"),
             HarnessKind::Codex => ("CODEX_HOME", ".codex"),
+            HarnessKind::Antigravity => (antigravity::GEMINI_DIR, antigravity::HOME_DIR),
             _ => return Err(error("unsupported provider")),
         };
-        let named_config = env(variable);
+        // Antigravity's launch adapter consumes our output marker and passes
+        // --gemini-dir. It is not an account override or an agy environment variable.
+        let named_config = if self.spec.harness == HarnessKind::Antigravity {
+            None
+        } else {
+            env(variable)
+        };
         let host_config = named_config
             .clone()
             .map_or_else(|| home.join(default), PathBuf::from);
-        if self.native.is_none() && !host_config.exists() && host_config.is_absolute() {
+        if self.native.is_none()
+            && fork.is_none()
+            && !host_config.exists()
+            && host_config.is_absolute()
+        {
             use std::os::unix::fs::DirBuilderExt;
             std::fs::DirBuilder::new()
                 .recursive(true)
@@ -588,6 +732,9 @@ impl MacSandbox {
         }
         let host_config = if self.native.is_some() {
             resolved(&host_config)
+        } else if fork.is_some() {
+            crate::sys::folder(&host_config).map_err(error)?;
+            host_config
         } else {
             canonical(&host_config)?
         };
@@ -596,13 +743,18 @@ impl MacSandbox {
         // this has no other rule to hold it.
         let mut required: Vec<PathBuf> = self.spec.private.clone();
         required.extend([
+            self.spec.state.clone(),
             home.join(".claude"),
             home.join(".codex"),
             home.join(".claude.json"),
             env("CLAUDE_CONFIG_DIR").map_or_else(|| home.join(".claude"), PathBuf::from),
             env("CODEX_HOME").map_or_else(|| home.join(".codex"), PathBuf::from),
+            home.join(antigravity::HOME_DIR),
         ]);
         required.extend(mac_private_paths(&home));
+        let t3_private = crate::t3_private_paths(&home, env("T3CODE_HOME").as_deref());
+        required.extend(t3_private.iter().cloned());
+        let t3_private: Vec<_> = t3_private.iter().flat_map(|path| spellings(path)).collect();
         let mut relay_private = Vec::new();
         if let Some(relay) = &self.spec.relay {
             relay_private.extend([
@@ -612,6 +764,7 @@ impl MacSandbox {
                 home.join(".claude"),
                 home.join(".codex"),
                 home.join(".claude.json"),
+                home.join(antigravity::HOME_DIR),
             ]);
             relay_private.extend(self.spec.given.iter().cloned());
             for variable in ["CLAUDE_CONFIG_DIR", "CODEX_HOME"] {
@@ -675,13 +828,22 @@ impl MacSandbox {
             }
             canonical(native.path())?
         } else {
-            let history = History::isolated(
-                self.spec.harness,
-                &host_config,
-                &self.spec.state,
-                &self.spec.cwd,
-                request.resume,
-            )
+            let history = match fork {
+                Some(source) => History::fork(
+                    self.spec.harness,
+                    &host_config,
+                    &self.spec.state,
+                    &self.spec.cwd,
+                    source,
+                ),
+                None => History::isolated(
+                    self.spec.harness,
+                    &host_config,
+                    &self.spec.state,
+                    &self.spec.cwd,
+                    request.resume,
+                ),
+            }
             .map_err(|e| match e.get_ref() {
                 Some(unsaved) if unsaved.is::<crate::history::Unsaved>() => error(unsaved),
                 _ => error(format!("native history: {e}")),
@@ -731,8 +893,8 @@ impl MacSandbox {
             // unfinished run left in its place doesn't keep the agent signed in.
             if run.credentials.is_none()
                 && crate::sign_in::recorded_kind(&self.spec.state) == Some(Kind::File)
+                && let Some(name) = crate::history::credential(self.spec.harness)
             {
-                let name = crate::history::credential(self.spec.harness);
                 match std::fs::symlink_metadata(host_config.join(name)) {
                     Err(e) if e.kind() == io::ErrorKind::NotFound => {
                         match crate::sys::remove_at(&root, std::ffi::OsStr::new(name), false) {
@@ -770,6 +932,8 @@ impl MacSandbox {
             history.shared = crate::setup::place(&local, &self.spec.state, shared, true);
             shared_sources.extend(history.shared.iter().map(|s| s.source.clone()));
             run.history = Some(history);
+            // Only Claude has a verified host-side Keychain-to-file bridge.
+            // Do not give an agent access to the Keychain service itself.
             if self.spec.harness == HarnessKind::ClaudeCode && run.credentials.is_none() {
                 let (keychain, kept) =
                     Keychain::copy(named_config.as_deref(), &home, &local, &self.spec.state)?;
@@ -790,7 +954,25 @@ impl MacSandbox {
             local
         };
         own.push(config.clone());
-        own.extend(self.spec.always.iter().cloned());
+        // A socket, as the tool bridge's, is only connected to. With leave to
+        // change it, a run could put its own in its place and take what other
+        // runs send there.
+        // What a place is, is read here, so one gone since it was pinned is
+        // refused rather than given as a place of the run's own.
+        let mut sockets = Vec::new();
+        for path in &self.spec.always {
+            use std::os::unix::fs::FileTypeExt;
+            match std::fs::symlink_metadata(path) {
+                Ok(metadata) if metadata.file_type().is_socket() => sockets.push(path.clone()),
+                Ok(_) => own.push(path.clone()),
+                Err(_) => {
+                    return Err(error(format!(
+                        "{} is missing, so Ophio won't start the chat there",
+                        path.display()
+                    )));
+                }
+            }
+        }
 
         let mut programs = program::files(request.program, &home)
             .map_err(|e| error(format!("agent executable: {e}")))?;
@@ -824,6 +1006,26 @@ impl MacSandbox {
             visible.push(canonical(path)?);
         }
 
+        // What is given back after private data is taken away must not hold
+        // any of it, nor a folder its kind may appear in later, wherever it
+        // was named from.
+        let families_in: Vec<PathBuf> = family_folders(&home)
+            .iter()
+            .flat_map(|folder| spellings(folder))
+            .collect();
+        for place in own.iter().chain(&visible) {
+            if private
+                .iter()
+                .chain(&families_in)
+                .any(|path| path.starts_with(place))
+            {
+                return Err(error(format!(
+                    "{} holds data Ophio keeps from agents, so Ophio won't start the chat there",
+                    place.display()
+                )));
+            }
+        }
+
         if self.relay.is_some() {
             // Check every restored path, including runtime/package folders: an
             // allow following the private deny must never restore host secrets.
@@ -833,6 +1035,7 @@ impl MacSandbox {
                 .iter()
                 .chain(&own)
                 .chain(&visible)
+                .chain(&sockets)
                 .cloned()
                 .chain(RUNTIME.iter().map(PathBuf::from))
             {
@@ -860,11 +1063,13 @@ impl MacSandbox {
             read,
             write: reach.write.iter().map(PathBuf::as_path).collect(),
             private: private.iter().map(PathBuf::as_path).collect(),
+            t3_private: t3_private.iter().map(PathBuf::as_path).collect(),
             families,
             above: above.iter().map(PathBuf::as_path).collect(),
             missing_above: missing_above.iter().map(PathBuf::as_path).collect(),
             own: own.iter().map(PathBuf::as_path).collect(),
             visible: visible.iter().map(PathBuf::as_path).collect(),
+            sockets: sockets.iter().map(PathBuf::as_path).collect(),
             proxy: self
                 .proxy
                 .as_ref()
@@ -872,6 +1077,7 @@ impl MacSandbox {
                 .or_else(|| self.relay.as_ref().map(Relay::port)),
             loopback: run.loopback,
             model_only: self.relay.is_some(),
+            marker: Some(&self.marker),
         }
         .text();
 
@@ -941,6 +1147,9 @@ impl MacSandbox {
             temp.join("xcrun_db").to_string_lossy().into_owned(),
         ));
         environment.push(("HOME".into(), home.to_string_lossy().into_owned()));
+        if self.spec.harness == HarnessKind::Antigravity && config.to_str().is_none() {
+            return Err(error("Antigravity's settings path must be valid UTF-8"));
+        }
         environment.push((variable.into(), config.to_string_lossy().into_owned()));
         // The agent's folder is this conversation's own, at its own place: its
         // links lead to its history, also its own, or out to the person's
@@ -962,12 +1171,25 @@ impl MacSandbox {
             args: vec!["-p".into(), profile.into()],
             env: environment,
             clear_env: self.spec.offline || self.relay.is_some(),
-            shared_skills: run
-                .history
-                .as_ref()
-                .is_some_and(|h| h.shared.iter().any(|s| s.relative.starts_with("skills"))),
+            shared_skills: run.history.as_ref().is_some_and(|h| {
+                h.shared.iter().any(|s| match self.spec.harness {
+                    HarnessKind::Antigravity => antigravity::is_skill(&s.relative),
+                    _ => s.relative.starts_with("skills"),
+                })
+            }),
         })
     }
+}
+
+/// A name for one run's sandbox that no other run's profile has.
+fn marker() -> Result<String, HarnessError> {
+    use std::io::Read;
+    let mut random = [0u8; 16];
+    std::fs::File::open("/dev/urandom")
+        .and_then(|mut file| file.read_exact(&mut random))
+        .map_err(error)?;
+    let hex: String = random.iter().map(|byte| format!("{byte:02x}")).collect();
+    Ok(format!("app.ophio.run.{hex}"))
 }
 
 /// The folder a program's own files are in when it was installed as a package,
@@ -1448,6 +1670,13 @@ fn restart(reason: impl ToString) -> Applied {
 
 #[async_trait::async_trait]
 impl Sandbox for MacSandbox {
+    fn process_marker(&self) -> Option<String> {
+        Some(self.marker.clone())
+    }
+    fn internet(&self) -> Option<bool> {
+        // What the proxy was last told: `update` moves both together.
+        Some(!self.spec.offline && self.run.lock().unwrap().reach.internet)
+    }
     fn relay(&self) -> Option<RelayEndpoint> {
         self.spec
             .relay
@@ -1462,13 +1691,18 @@ impl Sandbox for MacSandbox {
         self.relay.as_ref().map(Relay::totals)
     }
     fn wrap(&self, request: WrapRequest<'_>) -> Result<Wrapped, HarnessError> {
-        let mut run = self.run.lock().unwrap();
-        if run.wrapped {
-            return Err(error("a sandbox is single-use; create one per run"));
+        self.wrap_history(request, None)
+    }
+    fn wrap_fork(&self, request: WrapRequest<'_>, source: &str) -> Result<Wrapped, HarnessError> {
+        if request.resume.is_some() {
+            return Err(error("an outside conversation must be copied, not resumed"));
         }
-        let wrapped = self.build(request, &mut run)?;
-        run.wrapped = true;
-        Ok(wrapped)
+        if self.native.is_some() {
+            return Err(HarnessError::Unsupported(
+                "This sandbox cannot safely copy outside conversations.".into(),
+            ));
+        }
+        self.wrap_history(request, Some(source))
     }
     fn own_settings_file(&self, path: &Path) -> bool {
         self.run
@@ -1492,7 +1726,7 @@ impl Sandbox for MacSandbox {
             run.restart = true;
             return restart("Offline sandboxes cannot gain network or whole-computer access");
         }
-        let reach = match normalize(reach) {
+        let reach = match normalize(reach, &self.spec.always) {
             Ok(reach) => reach,
             Err(e) => {
                 run.restart = true;
@@ -1537,14 +1771,24 @@ impl Sandbox for MacSandbox {
         {
             return Err(error("invalid native session id"));
         }
-        self.run.lock().unwrap().session = Some(id.into());
+        let mut run = self.run.lock().unwrap();
+        if let Some(history) = &run.history {
+            history
+                .check_started(id, run.session.as_deref())
+                .map_err(error)?;
+        }
+        run.session = Some(id.into());
         Ok(())
+    }
+    fn session_history_diverged(&self) -> bool {
+        let run = self.run.lock().unwrap();
+        run.history_diverged_on_finish || run.history.as_ref().is_some_and(History::newly_diverged)
     }
     async fn finished(&self) -> Result<(), HarnessError> {
         if let Some(relay) = &self.relay {
             relay.shutdown();
         }
-        let run = self.run.lock().unwrap();
+        let mut run = self.run.lock().unwrap();
         let sign_in = run
             .credentials
             .as_ref()
@@ -1559,11 +1803,12 @@ impl Sandbox for MacSandbox {
             tracing::warn!(error = %e, "couldn't clear the note of a limited chat's sign-in");
         }
         if let Some(history) = &run.history {
-            history.finished(run.session.as_deref()).map_err(|e| {
+            let outcome = history.finished(run.session.as_deref()).map_err(|e| {
                 error(format!(
                     "Øphio couldn't copy this turn into the agent's own history on this computer ({e})."
                 ))
             })?;
+            run.history_diverged_on_finish |= matches!(outcome, HistoryOutcome::Diverged);
         }
         sign_in.map_err(|e| {
             error(format!(
@@ -1781,6 +2026,101 @@ if test -e "$c/skills/writer"; then echo writer shown; else echo writer hidden; 
     }
 
     #[test]
+    fn antigravity_writes_only_its_isolated_state_not_the_host_settings() {
+        let s = setup();
+        let host_app = s.home.join(antigravity::HOME_DIR).join("antigravity-cli");
+        std::fs::create_dir_all(host_app.join("conversations")).unwrap();
+        let host_settings = host_app.join("settings.json");
+        std::fs::write(&host_settings, HIDDEN).unwrap();
+        std::fs::write(host_app.join("conversations/other.txt"), HIDDEN).unwrap();
+        let mut agent = spec(
+            &s,
+            Reach {
+                whole_write: true,
+                ..reach()
+            },
+        );
+        agent.harness = HarnessKind::Antigravity;
+        let sandbox = MacSandbox::new(agent).unwrap();
+        let wrapped = wrapped_shell(&sandbox, &s);
+        let local = s.state.join("native");
+        assert!(
+            wrapped.env.iter().any(|(key, value)| {
+                key == antigravity::GEMINI_DIR && Path::new(value) == local
+            })
+        );
+        let marker = antigravity::GEMINI_DIR;
+        let output = run_wrapped(
+            &wrapped,
+            &s,
+            &format!(
+                r#"set -eu
+app="${marker}/antigravity-cli"
+host="$HOME/{home}/antigravity-cli"
+mkdir -p "$app/conversations" "$app/cache" "$app/log"
+echo local > "$app/settings.json"
+echo session > "$app/conversations/this.txt"
+echo cache > "$app/cache/this.txt"
+echo log > "$app/log/this.txt"
+if cat "$host/settings.json" 2>/dev/null; then exit 11; fi
+if cat "$host/conversations/other.txt" 2>/dev/null; then exit 12; fi
+if (echo changed > "$host/settings.json") 2>/dev/null; then exit 13; fi"#,
+                home = antigravity::HOME_DIR,
+            ),
+        );
+        assert!(output.status.success(), "{output:?}");
+        let local_settings = local.join("antigravity-cli/settings.json");
+        assert_eq!(std::fs::read_to_string(&local_settings).unwrap(), "local\n");
+        assert!(sandbox.own_settings_file(&local_settings));
+        assert!(!sandbox.own_settings_file(&host_settings));
+        assert_eq!(std::fs::read_to_string(host_settings).unwrap(), HIDDEN);
+    }
+
+    #[test]
+    fn other_providers_cannot_read_or_take_grants_inside_antigravity_state() {
+        let s = setup();
+        let stored = s.home.join(antigravity::HOME_DIR).join("antigravity-cli");
+        std::fs::create_dir_all(&stored).unwrap();
+        std::fs::write(stored.join("settings.json"), HIDDEN).unwrap();
+        for kind in [HarnessKind::ClaudeCode, HarnessKind::Codex] {
+            let mut agent = spec(
+                &s,
+                Reach {
+                    read: vec![s.home.clone()],
+                    ..reach()
+                },
+            );
+            agent.harness = kind;
+            agent.offline = true;
+            let sandbox = MacSandbox::new(agent.clone()).unwrap();
+            let output = run_in(
+                &sandbox,
+                &s,
+                &format!(
+                    r#"cat "$HOME/{}/antigravity-cli/settings.json""#,
+                    antigravity::HOME_DIR,
+                ),
+            );
+            assert!(!output.status.success(), "{kind:?}: {output:?}");
+            assert!(output.stdout.is_empty(), "{kind:?}: {output:?}");
+
+            agent.candidates.push(stored.clone());
+            let sandbox = MacSandbox::new(agent).unwrap();
+            assert!(
+                sandbox
+                    .wrap(WrapRequest {
+                        disabled: &ports::Disabled::default(),
+                        program: Path::new("/bin/sh"),
+                        visible: &[],
+                        env: &RunEnv(vec![("HOME".into(), s.home.to_string_lossy().into_owned())]),
+                        resume: None,
+                    })
+                    .is_err()
+            );
+        }
+    }
+
+    #[test]
     fn the_sandbox_is_available_here() {
         assert!(probe().is_available(), "{:?}", probe());
     }
@@ -1863,6 +2203,57 @@ if test -e "$c/skills/writer"; then echo writer shown; else echo writer hidden; 
         assert!(!said.contains(HIDDEN), "{said}");
         assert!(said.contains("here"), "{said}");
         assert!(said.contains("system"), "{said}");
+    }
+
+    #[test]
+    fn t3_private_state_stays_hidden_but_its_worktrees_still_work() {
+        let mut s = setup();
+        s.cwd = s.home.join(".t3/worktrees/project");
+        std::fs::create_dir_all(&s.cwd).unwrap();
+        std::fs::write(s.cwd.join("README"), "project").unwrap();
+        for base in [s.home.join(".t3"), s.home.join("custom-t3")] {
+            for folder in ["userdata", "dev", "caches"] {
+                let path = base.join(folder);
+                std::fs::create_dir_all(&path).unwrap();
+                std::fs::write(path.join("private"), HIDDEN).unwrap();
+            }
+        }
+        let mut reach = reach();
+        reach.whole_write = true;
+        let sandbox = MacSandbox::new(spec(&s, reach)).unwrap();
+        let env = RunEnv(vec![
+            ("HOME".into(), s.home.to_string_lossy().into_owned()),
+            ("T3CODE_HOME".into(), "~/custom-t3".into()),
+        ]);
+        let wrapped = sandbox
+            .wrap(WrapRequest {
+                disabled: &ports::Disabled::default(),
+                program: Path::new("/bin/sh"),
+                visible: &[],
+                env: &env,
+                resume: None,
+            })
+            .unwrap();
+        let line = format!(
+            r#"set -eu
+            test "$(cat README)" = project
+            echo changed > result
+            for root in '{0}/.t3' '{0}/custom-t3'; do
+                for dir in userdata dev caches; do
+                    if cat "$root/$dir/private" 2>/dev/null; then exit 1; fi
+                    if touch "$root/$dir/new" 2>/dev/null; then exit 1; fi
+                done
+            done"#,
+            s.home.display()
+        );
+        let output = run_wrapped(&wrapped, &s, &line);
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            std::fs::read_to_string(s.cwd.join("result"))
+                .unwrap()
+                .trim(),
+            "changed"
+        );
     }
 
     #[test]
@@ -2006,6 +2397,275 @@ if test -e "$c/skills/writer"; then echo writer shown; else echo writer hidden; 
         let sandbox = MacSandbox::new(spec(&s, reach())).unwrap();
         let output = run_in(&sandbox, &s, &connect(&elsewhere.join("s")));
         assert!(!output.status.success());
+    }
+
+    /// A program the run starts in a session of its own, which leaves the
+    /// agent's process group, still ends with the run, and the run's end
+    /// ends nothing of another run's.
+    #[test]
+    fn a_program_that_starts_its_own_session_ends_with_the_run() {
+        use tokio::io::AsyncBufReadExt;
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let detached = "/usr/bin/perl -e 'use POSIX; if (fork) { exit 0 } POSIX::setsid(); \
+            print \"$$\\n\"; STDOUT->flush; sleep 60'";
+        let start = |sandbox: &MacSandbox, s: &Setup| {
+            let wrapped = wrapped_shell(sandbox, s);
+            let container = containment::Container::holding(Some(sandbox)).unwrap();
+            assert_eq!(container.containment(), ports::Containment::Complete);
+            let mut command = tokio::process::Command::new(&wrapped.program);
+            command
+                .args(&wrapped.args)
+                .args(["/bin/sh", "-c", detached])
+                .envs(wrapped.env.iter().map(|(k, v)| (k, v)))
+                .current_dir(&s.cwd)
+                .stdout(std::process::Stdio::piped());
+            runtime.block_on(async {
+                let mut child = container.spawn(&mut command).await.unwrap();
+                let mut lines = tokio::io::BufReader::new(child.stdout.take().unwrap()).lines();
+                let pid = lines.next_line().await.unwrap().expect("the program's id");
+                (container, child, pid)
+            })
+        };
+        let running = |pid: &str| {
+            std::process::Command::new("/bin/kill")
+                .args(["-0", pid])
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        let (s, other) = (setup(), setup());
+        let ours = MacSandbox::new(spec(&s, reach())).unwrap();
+        let theirs = MacSandbox::new(spec(&other, reach())).unwrap();
+        let (container, mut child, pid) = start(&ours, &s);
+        let (their_container, mut their_child, their_pid) = start(&theirs, &other);
+        assert!(running(&pid) && running(&their_pid));
+        runtime.block_on(async {
+            container.end().await.unwrap();
+            child.wait().await.unwrap();
+        });
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while running(&pid) {
+            assert!(std::time::Instant::now() < deadline, "it outlived the run");
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        assert!(running(&their_pid), "another run's program was ended");
+        runtime.block_on(async {
+            their_container.end().await.unwrap();
+            their_child.wait().await.unwrap();
+        });
+    }
+
+    /// The tool bridge's socket can be connected to, and not removed or
+    /// replaced with one of the run's own, which other runs would then reach.
+    #[test]
+    fn a_socket_given_alone_answers_and_cannot_be_replaced() {
+        let s = setup();
+        let bridge = s.outside.join("bridge");
+        let _listening = std::os::unix::net::UnixListener::bind(&bridge).unwrap();
+        let mut with_socket = spec(&s, reach());
+        with_socket.always = vec![bridge.clone()];
+        let sandbox = MacSandbox::new(with_socket).unwrap();
+        let output = run_in(
+            &sandbox,
+            &s,
+            &format!(
+                "/usr/bin/python3 -c \"import socket;s=socket.socket(socket.AF_UNIX);s.connect('{}');print('connected')\"",
+                bridge.display()
+            ),
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("connected"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let sandbox = MacSandbox::new({
+            let mut again = spec(&s, reach());
+            again.always = vec![bridge.clone()];
+            again
+        })
+        .unwrap();
+        let output = run_in(
+            &sandbox,
+            &s,
+            &format!(
+                "rm -f '{0}'; /usr/bin/python3 -c \"import socket;socket.socket(socket.AF_UNIX).bind('{0}')\"",
+                bridge.display()
+            ),
+        );
+        assert!(!output.status.success());
+        assert!(
+            std::fs::symlink_metadata(&bridge).is_ok(),
+            "the socket was removed"
+        );
+    }
+
+    /// The bridge's socket lives in a folder of Ophio's own that runs may not
+    /// read. The socket still answers there, and can't be replaced; and a
+    /// place gone before the profile is written is refused, not given.
+    #[test]
+    fn a_socket_in_a_private_folder_answers_and_a_missing_place_is_refused() {
+        let s = setup();
+        let runtime = s.outside.join("runtime");
+        std::fs::create_dir(&runtime).unwrap();
+        let bridge = runtime.join("bridge");
+        let _listening = std::os::unix::net::UnixListener::bind(&bridge).unwrap();
+        let given = || {
+            let mut given = spec(&s, reach());
+            given.always = vec![bridge.clone()];
+            given.private = vec![runtime.clone()];
+            given
+        };
+        let sandbox = MacSandbox::new(given()).unwrap();
+        let output = run_in(
+            &sandbox,
+            &s,
+            &format!(
+                "/usr/bin/python3 -c \"import socket;s=socket.socket(socket.AF_UNIX);s.connect('{}');print('connected')\"",
+                bridge.display()
+            ),
+        );
+        assert!(
+            String::from_utf8_lossy(&output.stdout).contains("connected"),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        let sandbox = MacSandbox::new(given()).unwrap();
+        let output = run_in(
+            &sandbox,
+            &s,
+            &format!(
+                "rm -f '{0}'; /usr/bin/python3 -c \"import socket;socket.socket(socket.AF_UNIX).bind('{0}')\"",
+                bridge.display()
+            ),
+        );
+        assert!(!output.status.success());
+        assert!(
+            std::fs::symlink_metadata(&bridge).is_ok(),
+            "the socket was removed"
+        );
+        let sandbox = MacSandbox::new(given()).unwrap();
+        std::fs::remove_file(&bridge).unwrap();
+        let env = RunEnv(vec![(
+            "HOME".to_string(),
+            s.home.to_string_lossy().into_owned(),
+        )]);
+        let refused = sandbox
+            .wrap(WrapRequest {
+                disabled: &ports::Disabled::default(),
+                program: Path::new("/bin/sh"),
+                visible: &[],
+                env: &env,
+                resume: None,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("is missing"), "{refused}");
+    }
+
+    /// A run may change its scratch folder and project folders, and so
+    /// remove one and leave a link in its place. The link reaches nothing
+    /// in the turn that made it, and the next turn refuses to start there
+    /// rather than give whatever it leads to.
+    #[test]
+    fn a_folder_replaced_by_a_link_gives_nothing_and_is_refused() {
+        let s = setup();
+        std::fs::write(s.home.join("notes.txt"), HIDDEN).unwrap();
+        let scratch = s.outside.join("scratch");
+        std::fs::create_dir(&scratch).unwrap();
+        let mut given = spec(&s, reach());
+        given.always = vec![scratch.clone()];
+        let sandbox = MacSandbox::new(given).unwrap();
+        let output = run_in(
+            &sandbox,
+            &s,
+            &format!(
+                "rmdir '{0}' && ln -s '{1}' '{0}' && cat '{0}/notes.txt'",
+                scratch.display(),
+                s.home.display()
+            ),
+        );
+        assert!(scratch.is_symlink(), "the run couldn't replace its folder");
+        assert!(
+            !String::from_utf8_lossy(&output.stdout).contains(HIDDEN),
+            "the link reached the home folder in the same turn"
+        );
+        let mut next = spec(&s, reach());
+        next.always = vec![scratch.clone()];
+        let refused = MacSandbox::new(next).unwrap_err().to_string();
+        assert!(refused.contains("replaced by a link"), "{refused}");
+
+        // The same for a project folder it may change, and for where it works.
+        let project = s.outside.join("project");
+        std::os::unix::fs::symlink(&s.home, &project).unwrap();
+        let mut writes = reach();
+        writes.write = vec![project.clone()];
+        let refused = MacSandbox::new(spec(&s, writes)).unwrap_err().to_string();
+        assert!(refused.contains("replaced by a link"), "{refused}");
+        let mut works = spec(&s, reach());
+        works.cwd = project;
+        let refused = MacSandbox::new(works).unwrap_err().to_string();
+        assert!(refused.contains("replaced by a link"), "{refused}");
+    }
+
+    /// A folder named inside one the run may change is reached through no
+    /// link the run could have made there; the computer's own links, as
+    /// `/tmp` is, are followed.
+    #[test]
+    fn a_link_inside_a_folder_the_run_may_change_is_never_followed() {
+        let s = setup();
+        let project = s.outside.join("project");
+        std::fs::create_dir_all(s.home.join("docs")).unwrap();
+        std::fs::create_dir(&project).unwrap();
+        std::os::unix::fs::symlink(&s.home, project.join("linked")).unwrap();
+        let mut given = reach();
+        given.write = vec![project.clone()];
+        given.read = vec![project.join("linked/docs")];
+        let refused = MacSandbox::new(spec(&s, given)).unwrap_err().to_string();
+        assert!(refused.contains("replaced by a link"), "{refused}");
+
+        // A link of anyone's but the computer's is refused wherever it is:
+        // another chat may have made it in a folder it may change.
+        let above = s.cwd.parent().unwrap().join("above");
+        std::os::unix::fs::symlink(&s.home, &above).unwrap();
+        let mut given = reach();
+        given.read = vec![above.join("docs")];
+        let refused = MacSandbox::new(spec(&s, given)).unwrap_err().to_string();
+        assert!(refused.contains("replaced by a link"), "{refused}");
+        let tmp = MacSandbox::new(spec(
+            &s,
+            Reach {
+                read: vec![PathBuf::from("/tmp")],
+                ..reach()
+            },
+        ))
+        .unwrap();
+        assert_eq!(tmp.spec.reach.read, vec![PathBuf::from("/private/tmp")]);
+    }
+
+    /// A place given back after private data is taken away, as the scratch
+    /// folder is, may not hold any of that data.
+    #[test]
+    fn a_place_of_its_own_may_not_hold_private_data() {
+        let s = setup();
+        let mut given = spec(&s, reach());
+        given.always = vec![s.home.clone()];
+        let sandbox = MacSandbox::new(given).unwrap();
+        let env = RunEnv(vec![(
+            "HOME".to_string(),
+            s.home.to_string_lossy().into_owned(),
+        )]);
+        let refused = sandbox
+            .wrap(WrapRequest {
+                disabled: &ports::Disabled::default(),
+                program: Path::new("/bin/sh"),
+                visible: &[],
+                env: &env,
+                resume: None,
+            })
+            .unwrap_err()
+            .to_string();
+        assert!(refused.contains("holds data Ophio keeps"), "{refused}");
     }
 
     #[test]

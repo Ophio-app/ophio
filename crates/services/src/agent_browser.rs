@@ -952,6 +952,7 @@ pub(crate) fn harness_name(harness: HarnessKind) -> &'static str {
     match harness {
         HarnessKind::ClaudeCode => "Claude Code",
         HarnessKind::Codex => "Codex",
+        HarnessKind::Antigravity => "Antigravity",
         HarnessKind::Hermes => "Hermes",
         HarnessKind::OpenClaw => "OpenClaw",
         HarnessKind::Pi => "Pi",

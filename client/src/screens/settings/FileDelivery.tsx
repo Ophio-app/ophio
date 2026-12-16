@@ -114,8 +114,11 @@ function OtherFolder({ current, disabled, choose }: { current: string; disabled:
 
 function DriveChoice({ view, disabled, choose }: { view: FileDeliveryView; disabled: boolean; choose: (d: Delivery) => void }) {
   const d = view.settings.delivery;
-  const [folder, setFolder] = useState(d.kind === "drive" ? d.folder : "Ophio");
-  useEffect(() => { if (d.kind === "drive") setFolder(d.folder); }, [d]);
+  const current = d.kind === "drive" ? d.folder : null;
+  const [folder, setFolder] = useState(current ?? "Ophio");
+  // Follows the saved folder when it changes, not each fresh copy of the
+  // settings a reconnect brings, which would undo what is being typed.
+  useEffect(() => { if (current !== null) setFolder(current); }, [current]);
   const clean = folder.trim().replace(/^\/+|\/+$/g, "");
   return (
     <>

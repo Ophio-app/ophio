@@ -99,16 +99,8 @@ impl Outbox {
 
     pub fn list(&self, profile: &str) -> Result<Vec<String>> {
         let dir = self.dir(profile)?;
-        let mut records = Vec::new();
-        for id in self.ids(&dir)? {
-            let bytes = fs::read(dir.join(format!("{id}.json"))).map_err(|_| unrecorded())?;
-            if bytes.len() <= MAX_RECORD
-                && let Ok(text) = String::from_utf8(bytes)
-            {
-                records.push(text);
-            }
-        }
-        Ok(records)
+        let ids = self.ids(&dir)?;
+        read_records(&dir, ids)
     }
 
     pub fn remove(&self, profile: &str, id: &str) -> Result<()> {
@@ -128,6 +120,42 @@ impl Outbox {
             Err(_) => Err(unrecorded()),
         }
     }
+}
+
+/// The page settles or removes a record by the command id inside it. Check
+/// that against its filename first, so a damaged record can neither keep a
+/// place forever nor cause another send's record to be removed.
+fn read_records(dir: &std::path::Path, ids: Vec<String>) -> Result<Vec<String>> {
+    let mut records = Vec::new();
+    for id in ids {
+        let path = dir.join(format!("{id}.json"));
+        let bytes = match fs::read(&path) {
+            Ok(bytes) => bytes,
+            // Removed since the folder was read: its send was settled.
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+            Err(_) => return Err(unrecorded()),
+        };
+        match String::from_utf8(bytes) {
+            Ok(text)
+                if text.len() <= MAX_RECORD
+                    && serde_json::from_str::<serde_json::Value>(&text).is_ok_and(|record| {
+                        record
+                            .pointer("/attempt/commandId")
+                            .and_then(serde_json::Value::as_str)
+                            == Some(id.as_str())
+                    }) =>
+            {
+                records.push(text)
+            }
+            // Removing it is only tidying; the list is still good without.
+            _ => {
+                if fs::remove_file(&path).is_ok() {
+                    let _ = sync_dir(dir);
+                }
+            }
+        }
+    }
+    Ok(records)
 }
 
 #[cfg(test)]
@@ -155,14 +183,76 @@ mod tests {
     fn a_record_survives_reopening_until_removed() {
         let root = temp();
         Outbox::new(root.clone())
-            .put("p1", "0190-a", r#"{"a":1}"#)
+            .put("p1", "0190-a", r#"{"attempt":{"commandId":"0190-a"}}"#)
             .unwrap();
         let reopened = Outbox::new(root.clone());
-        assert_eq!(reopened.list("p1").unwrap(), vec![r#"{"a":1}"#.to_owned()]);
+        assert_eq!(
+            reopened.list("p1").unwrap(),
+            vec![r#"{"attempt":{"commandId":"0190-a"}}"#.to_owned()]
+        );
         assert!(reopened.list("p2").unwrap().is_empty());
         reopened.remove("p1", "0190-a").unwrap();
         reopened.remove("p1", "0190-a").unwrap();
         assert!(reopened.list("p1").unwrap().is_empty());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The page removes settled records while it lists them on start. One
+    /// removed between reading the folder and reading the record must not
+    /// cost the page every other record.
+    #[test]
+    fn a_record_removed_while_listing_does_not_hide_the_rest() {
+        let root = temp();
+        let outbox = Outbox::new(root.clone());
+        outbox
+            .put("p1", "kept", r#"{"attempt":{"commandId":"kept"}}"#)
+            .unwrap();
+        outbox
+            .put("p1", "settled", r#"{"attempt":{"commandId":"settled"}}"#)
+            .unwrap();
+        let dir = outbox.dir("p1").unwrap();
+        let ids = outbox.ids(&dir).unwrap();
+        assert_eq!(ids, ["kept", "settled"]);
+        // Removed after the folder was read, before its record was.
+        outbox.remove("p1", "settled").unwrap();
+        assert_eq!(
+            read_records(&dir, ids).unwrap(),
+            vec![r#"{"attempt":{"commandId":"kept"}}"#.to_owned()]
+        );
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn a_damaged_record_is_removed_when_listed() {
+        let root = temp();
+        let outbox = Outbox::new(root.clone());
+        outbox
+            .put("p1", "kept", r#"{"attempt":{"commandId":"kept"}}"#)
+            .unwrap();
+        outbox.put("p1", "cut", r#"{"attempt":{"comm"#).unwrap();
+        let dir = outbox.dir("p1").unwrap();
+        fs::write(dir.join("bytes.json"), [0xff, 0xfe, b'{']).unwrap();
+        assert_eq!(
+            outbox.list("p1").unwrap(),
+            vec![r#"{"attempt":{"commandId":"kept"}}"#.to_owned()]
+        );
+        assert_eq!(outbox.ids(&dir).unwrap(), ["kept"]);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn damaged_json_cannot_hide_its_filename_or_name_another_send() {
+        let root = temp();
+        let outbox = Outbox::new(root.clone());
+        let good =
+            r#"{"projectId":"p","draftTaskId":null,"attempt":{"commandId":"good","text":"keep"}}"#;
+        outbox.put("p1", "good", good).unwrap();
+        outbox.put("p1", "missing", "{}").unwrap();
+        outbox
+            .put("p1", "wrong", r#"{"attempt":{"commandId":"good"}}"#)
+            .unwrap();
+        assert_eq!(outbox.list("p1").unwrap(), [good]);
+        assert_eq!(outbox.ids(&outbox.dir("p1").unwrap()).unwrap(), ["good"]);
         fs::remove_dir_all(root).unwrap();
     }
 

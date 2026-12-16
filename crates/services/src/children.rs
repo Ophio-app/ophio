@@ -56,6 +56,56 @@ fn resolve_ended_attention(
     Ok(())
 }
 
+/// Settles, when Øphio starts, the local helpers of an ended run whose
+/// processes this computer confirms have all ended: an adapter that keeps
+/// them together reported its exit, or its own group is known empty. Earlier
+/// versions left such a helper unknown, which kept asking the person about
+/// it and held every update back.
+pub(crate) fn settle_at_start(
+    tx: &mut store::Write<'_>,
+    run: &mut Run,
+    boot: Option<&str>,
+    now: protocol::time::Timestamp,
+) -> store::Result<()> {
+    let open = |run: &Run| {
+        run.children
+            .iter()
+            .filter(|c| stoppable(c.state) && c.lifetime.is_some())
+            .count()
+    };
+    let before = open(run);
+    if run.ended_at.is_none() || run.cleanup_pending || before == 0 {
+        return Ok(());
+    }
+    let Some(group) = tx
+        .read()
+        .get::<crate::cut_off::RunGroup>(crate::cut_off::RUN_GROUP, run.run_id)?
+    else {
+        return Ok(());
+    };
+    let exited = tx
+        .read()
+        .get::<bool>("run_process_ended", run.run_id)?
+        .unwrap_or(false);
+    if !(exited && group.contained) && !crate::cut_off::group_ended(&group, boot) {
+        return Ok(());
+    }
+    run_processes_ended(tx, run, group.contained, now)?;
+    if open(run) == before {
+        return Ok(());
+    }
+    for child in list_recent(run) {
+        if let Some(native) = &child.native_ref {
+            tx.put(&unlisted(run.run_id), native, &child.state)?;
+        }
+    }
+    tx.put("run", run.run_id, &*run)?;
+    tx.emit(Event::RunUpserted {
+        run: Box::new(run.clone()),
+    })?;
+    Ok(())
+}
+
 /// Finished helpers a run lists. An agent can start thousands, and every one
 /// in the run would make its record larger than a control frame.
 const LISTED_FINISHED: usize = 100;
@@ -140,13 +190,32 @@ impl CompanionHub {
                 .read()
                 .get::<bool>("run_process_ended", run_id)?
                 .unwrap_or(false);
+            // An adapter that keeps the run's processes together reports the
+            // exit only once all of them have ended, those the agent moved
+            // into the background too. Asking the person to check one of
+            // those asked about a helper known to have ended, and kept every
+            // update waiting for it.
+            let contained = exited
+                && tx
+                    .read()
+                    .get::<crate::cut_off::RunGroup>(crate::cut_off::RUN_GROUP, run_id)?
+                    .is_some_and(|group| group.contained);
             for child in run.children.iter_mut().filter(|c| stoppable(c.state)) {
-                if exited && child.lifetime == Some(ChildLifetime::InProcess) {
+                let ended = match child.lifetime {
+                    Some(ChildLifetime::InProcess) if exited => {
+                        Some("Ended with the agent process")
+                    }
+                    Some(ChildLifetime::SeparateProcess) if contained => {
+                        Some("Ended with the run's processes")
+                    }
+                    _ => None,
+                };
+                if let Some(reason) = ended {
                     child.state = ChildState::Stopped;
                     child.ended_at = Some(now);
                     child.provenance = Provenance::Observed;
                     child.stop = Some(Availability::Unsupported {
-                        reason: "Ended with the agent process".into(),
+                        reason: reason.into(),
                     });
                 } else {
                     child.state = ChildState::Unknown;
@@ -192,6 +261,8 @@ impl CompanionHub {
                     account_id: None,
                     alert: None,
                     alert_handled_at: None,
+                    schedule_digest: false,
+                    schedule_digest_deferred: false,
                     agent_update: None,
                     new_version: None,
                 };

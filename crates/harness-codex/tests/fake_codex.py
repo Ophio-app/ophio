@@ -61,6 +61,8 @@ if sys.argv[1:3] == ["app-server", "generate-json-schema"]:
         (directory / (name + ".json")).write_text(json.dumps({"properties": properties, "definitions": definitions}))
     sys.exit(0)
 if "--version" in sys.argv:
+    if Path(__file__).with_name("version-fails").exists():
+        sys.exit(1)
     print(Path(__file__).with_name("version").read_text() if Path(__file__).with_name("version").exists() else "codex-cli 0.153.2 fixture")
     sys.exit(0)
 if sys.argv[1:3] == ["features", "list"]:
@@ -77,6 +79,9 @@ if sys.argv[1:4] == ["mcp", "list", "--json"]:
 if sys.argv[1:3] == ["login", "status"]:
     print("Logged in using ChatGPT", file=sys.stderr)
     sys.exit(0)
+if sys.argv[1:2] == ["app-server"] and Path(__file__).with_name("app-server-silent").exists():
+    # An app-server that ends before answering, as a failed check looks.
+    sys.exit(1)
 if os.environ.get("OPHIO_RELAY_DUMMY_KEY") == "ophio-relay-not-a-key":
     assert "PRIVATE_ACCOUNT_TOKEN" not in os.environ
     assert "ANTHROPIC_AUTH_TOKEN" not in os.environ
@@ -86,6 +91,7 @@ Path("argv.json").write_text(json.dumps(sys.argv[1:]))
 turn_number = 0
 turn_id = None
 computer_turn = False
+thread_features = {}
 for line in sys.stdin:
     with open("stdin.jsonl", "a") as log:
         log.write(line)
@@ -93,7 +99,19 @@ for line in sys.stdin:
     method = value.get("method")
     params = value.get("params", {})
     if method == "experimentalFeature/list":
-        send({"id": value["id"], "result": {"data": [{"name": "shell_tool", "enabled": not Path(__file__).with_name("no-shell").exists(), "stage": "stable", "defaultEnabled": True}], "nextCursor": None}})
+        if params.get("threadId") == "thread-fixture":
+            if Path("helper-check-unavailable").exists():
+                send({"id": value["id"], "error": {"code": -32601, "message": "unavailable"}})
+                continue
+            flags = ["multi_agent"] if Path("helper-check-incomplete").exists() else ["multi_agent", "multi_agent_v2"]
+            helpers = [{"name": flag, "enabled": (
+                f"features.{flag}=false" not in sys.argv
+                or thread_features.get(flag) is not False
+                or (flag == "multi_agent_v2" and Path("helpers-still-enabled").exists())
+            )} for flag in flags]
+            send({"id": value["id"], "result": {"data": helpers, "nextCursor": None}})
+        else:
+            send({"id": value["id"], "result": {"data": [{"name": "shell_tool", "enabled": not Path(__file__).with_name("no-shell").exists(), "stage": "stable", "defaultEnabled": True}], "nextCursor": None}})
     elif method == "initialize":
         if Path(__file__).with_name("sandbox-warning").exists():
             send({"method": "configWarning", "params": {"summary": Path(__file__).with_name("sandbox-warning").read_text()}})
@@ -103,17 +121,38 @@ for line in sys.stdin:
             {"id": "picker-a", "model": "gpt-6-astra", "displayName": "GPT-6-Astra", "hidden": False, "isDefault": True, "defaultReasoningEffort": "medium", "supportedReasoningEfforts": [{"reasoningEffort": e, "description": e} for e in ["low", "medium", "high", "xhigh"]]},
             {"id": "picker-b", "model": "gpt-6-sol", "displayName": "GPT-6-Sol", "hidden": False, "isDefault": False, "defaultReasoningEffort": "low", "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Low"}]}], "nextCursor": None}})
     elif method == "config/read":
-        send({"id": value["id"], "result": {"config": {"model": "gpt-6-astra", "model_reasoning_effort": "high"}}})
+        config = {"model": "gpt-6-astra", "model_reasoning_effort": "high"}
+        if Path("fork-config.json").exists():
+            config.update(json.loads(Path("fork-config.json").read_text()))
+        send({"id": value["id"], "result": {"config": config}})
     elif method == "account/read":
         send({"id": value["id"], "result": {"account": {"type": "apiKey" if Path("api-auth").exists() else "chatgpt", "email": None, "planType": "fixture"}}})
     elif method == "thread/resume" and Path("resume-missing").exists():
         send({"id": value["id"], "error": {"code": -32600, "message": "no rollout found for thread id resume-fixture"}})
-    elif method in ["thread/start", "thread/resume"]:
-        send({"id": value["id"], "result": {"thread": {"id": "thread-fixture"}, "model": "actual-native-model", "modelProvider": params.get("modelProvider", "openai"), "reasoningEffort": "medium", "sandbox": {"type": "dangerFullAccess"} if Path("full-access-response").exists() or (params.get("sandbox") == "danger-full-access" and not Path("unsafe-response").exists()) else {"type": "readOnly" if Path("read-only-work-response").exists() or (params.get("sandbox") == "read-only" and not Path("unsafe-response").exists()) else "workspaceWrite", "networkAccess": False}, "approvalPolicy": params.get("approvalPolicy"), "approvalsReviewer": params.get("approvalsReviewer")}})
+    elif method == "thread/fork" and Path("fork-missing").exists():
+        send({"id": value["id"], "error": {"code": -32600, "message": "no rollout found for the source thread"}})
+    elif method in ["thread/start", "thread/resume", "thread/fork"]:
+        thread_features = (params.get("config") or {}).get("features", {})
+        result = {"thread": {"id": "thread-fixture"}, "model": "actual-native-model", "modelProvider": params.get("modelProvider", "openai"), "reasoningEffort": "medium", "sandbox": {"type": "dangerFullAccess"} if Path("full-access-response").exists() or (params.get("sandbox") == "danger-full-access" and not Path("unsafe-response").exists()) else {"type": "readOnly" if Path("read-only-work-response").exists() or (params.get("sandbox") == "read-only" and not Path("unsafe-response").exists()) else "workspaceWrite", "networkAccess": False}, "approvalPolicy": params.get("approvalPolicy"), "approvalsReviewer": params.get("approvalsReviewer")}
+        if params.get("ephemeral"):
+            result.update(cwd=params.get("cwd"), model=params.get("model"), reasoningEffort=(params.get("config") or {}).get("model_reasoning_effort"), instructionSources=[])
+            result["sandbox"]["writableRoots"] = []
+            overrides = Path("managed-thread-response.json")
+            if overrides.exists():
+                result.update(json.loads(overrides.read_text()))
+        if method == "thread/fork" and Path("fork-response.json").exists():
+            result.update(json.loads(Path("fork-response.json").read_text()))
+        send({"id": value["id"], "result": result})
         if Path("after-thread.jsonl").exists():
             # Recorded notifications that follow a thread's start.
             for line in Path("after-thread.jsonl").read_text().splitlines():
                 print(line, flush=True)
+    elif method == "command/exec":
+        if Path("managed-preflight-failed").exists():
+            send({"id": value["id"], "result": {"exitCode": 1, "stdout": "", "stderr": "nested sandbox failed"}})
+        else:
+            assert params["command"] == ["/usr/bin/true"]
+            send({"id": value["id"], "result": {"exitCode": 0, "stdout": "", "stderr": ""}})
     elif method == "turn/start":
         turn_number += 1
         turn_id = "turn-" + str(turn_number)
@@ -148,7 +187,19 @@ for line in sys.stdin:
             notification("turn/completed", {"turn": {"id": turn_id, "status": "failed", "error": error}})
             after_turn()
             continue
+        if params["input"][0]["text"] == "already-complete":
+            # A start response need not identify a running turn.
+            send({"id": value["id"], "result": {"turn": {"id": turn_id, "status": "completed"}}})
+            notification("item/agentMessage/delta", {"turnId": turn_id, "itemId": "msg", "delta": "done"})
+            gate("start.sock")
+            complete("completed")
+            continue
+        if params["input"][0]["text"] == "await-steer":
+            send({"id": value["id"], "result": {"turn": {"id": turn_id, "status": "inProgress"}}})
+            notification("turn/started", {"turn": {"id": turn_id, "status": "inProgress"}})
+            continue
         if params["input"][0]["text"] == "computer":
+            gate("start.sock")
             # A computer-use turn: a bridge tool, a message, and the requests
             # Codex may still make, before it completes.
             computer_turn = True
@@ -160,6 +211,17 @@ for line in sys.stdin:
             notification("item/completed", {"turnId": turn_id, "item": {"id": "msg", "type": "agentMessage", "text": "It shows the settings page."}})
             send({"id": 71, "method": "item/commandExecution/requestApproval", "params": {"threadId": "thread-fixture", "turnId": turn_id, "itemId": "cmd", "command": "pwd"}})
             send({"id": 72, "method": "item/tool/requestUserInput", "params": {"threadId": "thread-fixture", "turnId": turn_id, "itemId": "ask", "questions": [{"id": "choice", "question": "Which one?"}]}})
+            continue
+        if params["input"][0]["text"] == "helper":
+            # One of Codex's own helpers asks under its own thread and turn;
+            # a thread nobody announced asks too.
+            send({"id": value["id"], "result": {"turn": {"id": turn_id, "status": "inProgress"}}})
+            notification("turn/started", {"turn": {"id": turn_id, "status": "inProgress"}})
+            send({"method": "thread/started", "params": {"thread": {"id": "thread-helper"}}})
+            child = {"threadId": "thread-helper", "turnId": "turn-helper"}
+            send({"method": "item/started", "params": {**child, "item": {"id": "helper-file", "type": "fileChange", "status": "inProgress", "changes": [{"path": "/work/helper.txt", "kind": {"type": "add"}, "diff": "hi"}]}}})
+            send({"id": 81, "method": "item/fileChange/requestApproval", "params": {**child, "itemId": "helper-file"}})
+            send({"id": 82, "method": "item/commandExecution/requestApproval", "params": {"threadId": "thread-stranger", "turnId": "turn-x", "itemId": "cmd", "command": "pwd"}})
             continue
         late = params["input"][0]["text"] == "late-ack"
         if not late:
@@ -189,7 +251,15 @@ for line in sys.stdin:
             notification("serverRequest/resolved", {"requestId": 71})
     elif method == "turn/steer":
         assert params["expectedTurnId"] == turn_id
-        send({"id": value["id"], "result": {"turnId": turn_id}})
+        correction = params["input"][0].get("text")
+        if correction == "too late":
+            complete("completed")
+            send({"id": value["id"], "error": {"message": "no active turn"}})
+            continue
+        if correction == "refuse":
+            send({"id": value["id"], "error": {"message": "steer refused"}})
+        else:
+            send({"id": value["id"], "result": {"turnId": turn_id}})
         complete("completed")
     elif method == "turn/interrupt":
         if Path("ignore-completion").exists():
@@ -204,6 +274,8 @@ for line in sys.stdin:
     elif method is None and "id" in value:
         notification("serverRequest/resolved", {"requestId": value["id"]})
         if value["id"] == 72 and computer_turn:
+            complete("completed")
+        if value["id"] == 81:
             complete("completed")
 
 Path("stdin-closed").touch()

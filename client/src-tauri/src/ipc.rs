@@ -70,6 +70,62 @@ pub async fn profiles(core: State<'_, AppCore>) -> Result<Vec<HostProfile>> {
         .map_err(|_| Error::Storage)?
         .list())
 }
+#[tauri::command]
+pub fn local_network_needed(addresses: Vec<String>) -> Result<bool> {
+    network::local_network_needed(&addresses)
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalNetworkRequest {
+    Granted,
+    Denied,
+    NotShown,
+}
+
+#[tauri::command]
+pub async fn request_local_network(core: State<'_, AppCore>) -> Result<LocalNetworkRequest> {
+    #[cfg(target_os = "android")]
+    return core.device.call("requestLocalNetwork", json!({})).await;
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = core;
+        Ok(LocalNetworkRequest::Granted)
+    }
+}
+
+#[derive(Debug, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum LocalNetworkPromptState {
+    Granted,
+    Promptable,
+    Blocked,
+}
+
+#[tauri::command]
+pub async fn local_network_prompt_state(
+    core: State<'_, AppCore>,
+) -> Result<LocalNetworkPromptState> {
+    #[cfg(target_os = "android")]
+    return core.device.call("localNetworkPromptState", json!({})).await;
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = core;
+        Ok(LocalNetworkPromptState::Granted)
+    }
+}
+
+#[tauri::command]
+pub async fn local_network_settings(core: State<'_, AppCore>) -> Result<()> {
+    #[cfg(target_os = "android")]
+    return core.device.call("localNetworkSettings", json!({})).await;
+    #[cfg(not(target_os = "android"))]
+    {
+        let _ = core;
+        Ok(())
+    }
+}
+
 /// Pairs with a new key and waits while the computer's owner confirms it.
 /// `waiting` receives the code both screens show once the request is made.
 /// A computer already paired here is paired again only with `replace`, which
@@ -316,13 +372,18 @@ pub async fn window_layout(core: State<'_, AppCore>) -> Result<Value> {
 }
 
 #[tauri::command]
+pub async fn mic_request(core: State<'_, AppCore>) -> Result<Value> {
+    core.device.call("micRequest", json!({})).await
+}
+
+#[tauri::command]
 pub async fn device_events(core: State<'_, AppCore>, events: Channel<Value>) -> Result<()> {
     let links = core.links.clone();
     let channel = Channel::<Value>::new(move |body| {
         if let InvokeResponseBody::Json(text) = body {
             let value: Value = serde_json::from_str(&text)?;
             match value["type"].as_str() {
-                Some("background") => links.foreground.store(false, Ordering::SeqCst),
+                Some("background" | "stopped") => links.foreground.store(false, Ordering::SeqCst),
                 Some("foreground") => links.foreground.store(true, Ordering::SeqCst),
                 _ => {}
             }
@@ -385,6 +446,13 @@ pub async fn save_finish(core: State<'_, AppCore>, id: String) -> Result<Value> 
 pub async fn save_cancel(core: State<'_, AppCore>, id: String) -> Result<()> {
     core.device.call("saveCancel", json!({"id":id})).await
 }
+fn require_direct_update() -> Result<()> {
+    if cfg!(target_os = "android") && option_env!("OPHIO_ANDROID_CHANNEL") == Some("play") {
+        return Err(Error::Invalid("Google Play updates this app."));
+    }
+    Ok(())
+}
+
 /// Which of the apps a computer offers this app can update to, if any, and
 /// what Android asks first. With `open_settings`, a phone that doesn't yet let
 /// the app install apps opens Android's setting for that.
@@ -394,6 +462,7 @@ pub async fn app_update_check(
     offers: Vec<AppOffer>,
     open_settings: Option<bool>,
 ) -> Result<Value> {
+    require_direct_update()?;
     if offers.len() > 16 {
         return Err(Error::Invalid("Too many apps offered."));
     }
@@ -411,6 +480,7 @@ pub async fn app_update_begin(
     size: u64,
     sha256: String,
 ) -> Result<()> {
+    require_direct_update()?;
     core.device
         .call(
             "appUpdateBegin",
@@ -420,6 +490,7 @@ pub async fn app_update_begin(
 }
 #[tauri::command]
 pub async fn app_update_chunk(core: State<'_, AppCore>, request: Request<'_>) -> Result<()> {
+    require_direct_update()?;
     let bytes = binary_body(request.body())?;
     core.device
         .call(
@@ -431,10 +502,12 @@ pub async fn app_update_chunk(core: State<'_, AppCore>, request: Request<'_>) ->
 /// Hands the app to Android, which installs it or asks the person first.
 #[tauri::command]
 pub async fn app_update_commit(core: State<'_, AppCore>) -> Result<()> {
+    require_direct_update()?;
     core.device.call("appUpdateCommit", json!({})).await
 }
 #[tauri::command]
 pub async fn app_update_cancel(core: State<'_, AppCore>) -> Result<()> {
+    require_direct_update()?;
     core.device.call("appUpdateCancel", json!({})).await
 }
 #[derive(Deserialize, Serialize)]
@@ -597,6 +670,26 @@ pub struct AlertsState {
     /// This phone's choice for each notification type, as Android's
     /// category for it says now: the person may change it there too.
     tiers: BTreeMap<AlertType, Tier>,
+    /// Whether the shade says when alerts are paused, as a computer can't
+    /// be reached.
+    paused_notice: bool,
+    /// Alerts through the person's push app while a computer can't be
+    /// reached.
+    push: PushState,
+}
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PushState {
+    /// The person's choice. Off unless turned on.
+    on: bool,
+    /// Whether this phone can use a push app at all: Android only.
+    available: bool,
+    /// The UnifiedPush push apps installed, as `{id, name}`.
+    distributors: Vec<Value>,
+    /// The one in use, if any.
+    distributor: Option<String>,
+    /// How alerts while away are doing for each computer, by profile.
+    computers: BTreeMap<String, alerts::push::PushStatus>,
 }
 #[tauri::command]
 pub async fn alerts_state(core: State<'_, AppCore>) -> Result<AlertsState> {
@@ -606,12 +699,37 @@ pub async fn alerts_state(core: State<'_, AppCore>) -> Result<AlertsState> {
         .and_then(|a| a.remove("tiers"))
         .and_then(|t| serde_json::from_value(t).ok())
         .unwrap_or_default();
+    // Android's push code says whether it can work here; elsewhere it can't.
+    let native = android.as_object_mut().and_then(|a| a.remove("push"));
+    let field = |name: &str| native.as_ref().and_then(|p| p.get(name));
+    let (on, computers) = tokio::task::spawn_blocking(alerts::push_state)
+        .await
+        .map_err(|_| Error::Native("The phone could not read the alert settings.".into()))??;
+    let push = PushState {
+        on,
+        available: field("available").and_then(Value::as_bool).unwrap_or(false),
+        distributors: (field("distributors").and_then(Value::as_array))
+            .map(|items| {
+                (items.iter())
+                    .filter(|i| i.get("id").is_some_and(Value::is_string))
+                    .take(32)
+                    .cloned()
+                    .collect()
+            })
+            .unwrap_or_default(),
+        distributor: field("distributor")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
+        computers,
+    };
     Ok(AlertsState {
         settings: alerts::settings()?,
         statuses: alerts::statuses(),
         heard: alerts::heard(),
         android,
         tiers,
+        paused_notice: alerts::paused_notice()?,
+        push,
     })
 }
 /// Sets this phone's choice for one notification type. It takes effect at
@@ -666,6 +784,51 @@ pub async fn alerts_configure(
         .await?;
     alerts_state(core).await
 }
+/// Turns the quiet note that alerts are paused on or off. Off, a note
+/// showing goes at once.
+#[tauri::command]
+pub async fn alerts_paused_notice(core: State<'_, AppCore>, on: bool) -> Result<AlertsState> {
+    #[cfg(target_os = "android")]
+    alerts::android::set_paused_notice(on).await?;
+    #[cfg(not(target_os = "android"))]
+    alerts::set_paused_notice(on, None)?;
+    alerts_state(core).await
+}
+/// Turns alerts while away on or off. Each computer is told at once; off,
+/// every registration goes from the push app.
+#[tauri::command]
+pub async fn alerts_push(core: State<'_, AppCore>, on: bool) -> Result<AlertsState> {
+    tokio::task::spawn_blocking(move || alerts::set_push(on))
+        .await
+        .map_err(|_| Error::Native("The phone could not change the setting.".into()))??;
+    alerts_state(core).await
+}
+/// Chooses which installed push app delivers alerts while away. Each
+/// computer is then offered an address from it.
+#[tauri::command]
+pub async fn alerts_push_distributor(core: State<'_, AppCore>, id: String) -> Result<AlertsState> {
+    if id.is_empty() || id.len() > 256 {
+        return Err(Error::Invalid("Unknown push app."));
+    }
+    core.device
+        .call::<()>("pushDistributor", json!({ "id": id }))
+        .await?;
+    alerts_state(core).await
+}
+/// Asks the push app for a new address for one computer, and offers it.
+#[tauri::command]
+pub async fn alerts_push_retry(
+    core: State<'_, AppCore>,
+    profile_id: String,
+) -> Result<AlertsState> {
+    if profile_id.len() > 256 {
+        return Err(Error::Invalid("Invalid computer."));
+    }
+    tokio::task::spawn_blocking(move || alerts::retry_push(&profile_id))
+        .await
+        .map_err(|_| Error::Native("The phone could not try again.".into()))??;
+    alerts_state(core).await
+}
 /// The alerts from a computer the app showed on its screen, which the
 /// watcher then does not raise.
 #[tauri::command]
@@ -692,12 +855,13 @@ pub async fn alerts_viewing(profile_id: String, on: bool) -> Result<()> {
 pub async fn alerts_battery(core: State<'_, AppCore>) -> Result<()> {
     core.device.call("alertsBattery", json!({})).await
 }
-/// Opens Android's settings for one notification category: a type's, or
+/// Opens Android's settings for one notification category: a type's,
 /// `follow`, where a project or a task's bell raises a type above the
-/// phone's choice.
+/// phone's choice, or `paused`, the note that alerts are paused.
 #[tauri::command]
 pub async fn alerts_channel(core: State<'_, AppCore>, channel: String) -> Result<()> {
     let known = channel == "follow"
+        || channel == "paused"
         || serde_json::from_value::<AlertType>(Value::String(channel.clone())).is_ok();
     if !known {
         return Err(Error::Invalid("Unknown notification category."));

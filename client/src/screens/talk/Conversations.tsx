@@ -7,13 +7,13 @@
 // to read. Tasks live in Work, one row away at the end. The tabs are up and
 // the project's name heads it, opening the other projects.
 
-import { Archive, ListTodo, MessageSquarePlus } from "lucide-react";
+import { Archive, ListTodo, MessageSquarePlus, Target } from "lucide-react";
 import { useLayoutEffect, useRef, useState } from "react";
 import { useTalkAll } from "../../app/talkScope";
 import { ProjectSheet } from "../../shell/ProjectSheet";
 import { shallowEqual, useApp, useHost, useLink, useUi } from "../../app/context";
 import { Age } from "../../design/Age";
-import { IconButton } from "../../design/Button";
+import { Button, IconButton } from "../../design/Button";
 import { Pill, Segmented } from "../../design/Chip";
 import { ListRow, Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
@@ -27,8 +27,13 @@ import { latestRun } from "../work/logic";
 import { listedAttention } from "../work/shared";
 import { taskAttentionReasons, taskStatus } from "../work/taskActivity";
 import { useArchive } from "../work/archive";
+import { CHAT_GOAL_FEATURE } from "./goal";
 import { CONVERSATIONS_FEATURE, CONVERSATIONS_UPDATE, conversationBadge } from "./conversation";
 import { agentLabel } from "./intent";
+import { OutsideRow, outsideRows } from "./OutsideRows";
+import { OUTSIDE_WEEK } from "./outside";
+import { useOutsideList, useOutsidePull } from "./useOutside";
+import "./outside.css";
 
 export interface ConversationListPosition { part: "open" | "archived"; top: number }
 
@@ -41,7 +46,12 @@ export function TalkConversations({ project, positions }: { project: Project; po
   const destination = (chosen ? projects[chosen] : undefined) ?? Object.values(projects).find((p) => p.home);
   const scope = pid ?? "all";
   const body = useRef<HTMLDivElement>(null);
-  const [picking, setPicking] = useState(false);
+  const outside = useOutsideList(pid);
+  useOutsidePull(body, outside.supported && outside.online, outside.refresh);
+  const recentOutside = outsideRows(outside.view?.conversations ?? [], pid, Date.now() - OUTSIDE_WEEK);
+  const moreOutside = outsideRows(outside.view?.conversations ?? [], pid).length > Math.min(3, recentOutside.length)
+    || (across && !!outside.view?.other_projects?.length);
+  const [picking, setPicking] = useState<"conversation" | "goal" | null>(null);
   const all = useHost((s) => Object.values(s.tasks)
     .filter((t) => t.conversation && (pid ? t.project_id === pid : !!s.projects[t.project_id]))
     .sort((a, b) => b.updated_at - a.updated_at), shallowEqual);
@@ -63,12 +73,18 @@ export function TalkConversations({ project, positions }: { project: Project; po
   const drafts = useUi((s) => s.drafts);
   const online = useLink().state === "online";
   const supported = useHost((s) => !!s.capabilities?.features.includes(CONVERSATIONS_FEATURE));
+  const goals = useHost((s) => !!s.capabilities?.features.includes(CHAT_GOAL_FEATURE));
   const archive = useArchive();
-  const start = () => {
-    const target = across ? destination : project;
-    if (target) ui.newConversation(target.project_id);
-    else setPicking(true);
+  const openNew = (projectId: string, kind: "conversation" | "goal") => {
+    if (kind === "conversation") ui.newConversation(projectId);
+    else if (goals) ui.newGoal(projectId);
   };
+  const start = (kind: "conversation" | "goal") => {
+    const target = across ? destination : project;
+    if (target) openNew(target.project_id, kind);
+    else setPicking(kind);
+  };
+  const destinationLabel = across && destination ? <span className="talk-conversation-destination">In {destination.name}</span> : undefined;
 
   const row = (t: Task) => {
     const run = latestRun(t, runs);
@@ -109,7 +125,8 @@ export function TalkConversations({ project, positions }: { project: Project; po
       {!supported && <Notice tone="unknown">{CONVERSATIONS_UPDATE}</Notice>}
       <Section>
         <div className="group">
-          <ListRow icon={MessageSquarePlus} title="New conversation" subtitle={across && destination ? <span className="talk-conversation-destination">In {destination.name}</span> : undefined} disabled={!supported} onClick={start} />
+          <ListRow icon={MessageSquarePlus} title="New conversation" subtitle={destinationLabel} disabled={!supported} onClick={() => start("conversation")} />
+          {goals && <ListRow icon={Target} title="New goal" subtitle={destinationLabel} onClick={() => start("goal")} />}
           {!across && <ChecklistRow project={project} />}
         </div>
       </Section>
@@ -129,8 +146,13 @@ export function TalkConversations({ project, positions }: { project: Project; po
           ? <div className="group">{conversations.map(row)}</div>
           : <p className="talk-muted">{archived.length ? "No open conversations." : "No conversations yet."}</p>}
       </Section>
+      {recentOutside.length > 0 && <Section title="On your computer" action={moreOutside &&
+        <Button size="sm" variant="quiet" onClick={() => ui.push({ screen: "outside_chats", ...(pid ? { projectId: pid } : {}) })}>See all</Button>}>
+        <div className="group">{recentOutside.slice(0, 3).map(c => <OutsideRow key={`${c.harness}:${c.native_session}`} conversation={c} showProject={across} />)}</div>
+      </Section>}
       {archive.sheet}
-      <ProjectSheet open={picking} conversations onClose={() => setPicking(false)} onChooseProject={(p) => ui.newConversation(p.project_id)} />
+      <ProjectSheet open={picking === "conversation" || (picking === "goal" && goals)} conversations onClose={() => setPicking(null)}
+        onChooseProject={(p) => { if (picking) openNew(p.project_id, picking); }} />
       <Section>
         <div className="group">
           <WorkDoor projectId={pid} />

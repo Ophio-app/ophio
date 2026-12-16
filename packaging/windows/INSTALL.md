@@ -1,18 +1,17 @@
 # Install Øphio on Windows
 
 The Windows download is experimental. It is not a beta support promise:
-Øphio's beta is for Android phones and Linux computers. The 0.3.0 release
-includes an unsigned Windows 11 x86_64 ZIP.
+Øphio's beta is for Android phones and Linux computers. The 0.4.0 release
+includes an unsigned Windows 11 x86_64 ZIP, `ophio-0.4.0-x86_64-windows.zip`.
 Windows may warn about it or refuse to run it. Read the warning instructions
 below before unpacking or starting it. Paid signing is optional, not a
 requirement for this experimental download or for personal builds.
 
-This archive is cross-compiled on Linux with LLVM/MinGW. The initial 0.3.0
-host-only candidate passed fresh ordinary-user installation and connected
-checks on Windows 11 24H2 (build 26100) in KVM with a signed Android 0.2.0
-emulator. Physical PCs, hardware GPUs, Windows 10, real-provider turns and a
-matching 0.3.0 phone app remain unverified.
-See [Windows qualification](../../docs/qualification/windows-macos.md).
+The Windows programs were built on Linux with LLVM/MinGW. See the
+[Windows test results](https://github.com/Ophio-app/ophio/blob/v0.4.0/docs/qualification/windows-macos.md#040-checks)
+for what was checked on Windows itself. The earlier tests with a paired
+Android emulator used older releases. They do not establish that the 0.4.0
+phone app works with Windows. Windows 10 is not a supported target.
 
 ## Windows warnings and how to continue
 
@@ -23,7 +22,7 @@ PowerShell, calculate the ZIP's hash and compare it with its entry in
 `SHA256SUMS`:
 
 ```powershell
-Get-FileHash -LiteralPath .\ophio-0.3.0-x86_64-windows.zip -Algorithm SHA256
+Get-FileHash -LiteralPath .\ophio-0.4.0-x86_64-windows.zip -Algorithm SHA256
 ```
 
 All 64 characters must match, ignoring upper- and lowercase letters. If they
@@ -55,8 +54,8 @@ choose **Properties**, select **Unblock** if present, then **Apply**. The
 PowerShell equivalent is:
 
 ```powershell
-Unblock-File -LiteralPath .\ophio-0.3.0-x86_64-windows.zip
-Expand-Archive -LiteralPath .\ophio-0.3.0-x86_64-windows.zip -DestinationPath .\ophio-0.3.0-windows-unpacked
+Unblock-File -LiteralPath .\ophio-0.4.0-x86_64-windows.zip
+Expand-Archive -LiteralPath .\ophio-0.4.0-x86_64-windows.zip -DestinationPath .\ophio-0.4.0-windows-unpacked
 ```
 
 Use a new destination folder, not the installed program folder. If you
@@ -281,6 +280,12 @@ configuration and projects are separate from the renamed program folder.
 
 ## Updating and recovery
 
+Before updating from 0.3.0 to 0.4.0, read "Going back to 0.3.0" in
+[Upgrading](https://github.com/Ophio-app/ophio/blob/v0.4.0/docs/upgrading.md#going-back-to-030). Let work finish, stop
+Øphio and make private copies of `%APPDATA%\ophio` (settings) and
+`%LOCALAPPDATA%\ophio` (data). Keep the copies separate. 0.3.0 can't open
+some new records, including tasks that used Antigravity.
+
 For a new extracted package, use the verification and extraction precautions
 above. Extract it into a new folder outside the installation destination.
 In an ordinary, non-administrator PowerShell in
@@ -336,8 +341,8 @@ This is only an emergency recovery command, not the normal install or update
 procedure. Recovery refuses to proceed if the recorded installation identity
 or helper is corrupt rather than guessing which files to run or replace.
 Native tests cover recovery before and after replacement, including rollback.
-An isolated native locked-image test and packaged recovery from a real
-executable sharing error passed in Windows 11 KVM. Migration, rollback and
+In earlier Windows 11 virtual-machine tests, the installer recovered after
+Windows refused to replace an executable that was still in use. Migration, rollback and
 re-upgrade from an old personal 0.2.0 installation required a lab-only
 permissions workaround; they do not qualify ordinary upgrades. None of these
 checks establishes recovery from power loss.

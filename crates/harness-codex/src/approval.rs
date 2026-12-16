@@ -520,14 +520,14 @@ mod question_tests {
     #[test]
     fn a_question_is_the_cards_title_with_its_choices() {
         let card = asking(
-            json!([{"id":"repo","header":"New repo","question":"Create a private clankerhub repo?",
+            json!([{"id":"repo","header":"New repo","question":"Create a private sample-project repo?",
             "isOther":true,"isSecret":false,"options":[
                 {"label":"Create it","description":"Private, under your account"},
                 {"label":"Skip","description":""}]}]),
         )
         .event(&[]);
         assert_eq!(card.kind, ApprovalKind::Question);
-        assert_eq!(card.title, "Create a private clankerhub repo?");
+        assert_eq!(card.title, "Create a private sample-project repo?");
         assert_eq!(card.tool_call.as_deref(), Some("ask"));
         let [question] = card.questions.as_slice() else {
             panic!("{:?}", card.questions)
@@ -555,7 +555,7 @@ mod question_tests {
         assert_eq!(
             lines,
             [
-                (Some("New repo"), "Create a private clankerhub repo?"),
+                (Some("New repo"), "Create a private sample-project repo?"),
                 (Some("Create it"), "Private, under your account"),
                 (None, "Skip"),
             ]
@@ -618,15 +618,15 @@ mod question_tests {
             choices: vec![choice.into()],
         };
         let decision = ApprovalDecision::Answer {
-            text: "Create it; clankerhub".into(),
+            text: "Create it; sample-project".into(),
             answers: vec![
-                answer("What name?", "clankerhub"),
+                answer("What name?", "sample-project"),
                 answer("Create the repo?", "Create it"),
             ],
         };
         assert_eq!(
             pending.response(&decision).unwrap(),
-            json!({"answers":{"repo":{"answers":["Create it"]},"name":{"answers":["clankerhub"]}}})
+            json!({"answers":{"repo":{"answers":["Create it"]},"name":{"answers":["sample-project"]}}})
         );
         // Every question needs its own answer, and only those asked count.
         for answers in [

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use super::*;
-use ports::bridge::WorkCall;
+use ports::bridge::{BridgeHandler, BridgeRequest, BridgeResponse, ProposalExposure, WorkCall};
+use protocol::capability::Availability;
 use protocol::work_cards::{AutoStart, TaskOrigin};
 
 fn work(title: &str) -> NewWork {
@@ -13,10 +14,11 @@ fn work(title: &str) -> NewWork {
         refused: None,
         after: None,
         all_issues: false,
+        schedule: None,
     }
 }
 
-fn outcome(work: Vec<NewWork>) -> RunOutcome {
+pub(super) fn outcome(work: Vec<NewWork>) -> RunOutcome {
     RunOutcome {
         summary: Some("Finished".into()),
         changed_files: vec![],
@@ -25,16 +27,18 @@ fn outcome(work: Vec<NewWork>) -> RunOutcome {
         unknowns: vec![],
         usage: None,
         report: Some(RunReport {
+            scheduled: None,
             status: ReportStatus::Done,
             questions: vec![],
             remaining: vec![],
             new_work: work,
         }),
         verification: None,
+        struggle: None,
     }
 }
 
-async fn chat(f: &Fixture, project: ProjectId) -> (TaskId, RunId) {
+pub(super) async fn chat(f: &Fixture, project: ProjectId) -> (TaskId, RunId) {
     let (id, _) = f
         .task(
             project,
@@ -60,10 +64,11 @@ fn propose(tasks: Vec<serde_json::Value>, in_order: bool) -> WorkCall {
         tasks,
         in_order,
         all_issues: false,
+        schedule: None,
     }
 }
 
-async fn suggest(
+pub(super) async fn suggest(
     f: &Fixture,
     chat: TaskId,
     run: RunId,
@@ -73,13 +78,19 @@ async fn suggest(
     f.hub.work_request(run, &task, call).await
 }
 
-fn reported(f: &Fixture, run: RunId) -> Vec<NewWork> {
+pub(super) fn reported(f: &Fixture, run: RunId) -> Vec<NewWork> {
     let run: Run = f.hub.read(|r| r.require("run", run)).unwrap();
     run.outcome.unwrap().report.unwrap().new_work
 }
 
-fn card(project: ProjectId, origin: TaskOrigin, w: &NewWork, placement: TaskPlacement) -> Command {
+pub(super) fn card(
+    project: ProjectId,
+    origin: TaskOrigin,
+    w: &NewWork,
+    placement: TaskPlacement,
+) -> Command {
     Command::CreateTask {
+        goal: false,
         origin: Some(origin),
         from_chat: None,
         project_id: project,
@@ -102,6 +113,7 @@ fn card(project: ProjectId, origin: TaskOrigin, w: &NewWork, placement: TaskPlac
         placement,
         agent_chosen: Some(true),
         conversation: None,
+        continue_outside: None,
         access: None,
         review: None,
     }
@@ -224,6 +236,7 @@ async fn proposals_refuse_non_chats_invalid_tasks_and_excess_work() {
             tasks: vec![serde_json::json!("Task")],
             in_order: false,
             all_issues: true,
+            schedule: None,
         },
     )
     .await
@@ -237,6 +250,7 @@ async fn proposals_refuse_non_chats_invalid_tasks_and_excess_work() {
             tasks: vec![],
             in_order: false,
             all_issues: true,
+            schedule: None,
         },
     )
     .await
@@ -765,16 +779,17 @@ async fn a_read_only_turn_of_an_older_chat_starts_nothing_by_itself() {
         f.hub
             .write(|tx| {
                 let mut infos: Vec<protocol::capability::HarnessInfo> =
-                    tx.read().require("meta", "harnesses")?;
+                    tx.read().require("meta", crate::CATALOG)?;
                 infos[0].modes = [TaskMode::Ask, TaskMode::Plan, TaskMode::Work]
                     .into_iter()
                     .map(|mode| protocol::capability::ModeSupport {
                         mode,
                         availability: protocol::capability::Availability::Available,
                         enforcement: "Synthetic fixture restriction".into(),
+                        update: None,
                     })
                     .collect();
-                tx.put("meta", "harnesses", &infos)?;
+                tx.put("meta", crate::CATALOG, &infos)?;
                 let mut turn: Run = tx.read().require("run", first)?;
                 turn.native_session = Some("older-chat-session".into());
                 tx.put("run", first, &turn)?;
@@ -893,6 +908,624 @@ async fn until(f: &Fixture, what: &str, check: impl Fn(&store::Read<'_>) -> bool
     })
     .await
     .unwrap_or_else(|_| panic!("{what}"));
+}
+
+#[tokio::test]
+async fn cross_project_proposals_wait_for_each_prior_step() {
+    let f = Fixture::new().await;
+    let source = f.project().await;
+    let owner = Caller::local_owner();
+    let phone = f.device().await;
+    let folder = f.path.with_extension("destination");
+    std::fs::create_dir_all(&folder).unwrap();
+    let added = f
+        .hub
+        .submit(
+            &owner,
+            CommandEnvelope::new(Command::AddProject {
+                host_path: folder.to_string_lossy().into_owned(),
+                name: Some("Destination".into()),
+            }),
+        )
+        .await;
+    let Some(CommandResult::ProjectAdded {
+        project_id: destination,
+    }) = added.result
+    else {
+        panic!("{added:?}");
+    };
+    let path = |id| {
+        f.hub
+            .read(|r| Ok(r.require::<Project>("project", id)?.host_path))
+            .unwrap()
+    };
+    let source_path = path(source);
+    let destination_path = format!("{}/", path(destination));
+    let q = f.hub.queue_view(destination).unwrap();
+    let resumed = f
+        .hub
+        .submit(
+            &owner,
+            edit(
+                Command::QueueResume {
+                    project_id: destination,
+                },
+                q.revision,
+            ),
+        )
+        .await;
+    assert_eq!(resumed.error, None, "{resumed:?}");
+    trust(&f, source, 8, 8).await;
+    let (chat, turn) = chat(&f, source).await;
+    let titles = [
+        "Build handoffs",
+        "Verify handoffs",
+        "Finish trust screens",
+        "Exchange contributions",
+        "Review submissions",
+        "Record credit",
+    ];
+    let work = titles
+        .into_iter()
+        .enumerate()
+        .map(|(index, title)| {
+            let elsewhere = (1..=4).contains(&index);
+            serde_json::json!({ "title": title, "brief": format!("Do {title}"), "mode": "work",
+                "needs": { "read": [if elsewhere { &source_path } else { &destination_path }],
+                    "changes": elsewhere.then_some(&destination_path), "internet": true }
+            })
+        })
+        .collect();
+    let said = suggest(&f, chat, turn, propose(work, true)).await.unwrap();
+    assert!(said.contains("nothing will by itself"), "{said}");
+    f.hub.finish_run(turn, RunState::Completed, None).unwrap();
+    assert!(auto_started(&f, turn).await.is_empty());
+    let cards = reported(&f, turn);
+    assert_eq!(
+        cards.iter().map(|w| w.after).collect::<Vec<_>>(),
+        [None, Some(0), Some(1), Some(2), Some(3), Some(4)]
+    );
+    let mut tasks = Vec::new();
+    let mut queue_items = Vec::new();
+    let projects = [
+        source,
+        destination,
+        destination,
+        destination,
+        destination,
+        source,
+    ];
+    for (index, (&project, w)) in projects.iter().zip(&cards).enumerate() {
+        let reviewed = index == 0;
+        let origin = TaskOrigin {
+            chat,
+            run: turn,
+            index: index as u32,
+            auto: false,
+            reviewed,
+        };
+        let placement = if reviewed {
+            TaskPlacement::StartNow
+        } else {
+            TaskPlacement::Queue {
+                position: None,
+                authorization: QueueAuthorization::AutoStart,
+            }
+        };
+        let receipt = f
+            .hub
+            .submit(
+                &phone,
+                CommandEnvelope::new(card(project, origin, w, placement)),
+            )
+            .await;
+        let Some(CommandResult::TaskCreated {
+            task_id,
+            queue_item_id,
+        }) = receipt.result
+        else {
+            panic!("step {index}: {receipt:?}");
+        };
+        tasks.push(task_id);
+        queue_items.push(queue_item_id);
+        if reviewed {
+            assert!(queue_item_id.is_none());
+            run_started(&f, task_id).await;
+            f.hub
+                .write(|tx| {
+                    let mut task: Task = tx.read().require("task", task_id)?;
+                    task.state = TaskState::Working;
+                    tx.put("task", task_id, &task)
+                })
+                .unwrap();
+        }
+    }
+    let source_queue = f.hub.queue_view(source).unwrap();
+    let destination_queue = f.hub.queue_view(destination).unwrap();
+    let anchor = source_queue
+        .items
+        .iter()
+        .find(|i| i.task_id == tasks[0])
+        .unwrap();
+    assert!(matches!(anchor.state, QueueItemState::Started { .. }));
+    queue_items[0] = Some(anchor.item_id);
+    for index in 1..tasks.len() {
+        let queue = if projects[index] == source {
+            &source_queue
+        } else {
+            &destination_queue
+        };
+        let item = queue
+            .items
+            .iter()
+            .find(|i| i.task_id == tasks[index])
+            .unwrap();
+        assert_eq!(item.depends_on, [queue_items[index - 1].unwrap()]);
+        assert!(
+            matches!(item.state, QueueItemState::Blocked { ref reason } if reason == "Waiting for a prerequisite")
+        );
+    }
+    for (index, &task_id) in tasks.iter().enumerate() {
+        let project = projects[index];
+        until(&f, titles[index], |r| {
+            r.require::<Task>("task", task_id)
+                .unwrap()
+                .current_run
+                .is_some()
+        })
+        .await;
+        let active = run_started(&f, task_id).await;
+        let task: Task = f.hub.read(|r| r.require("task", task_id)).unwrap();
+        assert_eq!(task.project_id, project);
+        for later in &tasks[index + 1..] {
+            let task: Task = f.hub.read(|r| r.require("task", later)).unwrap();
+            assert!(
+                task.current_run.is_none(),
+                "{} started before {} finished",
+                task.title,
+                titles[index]
+            );
+        }
+        f.hub.finish_run(active, RunState::Completed, None).unwrap();
+    }
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_cross_project_step_cannot_start_now_while_its_predecessor_is_running() {
+    let f = Fixture::new().await;
+    let source = f.project().await;
+    let (first, _) = f
+        .task(
+            source,
+            TaskPlacement::StartNow,
+            &Caller::local_owner(),
+            false,
+        )
+        .await;
+    let first_run = run_started(&f, first).await;
+    let chat = TaskId::new();
+    let origin = TaskOrigin {
+        chat,
+        run: first_run,
+        index: 1,
+        auto: false,
+        reviewed: true,
+    };
+    f.hub
+        .write(|tx| tx.put("task_origin", format!("{}/{}/0", chat, first_run), &first))
+        .unwrap();
+
+    let refusal = f
+        .hub
+        .write(|tx| {
+            Ok(crate::proposals::follows(
+                tx,
+                &origin,
+                0,
+                "First",
+                &TaskPlacement::StartNow,
+                f.hub.inner.clock.now(),
+            ))
+        })
+        .unwrap()
+        .unwrap_err();
+    assert!(
+        refusal.to_string().contains("hasn't finished"),
+        "{refusal:?}"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn removing_a_project_keeps_approval_after_a_successful_prerequisite() {
+    removed_project_prerequisite(true, false).await;
+}
+
+#[tokio::test]
+async fn removing_a_project_releases_an_unfinished_prerequisite_and_withdraws_approval() {
+    removed_project_prerequisite(false, false).await;
+}
+
+#[tokio::test]
+async fn deleting_a_one_off_releases_an_unfinished_prerequisite_and_withdraws_approval() {
+    removed_project_prerequisite(false, true).await;
+}
+
+async fn removed_project_prerequisite(completed: bool, one_off: bool) {
+    let folders = tempfile::tempdir().unwrap();
+    let f = Fixture::with(|b| {
+        b.launchers(crate::launchers::LauncherDirs {
+            one_offs: Some(folders.path().into()),
+            ..Default::default()
+        })
+    })
+    .await;
+    let owner = Caller::local_owner();
+    let destination = f.project().await;
+    let source_path = folders.path().join("source");
+    std::fs::create_dir_all(&source_path).unwrap();
+    let added = f
+        .hub
+        .submit(
+            &owner,
+            CommandEnvelope::new(Command::AddProject {
+                name: Some("Source".into()),
+                host_path: source_path.to_string_lossy().into_owned(),
+            }),
+        )
+        .await;
+    let Some(CommandResult::ProjectAdded { project_id: source }) = added.result else {
+        panic!("{added:?}");
+    };
+    let queue = |project| f.hub.queue_view(project).unwrap();
+    let submit = |project, body| {
+        let command = edit(body, queue(project).revision);
+        f.hub.submit(&owner, command)
+    };
+    let (parent, _) = f
+        .task(
+            source,
+            TaskPlacement::Queue {
+                position: None,
+                authorization: QueueAuthorization::AskBeforeStart,
+            },
+            &owner,
+            false,
+        )
+        .await;
+    let parent_item = queue(source).items[0].item_id;
+    let automatic = TaskPlacement::Queue {
+        position: None,
+        authorization: QueueAuthorization::AutoStart,
+    };
+    let (follower, _) = f.task(destination, automatic, &owner, false).await;
+    let (tail, _) = f.task(destination, automatic, &owner, false).await;
+    let (unrelated, _) = f.task(destination, automatic, &owner, false).await;
+    let item_for = |task| {
+        queue(destination)
+            .items
+            .into_iter()
+            .find(|i| i.task_id == task)
+            .unwrap()
+    };
+    let follower_item = item_for(follower).item_id;
+    let tail_item = item_for(tail).item_id;
+    for (item_id, before) in [(follower_item, parent_item), (tail_item, follower_item)] {
+        let linked = submit(
+            destination,
+            Command::QueueSetDependencies {
+                item_id,
+                depends_on: vec![before],
+            },
+        )
+        .await;
+        assert_eq!(linked.status, ReceiptStatus::Accepted, "{linked:?}");
+        let approved = submit(
+            destination,
+            Command::QueueSetAuthorization {
+                item_id,
+                authorization: QueueAuthorization::AutoStart,
+            },
+        )
+        .await;
+        assert_eq!(approved.status, ReceiptStatus::Accepted, "{approved:?}");
+        settle(&f.hub, approved.command_id).await;
+    }
+    let permit = |id| {
+        f.hub
+            .read(|r| r.get::<crate::runs::QueuePermit>("queue_permit", id))
+            .unwrap()
+    };
+    for task in [follower, tail, unrelated] {
+        assert!(permit(item_for(task).item_id).is_some());
+    }
+
+    let paused = submit(
+        destination,
+        Command::QueuePause {
+            project_id: destination,
+        },
+    )
+    .await;
+    assert_eq!(paused.status, ReceiptStatus::Accepted, "{paused:?}");
+    if completed {
+        let resumed = submit(source, Command::QueueResume { project_id: source }).await;
+        assert_eq!(resumed.status, ReceiptStatus::Accepted, "{resumed:?}");
+        settle(&f.hub, resumed.command_id).await;
+        let task: Task = f.hub.read(|r| r.require("task", parent)).unwrap();
+        let started = submit(
+            source,
+            Command::QueueStart {
+                item_id: parent_item,
+                task_revision: task.revision,
+            },
+        )
+        .await;
+        assert_eq!(started.status, ReceiptStatus::Accepted, "{started:?}");
+        let run = run_started(&f, parent).await;
+        f.harness
+            .emit(
+                run,
+                ports::HarnessEvent::Exited {
+                    exit: ports::RunExit::Completed,
+                    outcome: None,
+                },
+            )
+            .await;
+        until(&f, "the predecessor should complete", |r| {
+            r.require::<Run>("run", run).unwrap().state.is_terminal()
+        })
+        .await;
+        let head = item_for(follower);
+        assert_eq!(head.state, QueueItemState::Waiting, "{head:?}");
+    } else {
+        assert!(matches!(
+            item_for(follower).state,
+            QueueItemState::Blocked { .. }
+        ));
+    }
+    assert_eq!(item_for(follower).depends_on, vec![parent_item]);
+    assert!(
+        queue(source)
+            .items
+            .iter()
+            .any(|item| item.item_id == parent_item)
+    );
+
+    let remove = if one_off {
+        // This is the queue of a one-off project left in the store after review.
+        f.hub
+            .write(|tx| {
+                let mut project: Project = tx.read().require("project", source)?;
+                project.one_off = true;
+                tx.put("project", source, &project)
+            })
+            .unwrap();
+        Command::DeleteOneOff { project_id: source }
+    } else {
+        Command::RemoveProject { project_id: source }
+    };
+    let removed = f.hub.submit(&owner, CommandEnvelope::new(remove)).await;
+    assert_eq!(removed.status, ReceiptStatus::Accepted, "{removed:?}");
+    settle(&f.hub, removed.command_id).await;
+    assert_eq!(source_path.exists(), !one_off);
+    assert!(
+        f.hub
+            .read(|r| r.get::<QueueView>("queue", source))
+            .unwrap()
+            .is_none()
+    );
+    let head = item_for(follower);
+    assert!(head.depends_on.is_empty(), "orphaned dependency: {head:?}");
+    assert_eq!(item_for(tail).depends_on, vec![follower_item]);
+    let expected = if completed {
+        QueueAuthorization::AutoStart
+    } else {
+        QueueAuthorization::AskBeforeStart
+    };
+    for task in [follower, tail] {
+        let item = item_for(task);
+        assert_eq!(item.authorization, expected);
+        assert_eq!(item.authorization_expires_at.is_some(), completed);
+        assert_eq!(permit(item.item_id).is_some(), completed);
+    }
+    assert_eq!(
+        item_for(unrelated).authorization,
+        QueueAuthorization::AutoStart
+    );
+    assert!(permit(item_for(unrelated).item_id).is_some());
+    assert_eq!(
+        head.state,
+        if completed {
+            QueueItemState::Waiting
+        } else {
+            QueueItemState::AwaitingStart
+        }
+    );
+
+    let resumed = submit(
+        destination,
+        Command::QueueResume {
+            project_id: destination,
+        },
+    )
+    .await;
+    assert_eq!(resumed.status, ReceiptStatus::Accepted, "{resumed:?}");
+    settle(&f.hub, resumed.command_id).await;
+    if !completed {
+        let task: Task = f.hub.read(|r| r.require("task", follower)).unwrap();
+        assert!(task.current_run.is_none());
+        let started = submit(
+            destination,
+            Command::QueueStart {
+                item_id: follower_item,
+                task_revision: task.revision,
+            },
+        )
+        .await;
+        assert_eq!(started.status, ReceiptStatus::Accepted, "{started:?}");
+    } else {
+        until(&f, "the already approved follower should start", |r| {
+            r.require::<Task>("task", follower)
+                .unwrap()
+                .current_run
+                .is_some()
+        })
+        .await;
+    }
+    run_started(&f, follower).await;
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_failed_step_prunes_its_successor_in_another_project() {
+    let f = Fixture::new().await;
+    let source = f.project().await;
+    let (first, _) = f
+        .task(
+            source,
+            TaskPlacement::StartNow,
+            &Caller::local_owner(),
+            false,
+        )
+        .await;
+    let first_run = run_started(&f, first).await;
+    let (successor, _) = f
+        .task(
+            source,
+            TaskPlacement::Queue {
+                position: None,
+                authorization: QueueAuthorization::AskBeforeStart,
+            },
+            &Caller::local_owner(),
+            false,
+        )
+        .await;
+    let destination = ProjectId::new();
+    let proposal_chat = TaskId::new();
+    let first_item = f
+        .hub
+        .write(|tx| {
+            let mut source_project: Project = tx.read().require("project", source)?;
+            source_project.host_path = "/home/sam/source".into();
+            source_project.auto_start = Some(AutoStart {
+                per_reply: 4,
+                at_once: 4,
+            });
+            tx.put("project", source, &source_project)?;
+            let mut destination_project = source_project.clone();
+            destination_project.project_id = destination;
+            destination_project.name = "Destination".into();
+            destination_project.host_path = "/home/sam/destination".into();
+            destination_project.active_writer = None;
+            destination_project.auto_start = None;
+            tx.put("project", destination, &destination_project)?;
+
+            let mut source_queue: QueueView = tx.read().require("queue", source)?;
+            let mut successor_item = source_queue
+                .items
+                .iter()
+                .find(|item| item.task_id == successor)
+                .cloned()
+                .expect("successor is queued");
+            source_queue.items.retain(|item| item.task_id != successor);
+            let first_item = QueueItem {
+                item_id: QueueItemId::new(),
+                task_id: first,
+                position: 0,
+                depends_on: Vec::new(),
+                authorization: QueueAuthorization::AskBeforeStart,
+                state: QueueItemState::Started { run_id: first_run },
+                added_by: Caller::local_owner().principal,
+                added_at: f.hub.inner.clock.now(),
+                request: None,
+                authorization_expires_at: None,
+            };
+            source_queue.items.insert(0, first_item.clone());
+            for (position, item) in source_queue.items.iter_mut().enumerate() {
+                item.position = position as u32;
+            }
+
+            let origin = TaskOrigin {
+                chat: proposal_chat,
+                run: first_run,
+                index: 1,
+                auto: false,
+                reviewed: true,
+            };
+            successor_item.depends_on = vec![first_item.item_id];
+            successor_item.position = 0;
+            let mut successor_task: Task = tx.read().require("task", successor)?;
+            successor_task.project_id = destination;
+            successor_task.origin = Some(origin.clone());
+            tx.put("task", successor, &successor_task)?;
+            let mut first_task: Task = tx.read().require("task", first)?;
+            first_task.title = "First".into();
+            first_task.origin = Some(TaskOrigin {
+                index: 0,
+                ..origin.clone()
+            });
+            tx.put("task", first, &first_task)?;
+            tx.put(
+                "task_origin",
+                format!("{}/{}/0", proposal_chat, first_run),
+                &first,
+            )?;
+            tx.put(
+                "task_origin",
+                format!("{}/{}/1", proposal_chat, first_run),
+                &successor,
+            )?;
+            tx.put("queue", source, &source_queue)?;
+            tx.put(
+                "queue",
+                destination,
+                &QueueView {
+                    project_id: destination,
+                    revision: 0,
+                    paused: false,
+                    pause_reason: None,
+                    writer: None,
+                    items: vec![successor_item],
+                },
+            )?;
+            Ok(first_item.item_id)
+        })
+        .unwrap();
+
+    let mut first_work = work("First");
+    first_work.after = None;
+    let mut second_work = work("Second");
+    second_work.after = Some(0);
+    f.hub
+        .finish_run(
+            first_run,
+            RunState::Failed,
+            Some(outcome(vec![first_work, second_work])),
+        )
+        .unwrap();
+    until(&f, "the foreign successor should be put away", |r| {
+        let q: QueueView = r.require("queue", destination).unwrap();
+        q.items.is_empty()
+    })
+    .await;
+    let successor: Task = f.hub.read(|r| r.require("task", successor)).unwrap();
+    assert_eq!(successor.state, TaskState::Archived);
+    assert_eq!(
+        successor.status_line.as_deref(),
+        Some("Not started: “First” didn't succeed")
+    );
+    until(
+        &f,
+        "finished foreign prerequisite should be forgotten",
+        |r| {
+            let q: QueueView = r.require("queue", source).unwrap();
+            !q.items.iter().any(|item| item.item_id == first_item)
+        },
+    )
+    .await;
+    f.close().await;
 }
 
 #[tokio::test]
@@ -1097,5 +1730,342 @@ async fn a_step_the_person_took_out_lets_go_of_what_follows_it() {
             Some("Not started: “First” was taken out of Next up")
         );
     }
+    f.close().await;
+}
+
+fn spec_for(f: &Fixture, run: RunId) -> ports::RunSpec {
+    f.harness
+        .specs
+        .lock()
+        .unwrap()
+        .iter()
+        .find(|spec| spec.run_id == run)
+        .expect("a dispatched run")
+        .clone()
+}
+
+async fn scheduled(f: &Fixture, project: ProjectId, mode: TaskMode) -> (TaskId, RunId) {
+    use super::schedules_tests::{draft, run_now, save};
+    let mut draft = draft(project, "0 8 * * *");
+    draft.work.mode = mode;
+    draft.work.prompt = "Check the project and suggest a follow-up if needed".into();
+    let id = save(f, &Caller::local_owner(), draft).await.unwrap();
+    run_now(f, id).await
+}
+
+#[tokio::test]
+async fn scheduled_proposal_bridge_handles_work_and_ask_and_refuses_ordinary_tasks() {
+    use super::more_access_tests::bound;
+    let f = Fixture::new().await;
+    // Scheduled runs below need Next up resumed: a schedule never resumes it.
+    let project = super::schedules_tests::ready(&f).await;
+    let owner = Caller::local_owner();
+    let proposals = || {
+        vec![
+            serde_json::json!({"title":"First", "brief":"One"}),
+            serde_json::json!({"title":"Second", "brief":"Two"}),
+        ]
+    };
+    let (ordinary, _) = f
+        .task(project, TaskPlacement::StartNow, &owner, false)
+        .await;
+    let run = run_started(&f, ordinary).await;
+    let spec = spec_for(&f, run);
+    assert_eq!(
+        spec.bridge.as_ref().unwrap().proposal_exposure,
+        ProposalExposure::Off
+    );
+    let binding = bound(&f, &spec).await;
+    assert_eq!(binding.proposal_exposure, ProposalExposure::Off);
+    assert!(matches!(
+        f.hub
+            .handle(
+                &binding,
+                BridgeRequest::Work {
+                    action: propose(proposals(), false)
+                }
+            )
+            .await,
+        BridgeResponse::Refused { .. }
+    ));
+    // A client cannot turn its own binding into a scheduled credential.
+    let mut forged = binding;
+    forged.proposal_exposure = ProposalExposure::Scheduled;
+    assert!(matches!(
+        f.hub.handle(&forged, BridgeRequest::Work { action: propose(proposals(), false) }).await,
+        BridgeResponse::Refused { reason } if reason.contains("binding mismatch")
+    ));
+    f.hub.finish_run(run, RunState::Completed, None).unwrap();
+
+    // Work is implicit only while the fixture has an empty mode list. This
+    // test needs both modes: even the Ask run proposes a follow-up in Work.
+    f.hub
+        .write(|tx| {
+            let mut infos: Vec<protocol::capability::HarnessInfo> =
+                tx.read().require("meta", crate::CATALOG)?;
+            infos[0].modes = [TaskMode::Work, TaskMode::Ask]
+                .into_iter()
+                .map(|mode| protocol::capability::ModeSupport {
+                    mode,
+                    availability: Availability::Available,
+                    enforcement: "fixture".into(),
+                    update: None,
+                })
+                .collect();
+            tx.put("meta", crate::CATALOG, &infos)
+        })
+        .unwrap();
+    for mode in [TaskMode::Work, TaskMode::Ask] {
+        let (task, run) = scheduled(&f, project, mode).await;
+        let spec = spec_for(&f, run);
+        let config = spec.bridge.as_ref().expect("the schedule has a bridge");
+        assert!(!config.chat);
+        assert_eq!(config.read_only, mode == TaskMode::Ask);
+        assert_eq!(config.proposal_exposure, ProposalExposure::Scheduled);
+        let binding = bound(&f, &spec).await;
+        assert_eq!(binding.proposal_exposure, ProposalExposure::Scheduled);
+        for action in [
+            propose(proposals(), true),
+            WorkCall::Propose {
+                tasks: vec![],
+                in_order: false,
+                all_issues: true,
+                schedule: None,
+            },
+        ] {
+            assert!(matches!(
+                f.hub.handle(&binding, BridgeRequest::Work { action }).await,
+                BridgeResponse::Refused { reason } if reason.contains("independent tasks")
+            ));
+        }
+        let response = f
+            .hub
+            .handle(
+                &binding,
+                BridgeRequest::Work {
+                    action: propose(proposals(), false),
+                },
+            )
+            .await;
+        assert!(
+            matches!(response, BridgeResponse::WorkResult { text } if text.contains("nothing will by itself"))
+        );
+        f.hub.finish_run(run, RunState::Completed, None).unwrap();
+        let cards = reported(&f, run);
+        assert_eq!(
+            cards.iter().map(|w| w.title.as_str()).collect::<Vec<_>>(),
+            ["First", "Second"]
+        );
+        assert!(cards.iter().all(|w| w.after.is_none() && !w.all_issues));
+        assert!(auto_started(&f, run).await.is_empty());
+
+        let origin = TaskOrigin {
+            chat: task,
+            run,
+            index: 0,
+            auto: false,
+            reviewed: false,
+        };
+        let placement = TaskPlacement::Queue {
+            position: None,
+            authorization: QueueAuthorization::AskBeforeStart,
+        };
+        let start = card(project, origin.clone(), &cards[0], placement);
+        let mut wider = start.clone();
+        if let Command::CreateTask { prompt, .. } = &mut wider {
+            prompt.push_str(" and also change something else");
+        }
+        let refused = f.hub.submit(&owner, CommandEnvelope::new(wider)).await;
+        assert_eq!(
+            refused.error.unwrap().message,
+            crate::work_card_binding::DIFFERS
+        );
+        let made = f.hub.submit(&owner, CommandEnvelope::new(start)).await;
+        let Some(CommandResult::TaskCreated { task_id, .. }) = made.result else {
+            panic!("{made:?}");
+        };
+        let derived: Task = f.hub.read(|r| r.require("task", task_id)).unwrap();
+        assert_eq!(derived.origin, Some(origin));
+        let derived: Vec<Task> = f.hub.read(|r| r.list("task")).unwrap();
+        assert_eq!(
+            derived
+                .iter()
+                .filter(|task| task.origin.as_ref().is_some_and(|o| o.run == run))
+                .count(),
+            1
+        );
+    }
+    f.close().await;
+}
+
+#[tokio::test]
+async fn converting_a_scheduled_source_cannot_make_its_proposals_automatic_or_batched() {
+    let f = Fixture::new().await;
+    let project = f.project().await;
+    let owner = Caller::local_owner();
+    trust(&f, project, 4, 4).await;
+    let (task_id, run_id) = scheduled(&f, project, TaskMode::Work).await;
+    let independent = work("Follow-up");
+    // Deliberately seed impossible batch report entries to test admission as
+    // well as tool validation. Neither reviewed starts nor Run all can use them.
+    let ordered = NewWork {
+        after: Some(0),
+        ..work("Ordered")
+    };
+    let all_issues = NewWork {
+        all_issues: true,
+        ..work("Every issue")
+    };
+    f.hub
+        .finish_run(
+            run_id,
+            RunState::Completed,
+            Some(outcome(vec![
+                independent.clone(),
+                ordered.clone(),
+                all_issues,
+            ])),
+        )
+        .unwrap();
+    f.hub
+        .write(|tx| {
+            let mut task: Task = tx.read().require("task", task_id)?;
+            task.conversation = true;
+            tx.put("task", task_id, &task)?;
+            crate::proposals::person_turn(tx, run_id)
+        })
+        .unwrap();
+    let separately_admitted = RunId::new();
+    f.hub
+        .read(|r| {
+            let task: Task = r.require("task", task_id)?;
+            let mut run: Run = r.require("run", run_id)?;
+            assert!(crate::proposals::may_start_alone(r, &run, &task)?.is_none());
+            run.run_id = separately_admitted;
+            assert_eq!(
+                crate::proposals::exposure(r, &run, &task, false)?,
+                ProposalExposure::Chat
+            );
+            Ok(())
+        })
+        .unwrap();
+    f.hub.start_proposed(run_id, vec![true; 3]).await.unwrap();
+    assert!(auto_started(&f, run_id).await.is_empty());
+
+    let origin = TaskOrigin {
+        chat: task_id,
+        run: run_id,
+        index: 0,
+        auto: true,
+        reviewed: false,
+    };
+    let queue = || TaskPlacement::Queue {
+        position: None,
+        authorization: QueueAuthorization::AskBeforeStart,
+    };
+    let automatic = CommandEnvelope::new(card(project, origin.clone(), &independent, queue()));
+    f.hub
+        .write(|tx| tx.put(crate::proposals::AUTO_COMMAND, automatic.command_id, &true))
+        .unwrap();
+    let refused = f.hub.submit(&owner, automatic).await;
+    assert_eq!(
+        refused.error.unwrap().message,
+        crate::work_card_binding::SCHEDULED_TAP
+    );
+    let origin = TaskOrigin {
+        auto: false,
+        ..origin
+    };
+    let refused = f
+        .hub
+        .admit(
+            &owner,
+            CommandEnvelope::new(card(project, origin.clone(), &independent, queue())),
+        )
+        .await;
+    assert_eq!(
+        refused.error.unwrap().message,
+        crate::work_card_binding::SCHEDULED_TAP
+    );
+    let ordered_origin = TaskOrigin {
+        index: 1,
+        reviewed: true,
+        ..origin.clone()
+    };
+    let refused = f
+        .hub
+        .submit(
+            &owner,
+            CommandEnvelope::new(card(project, ordered_origin, &ordered, queue())),
+        )
+        .await;
+    assert_eq!(
+        refused.error.unwrap().message,
+        crate::work_card_binding::SCHEDULED_BATCH
+    );
+    let batch_origin = TaskOrigin { index: 2, ..origin };
+    let refused = f
+        .hub
+        .run_issues(
+            &owner,
+            project,
+            protocol::github::RunStep::Start,
+            Some(&batch_origin),
+        )
+        .await
+        .unwrap_err();
+    assert_eq!(refused.message, crate::work_card_binding::SCHEDULED_BATCH);
+    f.close().await;
+}
+
+/// What `ophio_propose` is given is checked as a report is: the project a
+/// task names is one this computer has, the agent hears at once when it
+/// isn't, and naming its own project is naming none.
+#[tokio::test]
+async fn a_proposal_names_its_project_and_hears_when_this_computer_has_none_by_that_name() {
+    let f = Fixture::new().await;
+    let project = f.project().await;
+    let folder = format!("{}-clankerhub", f.project_dir().to_string_lossy());
+    std::fs::create_dir_all(&folder).unwrap();
+    let added = f
+        .hub
+        .submit(
+            &Caller::local_owner(),
+            CommandEnvelope::new(Command::AddProject {
+                host_path: folder,
+                name: Some("clankerhub".into()),
+            }),
+        )
+        .await;
+    assert!(added.error.is_none(), "{added:?}");
+    let (chat, run) = chat(&f, project).await;
+    let said = suggest(
+        &f,
+        chat,
+        run,
+        propose(
+            vec![
+                serde_json::json!({"title":"Plan the loader", "brief":"Plan it.", "mode":"plan", "project":"ClankerHub"}),
+                serde_json::json!({"title":"Lost", "brief":"Plan it.", "mode":"plan", "project":"clankerhb"}),
+                serde_json::json!({"title":"Here", "brief":"Do it.", "project":"Test"}),
+            ],
+            false,
+        ),
+    )
+    .await
+    .unwrap();
+    assert!(
+        said.contains("Task 2: It names a project this computer doesn’t have: clankerhb."),
+        "{said}"
+    );
+    f.hub.finish_run(run, RunState::Completed, None).unwrap();
+    let cards = reported(&f, run);
+    let changes = |i: usize| cards[i].needs.as_ref().and_then(|n| n.changes.clone());
+    assert_eq!(
+        (changes(0).as_deref(), cards[0].refused.as_deref()),
+        (Some("ClankerHub"), None)
+    );
+    assert!(cards[1].refused.is_some());
+    assert_eq!((changes(2), &cards[2].refused), (None, &None));
     f.close().await;
 }

@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// A handoff from Clankerhub (CH-016, OI-01-U): where it goes, then the
+// A handoff from Clankerhub: where it goes, then the
 // rules and the person's own check (on the rules screen), then getting the
 // source, then a paused project. Opening a project is not starting work:
 // nothing here runs the game's code, starts an agent or spends model usage.

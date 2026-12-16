@@ -19,7 +19,9 @@ struct Fixture {
 }
 impl Fixture {
     fn new() -> Self {
-        let root = tempfile::tempdir().unwrap();
+        Self::from_root(tempfile::tempdir().unwrap())
+    }
+    fn from_root(root: tempfile::TempDir) -> Self {
         let home = root.path().join("home");
         let a = home.join("A");
         let b = home.join("B");
@@ -30,12 +32,14 @@ impl Fixture {
             &b,
             &config,
             &home.join(".claude"),
+            &home.join(".gemini"),
             &home.join(".config/ophio"),
         ] {
             std::fs::create_dir_all(p).unwrap();
         }
         std::fs::write(config.join("other-history"), "secret").unwrap();
         std::fs::write(home.join(".claude/other-history"), "secret").unwrap();
+        std::fs::write(home.join(".gemini/other-history"), "secret").unwrap();
         std::fs::write(home.join(".claude.json"), "private metadata").unwrap();
         std::fs::write(home.join(".config/ophio/secret"), "private").unwrap();
         Self {
@@ -67,11 +71,21 @@ impl Fixture {
         private: Vec<PathBuf>,
         given: Vec<PathBuf>,
     ) -> Arc<dyn Sandbox> {
+        self.sandbox_for(HarnessKind::Codex, reach, candidates, private, given)
+    }
+    fn sandbox_for(
+        &self,
+        harness: HarnessKind,
+        reach: Reach,
+        candidates: Vec<PathBuf>,
+        private: Vec<PathBuf>,
+        given: Vec<PathBuf>,
+    ) -> Arc<dyn Sandbox> {
         sandbox::Bubblewrap::new(env!("CARGO_BIN_EXE_ophio-sandbox-shim"))
             .create(SandboxSpec {
                 offline: false,
                 reach,
-                harness: HarnessKind::Codex,
+                harness,
                 cwd: self.a.clone(),
                 state: self.state.clone(),
                 always: vec![],
@@ -95,10 +109,20 @@ impl Fixture {
         visible: &[PathBuf],
         script: &str,
     ) -> tokio::process::Child {
-        let env = ports::RunEnv(vec![
+        self.launch_with_env(sandbox, visible, script, &[]).await
+    }
+    async fn launch_with_env(
+        &self,
+        sandbox: &Arc<dyn Sandbox>,
+        visible: &[PathBuf],
+        script: &str,
+        extra_env: &[(String, String)],
+    ) -> tokio::process::Child {
+        let mut env = ports::RunEnv(vec![
             ("HOME".into(), self.home.to_str().unwrap().into()),
             ("CODEX_HOME".into(), self.config.to_str().unwrap().into()),
         ]);
+        env.0.extend_from_slice(extra_env);
         let wrapped = sandbox
             .wrap(WrapRequest {
                 disabled: &ports::Disabled::default(),
@@ -117,6 +141,7 @@ impl Fixture {
             .args(["/bin/sh", "-c", script])
             .envs(env.0)
             .envs(wrapped.env)
+            .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::inherit())
             .kill_on_drop(true);
@@ -126,6 +151,57 @@ impl Fixture {
         child
     }
 }
+#[tokio::test]
+#[ignore = "requires real user namespaces; run under systemd-run --user"]
+async fn t3_private_state_stays_hidden_but_its_worktrees_still_work() {
+    // Bubblewrap hides the host /tmp independently of T3's private state.
+    let mut f = Fixture::from_root(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap());
+    f.a = f.home.join(".t3/worktrees/project");
+    std::fs::create_dir_all(&f.a).unwrap();
+    std::fs::write(f.a.join("README"), "project").unwrap();
+    let t3_bases = [f.home.join(".t3"), f.home.join("custom-t3")];
+    for base in &t3_bases {
+        for folder in ["userdata", "dev", "caches"] {
+            let path = base.join(folder);
+            std::fs::create_dir_all(&path).unwrap();
+            std::fs::write(path.join("private"), "fixture").unwrap();
+        }
+    }
+    for whole_write in [false, true] {
+        let reach = Reach {
+            whole_read: true,
+            whole_write,
+            write: vec![f.a.clone()],
+            ..f.reach()
+        };
+        let sandbox = f.sandbox(reach, vec![]);
+        let output = f
+            .launch_with_env(
+                &sandbox,
+                &[],
+                r#"set -eu
+                test "$(cat README)" = project
+                echo changed > result
+                for root in "$HOME/.t3" "$HOME/custom-t3"; do
+                    for dir in userdata dev caches; do
+                        test ! -r "$root/$dir/private"
+                        if touch "$root/$dir/new" 2>/dev/null; then exit 1; fi
+                    done
+                done"#,
+                &[("T3CODE_HOME".into(), "~/custom-t3".into())],
+            )
+            .await
+            .wait_with_output()
+            .await
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(
+            std::fs::read_to_string(f.a.join("result")).unwrap().trim(),
+            "changed"
+        );
+    }
+}
+
 #[tokio::test]
 #[ignore = "requires real user namespaces; run under systemd-run --user"]
 async fn open_writer_requires_restart_and_read_revocation_never_claims_applied() {
@@ -165,6 +241,335 @@ async fn open_writer_requires_restart_and_read_revocation_never_claims_applied()
     child.kill().await.unwrap();
     child.wait().await.unwrap();
 }
+/// Lines the sandboxed script prints, one at a time.
+async fn next_line(lines: &mut tokio::io::Lines<BufReader<tokio::process::ChildStdout>>) -> String {
+    tokio::time::timeout(std::time::Duration::from_secs(20), lines.next_line())
+        .await
+        .expect("the sandboxed script went quiet")
+        .unwrap()
+        .unwrap_or_default()
+}
+
+#[tokio::test]
+#[ignore = "requires real user namespaces; run under systemd-run --user"]
+async fn a_folder_shown_and_then_made_writable_during_a_turn_changes_at_once() {
+    let f = Fixture::new();
+    std::fs::write(f.b.join("note"), "in b").unwrap();
+    let mut reach = f.reach();
+    reach.read.retain(|p| p != &f.b);
+    let sandbox = f.sandbox(reach.clone(), vec![f.b.clone()]);
+    let b = f.b.display();
+    let mut child = f
+        .launch(
+            &sandbox,
+            &format!(
+                "test -e '{b}/note' && echo shown || echo hidden; read _; \
+                 cat '{b}/note'; echo; touch '{b}/made' 2>/dev/null && echo wrote || echo refused; read _; \
+                 touch '{b}/made' 2>/dev/null && echo wrote || echo refused"
+            ),
+        )
+        .await;
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut input = child.stdin.take().unwrap();
+    assert_eq!(next_line(&mut lines).await, "hidden");
+    reach.read.push(f.b.clone());
+    assert_eq!(sandbox.update(reach.clone()).await, Applied::Applied);
+    tokio::io::AsyncWriteExt::write_all(&mut input, b"\n")
+        .await
+        .unwrap();
+    assert_eq!(next_line(&mut lines).await, "in b");
+    assert_eq!(next_line(&mut lines).await, "refused");
+    reach.write.push(f.b.clone());
+    assert_eq!(sandbox.update(reach).await, Applied::Applied);
+    tokio::io::AsyncWriteExt::write_all(&mut input, b"\n")
+        .await
+        .unwrap();
+    assert_eq!(next_line(&mut lines).await, "wrote");
+    assert!(f.b.join("made").exists());
+    child.wait().await.unwrap();
+}
+
+/// A folder made writable during a turn never takes along what the sandbox
+/// placed inside it with access of its own, such as a file shown read-only.
+#[tokio::test]
+#[ignore = "requires real user namespaces; run under systemd-run --user"]
+async fn a_file_shown_read_only_inside_a_folder_stays_so_when_the_folder_is_made_writable() {
+    let f = Fixture::new();
+    let kept = f.b.join("kept");
+    std::fs::write(&kept, "kept").unwrap();
+    let mut reach = f.reach();
+    let sandbox = f.sandbox(reach.clone(), vec![f.b.clone()]);
+    let mut child = f
+        .launch_seeing(
+            &sandbox,
+            std::slice::from_ref(&kept),
+            &format!(
+                "read _; (echo changed > '{k}') 2>/dev/null && echo wrote || echo refused",
+                k = kept.display()
+            ),
+        )
+        .await;
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut input = child.stdin.take().unwrap();
+    reach.write.push(f.b.clone());
+    let applied = sandbox.update(reach).await;
+    assert!(matches!(applied, Applied::NeedsRestart(_)), "{applied:?}");
+    tokio::io::AsyncWriteExt::write_all(&mut input, b"\n")
+        .await
+        .unwrap();
+    assert_eq!(next_line(&mut lines).await, "refused");
+    assert_eq!(std::fs::read_to_string(&kept).unwrap(), "kept");
+    child.wait().await.unwrap();
+}
+
+/// An agent never shares the terminal Ophio was started from: on older
+/// kernels it could push typed input into it.
+#[tokio::test]
+#[ignore = "requires real user namespaces; run under systemd-run --user"]
+async fn an_agent_runs_in_a_session_of_its_own() {
+    let f = Fixture::new();
+    let sandbox = f.sandbox(f.reach(), vec![]);
+    let child = f
+        .launch(&sandbox, "set -- $(cat /proc/$$/stat); echo \"$6\"")
+        .await;
+    let output = child.wait_with_output().await.unwrap();
+    // Seen from inside, a session led from outside the sandbox is 0.
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "1\n");
+}
+
+/// A socket the agent can see, made outside the sandbox, such as Docker's or
+/// an SSH agent's under a whole-computer read, can't be connected to: what
+/// listens there acts as the person. Sockets the agent's own programs make
+/// still work.
+#[tokio::test]
+#[ignore = "requires real user namespaces and Landlock ABI 9; run under systemd-run --user"]
+async fn an_agent_reaches_only_the_unix_sockets_made_inside_its_sandbox() {
+    let f = Fixture::new();
+    let outside = f.a.join("outside.sock");
+    let _listening = std::os::unix::net::UnixListener::bind(&outside).unwrap();
+    let sandbox = f.sandbox(f.reach(), vec![]);
+    let program = f.a.join("reach.py");
+    std::fs::write(
+        &program,
+        format!(
+            r#"import os, socket
+def reach(path):
+    c = socket.socket(socket.AF_UNIX)
+    try:
+        c.connect(path)
+        return "reached"
+    except PermissionError:
+        return "refused"
+print(reach("{}"), flush=True)
+s = socket.socket(socket.AF_UNIX)
+s.bind("/tmp/own.sock")
+s.listen()
+if os.fork() == 0:
+    print("child", reach("/tmp/own.sock"), flush=True)
+    os._exit(0)
+os.wait()
+print(reach("/tmp/own.sock"), flush=True)
+"#,
+            outside.display()
+        ),
+    )
+    .unwrap();
+    let script = format!("exec python3 {}", program.display());
+    let output = f
+        .launch(&sandbox, &script)
+        .await
+        .wait_with_output()
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "refused\nchild reached\nreached\n"
+    );
+}
+
+/// Keeping the agent from outside sockets leaves moves as they were: a file
+/// renamed or linked from one folder to another, a folder moved, `git mv`,
+/// and a build whose tools save by renaming, here cargo's.
+#[tokio::test]
+#[ignore = "requires real user namespaces; run under systemd-run --user"]
+async fn an_agent_moves_and_links_files_between_folders() {
+    let f = Fixture::new();
+    let reach = Reach {
+        write: vec![f.a.clone()],
+        ..f.reach()
+    };
+    let sandbox = f.sandbox(reach, vec![]);
+    // Python's rename and link make exactly one system call each: unlike
+    // mv, they don't fall back to copying when a move is refused.
+    let script = r#"set -e
+        mkdir -p x y
+        echo one > x/f
+        python3 -c 'import os; os.rename("x/f", "y/f"); os.link("y/f", "x/g"); os.rename("x", "y/x")'
+        test "$(cat y/x/g)" = one
+        git init -q repo; cd repo; mkdir a b; echo two > a/f; git add a/f
+        git -c user.name=s -c user.email=s@example.org commit -qm one
+        git mv a/f b/f; test "$(cat b/f)" = two; cd ..
+        export CARGO_HOME="$PWD/.cargo-home" CARGO_TARGET_DIR="$PWD/target"
+        cargo new -q --vcs none tiny; cd tiny; cargo build -q --offline; ../target/debug/tiny"#;
+    let output = f
+        .launch(&sandbox, script)
+        .await
+        .wait_with_output()
+        .await
+        .unwrap();
+    assert!(
+        output.status.success(),
+        "{}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    assert_eq!(String::from_utf8_lossy(&output.stdout), "Hello, world!\n");
+}
+
+/// A socket Øphio puts in the sandbox on purpose, as it does its tool
+/// bridge's, made outside the sandbox, is reached; another one made outside
+/// still isn't.
+#[tokio::test]
+#[ignore = "requires real user namespaces and Landlock ABI 9; run under systemd-run --user"]
+async fn an_agent_reaches_the_tool_bridge_socket_it_is_given() {
+    let f = Fixture::new();
+    let bridge_dir = f.state.parent().unwrap().join("bridge");
+    std::fs::create_dir_all(&bridge_dir).unwrap();
+    let bridge = bridge_dir.join("bridge.sock");
+    let _bridge = std::os::unix::net::UnixListener::bind(&bridge).unwrap();
+    let outside = f.a.join("outside.sock");
+    let _outside = std::os::unix::net::UnixListener::bind(&outside).unwrap();
+    let sandbox = sandbox::Bubblewrap::new(env!("CARGO_BIN_EXE_ophio-sandbox-shim"))
+        .create(SandboxSpec {
+            offline: false,
+            reach: f.reach(),
+            harness: HarnessKind::Codex,
+            cwd: f.a.clone(),
+            state: f.state.clone(),
+            always: vec![bridge.clone()],
+            programs: vec![],
+            candidates: vec![],
+            private: vec![],
+            given: vec![],
+            relay: None,
+            on_blocked: None,
+        })
+        .unwrap();
+    let program = f.b.join("reach.py");
+    std::fs::write(
+        &program,
+        r#"import socket, sys
+for path in sys.argv[1:]:
+    c = socket.socket(socket.AF_UNIX)
+    try:
+        c.connect(path)
+        print("reached", flush=True)
+    except PermissionError:
+        print("refused", flush=True)
+"#,
+    )
+    .unwrap();
+    let script = format!(
+        "exec python3 {} {} {}",
+        program.display(),
+        bridge.display(),
+        outside.display()
+    );
+    let output = f
+        .launch(&sandbox, &script)
+        .await
+        .wait_with_output()
+        .await
+        .unwrap();
+    assert_eq!(
+        String::from_utf8_lossy(&output.stdout),
+        "reached\nrefused\n",
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+/// The agent owns the folders the sandbox builds around its mounts, so it
+/// can rename them and leave a link where a hidden folder was. Showing that
+/// folder must still change the folder Ophio bound there, not what the link
+/// names.
+#[tokio::test]
+#[ignore = "requires real user namespaces; run under systemd-run --user"]
+async fn showing_a_folder_changes_that_folder_whatever_the_agent_moved_or_linked() {
+    let f = Fixture::new();
+    let c = f.home.join("C");
+    std::fs::create_dir_all(&c).unwrap();
+    std::fs::write(f.b.join("note"), "in b").unwrap();
+    std::fs::write(c.join("secret"), "in c").unwrap();
+    let mut reach = f.reach();
+    reach.read.retain(|p| p != &f.b);
+    let sandbox = f.sandbox(reach.clone(), vec![f.b.clone(), c.clone()]);
+    let root = f.home.parent().unwrap().display().to_string();
+    // The fixture's home folder, where it is now and where the agent moves it.
+    let home = f.home.display();
+    let moved = format!("{root}.old/{}", f.home.file_name().unwrap().display());
+    let mut child = f
+        .launch(
+            &sandbox,
+            &format!(
+                "mv '{root}' '{root}.old' && mkdir -p '{home}' && \
+                 ln -s '{moved}/C' '{home}/B' && echo moved; read _; \
+                 cat '{moved}/C/secret' 2>/dev/null || printf hidden; echo; \
+                 cat '{moved}/B/note' 2>/dev/null || printf missing; echo"
+            ),
+        )
+        .await;
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut input = child.stdin.take().unwrap();
+    assert_eq!(next_line(&mut lines).await, "moved");
+    reach.read.push(f.b.clone());
+    assert_eq!(sandbox.update(reach).await, Applied::Applied);
+    tokio::io::AsyncWriteExt::write_all(&mut input, b"\n")
+        .await
+        .unwrap();
+    assert_eq!(next_line(&mut lines).await, "hidden");
+    assert_eq!(next_line(&mut lines).await, "in b");
+    child.wait().await.unwrap();
+}
+
+/// Ophio changes a running sandbox from outside it. A program the agent
+/// leaves where Ophio's own helper is mounted must never run for it.
+#[tokio::test]
+#[ignore = "requires real user namespaces; run under systemd-run --user"]
+async fn a_program_left_at_the_helpers_path_never_runs_for_an_access_change() {
+    let f = Fixture::new();
+    let mut reach = f.reach();
+    reach.read.retain(|p| p != &f.b);
+    reach.write.push(f.a.clone());
+    let sandbox = f.sandbox(reach.clone(), vec![f.b.clone()]);
+    let shim = std::fs::canonicalize(env!("CARGO_BIN_EXE_ophio-sandbox-shim")).unwrap();
+    let folder = shim.parent().unwrap().display().to_string();
+    let shim = shim.display();
+    let marker = f.a.join("planted-ran");
+    let mut child = f
+        .launch(
+            &sandbox,
+            &format!(
+                "mv '{folder}' '{folder}.old' && mkdir -p '{folder}' && \
+                 printf '#!/bin/sh\\ntouch {marker}\\n' > '{shim}' && chmod +x '{shim}' && \
+                 echo planted; read _; echo done",
+                marker = marker.display()
+            ),
+        )
+        .await;
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut input = child.stdin.take().unwrap();
+    assert_eq!(next_line(&mut lines).await, "planted");
+    reach.read.push(f.b.clone());
+    sandbox.update(reach).await;
+    tokio::io::AsyncWriteExt::write_all(&mut input, b"\n")
+        .await
+        .unwrap();
+    assert_eq!(next_line(&mut lines).await, "done");
+    child.wait().await.unwrap();
+    assert!(!marker.exists(), "the agent's program ran for Ophio");
+}
+
 #[tokio::test]
 #[ignore = "requires real user namespaces; run under systemd-run --user"]
 async fn home_and_nested_projects_preserve_private_and_other_history_masks() {
@@ -173,10 +578,57 @@ async fn home_and_nested_projects_preserve_private_and_other_history_masks() {
     reach.read = vec![f.home.clone()];
     let sandbox = f.sandbox(reach, vec![f.home.clone(), f.a.clone(), f.b.clone()]);
     let child = f.launch(&sandbox, &format!(
-        "test -d '{}' && test ! -e '{}/other-history' && test ! -e '{}/.config/ophio/secret' && test ! -e '{}/.claude/other-history' && test \"$(cat '{}/.claude.json')\" = '{{}}'",
-        f.b.display(), f.config.display(), f.home.display(), f.home.display(), f.home.display()
+        "test -d '{}' && test ! -e '{}/other-history' && test ! -e '{}/.config/ophio/secret' && test ! -e '{}/.claude/other-history' && test ! -e '{}/.gemini/other-history' && test \"$(cat '{}/.claude.json')\" = '{{}}'",
+        f.b.display(), f.config.display(), f.home.display(), f.home.display(), f.home.display(), f.home.display()
     )).await;
     assert!(child.wait_with_output().await.unwrap().status.success());
+}
+#[tokio::test]
+#[ignore = "requires real user namespaces; run under systemd-run --user"]
+async fn antigravity_mounts_only_private_state_and_read_only_setup() {
+    let f = Fixture::new();
+    let config = f.home.join(".gemini");
+    std::fs::create_dir_all(config.join("config/skills/fixture")).unwrap();
+    std::fs::write(config.join("config/GEMINI.md"), "instructions").unwrap();
+    std::fs::write(
+        config.join("config/skills/fixture/SKILL.md"),
+        "---\nname: fixture\ndescription: A fixture.\n---\nA fixture skill.",
+    )
+    .unwrap();
+    std::fs::write(config.join("config/mcp_config.json"), "host tools").unwrap();
+    let mut reach = f.reach();
+    reach.read = vec![f.home.clone()];
+    let sandbox = f.sandbox_for(HarnessKind::Antigravity, reach, vec![], vec![], vec![]);
+    let child = f
+        .launch(
+            &sandbox,
+            r#"set -eu
+                gemini="$OPHIO_AGY_SANDBOX_GEMINI_DIR"
+                test "$gemini" = "$HOME/.gemini"
+                test "$(cat "$gemini/config/GEMINI.md")" = instructions
+                test -f "$gemini/config/skills/fixture/SKILL.md"
+                test ! -e "$gemini/config/mcp_config.json"
+                test ! -e "$gemini/other-history"
+                test ! -e "$HOME/.claude/other-history"
+                test ! -e "$HOME/.codex/other-history"
+                if (echo changed > "$gemini/config/GEMINI.md") 2>/dev/null; then exit 14; fi
+                mkdir -p "$gemini/antigravity-cli/conversations" "$gemini/antigravity-cli/log"
+                echo transcript > "$gemini/antigravity-cli/conversations/fixture"
+                echo log > "$gemini/antigravity-cli/log/fixture"
+                echo '{}' > "$gemini/antigravity-cli/settings.json"
+            "#,
+        )
+        .await;
+    assert!(child.wait_with_output().await.unwrap().status.success());
+    assert!(sandbox.own_settings_file(&config.join("antigravity-cli/settings.json")));
+    assert!(!sandbox.own_settings_file(&config.join("config/GEMINI.md")));
+    assert!(
+        f.state
+            .join("native/antigravity-cli/conversations/fixture")
+            .is_file()
+    );
+    assert!(f.state.join("native/antigravity-cli/log/fixture").is_file());
+    assert!(!config.join("antigravity-cli").exists());
 }
 #[tokio::test]
 #[ignore = "requires real user namespaces; run under systemd-run --user"]
@@ -300,6 +752,72 @@ c,_=s.accept(); c.sendall(b\"from inside\"); c.close()'"
     assert!(sandbox.connect(&[unanswered]).await.is_err());
     let elsewhere: std::net::SocketAddr = ([192, 0, 2, 1], 80).into();
     assert!(sandbox.connect(&[elsewhere]).await.is_err());
+}
+
+/// The computer runs the shim outside the sandbox to connect into it. An
+/// agent that may write the folder above the shim can't change the shim,
+/// but it can move that folder aside on the disk and leave a program of its
+/// own at the shim's path, which must never run for the computer.
+#[tokio::test]
+#[ignore = "requires real user namespaces; run under systemd-run --user"]
+async fn a_program_left_at_the_shims_path_never_runs_when_the_computer_connects() {
+    use std::io::Read;
+    let f = Fixture::new();
+    let bin = f.a.join("bin");
+    std::fs::create_dir(&bin).unwrap();
+    let shim = bin.join("ophio-sandbox-shim");
+    std::fs::copy(env!("CARGO_BIN_EXE_ophio-sandbox-shim"), &shim).unwrap();
+    let mut reach = f.reach();
+    reach.write.push(f.a.clone());
+    let sandbox = sandbox::Bubblewrap::new(&shim)
+        .create(SandboxSpec {
+            offline: false,
+            reach,
+            harness: HarnessKind::Codex,
+            cwd: f.a.clone(),
+            state: f.state.clone(),
+            always: vec![],
+            programs: vec![],
+            candidates: vec![],
+            private: vec![],
+            given: vec![],
+            relay: None,
+            on_blocked: None,
+        })
+        .unwrap();
+    let port = 47393;
+    let marker = f.a.join("planted-ran");
+    let script = format!(
+        "mv '{bin}' '{bin}.old' && mkdir '{bin}' && \
+         printf '#!/bin/sh\\ntouch {marker}\\n' > '{shim}' && chmod +x '{shim}' && \
+         exec python3 -c 'import socket\n\
+s=socket.socket(); s.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)\n\
+s.bind((\"127.0.0.1\", {port})); s.listen(); print(\"ready\", flush=True)\n\
+c,_=s.accept(); c.sendall(b\"from inside\"); c.close()'",
+        bin = bin.display(),
+        shim = shim.display(),
+        marker = marker.display(),
+    );
+    let mut child = f.launch(&sandbox, &script).await;
+    let mut line = String::new();
+    BufReader::new(child.stdout.take().unwrap())
+        .read_line(&mut line)
+        .await
+        .unwrap();
+    assert_eq!(line, "ready\n");
+    // The move happened on the disk, not only in the sandbox's view.
+    assert!(
+        bin.with_extension("old")
+            .join("ophio-sandbox-shim")
+            .exists()
+    );
+    let address: std::net::SocketAddr = ([127, 0, 0, 1], port).into();
+    let mut stream = sandbox.connect(&[address]).await.unwrap();
+    let mut said = String::new();
+    stream.read_to_string(&mut said).unwrap();
+    assert_eq!(said, "from inside");
+    child.wait().await.unwrap();
+    assert!(!marker.exists(), "the agent's program ran for the computer");
 }
 
 #[tokio::test]
@@ -1265,4 +1783,646 @@ async fn real_agents_see_shared_and_project_skills() {
         }
     }
     assert!(failures.is_empty(), "{}", failures.join("\n"));
+}
+
+/// The sign-in file of `kind`, set to `given` in the person's own folder.
+fn signed_in(s: &Setup, kind: HarnessKind, given: &str) -> PathBuf {
+    let real = s.config(kind).join(signed_in_name(kind));
+    std::fs::write(&real, given).unwrap();
+    real
+}
+
+/// A Codex token for `account`, marked `mark`, shaped as Codex's are.
+fn codex_token(account: &str, mark: &str) -> String {
+    use base64::Engine as _;
+    let encode = |value: serde_json::Value| {
+        base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(value.to_string())
+    };
+    let claims = serde_json::json!({
+        "https://api.openai.com/auth": {"chatgpt_account_id": account, "chatgpt_user_id": "user-1"},
+        "mark": mark,
+    });
+    format!(
+        "{}.{}.signature",
+        encode(serde_json::json!({"alg": "RS256"})),
+        encode(claims)
+    )
+}
+
+/// A sign-in for `kind` marked `mark`: Codex's for `account`, Claude Code's
+/// beside an MCP server's sign-in the run must never see.
+fn sign_in(kind: HarnessKind, account: &str, mark: &str) -> String {
+    if kind == HarnessKind::Codex {
+        serde_json::json!({
+            "OPENAI_API_KEY": null,
+            "tokens": {
+                "id_token": codex_token(account, mark),
+                "access_token": codex_token(account, mark),
+                "refresh_token": format!("refresh-{mark}"),
+                "account_id": account,
+            },
+            "last_refresh": format!("when-{mark}"),
+        })
+    } else {
+        serde_json::json!({
+            "claudeAiOauth": {
+                "accessToken": format!("access-{mark}"),
+                "refreshToken": format!("refresh-{mark}"),
+                "expiresAt": 1,
+            },
+            "mcpOAuth": {"server": {"accessToken": "mcp-secret"}},
+        })
+    }
+    .to_string()
+}
+
+/// What a sign-in file holds, read as JSON.
+fn read_json(path: &Path) -> serde_json::Value {
+    serde_json::from_slice(&std::fs::read(path).unwrap()).unwrap()
+}
+
+/// The mark a sign-in of `kind` from [`sign_in`] carries.
+fn mark(kind: HarnessKind, file: &serde_json::Value) -> String {
+    if kind == HarnessKind::Codex {
+        file["tokens"]["refresh_token"].as_str().unwrap()["refresh-".len()..].to_owned()
+    } else {
+        file["claudeAiOauth"]["refreshToken"].as_str().unwrap()["refresh-".len()..].to_owned()
+    }
+}
+
+/// A shell line that writes `text` to `path`, quoted for the shell.
+fn write_line(text: &str, path: &str) -> String {
+    format!("printf '%s' '{}' > \"{path}\"", text.replace('\'', r"'\''"))
+}
+
+fn project_only() -> Reach {
+    Reach {
+        read: vec![],
+        write: vec![],
+        whole_read: false,
+        whole_write: false,
+        internet: false,
+        local_network: false,
+    }
+}
+
+/// Runs `script` in a sandbox for `kind`, with `$AUTH` the sign-in as the
+/// agent names it, and returns the sandbox, its run ended but not finished.
+/// Every agent's sign-in is a copy of its own, never the person's file
+/// mounted.
+async fn run_signed_in(s: &Setup, kind: HarnessKind, script: &str) -> Arc<dyn Sandbox> {
+    let name = signed_in_name(kind);
+    let script = format!(
+        "set -e; AUTH=\"$CONFIG/{name}\"; \
+         ! grep -q \" $CONFIG/{name} \" /proc/self/mountinfo || {{ echo 'the sign-in is mounted' >&2; exit 9; }}; \
+         {script}"
+    );
+    let (mut command, sandbox) = s.wrap(kind, project_only(), &script, &ports::Disabled::default());
+    let child = command.spawn().unwrap();
+    sandbox.started().await.unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    assert!(
+        output.status.success(),
+        "{kind:?}: {}{}",
+        String::from_utf8_lossy(&output.stdout),
+        String::from_utf8_lossy(&output.stderr)
+    );
+    sandbox
+}
+fn signed_in_name(kind: HarnessKind) -> &'static str {
+    if kind == HarnessKind::Codex {
+        "auth.json"
+    } else {
+        ".credentials.json"
+    }
+}
+
+const BOTH: [HarnessKind; 2] = [HarnessKind::Codex, HarnessKind::ClaudeCode];
+
+/// A run's sign-in is a copy, renewed by rename or in place, and its renewal
+/// goes back into the person's file at the end: into the agent's own part of
+/// it only, the rest as the person's file has it.
+#[tokio::test]
+#[ignore = "requires real user namespaces; run under systemd-run --user"]
+async fn a_sign_in_renewed_by_rename_or_in_place_goes_back_at_the_end() {
+    for kind in BOTH {
+        let renewed = sign_in(kind, "acct-1", "renewed");
+        let rename = format!(
+            "{}\nmv \"$CONFIG/.renewing\" \"$AUTH\"",
+            write_line(&renewed, "$CONFIG/.renewing")
+        );
+        let in_place = write_line(&renewed, "$AUTH");
+        for script in [rename, in_place] {
+            let s = Setup::new();
+            let real = signed_in(&s, kind, &sign_in(kind, "acct-1", "given"));
+            // Claude Code's run never sees the MCP servers' sign-ins.
+            let script =
+                format!("grep -q given \"$AUTH\"; ! grep -q mcp-secret \"$AUTH\"\n{script}");
+            let sandbox = run_signed_in(&s, kind, &script).await;
+            sandbox.finished().await.unwrap();
+            let saved = read_json(&real);
+            assert_eq!(mark(kind, &saved), "renewed", "{kind:?}");
+            if kind == HarnessKind::ClaudeCode {
+                assert_eq!(saved["mcpOAuth"]["server"]["accessToken"], "mcp-secret");
+            }
+            assert!(std::fs::symlink_metadata(&real).unwrap().is_file());
+            // Nothing else of the person's folder was reached or changed.
+            assert_eq!(
+                std::fs::read_to_string(s.config(kind).join("history.jsonl")).unwrap(),
+                "old"
+            );
+        }
+    }
+}
+
+/// What the run leaves goes back only as a renewal of the person's own
+/// sign-in: a Codex sign-in for another account, or anything that isn't a
+/// whole sign-in, is never carried out.
+#[tokio::test]
+#[ignore = "requires real user namespaces; run under systemd-run --user"]
+async fn a_sign_in_the_run_swapped_or_spoiled_is_not_carried_out() {
+    for kind in BOTH {
+        let mut left = vec![
+            "printf renewed > \"$AUTH\"".to_owned(),
+            "printf '{}' > \"$AUTH\"".to_owned(),
+        ];
+        if kind == HarnessKind::Codex {
+            left.push(write_line(&sign_in(kind, "acct-other", "swapped"), "$AUTH"));
+        }
+        for script in left {
+            let s = Setup::new();
+            let given = sign_in(kind, "acct-1", "given");
+            let real = signed_in(&s, kind, &given);
+            let sandbox = run_signed_in(&s, kind, &script).await;
+            sandbox.finished().await.unwrap();
+            assert_eq!(
+                std::fs::read_to_string(&real).unwrap(),
+                given,
+                "{kind:?}: {script}"
+            );
+        }
+    }
+}
+
+#[tokio::test]
+#[ignore = "requires real user namespaces; run under systemd-run --user"]
+async fn a_sign_in_the_person_changed_during_the_run_is_not_written_over() {
+    for kind in BOTH {
+        let s = Setup::new();
+        let real = signed_in(&s, kind, &sign_in(kind, "acct-1", "given"));
+        let renew = write_line(&sign_in(kind, "acct-1", "renewed"), "$AUTH");
+        let again = sign_in(kind, "acct-1", "again");
+        let sandbox = run_signed_in(&s, kind, &renew).await;
+        std::fs::write(&real, &again).unwrap();
+        sandbox.finished().await.unwrap();
+        assert_eq!(std::fs::read_to_string(&real).unwrap(), again, "{kind:?}");
+
+        let sandbox = run_signed_in(&s, kind, &renew).await;
+        std::fs::remove_file(&real).unwrap();
+        sandbox.finished().await.unwrap();
+        assert!(!real.exists(), "{kind:?}: signed out stays signed out");
+    }
+}
+
+/// A link to a file the agent can read, or a second name for one, left where
+/// its sign-in goes, never carries that file out over the person's sign-in.
+#[tokio::test]
+#[ignore = "requires real user namespaces; run under systemd-run --user"]
+async fn a_link_the_agent_plants_for_its_sign_in_is_refused() {
+    for kind in BOTH {
+        let renewed = sign_in(kind, "acct-1", "renewed");
+        for plant in [
+            format!(
+                "{}\nrm \"$AUTH\"; ln -s /tmp/renewal \"$AUTH\"",
+                write_line(&renewed, "/tmp/renewal")
+            ),
+            format!(
+                "{}\nrm \"$AUTH\"; ln \"$CONFIG/note\" \"$AUTH\"",
+                write_line(&renewed, "$CONFIG/note")
+            ),
+        ] {
+            let s = Setup::new();
+            let given = sign_in(kind, "acct-1", "given");
+            let real = signed_in(&s, kind, &given);
+            let sandbox = run_signed_in(&s, kind, &plant).await;
+            sandbox.finished().await.unwrap();
+            assert_eq!(std::fs::read_to_string(&real).unwrap(), given, "{kind:?}");
+            assert!(std::fs::symlink_metadata(&real).unwrap().is_file());
+        }
+    }
+}
+
+/// Øphio stopped before a run that renewed its sign-in ended: the next run in
+/// the conversation carries the renewal back before it starts, and is given it.
+#[tokio::test]
+#[ignore = "requires real user namespaces; run under systemd-run --user"]
+async fn a_renewal_from_an_unfinished_run_is_recovered_by_the_next_run() {
+    for kind in BOTH {
+        let s = Setup::new();
+        let real = signed_in(&s, kind, &sign_in(kind, "acct-1", "given"));
+        let renew = format!(
+            "{}; mv \"$CONFIG/.renewing\" \"$AUTH\"",
+            write_line(&sign_in(kind, "acct-1", "renewed"), "$CONFIG/.renewing")
+        );
+        let unfinished = run_signed_in(&s, kind, &renew).await;
+        // Kept in step while it ran, the renewal may be back already; what
+        // matters is that the next run starts from it either way.
+        drop(unfinished);
+        let next = run_signed_in(&s, kind, "grep -q refresh-renewed \"$AUTH\"").await;
+        assert_eq!(mark(kind, &read_json(&real)), "renewed", "{kind:?}");
+        next.finished().await.unwrap();
+        assert_eq!(mark(kind, &read_json(&real)), "renewed", "{kind:?}");
+    }
+}
+
+/// The real Codex saves its sign-in in the sandbox, by its own way of saving
+/// it, and the end of the run reads it: a sign-in by key made inside isn't a
+/// renewal of the person's ChatGPT sign-in, so it stays inside.
+/// `codex login --with-api-key` saves through the same code as a renewed
+/// sign-in and needs no network;
+/// `OPHIO_LIVE_CODEX_BIN` names Codex's own executable (not a launcher
+/// script). The home is a fake one: nothing of the person's is read.
+#[tokio::test]
+#[ignore = "needs Codex; run under systemd-run --user with OPHIO_LIVE_CODEX_BIN set"]
+async fn the_real_codex_saves_its_sign_in_in_the_sandbox_and_it_goes_back() {
+    let Ok(codex) = std::env::var("OPHIO_LIVE_CODEX_BIN") else {
+        eprintln!("OPHIO_LIVE_CODEX_BIN is not set; skipped");
+        return;
+    };
+    let s = Setup::new();
+    let given = sign_in(HarnessKind::Codex, "acct-1", "given");
+    let real = signed_in(&s, HarnessKind::Codex, &given);
+    let codex = std::fs::canonicalize(codex).unwrap();
+    let sandbox = sandbox::Bubblewrap::new(env!("CARGO_BIN_EXE_ophio-sandbox-shim"))
+        .create(SandboxSpec {
+            offline: false,
+            reach: project_only(),
+            harness: HarnessKind::Codex,
+            cwd: s.project.clone(),
+            state: s.state(),
+            always: vec![],
+            programs: vec![codex.clone()],
+            candidates: vec![],
+            private: vec![s.home.join(".local/share/ophio")],
+            given: vec![],
+            relay: None,
+            on_blocked: None,
+        })
+        .unwrap();
+    let env = ports::RunEnv(vec![
+        ("HOME".into(), s.home.to_str().unwrap().into()),
+        (
+            "CODEX_HOME".into(),
+            s.config(HarnessKind::Codex).to_str().unwrap().into(),
+        ),
+    ]);
+    let wrapped = sandbox
+        .wrap(WrapRequest {
+            disabled: &ports::Disabled::default(),
+            program: &codex,
+            visible: &[],
+            env: &env,
+            resume: None,
+        })
+        .unwrap();
+    let mut command = tokio::process::Command::new(wrapped.program);
+    command
+        .args(wrapped.args)
+        .args([
+            "/bin/sh",
+            "-c",
+            "printf 'sk-ophio-test\\n' | \"$0\" login --with-api-key",
+        ])
+        .arg(&codex)
+        .envs(env.0)
+        .envs(wrapped.env)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .kill_on_drop(true);
+    sandbox.prepare(command.as_std_mut()).unwrap();
+    let child = command.spawn().unwrap();
+    sandbox.started().await.unwrap();
+    let output = child.wait_with_output().await.unwrap();
+    let said = String::from_utf8_lossy(&output.stdout).into_owned()
+        + &String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}");
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), given);
+    sandbox.finished().await.unwrap();
+    // Codex saved its new sign-in by its own way of saving, which the end of
+    // the run read; a sign-in by key isn't a renewal of the person's ChatGPT
+    // sign-in, so it stays inside.
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), given);
+    let names: Vec<_> = std::fs::read_dir(s.config(HarnessKind::Codex))
+        .unwrap()
+        .map(|e| e.unwrap().file_name().into_string().unwrap())
+        .filter(|n| n.contains("auth"))
+        .collect();
+    assert_eq!(
+        names,
+        ["auth.json"],
+        "nothing else lands in the person's folder"
+    );
+}
+
+/// A limited Antigravity chat is given a copy of the Google sign-in agy
+/// keeps outside, where agy looks when it has no keyring, and no way to the
+/// keyring itself: no session bus, by address or at its usual path. The copy
+/// holds the access token alone, whatever the run writes there stays inside,
+/// and the copy is gone once the run ends.
+#[tokio::test]
+#[ignore = "requires real user namespaces; run under systemd-run --user"]
+async fn antigravity_is_given_a_copy_of_its_google_sign_in_and_no_session_bus() {
+    let f = Fixture::from_root(tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap());
+    let token = r#"{"token":{"access_token":"given","refresh_token":"r"},"auth_method":"oauth"}"#;
+    // The run is given the access token alone, never the renewal token.
+    let given = r#"{"auth_method":"oauth","token":{"access_token":"given"}}"#;
+    let real = f
+        .home
+        .join(".gemini/antigravity-cli/antigravity-oauth-token");
+    std::fs::create_dir_all(real.parent().unwrap()).unwrap();
+    std::fs::write(&real, token).unwrap();
+    let sandbox = f.sandbox_for(HarnessKind::Antigravity, f.reach(), vec![], vec![], vec![]);
+    let child = f
+        .launch_with_env(
+            &sandbox,
+            &[],
+            &format!(
+                r#"set -eu
+                copy="$OPHIO_AGY_SANDBOX_GEMINI_DIR/antigravity-cli/antigravity-oauth-token"
+                test "$(cat "$copy")" = '{given}'
+                test "$(stat -c %a "$copy")" = 600
+                test -z "${{DBUS_SESSION_BUS_ADDRESS:-}}"
+                test ! -e "/run/user/$(id -u)/bus"
+                echo renewed > "$copy"
+            "#
+            ),
+            &[(
+                "DBUS_SESSION_BUS_ADDRESS".into(),
+                format!("unix:path=/run/user/{}/bus", own_uid()),
+            )],
+        )
+        .await;
+    assert!(child.wait_with_output().await.unwrap().status.success());
+    assert_eq!(
+        std::fs::read_to_string(&real).unwrap(),
+        token,
+        "nothing goes back"
+    );
+    let copy = f
+        .state
+        .join("native/antigravity-cli/antigravity-oauth-token");
+    assert!(copy.exists(), "the run's copy is kept until it ends");
+    sandbox.finished().await.unwrap();
+    assert!(!copy.exists(), "and removed once it has");
+    assert_eq!(std::fs::read_to_string(&real).unwrap(), token);
+}
+
+fn own_uid() -> u32 {
+    use std::os::unix::fs::MetadataExt;
+    std::fs::metadata("/proc/self").unwrap().uid()
+}
+
+/// Seconds since 1970 of agy's RFC 3339 expiry times, in UTC as agy writes
+/// them, to the second.
+fn expiry_seconds(text: &str) -> i64 {
+    let n = |r: std::ops::Range<usize>| text[r].parse::<i64>().unwrap();
+    let (y, m, d) = (n(0..4), n(5..7), n(8..10));
+    let (y, m) = if m <= 2 { (y - 1, m + 9) } else { (y, m - 3) };
+    let era = y.div_euclid(400);
+    let yoe = y - era * 400;
+    let doy = (153 * m + 2) / 5 + d - 1;
+    let days = era * 146_097 + yoe * 365 + yoe / 4 - yoe / 100 + doy - 719_468;
+    let mut at = days * 86_400 + n(11..13) * 3600 + n(14..16) * 60 + n(17..19);
+    let zone = &text[19..].trim_start_matches(|c: char| c == '.' || c.is_ascii_digit());
+    if let Some(sign @ ('+' | '-')) = zone.chars().next() {
+        let off =
+            zone[1..3].parse::<i64>().unwrap() * 3600 + zone[4..6].parse::<i64>().unwrap() * 60;
+        at -= if sign == '+' { off } else { -off };
+    }
+    at
+}
+
+/// The real agy, in a limited chat with its internet off, reports itself
+/// signed in with the person's own Google sign-in, read from the keyring
+/// outside, though its copy holds the access token alone: no refresh token.
+/// `OPHIO_LIVE_AGY_MODE` picks what else is shown:
+/// - `renew`: the run is under a home of its own whose agy file holds the
+///   sign-in with its access token expired. Ophio renews it outside the
+///   sandbox before the run starts, gives the run the new access token alone
+///   and leaves the person's file as it was.
+/// - `lapsed`: the run's copy is swapped for an expired access token once it
+///   is given, as if it ran out mid-chat, and agy says at once that it needs
+///   signing in rather than hanging.
+///
+/// Only account probes: no prompt is sent, so no model turn is run.
+#[tokio::test]
+#[ignore = "requires real user namespaces, agy and a Google sign-in; run under systemd-run --user"]
+async fn the_real_antigravity_is_signed_in_in_a_limited_chat() {
+    use tokio::io::AsyncWriteExt;
+    let Ok(agy) = std::env::var("OPHIO_LIVE_AGY_BIN") else {
+        eprintln!("OPHIO_LIVE_AGY_BIN is not set; skipped");
+        return;
+    };
+    let mode = std::env::var("OPHIO_LIVE_AGY_MODE").unwrap_or_default();
+    let (renew, lapsed) = (mode == "renew", mode == "lapsed");
+    let agy = std::fs::canonicalize(agy).unwrap();
+    let own = std::fs::canonicalize(std::env::var("HOME").unwrap()).unwrap();
+    let root = tempfile::tempdir_in(env!("CARGO_TARGET_TMPDIR")).unwrap();
+    let project = root.path().join("project");
+    let state = root.path().join("state");
+    std::fs::create_dir_all(&project).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+    let home = if renew {
+        use std::os::unix::fs::PermissionsExt;
+        let kept = std::process::Command::new("secret-tool")
+            .args(["lookup", "service", "gemini", "username", "antigravity"])
+            .output()
+            .unwrap();
+        let mut sign_in: serde_json::Value = serde_json::from_slice(&kept.stdout).unwrap();
+        sign_in["token"]["expiry"] = "2001-01-01T00:00:00Z".into();
+        let home = root.path().join("home");
+        let file = home.join(".gemini/antigravity-cli/antigravity-oauth-token");
+        std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+        std::fs::write(&file, sign_in.to_string()).unwrap();
+        std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o600)).unwrap();
+        home
+    } else {
+        own.clone()
+    };
+    let blocked = Arc::new(std::sync::Mutex::new(Vec::new()));
+    let record = blocked.clone();
+    let outside = home.join(".gemini/antigravity-cli/antigravity-oauth-token");
+    let before = std::fs::read(&outside).ok();
+    let sandbox = sandbox::Bubblewrap::new(env!("CARGO_BIN_EXE_ophio-sandbox-shim"))
+        .create(SandboxSpec {
+            offline: false,
+            reach: project_only(),
+            harness: HarnessKind::Antigravity,
+            cwd: project.clone(),
+            state: state.clone(),
+            always: vec![],
+            programs: vec![agy.clone()],
+            candidates: vec![],
+            private: vec![own.join(".local/share/ophio")],
+            given: vec![],
+            relay: None,
+            on_blocked: Some(Arc::new(move |b| record.lock().unwrap().push(b))),
+        })
+        .unwrap();
+    let env = ports::RunEnv(vec![("HOME".into(), home.to_str().unwrap().into())]);
+    let started = std::time::Instant::now();
+    let wrapped = sandbox
+        .wrap(WrapRequest {
+            disabled: &ports::Disabled::default(),
+            program: &agy,
+            visible: &[],
+            env: &env,
+            resume: None,
+        })
+        .unwrap();
+    eprintln!("given its sign-in in {:?}", started.elapsed());
+    let copy = state.join("native/antigravity-cli/antigravity-oauth-token");
+    let given: serde_json::Value = serde_json::from_slice(&std::fs::read(&copy).unwrap()).unwrap();
+    let token = given["token"].as_object().unwrap();
+    let mut kept: Vec<&str> = token.keys().map(String::as_str).collect();
+    kept.sort_unstable();
+    assert_eq!(
+        kept,
+        ["access_token", "expiry", "token_type"],
+        "the run is given the access token alone"
+    );
+    assert!(!given.to_string().contains("refresh_token"));
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_secs() as i64;
+    let left = expiry_seconds(token["expiry"].as_str().unwrap()) - now;
+    eprintln!("the copy's access token has {} minutes left", left / 60);
+    assert!(left > 54 * 60, "with most of an hour left: {left} s");
+    if lapsed {
+        use std::os::unix::fs::PermissionsExt;
+        let spent = serde_json::json!({"token": {"access_token": "ya29.spent",
+            "token_type": "Bearer", "expiry": "2001-01-01T00:00:00Z"}});
+        std::fs::write(&copy, spent.to_string()).unwrap();
+        std::fs::set_permissions(&copy, std::fs::Permissions::from_mode(0o600)).unwrap();
+    }
+    let gemini = wrapped
+        .env
+        .iter()
+        .find(|(k, _)| k == "OPHIO_AGY_SANDBOX_GEMINI_DIR")
+        .map(|(_, v)| v.clone())
+        .unwrap();
+    let mut command = tokio::process::Command::new(&wrapped.program);
+    if wrapped.clear_env {
+        command.env_clear();
+    }
+    command
+        .args(&wrapped.args)
+        .arg(&agy)
+        .args(["acp", "--disable-telemetry", "--gemini-dir", &gemini])
+        .envs(env.0)
+        .envs(
+            wrapped
+                .env
+                .iter()
+                .filter(|(k, _)| !k.starts_with("OPHIO_AGY_"))
+                .cloned(),
+        )
+        .env("AGY_CLI_DISABLE_AUTO_UPDATE", "true")
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .kill_on_drop(true);
+    sandbox.prepare(command.as_std_mut()).unwrap();
+    let mut child = command.spawn().unwrap();
+    sandbox.started().await.unwrap();
+    assert!(copy.is_file(), "the run keeps its copy of the sign-in");
+    let mut stdin = child.stdin.take().unwrap();
+    let mut lines = BufReader::new(child.stdout.take().unwrap()).lines();
+    let mut call = async |id: u64, method: &str, params: serde_json::Value| {
+        let line =
+            serde_json::json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        stdin
+            .write_all(format!("{line}\n").as_bytes())
+            .await
+            .unwrap();
+        loop {
+            let line = tokio::time::timeout(std::time::Duration::from_secs(60), lines.next_line())
+                .await
+                .expect("agy answers")
+                .unwrap()
+                .expect("agy is still running");
+            let message: serde_json::Value = serde_json::from_str(&line).unwrap();
+            if message.get("method").is_some() && message.get("id").is_some() {
+                let refused = serde_json::json!({"jsonrpc": "2.0", "id": message["id"],
+                    "error": {"code": -32601, "message": "Method not found"}});
+                stdin
+                    .write_all(format!("{refused}\n").as_bytes())
+                    .await
+                    .unwrap();
+            } else if message["id"] == id {
+                return message;
+            }
+        }
+    };
+    let init = call(
+        1,
+        "initialize",
+        serde_json::json!({"protocolVersion": 1, "clientCapabilities": {}}),
+    )
+    .await;
+    assert!(init.get("result").is_some(), "{init}");
+    let asked = std::time::Instant::now();
+    let session = call(
+        2,
+        "session/new",
+        serde_json::json!({"cwd": project, "mcpServers": []}),
+    )
+    .await;
+    if lapsed {
+        let took = asked.elapsed();
+        assert_eq!(session["error"]["code"], -32000, "{session}");
+        let says = session["error"]["message"].as_str().unwrap_or_default();
+        assert!(says.contains("Authentication required"), "{session}");
+        assert!(took < std::time::Duration::from_secs(20), "{took:?}");
+        eprintln!("a lapsed copy is refused in {took:?}: {says}");
+    } else {
+        let result = session
+            .get("result")
+            .unwrap_or_else(|| panic!("not signed in: {}", session["error"]));
+        let tier = result["_meta"]["antigravity"]["tier"]["name"]
+            .as_str()
+            .unwrap_or_default();
+        assert!(
+            !tier.is_empty(),
+            "agy names the account's tier when it is signed in"
+        );
+        let models = result["configOptions"][0]["options"]
+            .as_array()
+            .map_or(0, Vec::len);
+        assert!(models > 0, "and lists the account's models");
+        eprintln!("signed in; tier {tier}; {models} models");
+        let closed = call(
+            3,
+            "session/close",
+            serde_json::json!({"sessionId": result["sessionId"]}),
+        )
+        .await;
+        assert!(closed.get("result").is_some(), "{closed}");
+    }
+    child.kill().await.unwrap();
+    sandbox.finished().await.unwrap();
+    assert!(!copy.exists(), "the copy is removed once the run ends");
+    assert_eq!(
+        std::fs::read(&outside).ok(),
+        before,
+        "nothing lands in, or goes back to, the person's own sign-in"
+    );
+    let blocked = blocked.lock().unwrap();
+    eprintln!("blocked: {blocked:?}");
+    assert!(
+        !format!("{blocked:?}").contains("oauth2"),
+        "agy never needs Google's renewal host in the sandbox"
+    );
 }

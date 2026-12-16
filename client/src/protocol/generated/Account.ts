@@ -43,6 +43,18 @@ phone_sign_in?: boolean,
  */
 note?: string, 
 /**
+ * Also offers an optional API-key sign-in via SetKey.
+ */
+api_key_sign_in?: boolean, 
+/**
+ * The selected credentials, if known.
+ */
+sign_in_method?: "google" | "gemini_api_key", 
+/**
+ * The provider's plan name and ID, if reported by the sign-in check.
+ */
+plan?: string, plan_id?: string, 
+/**
  * Tasks running now that were given this account.
  */
 used_by: Array<TaskId>, };

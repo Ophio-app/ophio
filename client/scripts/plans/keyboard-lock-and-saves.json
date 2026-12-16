@@ -1,6 +1,6 @@
 [
   {
-    "name": "U12-3-take-before-lock",
+    "name": "take-before-lock",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -21,7 +21,7 @@
     ]
   },
   {
-    "name": "U12-3-take-after-lock",
+    "name": "take-after-lock",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -71,7 +71,7 @@
     "dark": true
   },
   {
-    "name": "U12-4-keyboard-status",
+    "name": "keyboard-status",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -109,23 +109,38 @@
     ]
   },
   {
-    "name": "U12-5-keyboard-200",
+    "name": "keyboard-200",
     "width": 360,
     "height": 780,
     "scale": 1,
     "settle": 1000,
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
+        "wait",
+        500
+      ],
+      [
         "click",
-        "Watch DP-1"
+        "Screen 1 (DP-1)",
+        {
+          "exact": true
+        }
       ],
       [
         "wait",
-        700
+        300
+      ],
+      [
+        "click",
+        "Watch Screen 1 (DP-1)"
+      ],
+      [
+        "wait",
+        900
       ],
       [
         "click",
@@ -137,27 +152,34 @@
       ],
       [
         "click",
-        "Keyboard"
+        "Keyboard",
+        {
+          "exact": true
+        }
+      ],
+      [
+        "wait",
+        500
       ],
       [
         "fill",
-        "Text for the computer",
+        "Type on the computer",
         "Hello from this device"
       ],
       [
         "log",
-        "(()=>{const b=[...document.querySelectorAll('button')].find(b=>b.textContent==='Send text');return {button:b?.getBoundingClientRect().toJSON(),field:document.querySelector('.remote-keyboard textarea')?.getBoundingClientRect().toJSON(),rail:document.querySelector('.safety-rail')?.getBoundingClientRect().toJSON()}})()"
+        "JSON.stringify({keys:document.querySelector('.live-keyboard__bar')?.getBoundingClientRect().toJSON()})"
       ],
       [
         "eval",
-        "const rail=document.querySelector('.safety-rail').getBoundingClientRect(); const button=[...document.querySelectorAll('.desktop-screen--typing button')].find(e=>e.textContent==='Send text'); const field=document.querySelector('.remote-keyboard textarea'); for(const el of [button,field]) { const r=el.getBoundingClientRect(); if(r.top<0||r.bottom>rail.top||r.right>innerWidth) throw Error('Keyboard action is clipped'); }"
+        "const k=document.querySelector('.live-keyboard__bar').getBoundingClientRect();if(k.top<0||k.bottom>innerHeight||k.right>innerWidth)throw Error('Keyboard keys are clipped');"
       ]
     ],
     "text": 2,
     "dark": true
   },
   {
-    "name": "U12-5-keyboard-landscape",
+    "name": "keyboard-landscape",
     "width": 844,
     "height": 390,
     "scale": 1,
@@ -196,7 +218,7 @@
     "dark": true
   },
   {
-    "name": "U12-5-keyboard-wide",
+    "name": "keyboard-wide",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -235,7 +257,7 @@
     "dark": true
   },
   {
-    "name": "U12-7-terminal-key-focused",
+    "name": "terminal-key-focused",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -277,19 +299,35 @@
     "dark": true
   },
   {
-    "name": "U12-7-sheet-tap",
+    "name": "sheet-tap",
     "width": 390,
     "height": 844,
     "scale": 1,
     "settle": 1000,
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
-        "clickSel",
-        "#control-terminals + button"
+        "wait",
+        300
+      ],
+      [
+        "click",
+        "Terminals",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      [
+        "wait",
+        200
+      ],
+      [
+        "click",
+        "New terminal"
       ],
       [
         "wait",
@@ -302,7 +340,7 @@
     ]
   },
   {
-    "name": "U12-10-computer-use",
+    "name": "computer-use",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -324,7 +362,7 @@
     "dark": true
   },
   {
-    "name": "U12-9-reproduction-200",
+    "name": "reproduction-200",
     "width": 360,
     "height": 780,
     "scale": 1,
@@ -351,7 +389,7 @@
     "dark": true
   },
   {
-    "name": "U12-1-uncertain-save",
+    "name": "uncertain-save",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -420,7 +458,7 @@
     ]
   },
   {
-    "name": "U12-2-12-preview-capture",
+    "name": "12-preview-capture",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -506,7 +544,7 @@
     "fresh": false
   },
   {
-    "name": "U12-1-foreign-change",
+    "name": "foreign-change",
     "width": 390,
     "height": 844,
     "scale": 1,

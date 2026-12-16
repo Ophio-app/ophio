@@ -16,4 +16,12 @@ ignore = [
     "RUSTSEC-2026-0370",
     "RUSTSEC-2026-0371",
     "RUSTSEC-2026-0372",
+    # chrono 0.4.45 and chrono-tz 0.10.4, unmaintained; no patched release
+    # exists and no flaw is reported against these versions. services uses
+    # chrono, directly and through croner 3.0.1, for schedule times and
+    # daylight-saving changes; chrono-tz is a services test dependency only.
+    # Replace both with jiff (croner 5 supports it) once the schedule and
+    # daylight-saving cases are covered against the new library.
+    "RUSTSEC-2026-0543",
+    "RUSTSEC-2026-0555",
 ]

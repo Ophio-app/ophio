@@ -10,7 +10,7 @@ import { prefs } from "../../app/prefs";
 import { rememberUsual, usualAgent } from "../../app/launchMemory";
 import type { Command, GithubProjectView, HarnessInfo, NewWork, Project } from "../../protocol/types";
 import { agentLabel } from "./intent";
-import { cardKind, kindMode, leastAccess, planCard, places, WORK_CARDS_FEATURE, type CardInput, type CardPlan } from "./workCards";
+import { asksMore, cardKind, kindMode, leastAccess, planCard, places, WORK_CARDS_FEATURE, type CardInput, type CardPlan } from "./workCards";
 
 const efforts = [{ id: "low", label: "Low" }, { id: "medium", label: "Medium" }, { id: "high", label: "High" }];
 const harnesses: HarnessInfo[] = simHarnesses.map((h) => ({ ...h, models: h.models.map((m) => ({ ...m, details: { alias: false, efforts, default_effort: null } })) }));
@@ -43,7 +43,7 @@ beforeEach(() => {
 describe("what a suggestion starts as", () => {
   it("starts a question read-only, with exactly what it names to reach", () => {
     const plan = planCard(input(work({ title: "Why is the build slow?", mode: "ask", needs: { read: ["tidewater-api"], changes: null, internet: true, local_network: false, whole_computer: false, desktop: false } })));
-    expect(plan.line).toBe("Find out · read-only · starts now");
+    expect(plan.line).toBe("Find out · read-only · uses the internet · starts now");
     expect(plan.beyond).toEqual(["reads tidewater-api"]);
     const c = sent(plan);
     expect(c.mode).toBe("ask");
@@ -53,7 +53,7 @@ describe("what a suggestion starts as", () => {
   });
 
   it("says when a question stays in its project and whether it uses the internet", () => {
-    expect(planCard(input(work({ mode: "ask" }))).line).toBe("Find out · read-only · this project only, no internet · starts now");
+    expect(planCard(input(work({ mode: "ask" }))).line).toBe("Find out · read-only · this project and the AI service only · starts now");
     const online = work({ mode: "ask", needs: { read: [], changes: null, internet: true, local_network: false, whole_computer: false, desktop: false } });
     expect(planCard(input(online)).line).toBe("Find out · read-only · this project only, uses the internet · starts now");
     expect(sent(planCard(input(online))).access!.internet).toBe(true);
@@ -155,7 +155,10 @@ describe("what goes through Review instead", () => {
   it("never starts work in another project or on the desktop with one tap", () => {
     const other = planCard(input(work({ needs: { read: [], changes: "tidewater-api", internet: false, local_network: false, whole_computer: false, desktop: false } })));
     expect(other.start).toBeNull();
-    expect(other.beyond).toEqual(["works in tidewater-api"]);
+    expect(other.place).toBe("In tidewater-api");
+    expect(other.line.startsWith("In tidewater-api · Change")).toBe(true);
+    expect(other.beyond).toEqual([]);
+    expect(asksMore(other)).toBe(true);
     const desk = planCard(input(work({ needs: { read: [], changes: null, internet: false, local_network: false, whole_computer: false, desktop: true } })));
     expect(desk.kind).toBe("desktop");
     expect(desk.start).toBeNull();

@@ -2,12 +2,12 @@
 use library::{FsLibrary, LibraryConfig};
 use ports::{
     clock::Clock,
-    library::{LibraryFs, RootSpec},
+    library::{LibraryError, LibraryFs, RootSpec, SaveRequest},
 };
 use protocol::{
     capability::HarnessKind,
     ids::LibraryRootId,
-    library::{InstructionScope, InstructionState, RootKind},
+    library::{InstructionScope, InstructionState, NewlineStyle, RootKind},
     time::Timestamp,
 };
 use std::{
@@ -378,6 +378,316 @@ async fn candidates_outside_every_root_are_missing_only_when_absent() {
         assert!(
             std::path::MAIN_SEPARATOR == '/' || !shown.contains('/'),
             "{shown}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn antigravity_lists_global_and_repository_sources_without_claiming_loads() {
+    let (temp, library, home, cwd) = fixture(32768).await;
+    let tree = temp.path().join("tree");
+    let gemini = home.join(".gemini");
+    for name in [
+        "GEMINI.md",
+        "AGENTS.md",
+        "config/GEMINI.md",
+        "config/AGENTS.md",
+    ] {
+        put(&gemini, name, "global instruction");
+    }
+    put(&tree, "AGENTS.md", "above repository");
+    put(&tree, "repo/GEMINI.md", "project instruction");
+    put(&tree, "repo/AGENTS.md", "another project instruction");
+    put(&cwd, "AGENTS.md", "local instruction");
+    put(&cwd, "_agents/rules/style.md", "rule");
+    put(&cwd, ".agent/skills/local/SKILL.md", "skill");
+    put(
+        &cwd,
+        ".agent/skills/local/nested/SKILL.md",
+        "not a separate skill",
+    );
+    put(&cwd, "_agent/agents/helper.md", "agent");
+    put(&cwd, ".agents/hooks.json", "{}");
+    put(&cwd, ".agents/hooks/nested/script.md", "workspace hook");
+    put(&gemini, "config/hooks/on-start.sh", "global hook");
+    put(&gemini, "config/config.json", "{}");
+    put(&gemini, "config/projects/example.json", "{}");
+    put(
+        &gemini,
+        "config/projects/private.md",
+        "not a project setting",
+    );
+    put(
+        &gemini,
+        "config/projects/nested/example.json",
+        "not a top-level project setting",
+    );
+    put(&gemini, "config/plugins.json", "{}");
+    put(&gemini, "antigravity-cli/settings.json", "{}");
+    put(
+        &gemini,
+        "antigravity-cli/builtin/skills/example/SKILL.md",
+        "builtin skill",
+    );
+    put(
+        &gemini,
+        "private/secret.md",
+        "must not be read through the inspector",
+    );
+
+    let private = gemini.join("private/secret.md");
+    let sources = library
+        .instruction_sources(
+            &cwd,
+            HarnessKind::Antigravity,
+            std::slice::from_ref(&private),
+            true,
+        )
+        .await;
+    let source = |path: &Path| {
+        sources
+            .iter()
+            .find(|s| s.host_path.as_deref().map(Path::new) == Some(path))
+    };
+    for name in [
+        "GEMINI.md",
+        "AGENTS.md",
+        "config/GEMINI.md",
+        "config/AGENTS.md",
+    ] {
+        let item = source(&gemini.join(name)).unwrap();
+        assert_eq!(item.state, InstructionState::Discovered);
+        assert_eq!(item.scope, InstructionScope::User);
+        assert!(item.current_revision.is_some());
+    }
+    for (path, scope) in [
+        (tree.join("repo/GEMINI.md"), InstructionScope::Project),
+        (tree.join("repo/AGENTS.md"), InstructionScope::Project),
+        (cwd.join("AGENTS.md"), InstructionScope::Directory),
+        (
+            cwd.join("_agents/rules/style.md"),
+            InstructionScope::Directory,
+        ),
+        (
+            cwd.join(".agent/skills/local/SKILL.md"),
+            InstructionScope::Skill,
+        ),
+        (cwd.join("_agent/agents/helper.md"), InstructionScope::Agent),
+        (
+            gemini.join("antigravity-cli/builtin/skills/example/SKILL.md"),
+            InstructionScope::Skill,
+        ),
+    ] {
+        let item = source(&path).unwrap();
+        assert_eq!(item.scope, scope);
+        assert_eq!(item.state, InstructionState::Discovered);
+        assert!(!item.loaded_reported);
+    }
+    for path in [
+        cwd.join(".agents/hooks.json"),
+        cwd.join(".agents/hooks/nested/script.md"),
+        gemini.join("config/hooks/on-start.sh"),
+        gemini.join("config/config.json"),
+        gemini.join("config/projects/example.json"),
+        gemini.join("config/plugins.json"),
+        gemini.join("antigravity-cli/settings.json"),
+    ] {
+        let item = source(&path).unwrap();
+        assert_eq!(item.scope, InstructionScope::Settings);
+        assert_eq!(item.state, InstructionState::Discovered);
+        assert!(item.current_revision.is_none());
+        assert!(item.root_id.is_none());
+        assert!(item.path.is_none());
+    }
+    assert!(source(&gemini.join("config/projects/private.md")).is_none());
+    assert!(source(&gemini.join("config/projects/nested/example.json")).is_none());
+    assert!(source(&private).unwrap().current_revision.is_none());
+    assert!(source(&tree.join("AGENTS.md")).is_none());
+    assert!(source(&cwd.join(".agent/skills/local/nested/SKILL.md")).is_none());
+    assert!(
+        library.suggested_roots(&cwd).await.iter().any(|r| {
+            r.harness == HarnessKind::Antigravity && r.path == cwd.join(".agent/skills")
+        })
+    );
+    library.set_roots(Vec::new()).await.unwrap();
+    let sources = library
+        .instruction_sources(&cwd, HarnessKind::Antigravity, &[], true)
+        .await;
+    let hooks = cwd.join(".agents/hooks.json");
+    let hooks = sources
+        .iter()
+        .find(|s| s.host_path.as_deref().map(Path::new) == Some(&hooks))
+        .unwrap();
+    assert_eq!(hooks.state, InstructionState::Discovered);
+    assert!(hooks.root_id.is_none());
+    assert!(hooks.path.is_none());
+    assert!(hooks.current_revision.is_none());
+}
+
+#[tokio::test]
+async fn writable_library_roots_cannot_edit_antigravity_settings() {
+    let (_temp, library, home, cwd) = fixture(32768).await;
+    let gemini = home.join(".gemini");
+    let settings = [
+        "antigravity-cli/settings.json",
+        "config/hooks.json",
+        "config/hooks/nested/script.md",
+        "config/config.json",
+        "config/projects/one.json",
+        "config/projects/.json",
+        "config/mcp_config.json",
+        "config/plugins.json",
+        "config/skills.json",
+        "config/agents.json",
+        "config/rules.json",
+    ];
+    let workspace = [
+        ".agents/hooks.json",
+        ".agents/hooks/deep/script.md",
+        "_agent/mcp_config.json",
+    ];
+    let blocked = [
+        (0, "config/hooks/nested/new.md"),
+        (0, "config/projects/new.json"),
+        (1, ".agents/hooks/deep/new.md"),
+        (2, "new.md"),
+    ];
+    let mut roots = Vec::new();
+    for (folder, paths) in [(&gemini, settings.as_slice()), (&cwd, workspace.as_slice())] {
+        for path in paths {
+            put(folder, path, "{}");
+        }
+        put(folder, "notes.md", "notes");
+        roots.push(RootSpec {
+            root_id: LibraryRootId::new(),
+            path: folder.clone(),
+            label: "Shared folder".into(),
+            kind: RootKind::Project,
+            writable: true,
+            project_id: None,
+            harness: None,
+            only: None,
+        });
+    }
+    roots.push(RootSpec {
+        root_id: LibraryRootId::new(),
+        path: cwd.join(".agents/hooks/deep"),
+        label: "Directly shared hook folder".into(),
+        ..roots[1].clone()
+    });
+    library.set_roots(roots.clone()).await.unwrap();
+    for (root, path) in blocked {
+        assert!(
+            matches!(
+                library.create(roots[root].root_id, path, "no").await,
+                Err(LibraryError::ReadOnly)
+            ),
+            "create {path}"
+        );
+    }
+    let hook_dir = library.list(roots[2].root_id, "").await.unwrap();
+    assert_eq!(hook_dir.read_only, Some(true));
+    assert_eq!(hook_dir.entries[0].read_only, Some(true));
+    let normal = library.read(roots[1].root_id, "notes.md").await.unwrap();
+    assert_eq!(normal.read_only, None);
+    assert!(matches!(
+        library
+            .rename(
+                roots[1].root_id,
+                "notes.md",
+                ".agents/hooks/deep/moved.md",
+                &normal.revision
+            )
+            .await,
+        Err(LibraryError::ReadOnly)
+    ));
+    let deleted = library
+        .trash(roots[1].root_id, "notes.md", &normal.revision)
+        .await
+        .unwrap();
+    assert!(matches!(
+        library
+            .restore_checked(
+                &deleted.trash_id,
+                &normal.revision,
+                Some(".agents/hooks/deep/restored.md")
+            )
+            .await,
+        Err(LibraryError::ReadOnly)
+    ));
+    // Claude Code's hook scripts are protected for every harness, not as an
+    // Antigravity setting.
+    put(&cwd, ".claude/hooks/test.md", "a Claude Code hook");
+    let claude_hook = library
+        .read(roots[1].root_id, ".claude/hooks/test.md")
+        .await
+        .unwrap();
+    assert_eq!(claude_hook.read_only, Some(true));
+    for path in [".codex/hooks/test.md", "docs/hooks/test.md"] {
+        put(&cwd, path, "not an Antigravity hook");
+        let entry = library.read(roots[1].root_id, path).await.unwrap();
+        assert_eq!(entry.read_only, None, "{path}");
+        assert!(
+            library
+                .rename(
+                    roots[1].root_id,
+                    path,
+                    &path.replace("test.md", "other.md"),
+                    &entry.revision
+                )
+                .await
+                .is_ok(),
+            "{path}"
+        );
+    }
+    for (root, paths) in roots
+        .iter()
+        .zip([settings.as_slice(), workspace.as_slice()])
+    {
+        for path in paths {
+            let old = library.read(root.root_id, path).await.unwrap();
+            assert_eq!(old.read_only, Some(true), "{path}");
+            assert!(
+                matches!(
+                    library
+                        .save(
+                            root.root_id,
+                            path,
+                            SaveRequest {
+                                text: r#"{"changed":true}"#.into(),
+                                base_revision: old.revision.clone(),
+                                newline: NewlineStyle::Lf,
+                                bom: false,
+                            }
+                        )
+                        .await,
+                    Err(LibraryError::ReadOnly)
+                ),
+                "save {path}"
+            );
+            assert!(
+                matches!(
+                    library.trash(root.root_id, path, &old.revision).await,
+                    Err(LibraryError::ReadOnly)
+                ),
+                "delete {path}"
+            );
+            assert!(
+                matches!(
+                    library
+                        .rename(root.root_id, path, "moved.json", &old.revision)
+                        .await,
+                    Err(LibraryError::ReadOnly)
+                ),
+                "rename {path}"
+            );
+            assert_eq!(std::fs::read_to_string(root.path.join(path)).unwrap(), "{}");
+        }
+        assert!(
+            library
+                .create(root.root_id, "new.md", "allowed")
+                .await
+                .is_ok()
         );
     }
 }

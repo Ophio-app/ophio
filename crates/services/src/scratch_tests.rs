@@ -41,6 +41,26 @@ async fn a_run_is_given_its_tasks_scratch_folder() {
     f.close().await;
 }
 
+/// A run may leave a link in place of its scratch folder. The next run is
+/// given a fresh folder there, and what the link led to is left alone.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_link_left_in_place_of_the_scratch_folder_is_replaced() {
+    let f = Fixture::new().await;
+    let (task, _, _) = bound(&f).await;
+    let scratch = f.hub.scratch_dir(task);
+    let elsewhere = tempfile::tempdir().unwrap();
+    std::fs::write(elsewhere.path().join("kept.txt"), "kept").unwrap();
+    std::fs::remove_dir_all(&scratch).unwrap();
+    std::os::unix::fs::symlink(elsewhere.path(), &scratch).unwrap();
+    let mut env = ports::RunEnv::default();
+    let given = f.hub.prepare_scratch(task, &mut env).await.unwrap();
+    assert_eq!(given, scratch);
+    assert!(!scratch.is_symlink() && scratch.is_dir());
+    assert!(elsewhere.path().join("kept.txt").exists());
+    f.close().await;
+}
+
 #[tokio::test]
 async fn a_tasks_scratch_folder_goes_once_it_has_been_finished_a_while() {
     let f = Fixture::new().await;

@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 fn main() {
+    println!("cargo:rerun-if-env-changed=OPHIO_ANDROID_CHANNEL");
     tauri_build::try_build(tauri_build::Attributes::new().app_manifest(
         tauri_build::AppManifest::new().commands(&[
             "profiles",
@@ -19,6 +20,7 @@ fn main() {
             "link_close",
             "device_events",
             "window_layout",
+            "mic_request",
             "share_text",
             "shared_read",
             "shared_ack",
@@ -38,6 +40,10 @@ fn main() {
             "keep_awake",
             "alerts_state",
             "alerts_configure",
+            "alerts_paused_notice",
+            "alerts_push",
+            "alerts_push_distributor",
+            "alerts_push_retry",
             "alerts_seen",
             "alerts_handled",
             "alerts_set_tier",

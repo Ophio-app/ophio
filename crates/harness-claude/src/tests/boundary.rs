@@ -262,6 +262,139 @@ async fn a_steer_read_inside_the_turn_ends_with_that_turn() {
     assert!(dir.path().join("stdin-closed").exists());
 }
 
+/// Computer corrections are for the observed turn only. Claude Code could
+/// read the correction after its result, even if we just closed stdin.
+#[tokio::test]
+async fn computer_steer_is_not_carried_past_the_result_or_mistaken_for_a_held_message() {
+    let (dir, adapter, mut spec) = fixture();
+    spec.bridge.as_mut().unwrap().computer_use = true;
+    spec.prompt.text = "complete".into();
+    let listener = UnixListener::bind(dir.path().join("turn.sock")).unwrap();
+    let _echo = UnixListener::bind(dir.path().join("echo.sock")).unwrap();
+    let mut run = adapter.start_run(spec).await.unwrap();
+    let mut connection = gate(&listener).await;
+    while !matches!(event(&mut run.events).await, HarnessEvent::TurnStarted) {}
+    let (steer, state) = send(&run, "steered late", MessageDelivery::Steer).await;
+    assert_eq!(state.unwrap(), DeliveryState::HostAccepted);
+    let (held, state) = send(&run, "held after", MessageDelivery::NextTurn).await;
+    assert_eq!(state.unwrap(), DeliveryState::QueuedForBoundary);
+    connection.write_all(b"x").await.unwrap();
+    let mut deliveries = Vec::new();
+    let (exit, completed) = rest(&mut run, &mut deliveries).await;
+    assert_eq!(exit, RunExit::Completed);
+    assert_eq!(completed, 1);
+    assert_eq!(turns(&dir), 1);
+    assert_eq!(
+        deliveries,
+        [
+            (steer, DeliveryState::HostAccepted),
+            (held, DeliveryState::Cancelled),
+            (steer, DeliveryState::Unknown),
+        ]
+    );
+    let raw = std::fs::read_to_string(dir.path().join("stdin.jsonl")).unwrap();
+    assert!(!raw.contains("held after"));
+}
+
+#[tokio::test]
+async fn computer_steer_between_turns_never_joins_an_explicit_followup() {
+    for delivery in [MessageDelivery::NextTurn, MessageDelivery::InterruptAndSend] {
+        let (dir, adapter, mut spec) = fixture();
+        spec.bridge.as_mut().unwrap().computer_use = true;
+        spec.prompt.text = if delivery == MessageDelivery::NextTurn {
+            "complete"
+        } else {
+            "wait"
+        }
+        .into();
+        let socket = dir.path().join("turn.sock");
+        let listener = UnixListener::bind(&socket).unwrap();
+        let echo = UnixListener::bind(dir.path().join("echo.sock")).unwrap();
+        let mut run = adapter.start_run(spec).await.unwrap();
+        while !matches!(event(&mut run.events).await, HarnessEvent::TurnStarted) {}
+        let first = run.control.computer_turn().unwrap();
+        let (held, state) = send(&run, "explicit followup", delivery).await;
+        assert_eq!(state.unwrap(), DeliveryState::QueuedForBoundary);
+        let mut connection = gate(&listener).await;
+        connection.write_all(b"x").await.unwrap();
+        // The next input was written, but Claude has not reported a new turn.
+        let mut echo_connection = gate(&echo).await;
+        let (_, state) = send(&run, "late correction", MessageDelivery::Steer).await;
+        assert!(matches!(state, Err(HarnessError::NotActive)), "{state:?}");
+        assert!(run.control.computer_turn().is_none());
+        echo_connection.write_all(b"x").await.unwrap();
+        // Even once the explicit follow-up is active it cannot inherit a
+        // correction that was admitted during the first turn.
+        let mut second = gate(&listener).await;
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while run.control.computer_turn().is_none() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+        assert_ne!(run.control.computer_turn(), Some(first));
+        let stale = run
+            .control
+            .steer_computer(
+                MessageRef(protocol::CommandId::new()),
+                PromptInput {
+                    text: "late correction for the first turn".into(),
+                    images: vec![],
+                },
+                first,
+            )
+            .await;
+        assert!(matches!(stale, Err(HarnessError::NotActive)), "{stale:?}");
+        std::fs::remove_file(socket).unwrap();
+        second.write_all(b"x").await.unwrap();
+        let mut deliveries = Vec::new();
+        let (exit, completed) = rest(&mut run, &mut deliveries).await;
+        assert_eq!(exit, RunExit::Completed);
+        assert_eq!(completed, 2);
+        assert_eq!(
+            deliveries,
+            [
+                (held, DeliveryState::HostAccepted),
+                (held, DeliveryState::NativeDelivered),
+            ]
+        );
+        let raw = std::fs::read_to_string(dir.path().join("stdin.jsonl")).unwrap();
+        assert!(!raw.contains("late correction"));
+    }
+}
+
+#[tokio::test]
+async fn computer_steer_read_in_time_leaves_an_explicit_next_turn_alone() {
+    let (dir, adapter, mut spec) = fixture();
+    spec.bridge.as_mut().unwrap().computer_use = true;
+    spec.prompt.text = "wait".into();
+    let socket = dir.path().join("turn.sock");
+    let listener = UnixListener::bind(&socket).unwrap();
+    let mut run = adapter.start_run(spec).await.unwrap();
+    while !matches!(event(&mut run.events).await, HarnessEvent::TurnStarted) {}
+    let (held, state) = send(&run, "held after", MessageDelivery::NextTurn).await;
+    assert_eq!(state.unwrap(), DeliveryState::QueuedForBoundary);
+    let (steer, state) = send(&run, "while you work", MessageDelivery::Steer).await;
+    assert_eq!(state.unwrap(), DeliveryState::HostAccepted);
+    let mut connection = gate(&listener).await;
+    std::fs::remove_file(socket).unwrap();
+    connection.write_all(b"x").await.unwrap();
+    let mut deliveries = Vec::new();
+    let (exit, completed) = rest(&mut run, &mut deliveries).await;
+    assert_eq!(exit, RunExit::Completed);
+    assert_eq!(completed, 2);
+    assert_eq!(
+        deliveries,
+        [
+            (steer, DeliveryState::HostAccepted),
+            (steer, DeliveryState::NativeDelivered),
+            (held, DeliveryState::HostAccepted),
+            (held, DeliveryState::NativeDelivered),
+        ]
+    );
+}
+
 /// A steer that missed the turn's last step is answered in a turn Claude
 /// Code starts by itself. The run stays open for it past the shutdown grace,
 /// and a held follow-up goes only after it.

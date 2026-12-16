@@ -10,8 +10,9 @@ import {
   markSent,
   migrateDraft,
   nextMarkIndex,
-  summarize,
+  commentLinks,
   toBundle,
+  withTypedComment,
   type AnnotationDraft,
   type SourceDraft,
 } from "../../state/annotations";
@@ -88,7 +89,7 @@ beforeEach(() => {
   vi.restoreAllMocks();
 });
 describe("annotation durability and revision boundaries", () => {
-  it("keeps any deleted comment target unresolved and undo restores its exact ID and links", () => {
+  it("sends a comment as general if any mark was deleted, and undo restores the exact links", () => {
     const { store, id } = fixture();
     store.update(id, (d) => ({
       ...d,
@@ -96,13 +97,13 @@ describe("annotation durability and revision boundaries", () => {
         m.label === "B" ? { ...m, deleted: true } : m,
       ),
     }));
-    expect(summarize(store.get()[id] as AnnotationDraft).unresolved).toBe(1);
+    expect(commentLinks(store.get()[id]!, store.get()[id]!.comments[0]!).mark_ids).toEqual([]);
     store.undo(id);
     expect(store.get()[id]?.marks.find((m) => m.label === "B")?.mark_id).toBe(
       "B",
     );
     expect(store.get()[id]?.comments[0]?.mark_ids).toEqual(["A", "B"]);
-    expect(summarize(store.get()[id] as AnnotationDraft).unresolved).toBe(0);
+    expect(commentLinks(store.get()[id]!, store.get()[id]!.comments[0]!).mark_ids).toEqual(["A", "B"]);
   });
   it("takes the next letter from the marks in the draft", () => {
     const { store, id } = fixture();
@@ -123,7 +124,7 @@ describe("annotation durability and revision boundaries", () => {
   });
   it("keeps the letters of deleted and sent marks, also after reload", () => {
     const { store, id } = fixture();
-    // A deleted mark stays in the draft: unresolved comments still name it.
+    // A deleted mark stays in the draft for undo and stable labels.
     store.update(id, (d) => ({
       ...d,
       marks: d.marks.map((m) => (m.label === "C" ? { ...m, deleted: true } : m)),
@@ -306,15 +307,69 @@ describe("annotation durability and revision boundaries", () => {
     expect(bundle.sources[0]?.derived_from).toBe("S1");
     expect(bundle.general_note).toBe("Expected: One card\nActual: Two cards");
   });
-  it("rejects unresolved links before any upload", async () => {
+  it("sends a comment as general if its image was excluded, alongside the included image", async () => {
     const { store, id } = fixture();
     store.update(id, (d) => ({
       ...d,
-      sources: d.sources.map((s) => ({ ...s, included: false })),
+      sources: [...d.sources.map((s) => ({ ...s, included: false })), source("S2")],
     }));
-    await expect(toBundle(ctx, store, id)).rejects.toThrow(
-      "Resolve comment targets",
-    );
+    const bundle = await toBundle(ctx, store, id);
+    expect(bundle.sources.map((s) => s.key)).toEqual(["S2"]);
+    expect(bundle.comments[0]).toMatchObject({ text: "Contrast", mark_ids: [], link_origins: [] });
+    expect(store.get()[id]?.comments[0]?.mark_ids).toEqual(["A", "B"]);
+  });
+  it("sends suggested marks when available and otherwise sends the spoken comment as general", async () => {
+    const { store, id } = fixture();
+    store.update(id, (d) => ({
+      ...d, commentState: { comment: "suggested" }, suggestions: { comment: ["A"] },
+      comments: d.comments.map((c) => ({ ...c, mark_ids: [], link_origins: [], origin: { kind: "spoken", segment_ids: ["s1"], edited: false } })),
+    }));
+    const suggested = await toBundle(ctx, store, id);
+    expect(suggested.comments[0]).toMatchObject({ mark_ids: ["A"], link_origins: ["suggested_accepted"] });
+    store.update(id, (d) => ({ ...d, marks: [], suggestions: {} }));
+    const general = await toBundle(ctx, store, id);
+    expect(general.comments[0]).toMatchObject({ text: "Contrast", mark_ids: [], link_origins: [] });
+  });
+  it.each(["deleted", "excluded"] as const)("keeps both chosen links in a new typed comment when a target is %s", async (missing) => {
+    const { store, id } = fixture();
+    store.update(id, (d) => ({
+      ...d,
+      sources: [...d.sources, { ...source("S2"), included: missing !== "excluded" }],
+      marks: d.marks.map(m => m.mark_id !== "B" ? m : { ...m, source_key: "S2", deleted: missing === "deleted" }),
+      composer: { text: "About both marks", targets: ["A", "B"], general: false },
+    }));
+    store.update(id, (d) => withTypedComment(d, "new-comment"));
+    expect(store.get()[id]?.comments.at(-1)?.mark_ids).toEqual(["A", "B"]);
+    expect((await toBundle(ctx, store, id)).comments.at(-1)?.mark_ids).toEqual([]);
+    store.update(id, (d) => ({ ...d,
+      sources: d.sources.map(src => ({ ...src, included: true })),
+      marks: d.marks.map(m => ({ ...m, deleted: false })),
+    }));
+    expect((await toBundle(ctx, store, id)).comments.at(-1)?.mark_ids).toEqual(["A", "B"]);
+  });
+  it("includes pending text even if the editor was not reopened before sending", async () => {
+    const { store, id } = fixture();
+    store.record(id, (d) => ({ ...d, composer: { text: "  Add this too ", targets: [], general: false } }));
+    const bundle = await toBundle(ctx, store, id);
+    expect(bundle.comments.at(-1)).toMatchObject({ text: "Add this too", origin: { kind: "typed" }, mark_ids: [], link_origins: [] });
+    expect(bundle.comments.at(-1)?.comment_id).toMatch(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+    const reloaded = new AnnotationStore("test");
+    const retry = await toBundle(ctx, reloaded, id);
+    expect(retry.comments.at(-1)?.comment_id).toBe(bundle.comments.at(-1)?.comment_id);
+  });
+  it("sends comments from an older speech draft with IDs the host can read", async () => {
+    const { store, id } = fixture();
+    store.update(id, (d) => ({
+      ...d,
+      comments: d.comments.map((c) => ({ ...c, comment_id: "speech-old:part", origin: { kind: "spoken", segment_ids: ["old:part"], edited: false } })),
+    }));
+    const bundle = await toBundle(ctx, store, id);
+    expect(bundle.comments[0]?.comment_id).toMatch(/^[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}$/);
+    expect(bundle.comments[0]?.text).toBe("Contrast");
+    expect(store.get()[id]?.comments[0]?.comment_id).toBe("speech-old:part");
+    const reloaded = new AnnotationStore("test");
+    const retry = await toBundle(ctx, reloaded, id);
+    expect(retry.comments[0]?.comment_id).toBe(bundle.comments[0]?.comment_id);
   });
   it("local viewport changes leave content identity, source hashes and geometry unchanged", () => {
     const { store, id } = fixture(),
@@ -455,7 +510,7 @@ describe("speech associations and revisions", () => {
       ...d,
       speech: {
         session_id: "s",
-        segments: [segment],
+        segments: [segment, { ...segment, segment_id: "s2", text: "discarded words" }],
         audio_artifact: "private-audio",
         transcript_revision: 1,
       },
@@ -467,7 +522,7 @@ describe("speech associations and revisions", () => {
           link_origins: ["manual"],
           origin: {
             kind: "spoken",
-            segment_ids: [segment.segment_id],
+            segment_ids: [segment.segment_id, "s2"],
             edited: true,
           },
         },
@@ -476,7 +531,7 @@ describe("speech associations and revisions", () => {
     }));
     const bundle = await toBundle(ctx, store, id);
     expect(bundle.speech?.audio_artifact).toBeNull();
-    expect(bundle.speech?.segments[0]?.text).toBe("My wording");
+    expect(bundle.speech?.segments.map((s) => s.text)).toEqual(["My wording"]);
   });
 });
 describe("solid redaction before encoding", () => {

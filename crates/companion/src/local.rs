@@ -156,6 +156,11 @@ fn not_running(error: std::io::Error) -> Error {
     }
 }
 
+/// How long an owner command waits to send its request, and then for each
+/// thing the running Øphio says back. Some requests do slow work before
+/// they are answered, so every platform waits this long.
+const OWNER_REPLY_WAIT: std::time::Duration = std::time::Duration::from_secs(180);
+
 /// Kept separate from the OS lookup so a mismatched peer is deterministic to test.
 pub fn check_uid(owner: u32, peer: u32) -> Result<()> {
     if owner != peer {
@@ -234,9 +239,9 @@ mod unix {
                         let deps = deps.clone(); let shutdown = shutdown.clone(); let started = self.started.clone();
                         tasks.spawn(async move {
                             let mut wire = Wire::local(stream);
-                            let started = credential.pid().and_then(|pid| u32::try_from(pid).ok()).is_none_or(|pid| started.includes(pid));
+                            let origin = started.origin(credential.pid().and_then(|pid| u32::try_from(pid).ok()));
                             let caller = services::api::Caller::local_owner();
-                            let result = crate::control::run(&mut wire, &deps, caller.clone(), &shutdown, true, started).await;
+                            let result = crate::control::run(&mut wire, &deps, caller.clone(), &shutdown, origin).await;
                             deps.hub.control_disconnected(&caller).await;
                             if let Err(error) = result { let _ = wire::send_json(&mut wire.writer, &protocol::ServerFrame::Fatal(error.protocol()), deps.limits.write).await; }
                         });
@@ -288,7 +293,7 @@ mod unix {
             request: &T,
             mut progress: impl FnMut(crate::frontdoors::VoiceProgress),
         ) -> Result<R> {
-            let timeout = std::time::Duration::from_secs(180);
+            let timeout = OWNER_REPLY_WAIT;
             wire::send_owner_json(&mut self.wire.writer, request, timeout).await?;
             loop {
                 let response: serde_json::Value =
@@ -374,12 +379,12 @@ mod windows {
                             Err(error) => return Err(error.into()),
                         };
                         if tasks.len() >= 32 { continue; }
-                        let started = platform_windows::pipe::client_process_id(&stream).map_or(true, |pid| self.started.includes(pid));
+                        let origin = self.started.origin(platform_windows::pipe::client_process_id(&stream).ok());
                         let deps = deps.clone(); let shutdown = shutdown.clone();
                         tasks.spawn(async move {
                             let mut wire = local(stream);
                             let caller = services::api::Caller::local_owner();
-                            let result = crate::control::run(&mut wire, &deps, caller.clone(), &shutdown, true, started).await;
+                            let result = crate::control::run(&mut wire, &deps, caller.clone(), &shutdown, origin).await;
                             deps.hub.control_disconnected(&caller).await;
                             if let Err(error) = result { let _ = wire::send_json(&mut wire.writer, &protocol::ServerFrame::Fatal(error.protocol()), deps.limits.write).await; }
                         });
@@ -417,26 +422,14 @@ mod windows {
             &mut self,
             request: &T,
         ) -> Result<R> {
-            let timeout = std::time::Duration::from_secs(10);
-            wire::send_owner_json(&mut self.wire.writer, request, timeout).await?;
-            let response: serde_json::Value =
-                tokio::time::timeout(timeout, wire::receive(&mut self.wire.reader))
-                    .await
-                    .map_err(|_| Error::Timeout)??;
-            if let Ok(protocol::ServerFrame::Fatal(error)) =
-                serde_json::from_value(response.clone())
-            {
-                return Err(error.into());
-            }
-            serde_json::from_value(response)
-                .map_err(|_| crate::error::invalid("unexpected local response"))
+            self.request_with_progress(request, |_| {}).await
         }
         pub async fn request_with_progress<T: Serialize, R: serde::de::DeserializeOwned>(
             &mut self,
             request: &T,
             mut progress: impl FnMut(crate::frontdoors::VoiceProgress),
         ) -> Result<R> {
-            let timeout = std::time::Duration::from_secs(180);
+            let timeout = OWNER_REPLY_WAIT;
             wire::send_owner_json(&mut self.wire.writer, request, timeout).await?;
             loop {
                 let response: serde_json::Value =

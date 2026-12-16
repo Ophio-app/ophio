@@ -769,13 +769,37 @@ async fn completion_summaries_are_opt_in_and_live_conversations_are_never_mirror
                 still_active: vec![],
                 unknowns: vec![],
                 usage: None,
-                report: None,
+                report: Some(protocol::model::RunReport {
+                    scheduled: None,
+                    status: protocol::model::ReportStatus::Done,
+                    questions: vec![],
+                    remaining: vec![],
+                    new_work: vec![protocol::model::NewWork {
+                        title: "Weekly tidy".into(),
+                        brief: "Tidy".into(),
+                        mode: TaskMode::Work,
+                        issue: None,
+                        needs: None,
+                        refused: None,
+                        after: None,
+                        all_issues: false,
+                        schedule: Some(protocol::schedules::ScheduleSuggestion::Pause {
+                            schedule_id: protocol::ScheduleId::new(),
+                            name: "Weekly tidy".into(),
+                            revision: 1,
+                            when: "Every Monday at 9:00".into(),
+                        }),
+                    }],
+                }),
                 verification: None,
+                struggle: None,
             }),
             holds_writer: false,
             mode: None,
             revisions: None,
             follow_up: None,
+            reported: Vec::new(),
+            chat_report: false,
         };
         {
             let mut s = f.hub.snapshot.lock().unwrap();
@@ -792,6 +816,15 @@ async fn completion_summaries_are_opt_in_and_live_conversations_are_never_mirror
         assert_eq!(
             f.server.mock.texts().contains("Reviewed outcome summary"),
             exposure == Exposure::Titles
+        );
+        // A schedule the chat suggested is set up on a phone, never here.
+        assert!(
+            f.server
+                .mock
+                .texts()
+                .contains("Open Øphio on your phone to set this up."),
+            "{}",
+            f.server.mock.texts()
         );
         let count = f.server.mock.requests().len();
         let event = f.hub.event(Event::TimelineAppended {
@@ -859,6 +892,8 @@ async fn completed_result_does_not_make_telegram_say_needs_attention() {
             alert: None,
             alert_handled_at: None,
             new_version: None,
+            schedule_digest: false,
+            schedule_digest_deferred: false,
             agent_update: None,
         });
     }
@@ -952,6 +987,8 @@ async fn ignored_notifications_do_not_query_snapshots() {
             alert: None,
             alert_handled_at: None,
             new_version: None,
+            schedule_digest: false,
+            schedule_digest_deferred: false,
             agent_update: None,
         };
         let events = [
@@ -1071,6 +1108,8 @@ async fn attention_notifications_recheck_latest_context_and_project() {
             alert: None,
             alert_handled_at: None,
             new_version: None,
+            schedule_digest: false,
+            schedule_digest_deferred: false,
             agent_update: None,
         };
         let mut latest = item.clone();
@@ -1135,6 +1174,8 @@ async fn a_notice_handled_on_a_phone_is_not_posted_again_or_late() {
         alert: None,
         alert_handled_at: None,
         new_version: None,
+        schedule_digest: false,
+        schedule_digest_deferred: false,
         agent_update: None,
     };
     let told = waiting("Told once");
@@ -1159,4 +1200,285 @@ async fn a_notice_handled_on_a_phone_is_not_posted_again_or_late() {
     assert_eq!(f.server.mock.requests().len(), before + 1);
     assert!(f.server.mock.texts().contains("Told once"));
     assert!(!f.server.mock.texts().contains("Never told"));
+}
+
+fn message_text(value: &Value) -> Option<&str> {
+    value["text"].as_str().or(value["content"].as_str())
+}
+
+#[tokio::test]
+async fn telegram_task_lists_keep_every_part_in_the_requested_topic() {
+    let f = Fixture::new(ChannelKind::Telegram, Exposure::Titles).await;
+    f.create().await;
+    let template = f.hub.task();
+    let tasks = {
+        let mut snapshot = f.hub.snapshot.lock().unwrap();
+        for _ in 0..49 {
+            let mut task = template.clone();
+            task.task_id = TaskId::new();
+            snapshot.tasks.push(task);
+        }
+        snapshot
+            .tasks
+            .iter()
+            .map(|task| task.task_id)
+            .collect::<Vec<_>>()
+    };
+    for (event, command, topic) in [
+        ("list:1", "/tasks", Some("77")),
+        ("list:2", "/status", Some("88")),
+        ("list:3", "/tasks", None),
+    ] {
+        let before = f.server.mock.requests().len();
+        let mut input = f.input(event, command);
+        input.thread = topic.map(str::to_owned);
+        f.core.handle(f.io.as_ref(), &mut input).await.unwrap();
+        let requests = f.server.mock.requests();
+        let requests = &requests[before..];
+        assert!(
+            requests.len() >= 4,
+            "expected acknowledgement and a list of at least three parts"
+        );
+        assert!(requests[0].0.ends_with("sendMessage"));
+        assert_eq!(message_text(&requests[0].1), Some("Received"));
+        assert!(requests[1].0.ends_with("editMessageText"));
+        assert_eq!(
+            requests[1].1["message_id"].as_str(),
+            input.acknowledgement.as_deref()
+        );
+        assert!(
+            requests[2..]
+                .iter()
+                .all(|(path, _, _)| path.ends_with("sendMessage"))
+        );
+        for (path, body, _) in requests {
+            assert_eq!(body["chat_id"], "42");
+            if path.ends_with("sendMessage") {
+                assert_eq!(body["message_thread_id"].as_str(), topic);
+            }
+        }
+        for task in &tasks {
+            let link = crate::context_links::task(f.hub.host_id(), *task);
+            assert_eq!(
+                requests[1..]
+                    .iter()
+                    .filter(|(_, body, _)| message_text(body).unwrap().contains(&link))
+                    .count(),
+                1,
+                "each task link should be available once in the list ({command})",
+            );
+        }
+    }
+}
+
+const MESSAGE_LIMITS: [(ChannelKind, usize); 2] =
+    [(ChannelKind::Telegram, 4096), (ChannelKind::Discord, 2000)];
+
+fn posted_message_id(kind: ChannelKind, id: u64) -> Value {
+    match kind {
+        ChannelKind::Telegram => json!({"ok":true,"result":{"message_id":id}}),
+        ChannelKind::Discord => json!({"id":id.to_string()}),
+    }
+}
+
+#[tokio::test]
+async fn retry_after_a_failed_final_part_does_not_repost_confirmed_parts() {
+    for (kind, limit) in MESSAGE_LIMITS {
+        let f = Fixture::new(kind, Exposure::Minimal).await;
+        let ack = f.io.send("42", Message::text("Received")).await.unwrap();
+        let post = f.server.mock.requests()[0].0.clone();
+        let middle = "B".repeat(limit);
+        let message = Message {
+            text: format!("{}{middle}end", "A".repeat(limit)),
+            buttons: vec![crate::core::Button {
+                label: "Confirm",
+                data: "test:confirm".into(),
+            }],
+            ..Message::default()
+        };
+        f.server.mock.script(
+            &post,
+            vec![(200, posted_message_id(kind, 901)), (503, json!({}))],
+        );
+        assert!(matches!(
+            f.io.edit("42", &ack, message.clone()).await,
+            Err(Error::Http(503))
+        ));
+        f.io.edit("42", &ack, message).await.unwrap();
+        let all = f.server.mock.requests();
+        let posted = all[1..]
+            .iter()
+            .filter(|(path, _, _)| *path == post)
+            .collect::<Vec<_>>();
+        assert_eq!(
+            posted
+                .iter()
+                .map(|(_, body, _)| message_text(body).unwrap())
+                .collect::<Vec<_>>(),
+            [middle.as_str(), "end", "end"],
+            "{kind:?}"
+        );
+        assert_eq!(f.server.mock.last_buttons(), ["test:confirm"]);
+        assert!(posted.iter().all(|(_, body, _)| {
+            let controls = match kind {
+                ChannelKind::Telegram => &body["reply_markup"]["inline_keyboard"],
+                ChannelKind::Discord => &body["components"],
+            };
+            controls.as_array().is_some_and(Vec::is_empty)
+        }));
+    }
+}
+
+#[tokio::test]
+async fn rebuilding_a_partial_reply_edits_changed_parts_and_removes_obsolete_parts() {
+    for (kind, limit) in MESSAGE_LIMITS {
+        let f = Fixture::new(kind, Exposure::Minimal).await;
+        let ack = f.io.send("42", Message::text("Received")).await.unwrap();
+        let post = f.server.mock.requests()[0].0.clone();
+        f.server.mock.script(
+            &post,
+            vec![
+                (200, posted_message_id(kind, 901)),
+                (503, json!({})),
+                (200, posted_message_id(kind, 902)),
+            ],
+        );
+        let first = "A".repeat(limit);
+        let original = format!("{first}{}original end", "B".repeat(limit));
+        assert!(matches!(
+            f.io.edit("42", &ack, Message::text(original)).await,
+            Err(Error::Http(503))
+        ));
+        let middle = "C".repeat(limit);
+        let before = f.server.mock.requests().len();
+        f.io.edit("42", &ack, Message::text(format!("{first}{middle}new end")))
+            .await
+            .unwrap();
+        let requests = f.server.mock.requests();
+        let [
+            (_, _, _),
+            (edited_path, edited, _),
+            (posted_path, posted, _),
+        ] = &requests[before..]
+        else {
+            panic!("expected exactly two edits and one new post");
+        };
+        assert_eq!(message_text(edited), Some(middle.as_str()));
+        match kind {
+            ChannelKind::Telegram => {
+                assert!(edited_path.ends_with("editMessageText"));
+                assert_eq!(edited["message_id"], "901");
+                assert_eq!(edited["chat_id"], "42");
+            }
+            ChannelKind::Discord => assert_eq!(edited_path, "/channels/42/messages/901"),
+        }
+        assert_eq!(posted_path, &post);
+        assert_eq!(message_text(posted), Some("new end"));
+
+        let before = requests.len();
+        f.io.edit("42", &ack, Message::text("shorter reply"))
+            .await
+            .unwrap();
+        let requests = f.server.mock.requests();
+        assert_eq!(requests.len() - before, 3);
+        assert_eq!(message_text(&requests[before].1), Some("shorter reply"));
+        for ((path, body, _), id) in requests[before + 1..].iter().zip(["902", "901"]) {
+            match kind {
+                ChannelKind::Telegram => {
+                    assert!(path.ends_with("deleteMessage"));
+                    assert_eq!(body["message_id"], id);
+                    assert_eq!(body["chat_id"], "42");
+                }
+                ChannelKind::Discord => {
+                    assert_eq!(path, &format!("/channels/42/messages/{id}"));
+                    assert!(body.is_null());
+                }
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn identical_text_does_not_merge_separate_sends_or_replies() {
+    for (kind, limit) in MESSAGE_LIMITS {
+        let f = Fixture::new(kind, Exposure::Minimal).await;
+        let message = Message::text(format!("{}tail", "A".repeat(limit)));
+        let first = f.io.send("42", message.clone()).await.unwrap();
+        let second = f.io.send("42", message.clone()).await.unwrap();
+        assert_ne!(first, second);
+        for (chat, ack) in [("42", "987"), ("42", "988"), ("43", "987")] {
+            f.io.edit(chat, ack, message.clone()).await.unwrap();
+        }
+        let all = f.server.mock.requests();
+        let tails = all
+            .iter()
+            .filter(|(_, body, _)| message_text(body) == Some("tail"))
+            .collect::<Vec<_>>();
+        assert_eq!(tails.len(), 5);
+        for ((path, body, _), chat) in tails.into_iter().zip(["42", "42", "42", "42", "43"]) {
+            match kind {
+                ChannelKind::Telegram => {
+                    assert!(path.ends_with("sendMessage"));
+                    assert_eq!(body["chat_id"], chat);
+                }
+                ChannelKind::Discord => assert_eq!(path, &format!("/channels/{chat}/messages")),
+            }
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_copyable_item_link_stays_whole_at_both_platform_limits() {
+    use crate::context_links::{ITEM_LINK_LABEL, append, task};
+    for (kind, limit) in MESSAGE_LIMITS {
+        let f = Fixture::new(kind, Exposure::Minimal).await;
+        let link = task(HostId::new(), TaskId::new());
+        let escape = match kind {
+            ChannelKind::Telegram => crate::escape_html,
+            ChannelKind::Discord => crate::discord::discord_text,
+        };
+        let units = |s: &str| match kind {
+            ChannelKind::Telegram => s.encode_utf16().count(),
+            ChannelKind::Discord => escape(s).encode_utf16().count(),
+        };
+        let head = "💬 <script> & @everyone *title* ";
+        let mut text = format!(
+            "{head}{}",
+            "x".repeat(limit - units(head) - units(ITEM_LINK_LABEL) - 6)
+        );
+        append(&mut text, &link);
+        f.io.send("42", Message::text(&text)).await.unwrap();
+        let requests = f.server.mock.requests();
+        assert_eq!(requests.len(), 2);
+        assert_eq!(
+            message_text(&requests[1].1),
+            Some(escape(&format!("{ITEM_LINK_LABEL}{link}")).as_str())
+        );
+        assert_eq!(
+            requests
+                .iter()
+                .map(|(_, body, _)| message_text(body).unwrap())
+                .collect::<String>(),
+            escape(&text)
+        );
+        for (_, body, _) in requests {
+            let rendered = message_text(&body).unwrap();
+            match kind {
+                ChannelKind::Telegram => {
+                    assert_eq!(body["parse_mode"], "HTML");
+                    assert_eq!(body["link_preview_options"]["is_disabled"], true);
+                    let unescaped = rendered
+                        .replace("&lt;", "<")
+                        .replace("&gt;", ">")
+                        .replace("&amp;", "&");
+                    assert!(unescaped.encode_utf16().count() <= limit);
+                }
+                ChannelKind::Discord => {
+                    assert_eq!(body["allowed_mentions"]["parse"], json!([]));
+                    assert_eq!(body["flags"], 4);
+                    assert!(rendered.encode_utf16().count() <= limit);
+                }
+            }
+        }
+    }
 }

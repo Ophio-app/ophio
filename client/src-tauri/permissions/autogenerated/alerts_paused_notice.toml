@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-alerts-paused-notice"
+description = "Enables the alerts_paused_notice command without any pre-configured scope."
+commands.allow = ["alerts_paused_notice"]
+
+[[permission]]
+identifier = "deny-alerts-paused-notice"
+description = "Denies the alerts_paused_notice command without any pre-configured scope."
+commands.deny = ["alerts_paused_notice"]

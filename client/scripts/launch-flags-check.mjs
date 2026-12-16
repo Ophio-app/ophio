@@ -38,7 +38,7 @@ try {
       await page.setViewportSize({ width: sample.width, height: sample.height });
       if (sample.text) await page.evaluate(text => { document.documentElement.style.fontSize = `${text * 100}%`; }, sample.text);
       assert.equal(await sheet.getByRole("button", { name: "Skip permissions", exact: true }).getAttribute("aria-pressed"), "true");
-      await sheet.getByRole("group", { name: "Agent", exact: true }).getByRole("button", { name: /Codex/ }).click();
+      await sheet.getByRole("group", { name: "Model", exact: true }).getByRole("button", { name: "Default model · Codex", exact: true }).click();
       await sheet.getByRole("button", { name: "Sandbox, no prompts", exact: true }).click();
       await sheet.getByRole("button", { name: "Sandbox, no prompts", exact: true }).scrollIntoViewIfNeeded();
       assert.equal(await sheet.getByRole("button", { name: "Sandbox, no prompts", exact: true }).getAttribute("aria-pressed"), "true");

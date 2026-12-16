@@ -4,10 +4,7 @@ use crate::io;
 use ports::HarnessError;
 use protocol::capability::Availability;
 use serde_json::{Value, json};
-use std::{
-    path::{Path, PathBuf},
-    time::Duration,
-};
+use std::path::{Path, PathBuf};
 
 pub(crate) fn sandbox_warning(params: &Value) -> Option<String> {
     let summary = params["summary"].as_str()?;
@@ -45,7 +42,7 @@ fn supported() -> String {
     format!("Øphio supports Codex {major}.{minor}.{patch} and later.")
 }
 
-fn version_number(text: &str) -> Option<(u64, u64, u64)> {
+pub(crate) fn version_number(text: &str) -> Option<(u64, u64, u64)> {
     text.split_whitespace().find_map(|word| {
         let mut numbers = word.trim_start_matches('v').split('.');
         Some((
@@ -130,14 +127,19 @@ pub(crate) async fn report(
         (None, Ok(Capability { shell: Some(true), code_mode_host, .. })) => {
             match code_mode_host.filter(|enabled| *enabled).and_then(|_| missing_host(binary)) {
                 None => return Availability::Available,
-                Some(host) => format!("Its command tool can’t start, because {} is missing. Reinstall Codex so the helper sits beside it, or choose a complete installation. {}", host.display(), supported()),
+                Some(host) => format!("Codex’s command tool can’t start, because {} is missing. Reinstall Codex so the helper sits beside it, or choose a complete installation. {}", host.display(), supported()),
             }
         }
         (None, Ok(Capability { shell: Some(false), .. })) => "The app-server reports shell tools are disabled. Check the selected Codex installation and its shell_tool setting.".into(),
+        // The check ran out of time, which says nothing about Codex.
+        (None, Err(error)) if is_timed_out(&error) => "Codex didn’t answer Øphio’s readiness check in time. Øphio checks again every five minutes; if this stays, restart Øphio on the computer.".into(),
+        // It couldn't start, or ended before it answered.
+        (None, Err(_)) => format!("Codex’s app-server stopped before it answered Øphio’s readiness check. Check that Codex runs on the computer, or update it. {}", supported()),
         _ => format!("The app-server did not confirm shell-tool support. Update Codex or choose an installation that reports it. {}", supported()),
     };
+    // What is wrong comes first: a phone shows the start of this.
     let mut detail = format!(
-        "Found {} ({version}): {reason}",
+        "{reason} Øphio checked {} ({version}).",
         binary.display(),
         version = version.unwrap_or("version unknown")
     );
@@ -180,7 +182,7 @@ pub(crate) async fn report(
     }
 }
 
-#[derive(Default)]
+#[derive(Debug, Clone, Default)]
 pub(crate) struct Capability {
     shell: Option<bool>,
     /// Commands of code-mode models run through a helper executable.
@@ -211,6 +213,10 @@ fn missing_host(binary: &Path) -> Option<PathBuf> {
 fn failure() -> HarnessError {
     HarnessError::Protocol("Shell capability could not be checked".into())
 }
+const TIMED_OUT: &str = "Shell capability check timed out";
+fn is_timed_out(error: &HarnessError) -> bool {
+    matches!(error, HarnessError::Protocol(why) if why == TIMED_OUT)
+}
 pub(crate) async fn inspect(binary: &Path) -> Result<Capability, HarnessError> {
     let directory = tempfile::tempdir()?;
     let mut child = io::command(binary)
@@ -219,7 +225,7 @@ pub(crate) async fn inspect(binary: &Path) -> Result<Capability, HarnessError> {
         .spawn()?;
     let mut stdin = child.stdin.take().ok_or_else(failure)?;
     let mut frames = io::Frames::new(child.stdout.take().ok_or_else(failure)?);
-    let result = tokio::time::timeout(Duration::from_secs(5), async {
+    let result = tokio::time::timeout(crate::APP_SERVER_CHECK, async {
         let mut capability = Capability::default();
         for (id, method, params) in [
             (1, "initialize", json!({"clientInfo":{"name":ports::PROGRAM_NAME,"version":env!("CARGO_PKG_VERSION")},"capabilities":{"experimentalApi":true}})),
@@ -246,7 +252,7 @@ pub(crate) async fn inspect(binary: &Path) -> Result<Capability, HarnessError> {
             }
         }
         Ok(capability)
-    }).await.map_err(|_| failure()).and_then(|r| r);
+    }).await.map_err(|_| HarnessError::Protocol(TIMED_OUT.into())).and_then(|r| r);
     drop(stdin);
     io::kill(&mut child);
     let _ = child.wait().await;
@@ -268,6 +274,36 @@ mod tests {
         );
         assert_eq!(version_number("codex-cli 0.153.2"), Some((0, 153, 2)));
         assert!(version_number("unknown").is_none());
+    }
+    /// A check that ran out of time says nothing about Codex; one that
+    /// ended early points at Codex itself.
+    #[tokio::test]
+    async fn a_failed_check_says_whether_it_ran_out_of_time() {
+        let reason = |error| async move {
+            match report(
+                Path::new("/opt/codex"),
+                Some("codex-cli 0.177.0"),
+                Err(error),
+                vec![],
+                None,
+            )
+            .await
+            {
+                Availability::TemporarilyUnavailable { reason } => reason,
+                other => panic!("{other:?}"),
+            }
+        };
+        let late = reason(HarnessError::Protocol(TIMED_OUT.into())).await;
+        assert!(
+            late.starts_with("Codex didn’t answer Øphio’s readiness check in time"),
+            "{late}"
+        );
+        let ended = reason(failure()).await;
+        assert!(
+            ended.starts_with("Codex’s app-server stopped before it answered"),
+            "{ended}"
+        );
+        assert!(!ended.contains("in time"), "{ended}");
     }
     #[test]
     fn a_lone_codex_executable_lacks_its_command_helper() {

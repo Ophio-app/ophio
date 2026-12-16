@@ -15,7 +15,7 @@ export function staleStage(error: ProtocolError): string {
   return "The stage changed on the computer. Your selection and note are kept. Refresh the history and review again.";
 }
 
-export interface StageAttempt {
+interface StageAttempt {
   id: string;
   phase: "sending" | "unknown" | "recorded" | "refused" | "not_sent";
   message: string;

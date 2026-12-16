@@ -20,6 +20,7 @@ import { announce } from "../../design/Announcer";
 import { ConnectionNote, StorageNote, useLibrary, useRoots } from "./shared";
 import { validName } from "./model";
 import type { RouteProps } from "../types";
+import { SaveAsTemplate } from "./SaveAsTemplate";
 import "./library.css";
 
 const names: Record<ReusableFormatKind, string> = {
@@ -31,6 +32,7 @@ const names: Record<ReusableFormatKind, string> = {
 function asHarness(s: string | undefined, fallback: HarnessKind): HarnessKind {
   return s === "claude_code" ||
     s === "codex" ||
+    s === "antigravity" ||
     s === "hermes" ||
     s === "open_claw" ||
     s === "pi"
@@ -197,6 +199,7 @@ export default function Reusable({ route }: RouteProps<"reusable">) {
         <Notice title="Review before saving">
           Edit the preview, then save in Drafts. Saving doesn’t activate it.
         </Notice>
+        <SaveAsTemplate taskId={route.taskId} title={task?.title} />
         <label className="lib-root-select">
           Agent
           <select

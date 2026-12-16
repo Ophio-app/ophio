@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Durable check execution. Only a job holding its project's writer may launch.
+use crate::check_lifecycle::JOB_INPUTS;
 use crate::{CompanionHub, error};
 use check_runner::runner::{
     self, CheckOutput, CheckRequest, ProcessIdentity, ProcessState, StopStatus,
@@ -205,6 +206,11 @@ impl CompanionHub {
                     }
                 }
                 let project: Project = tx.read().require("project", job.project_id)?;
+                if job.state == CheckJobState::Pending
+                    && !crate::runs::cleanup_location_idle(&tx.read(), &project)?
+                {
+                    return Ok((false, None));
+                }
                 if job.task_id.is_some() && project.active_writer != Some(job_writer(job.id)) {
                     if job.state == CheckJobState::Cancelling {
                         self.mark_check_job_uncertain_in(tx, job.id, "Ophio could not account for a check that no longer holds the project. Check it before continuing.")?;
@@ -581,7 +587,7 @@ impl CompanionHub {
         self.write(|tx| {
             let mut job: CheckJob = tx.read().require(store::checks::JOBS, id)?;
             let inputs: BTreeMap<CheckId, Vec<String>> =
-                tx.read().get("check_job_inputs", id)?.unwrap_or_default();
+                tx.read().get(JOB_INPUTS, id)?.unwrap_or_default();
             result.inputs_changed = inputs.get(&result.check_id).cloned().unwrap_or_default();
             if !job.results.iter().any(|r| r.check_id == result.check_id) {
                 job.results.push(result);
@@ -627,16 +633,7 @@ impl CompanionHub {
         // Stop may have committed after the worker's last read of this job.
         let stopped = stopped || job.state == CheckJobState::Cancelling;
         if stopped {
-            let inputs: BTreeMap<CheckId, Vec<String>> =
-                tx.read().get("check_job_inputs", id)?.unwrap_or_default();
-            for check in &job.checks {
-                if !job.results.iter().any(|r| r.check_id == check.check_id) {
-                    let mut result = stopped_result(check);
-                    result.inputs_changed =
-                        inputs.get(&check.check_id).cloned().unwrap_or_default();
-                    job.results.push(result);
-                }
-            }
+            fill_missing_results(tx, &mut job, CheckOutcome::Stopped)?;
             job.message = Some("Not checked: stopped".into());
         }
         job.state = CheckJobState::Finished;
@@ -644,17 +641,7 @@ impl CompanionHub {
         job.finished_at = Some(self.inner.clock.now());
         tx.put_check_job(&job)?;
         tx.record_check_durations(id)?;
-        if let CheckJobPurpose::DraftProof { draft_id } = job.purpose
-            && let Some(draft) = tx
-                .read()
-                .get::<ChecksDraft>(store::checks::DRAFTS, draft_id)?
-            && matches!(
-                draft.state,
-                ChecksDraftState::Proving | ChecksDraftState::Stale
-            )
-        {
-            tx.finish_checks_proof(draft_id, job.results.clone())?;
-        }
+        finish_open_proof(tx, &job)?;
         progress(tx, &job)?;
         Ok(job)
     }
@@ -662,12 +649,17 @@ impl CompanionHub {
     fn retry_finished_check_handovers(&self) -> Result<(), ProtocolError> {
         let ids = self.read(|r| {
             let mut ids = Vec::new();
-            for job in r.list::<CheckJob>(store::checks::JOBS)? {
-                if job.state == CheckJobState::Finished
+            // Only a job that still holds its project's writer slot can be
+            // waiting for a hand-over, so look the jobs up from the projects
+            // instead of reading every job ever stored on each pass.
+            for project in r.list::<Project>("project")? {
+                let Some(writer) = project.active_writer else {
+                    continue;
+                };
+                if let Some(job) = r.check_job(CheckJobId(writer.0))?
+                    && job.project_id == project.project_id
+                    && job.state == CheckJobState::Finished
                     && let Some(task_id) = job.task_id
-                    && r.require::<Project>("project", job.project_id)?
-                        .active_writer
-                        == Some(job_writer(job.id))
                 {
                     let task: Task = r.require("task", task_id)?;
                     if task.state != TaskState::ReconciliationRequired
@@ -752,6 +744,8 @@ impl CompanionHub {
                     account_id: None,
                     alert: None,
                     alert_handled_at: None,
+                    schedule_digest: false,
+                    schedule_digest_deferred: false,
                     agent_update: None,
                     new_version: None,
                 };
@@ -765,6 +759,7 @@ impl CompanionHub {
                         run_id: job.run_id,
                         item: TimelineBody::Note {
                             text: reason.into(),
+                            update: None,
                         },
                     },
                 })?;
@@ -832,7 +827,22 @@ impl CompanionHub {
     /// committed before spawn: no record and no process means never started.
     pub(crate) async fn recover_check_jobs(&self) -> Result<(), ProtocolError> {
         self.inner.checks.recovering.store(true, Ordering::Release);
-        let jobs = self.read(|r| r.list::<CheckJob>(store::checks::JOBS))?;
+        // Only unfinished jobs and finished jobs that still hold their
+        // project's writer slot need recovery. Every other finished job is
+        // left alone below, so don't read and rewrite the whole history.
+        let jobs = self.read(|r| {
+            let mut jobs = r.pending_check_jobs()?;
+            for project in r.list::<Project>("project")? {
+                if let Some(writer) = project.active_writer
+                    && let Some(job) = r.check_job(CheckJobId(writer.0))?
+                    && job.state == CheckJobState::Finished
+                {
+                    jobs.push(job);
+                }
+            }
+            jobs.sort_by_key(|job| job.id);
+            Ok(jobs)
+        })?;
         let executor = self.inner.checks.runner.lock().unwrap().clone();
         for candidate in jobs {
             let (job, record) = self.write(|tx| {
@@ -976,27 +986,15 @@ impl CompanionHub {
         for job in unfinished {
             self.write(|tx| {
                 let mut current: CheckJob = tx.read().require(store::checks::JOBS, job.id)?;
-                let inputs: BTreeMap<CheckId, Vec<String>> = tx
-                    .read()
-                    .get("check_job_inputs", job.id)?
-                    .unwrap_or_default();
-                for check in &current.checks {
-                    if !current
-                        .results
-                        .iter()
-                        .any(|result| result.check_id == check.check_id)
-                    {
-                        let mut result = failed_start(
-                            check,
-                            "Not checked: the person resolved an uncertain check run",
-                        );
-                        result.inputs_changed =
-                            inputs.get(&check.check_id).cloned().unwrap_or_default();
-                        current.results.push(result);
-                    }
-                }
-                current.message =
-                    Some("Not checked: the person resolved an uncertain check run".into());
+                let reason = "Not checked: the person resolved an uncertain check run";
+                fill_missing_results(
+                    tx,
+                    &mut current,
+                    CheckOutcome::CouldNotRun {
+                        reason: reason.into(),
+                    },
+                )?;
+                current.message = Some(reason.into());
                 tx.put_check_job(&current)
             })?;
             self.finish_check_job(job.id, false, false)?;
@@ -1055,6 +1053,43 @@ fn wire_identity(identity: &ProcessIdentity) -> CheckProcessIdentity {
         sandbox_unit: identity.sandbox_unit.clone(),
     }
 }
+/// Give every check that has no result yet the same outcome, with the inputs
+/// that had changed when the job was queued.
+pub(crate) fn fill_missing_results(
+    tx: &store::Write<'_>,
+    job: &mut CheckJob,
+    outcome: CheckOutcome,
+) -> store::Result<()> {
+    let inputs: BTreeMap<CheckId, Vec<String>> =
+        tx.read().get(JOB_INPUTS, job.id)?.unwrap_or_default();
+    for check in &job.checks {
+        if !job.results.iter().any(|r| r.check_id == check.check_id) {
+            job.results.push(CheckResult {
+                outcome: outcome.clone(),
+                inputs_changed: inputs.get(&check.check_id).cloned().unwrap_or_default(),
+                ..failed_start(check, "")
+            });
+        }
+    }
+    Ok(())
+}
+
+/// A proof job that ends settles its draft, unless the draft was already
+/// approved or discarded.
+pub(crate) fn finish_open_proof(tx: &mut store::Write<'_>, job: &CheckJob) -> store::Result<()> {
+    if let CheckJobPurpose::DraftProof { draft_id } = job.purpose
+        && tx.read().checks_draft(draft_id)?.is_some_and(|draft| {
+            matches!(
+                draft.state,
+                ChecksDraftState::Proving | ChecksDraftState::Stale
+            )
+        })
+    {
+        tx.finish_checks_proof(draft_id, job.results.clone())?;
+    }
+    Ok(())
+}
+
 fn failed_start(check: &Check, reason: &str) -> CheckResult {
     CheckResult {
         check_id: check.check_id,
@@ -1066,12 +1101,6 @@ fn failed_start(check: &Check, reason: &str) -> CheckResult {
         exit_code: None,
         output: String::new(),
         inputs_changed: vec![],
-    }
-}
-fn stopped_result(check: &Check) -> CheckResult {
-    CheckResult {
-        outcome: CheckOutcome::Stopped,
-        ..failed_start(check, "")
     }
 }
 fn output_result(check: &Check, output: &CheckOutput) -> CheckResult {

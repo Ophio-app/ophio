@@ -1,20 +1,20 @@
 # Opening a game from Clankerhub
 
-The phone's screens for a contribution handoff (OI-01-U, issue #10). They sit
-on the [contribution receiver](contribution-import.md) and follow Clankerhub's
-CH-016 design and copy, adopted in its owner decisions of 2026-10-10, in
-Øphio's own design system. Source: `client/src/screens/contribute/`.
+This guide describes what the phone shows when a person opens a Clankerhub
+handoff. See the [contribution receiver](contribution-import.md) for what the
+paired computer checks. The shared phone screens are in
+`client/src/screens/contribute/`.
 
 ## What the person sees
 
 | Screen | When | What it does |
 | --- | --- | --- |
-| **From Clankerhub** row under Tasks | A handoff is on the phone | Waits until it's opened, dismissed or expires (D-7). Expired handoffs that never started a download are removed with "Expired handoffs are removed. Nothing was downloaded." The section isn't there while none waits. |
+| **From Clankerhub** row under Tasks | A handoff is on the phone | Waits until it's opened, dismissed or expires. Expired handoffs that never started a download are removed with "Expired handoffs are removed. Nothing was downloaded." The section isn't there while none waits. |
 | **Scan a Clankerhub code** in Tasks → New | The phone has a camera | Scans the code a computer's browser shows, for the same review as a link. |
-| **Open a game from Clankerhub?** | Opening one | Computer, folder and rules, then the game, source, revision and task as data. Checking a handoff is inert, so it runs as soon as there is a computer and a folder. |
-| **Review the game's rules** | Review rules | The rule files by role, what trusting them means, and the person's own check (below), including the handoff fingerprint. **Trust rules and get source** is the one confirmation (D-4). |
+| **Open a game from Clankerhub?** | Opening one | Computer, folder and rules, then the game, source, revision and task as data. Reviewing the handoff doesn't acquire source, so it starts as soon as there is a computer and a folder. |
+| **Review the game's rules** | Review rules | The rule files by role, what trusting them means, and the person's own check (below), including the handoff fingerprint. **Trust rules and get source** confirms preparation. |
 | **Getting the source** | After the confirmation | Check, download, check rules, add project, each as text. Cancel. The person may leave. |
-| **{project} is ready** | Prepared or reopened | Nothing has run yet, queue paused. **Plan something** opens Review in Plan with a starter request; nothing starts until Start there. |
+| **{project} is ready** | Prepared or reopened | Preparation hasn't run anything. New projects start with a paused queue; reopened projects keep their queue. **Plan something** opens Review in Plan with a starter request; nothing starts until Start there. |
 | Blockers | Any other receiver code | Heading, what happened and what didn't, a next action. Unknown codes stop as "Something unexpected" with the code for reporting. |
 
 Every message is in `codes.ts`. Values from the handoff are shown as data and
@@ -34,9 +34,9 @@ preview, and another operation, computer or policy digest gets a new reader.
 Reads on the same connection are sent one at a time, so a second file's timeout
 does not run while the first downloads. Leaving Rules discards unsent reads.
 
-Matching bytes are not publisher authentication. The manual check below remains
-until the [publisher contract dependency](contribution-import.md#remaining-authentication-dependency-147)
-is resolved. Remembered trust and **See changes** are still outstanding in #147.
+Matching bytes does not authenticate the publisher. The current flow requires
+the [manual check](contribution-verification-handoff.md#check-the-current-listing)
+below each time. There is no remembered rule trust or rule comparison view.
 
 ## The person's check
 
@@ -58,12 +58,11 @@ receiver's approval, naming the publisher `clankerhub`:
   expires. A check over four minutes old is asked for again before sending.
 - Each later download, resume or reopen needs the check again.
 
-This is a manual step. It does not make the returning path one press, and it
-isn't automatic publisher or revocation checking (#147). The packet itself,
-issued per press, has nothing on the listing to compare: its expiry and
-binding stay bounded by the receiver's own checks until publisher
-authentication exists. After download the Ready screen says the rules match
-"the handoff you checked", which is what the receiver verified.
+This manual step does not automatically authenticate the packet's publisher or
+check revocation. There is no separately listed fingerprint for the packet made
+on each Open action. The receiver checks that the packet is fresh and binds to
+the handoff. After download, the Ready screen says the rules match “the handoff
+you checked”; it does not claim that Øphio verified the publisher.
 
 A request to download is kept on the phone before it's sent. If its answer is
 lost, the phone asks the computer what became of it once connected (also
@@ -101,20 +100,20 @@ project keeps its queue, so a running one is said to be running.
 
 ## Delivery
 
-[Contribution delivery](contribution-delivery.md) now brings a user-opened
-Android app link or desktop QR scan into `handoffs().receive(...)`, then opens
-the existing review. The paired computer retrieves the exact referenced record;
-opening grants no trust or permission to run work. Clankerhub's sender wiring
-and the real combined pilot remain in CH-062/CH-065.
+[Contribution delivery](contribution-delivery.md) brings a user-opened phone
+link or desktop QR scan into the existing review. The paired computer retrieves
+the exact referenced record; opening it grants no trust or permission to run
+work.
 
-## Not built yet
+## What the phone does not show yet
 
-- **Workspace-conflict detail**
-  (changed files, branch, the existing project) and its "use my workspace as
-  it is" choice, space needed and available, missing capabilities, the game's
-  display name and download progress: the receiver doesn't report them yet.
-- **Task terms and the required model** (OI-02): a task reference is shown as
-  not attached, and Start isn't offered.
+- The [receiver](contribution-import.md#recovery-details-and-choices) can report
+  detailed conflicts, disk space, missing capabilities, a reviewed game name and
+  bytes received. The current phone screens show text for the current step or
+  blocker rather than those details, and do not offer the receiver's workspace
+  recovery choices.
+- Task terms and required models are not imported. A task reference is shown as
+  not attached; it cannot start a task.
 
 ## Trying it
 

@@ -1,0 +1,47 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.run-struggle {
+  min-width: 0;
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+}
+.run-struggle summary {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  width: fit-content;
+  min-height: var(--target);
+  cursor: pointer;
+  list-style: none;
+}
+.run-struggle summary::-webkit-details-marker {
+  display: none;
+}
+.run-struggle summary svg {
+  width: 1em;
+  height: 1em;
+  flex: none;
+  color: var(--ink-3);
+}
+.run-struggle[open] summary svg {
+  transform: rotate(180deg);
+}
+.run-struggle__list {
+  margin: 0 0 var(--s2);
+  padding: var(--s1) 0 var(--s1) var(--s3);
+  border-inline-start: 1px solid var(--line);
+  display: grid;
+  gap: var(--s2);
+  list-style: none;
+  overflow-wrap: anywhere;
+}
+.run-struggle__list span,
+.run-struggle__more {
+  color: var(--ink-3);
+}
+.run-struggle__excerpt {
+  margin-top: var(--s1);
+  font-size: var(--text-xs);
+}
+.talk-log__item--run_ended .run-struggle summary {
+  margin-inline: auto;
+}

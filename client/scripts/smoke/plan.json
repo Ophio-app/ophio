@@ -111,7 +111,7 @@
         ["expectRole", "heading", "Paired with studio", { "timeout": 10000 }],
         ["expect", "Open terminals", { "exact": true }],
         ["click", "Continue", { "exact": true }],
-        ["expectRole", "region", "Chat"],
+        ["expectRole", "region", "Tasks"],
         ["expectRole", "navigation", "Main"]
       ]
     },
@@ -196,6 +196,49 @@
         ["click", "Pause queue", { "exact": true }],
         ["expect", "Next up is paused. Resume it to let tasks start."],
         ["reach", "button", "Resume queue"]
+      ]
+    },
+    {
+      "name": "scheduled",
+      "steps": [
+        ["part", "tidewater tasks"],
+        ["click", "Scheduled", { "exact": true }],
+        ["expectRole", "heading", "Scheduled"],
+        ["click", "Daily project health check", { "exact": true }],
+        ["expectRole", "heading", "Daily project health check"],
+        ["expect", "only while it’s awake"],
+        ["click", "Pause", { "exact": true }],
+        ["reach", "button", "Resume"],
+        ["click", "Resume", { "exact": true }],
+        ["reach", "button", "Pause"],
+        ["reach", "button", "Run now"]
+      ]
+    },
+    {
+      "name": "scheduled-receipt-reply",
+      "steps": [
+        ["part", "tidewater tasks"],
+        ["click", "Scheduled", { "exact": true }],
+        ["click", "Daily project health check", { "exact": true }],
+        ["expectRole", "heading", "Recent runs"],
+        ["clickSel", "section:has(h2:text-is('Recent runs')) .group > button:nth-child(2)"],
+        ["expectRole", "heading", "Nothing new", { "in": "main" }],
+        ["expectNot", "Suggested follow-ups", { "in": "main" }],
+        ["click", "Close", { "exact": true }],
+        ["expectRole", "heading", "Daily project health check"],
+        ["click", "Done", { "starts": true, "role": "button", "in": "section:has(h2:text-is('Recent runs'))" }],
+        ["expect", "One failing check needs a closer look", { "in": "main" }],
+        ["expectRole", "heading", "What it found", { "in": "main" }],
+        ["expectRole", "heading", "What it did", { "in": "main" }],
+        ["expectRole", "heading", "Needs you", { "in": "main" }],
+        ["expectRole", "heading", "Suggested follow-ups", { "in": "main" }],
+        ["expect", "Trace the retry-test timeout", { "in": "main" }],
+        ["expect", "Add timing to the retry test", { "in": "main" }],
+        ["fill", "Reply in Chat", "What should I check first?"],
+        ["click", "Send reply", { "exact": true }],
+        ["expectRole", "textbox", "Reply to Claude Code", { "timeout": 8000 }],
+        ["expect", "What should I check first?", { "in": "main" }],
+        ["expect", "I’d compare the failed logs with the last passing run", { "in": "main", "timeout": 8000 }]
       ]
     },
     {

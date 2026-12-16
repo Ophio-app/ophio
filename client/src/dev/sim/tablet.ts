@@ -14,7 +14,7 @@ export class TabletSim {
   unavailable(): void {
     this.original ??= structuredClone({ catalog: this.host.harnesses, capabilities: this.host.host.capabilities });
     this.host.harnesses = this.host.harnesses.map(h => h.integration !== "managed" ? h : {
-      ...h, capabilities: { ...h.capabilities, start_run: h.kind === "claude_code" ? setup : { state: "permission_missing", remedy: "Sign in to Codex on the computer." } },
+      ...h, capabilities: { ...h.capabilities, start_run: h.kind === "claude_code" ? setup : { state: "permission_missing", remedy: `Sign in to ${h.display_name} on the computer.` } },
     });
     this.host.host.capabilities = { ...this.host.host.capabilities,
       capture: { state: "permission_missing", remedy: "Run ophio desktop enable on the computer to permit desktop capture and input" },

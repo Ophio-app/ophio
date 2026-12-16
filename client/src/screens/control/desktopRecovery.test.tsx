@@ -20,6 +20,7 @@ import { commandResult } from "../../host/commandResult";
 import { useControl } from "./useControl";
 import { RouteProvider } from "../../shell/Screen";
 import Desktop from "./Desktop";
+import { Unlock } from "./Unlock";
 import { BottomNav } from "../../shell/BottomNav";
 import type { Picture } from "./useMedia";
 
@@ -917,4 +918,32 @@ it("shows no failure from a try the computer was unlocked and locked again durin
   expect(screen.queryByText("That isn’t the computer’s password")).toBeNull();
   expect(screen.queryByRole("alert")).toBeNull();
   expect(unlocksSent()).toHaveLength(1);
+});
+
+it("keeps a typed password when Enter is pressed while another unlock is still being checked", async () => {
+  render(<>
+    <div data-testid="first"><Unlock /></div>
+    <div data-testid="second"><Unlock label="Unlock with password and start computer use" /></div>
+  </>, { wrapper });
+  await advance(150);
+  act(() => window.__sim?.control.lock(true));
+  await advance(150);
+  const first = within(screen.getByTestId("first")), second = within(screen.getByTestId("second"));
+  fireEvent.click(first.getByRole("button", { name: "Unlock with password" }));
+  fireEvent.click(second.getByRole("button", { name: "Unlock with password and start computer use" }));
+  const firstField = first.getByLabelText(/password$/) as HTMLInputElement;
+  const secondField = () => second.getByLabelText(/password$/) as HTMLInputElement;
+  fireEvent.change(firstField, { target: { value: "not it" } });
+  fireEvent.submit(firstField.closest("form")!);
+  fireEvent.change(secondField(), { target: { value: SIM_DESKTOP_PASSWORD } });
+  fireEvent.submit(secondField().closest("form")!);
+  // Its Unlock button is off while the other is checked; Enter must not
+  // quietly throw the password away either.
+  expect(secondField().value).toBe(SIM_DESKTOP_PASSWORD);
+  expect(unlocksSent()).toHaveLength(1);
+  await advance(400);
+  fireEvent.submit(secondField().closest("form")!);
+  await advance(400);
+  expect(unlocksSent()).toHaveLength(2);
+  expect(app.session.state.get().control[ids.tgHdmi]?.desktop_lock).not.toBe("locked");
 });

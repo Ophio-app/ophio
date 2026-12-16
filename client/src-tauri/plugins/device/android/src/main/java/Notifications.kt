@@ -42,6 +42,8 @@ internal class Notifications(
         const val MAX_SHOWN = 24
         /** The watcher's note of how many alerts wait for room, which takes none. */
         const val MORE = "more"
+        /** The watcher's note that alerts are paused, which takes no room either. */
+        const val PAUSED = "paused"
         /** An alert's text while app lock is on. */
         const val LOCKED = "Open the app to review."
         /** A question's alert while its answer is on its way. */
@@ -191,8 +193,8 @@ internal class Notifications(
             val replacing = id in shown
             // Reserve the represented individuals' places under the same
             // posting lock. Keep them visible until notify actually succeeds.
-            val occupied = shown.count { it != MORE && it !in replacements }
-            if (id != MORE && !replacing && occupied >= MAX_SHOWN) return Posted.FULL
+            val occupied = shown.count { it != MORE && it != PAUSED && it !in replacements }
+            if (id != MORE && id != PAUSED && !replacing && occupied >= MAX_SHOWN) return Posted.FULL
             // A swipe handles only the membership this accepted candidate
             // represents, not a later or refused candidate's members.
             if ('/' in id) note.setDeleteIntent(dismisser(id, handles ?: listOf(id)))
@@ -231,6 +233,7 @@ internal class Notifications(
      */
     private fun route(category: String?, alertType: String?, want: String?): Pair<String, Boolean>? {
         if (category == "notice") return open(Channels.NOTICES)?.let { it to false }
+        if (category == "paused") return open(Channels.PAUSED)?.let { it to false }
         val type = alertType ?: typeOf(category)
         val device = Channels.tier(context, type)
         val wanted = want ?: device

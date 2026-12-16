@@ -2,7 +2,8 @@
 //
 // Library (D-057): the agents and skills a task can start from, and the files
 // they and the person use, as Agents, Skills and Files segments, one on screen
-// at a time, opening on Agents. The tab names the screen, so it carries no
+// at a time, opening on Agents. Templates, the ready-made scheduled tasks,
+// sit beside them when the computer has them. The tab names the screen, so it carries no
 // title. The scratch pad is one row; an agent or skill starts its task in
 // Review with a tap, its file and defaults behind About; and a list long
 // enough to search can be. At Home it lists everything; a project chosen in
@@ -10,7 +11,9 @@
 // every project has as its defaults.
 
 import { useEffect, useState } from "react";
-import { Bot, Info, NotebookPen, Plus, Sparkles } from "lucide-react";
+import { Bot, Info, NotebookPen, Plus, SlidersHorizontal, Sparkles } from "lucide-react";
+import { useApp, useHost } from "../../app/context";
+import { canManageModelTools } from "../../app/modelTools";
 import { SOURCE_LABEL } from "../../app/launchers";
 import { IconButton } from "../../design/Button";
 import { Segmented } from "../../design/Chip";
@@ -26,12 +29,14 @@ import { ConnectionNote, useLibrary, useLibraryScope, useScreenBody } from "./sh
 import { Checking, DisabledSection } from "./Disabled";
 import { listedDisabled, useDisabled } from "../../app/disabled";
 import { Checks } from "../checks/Checks";
+import { useTemplatesSupported } from "../../app/scheduleTemplates";
+import { LibraryTemplates } from "./Templates";
 import "./library.css";
 
 /** Past this many, a list gets a search. */
 const SEARCHABLE = 8;
 
-type Part = "agents" | "skills" | "checks" | "files";
+type Part = "agents" | "skills" | "checks" | "templates" | "files";
 
 /** Found in a project's own folders rather than the person's or Øphio's. */
 const PROJECT_SOURCES: CatalogSource[] = ["claude_project", "codex_project"];
@@ -41,11 +46,14 @@ const OPHIO_SOURCES: CatalogSource[] = ["ophio_setup", "ophio"];
 export default function Library({ route }: RouteProps<"library">) {
   const bodyRef = useScreenBody();
   const { depth } = useRoute();
+  const { ui } = useApp();
+  const modelTools = useHost(canManageModelTools);
   const library = useLibrary();
   const at = useStore(library, (s) => s.roots?.at);
   const fileSearch = useStore(library, (s) => s.forms.search ?? "");
   const a = useAgents();
   const scope = useLibraryScope();
+  const templates = useTemplatesSupported();
   const [part, setPart] = useState<Part>(route.part ?? "agents");
   useEffect(() => { if (route.part) setPart(route.part); }, [route.part]);
   const [query, setQuery] = useState("");
@@ -64,7 +72,7 @@ export default function Library({ route }: RouteProps<"library">) {
       <h1 className="visually-hidden">Library</h1>
       <ConnectionNote at={at} />
       <div className="library-body">
-        {part !== "checks" && <TextField
+        {part !== "checks" && part !== "templates" && <TextField
           label="Search files"
           hideLabel
           placeholder="Search files"
@@ -83,12 +91,18 @@ export default function Library({ route }: RouteProps<"library">) {
             { value: "agents", label: agents.length ? `Agents ${agents.length + (scope ? 0 : 1)}` : "Agents" },
             { value: "skills", label: skills.length ? `Skills ${skills.length}` : "Skills" },
             { value: "checks", label: "Checks" },
+            ...(templates || part === "templates" ? [{ value: "templates" as const, label: "Templates" }] : []),
             { value: "files", label: "Files" },
           ]}
         />
         {part === "checks" && scope && depth > 1 && <h2 className="section__title">{scope.name}</h2>}
-        {part === "checks" ? <Checks projectId={scope?.project_id ?? null} /> : part === "files" ? <LibraryFiles scope={scope} /> : (
+        {part === "checks" ? <Checks projectId={scope?.project_id ?? null} /> : part === "templates" ? <LibraryTemplates /> : part === "files" ? <LibraryFiles scope={scope} /> : (
           <div className="agents-body">
+            {part === "agents" && modelTools && <div className="group">
+              <ListRow icon={SlidersHorizontal} title="Models and helpers"
+                subtitle="Manage model choices and native helpers on this computer"
+                ariaLabel="Models and helpers" chevron onClick={() => ui.push({ screen: "model_tools" })} />
+            </div>}
             {a.failed}
             {a.blocked}
             {listed && shown && (

@@ -109,9 +109,9 @@ impl voice_control::Launcher for LinuxLauncher {
         if apps::program_path(&self.environment, "gio").is_none() {
             return Err(Error::Unavailable(NO_GIO.into()));
         }
-        Ok(self
-            .catalog()
+        Ok(tokio::time::timeout(APP_LIST, self.catalog())
             .await
+            .map_err(|_| Error::Unavailable(SLOW_APP_LIST.into()))?
             .map_err(unavailable)?
             .into_iter()
             .map(|(_, app)| app)
@@ -139,12 +139,21 @@ impl voice_control::Launcher for LinuxLauncher {
             .await
             .map_err(|_| Error::Unavailable(SLOW_ENTRIES.into()))?
             .map_err(|_| Error::Unavailable("The app list could not be read".into()))??;
+        // The desktop opens it in a terminal, where what is typed runs as
+        // the person, and may in a terminal of theirs that is already open.
+        if authority.for_agent() && desktop.terminal {
+            return Err(Error::OpenRefused(format!(
+                "{} runs in a terminal, and what is typed there runs as the person. Use your own tools, or ask the person to open it themselves.",
+                desktop.name
+            )));
+        }
         open_entry(
             &self.environment,
             &desktop.path,
             &desktop.name,
             &|| authority.check().map_err(stopped),
             &|launch| authority.unstopped(launch),
+            authority.for_agent(),
         )
         .await
         .map_err(unavailable)
@@ -164,6 +173,7 @@ impl voice_control::Launcher for LinuxLauncher {
             "the address",
             &|| authority.check().map_err(stopped),
             &|launch| authority.unstopped(launch),
+            authority.for_agent(),
         )
         .await
         .map_err(unavailable)
@@ -180,6 +190,11 @@ fn stopped(_: Error) -> PlatformError {
 const NO_GIO: &str = "Opening apps by voice needs GLib’s gio on the computer";
 const SLOW_ENTRIES: &str =
     "The computer took too long to read its app list. Nothing was opened; ask again";
+/// The longest reading the app list may take, Hyprland's own terminal
+/// setting included: a hung network home folder must not hang voice
+/// control or the window list.
+pub(crate) const APP_LIST: Duration = Duration::from_millis(3000);
+pub(crate) const SLOW_APP_LIST: &str = "The computer took too long to read its app list; ask again";
 const SLOW_PROGRAMS: &str =
     "The computer took too long to find the programs that open apps. Nothing was opened; ask again";
 /// The programs a launch runs and the folder it starts in, found before
@@ -242,13 +257,15 @@ pub(crate) async fn open_entry(
     name: &str,
     check: Check<'_>,
     report: Report<'_>,
+    agent: bool,
 ) -> Result<(), PlatformError> {
     let stem = path
         .file_stem()
         .and_then(|s| s.to_str())
         .ok_or(PlatformError::TargetNotFound)?;
     let path = path.to_str().ok_or(PlatformError::TargetNotFound)?;
-    scoped(environment, stem, &["launch", path], name, check, report).await
+    let args = ["launch", path];
+    scoped(environment, stem, &args, name, check, report, agent).await
 }
 /// Runs `gio <args>` in a scope of its own, with the session's environment.
 async fn scoped(
@@ -258,6 +275,7 @@ async fn scoped(
     what: &str,
     check: Check<'_>,
     report: Report<'_>,
+    agent: bool,
 ) -> Result<(), PlatformError> {
     use std::process::Stdio;
     let Programs {
@@ -267,7 +285,7 @@ async fn scoped(
         home,
     } = Programs::bounded(environment).await?;
     let session = session_environment(environment).await;
-    let unit = unit(stem);
+    let unit = unit(stem, agent);
     let mut command = match &systemd {
         Some(run) => {
             let mut command = tokio::process::Command::new(run);
@@ -324,11 +342,13 @@ async fn scoped(
                 session: session.clone(),
                 unit: unit.clone(),
             });
+            // The helper first: until it is gone, a scope systemd has not
+            // started yet still could start, after it was found inactive.
+            kill_group(&mut child).await;
             let stopped = match &scope {
                 Some(scope) => scope.gone(true).await,
                 None => false,
             };
-            kill_group(&mut child).await;
             if !stopped {
                 // systemd can be asked again later, and its word then is
                 // the same proof as now.
@@ -411,8 +431,10 @@ impl ScopeCheck {
             })
     }
 }
-/// A unit name systemd accepts, unique to this launch.
-fn unit(stem: &str) -> String {
+/// A unit name systemd accepts, unique to this launch. An agent's launch
+/// is named apart from the person's, so what runs in it never counts as
+/// the person at this computer.
+fn unit(stem: &str, agent: bool) -> String {
     let stem: String = stem
         .chars()
         .take(64)
@@ -424,8 +446,13 @@ fn unit(stem: &str) -> String {
             }
         })
         .collect();
+    let prefix = if agent {
+        ports::agent_app_scope_prefix()
+    } else {
+        "app-ophio-".to_owned()
+    };
     format!(
-        "app-ophio-{stem}-{}.scope",
+        "{prefix}{stem}-{}.scope",
         protocol::CommandId::new().to_string().replace('-', "")
     )
 }
@@ -500,48 +527,93 @@ async fn manager_environment() -> Option<Vec<String>> {
 async fn manager_environment() -> Option<Vec<String>> {
     None
 }
+async fn hyprland_query(
+    environment: &BTreeMap<String, String>,
+    query: &str,
+    limit: Duration,
+) -> Option<String> {
+    use std::process::Stdio;
+    use tokio::io::AsyncReadExt;
+
+    const MAX_OUTPUT: u64 = 4 * 1024 * 1024;
+    let socket = environment.get("HYPRLAND_INSTANCE_SIGNATURE")?;
+    if socket.is_empty() {
+        return None;
+    }
+    tokio::time::timeout(limit, async {
+        let lookup_env = environment.clone();
+        let hyprctl =
+            tokio::task::spawn_blocking(move || apps::program_path(&lookup_env, "hyprctl"))
+                .await
+                .ok()??;
+        let mut child = tokio::process::Command::new(hyprctl)
+            .args(["-i", socket, "-j", query])
+            .env_clear()
+            .envs(environment)
+            .stdin(Stdio::null())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null())
+            .kill_on_drop(true)
+            .spawn()
+            .ok()?;
+        let mut bytes = Vec::new();
+        child
+            .stdout
+            .take()?
+            .take(MAX_OUTPUT + 1)
+            .read_to_end(&mut bytes)
+            .await
+            .ok()?;
+        if bytes.len() as u64 > MAX_OUTPUT || !child.wait().await.ok()?.success() {
+            return None;
+        }
+        String::from_utf8(bytes).ok()
+    })
+    .await
+    .ok()?
+}
+/// The focused window's class on the explicitly selected Hyprland instance.
+pub(crate) async fn hyprland_focused_class(
+    environment: &BTreeMap<String, String>,
+) -> Option<String> {
+    let window = hyprland_query(environment, "activewindow", Duration::from_millis(400)).await?;
+    let window: serde_json::Value = serde_json::from_str(&window).ok()?;
+    let class = window["class"].as_str()?;
+    (!class.trim().is_empty()).then(|| class.to_owned())
+}
 /// What the program bound to Super+Return runs, as words, on Hyprland: the
 /// terminal people there open with that shortcut.
 async fn hyprland_terminal(environment: &BTreeMap<String, String>) -> Option<Vec<String>> {
-    let socket = environment.get("HYPRLAND_INSTANCE_SIGNATURE")?;
-    let hyprctl = apps::program_path(environment, "hyprctl")?;
-    let output = tokio::time::timeout(
-        Duration::from_secs(2),
-        tokio::process::Command::new(hyprctl)
-            .args(["-i", socket, "-j", "binds"])
-            .env_clear()
-            .envs(environment)
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .kill_on_drop(true)
-            .output(),
-    )
-    .await
-    .ok()?
-    .ok()?;
-    if !output.status.success() || output.stdout.len() > 4 * 1024 * 1024 {
-        return None;
-    }
-    hyprland_bind(&String::from_utf8(output.stdout).ok()?)
+    let binds = hyprland_query(environment, "binds", Duration::from_secs(2)).await?;
+    hyprland_bind(&binds)
 }
 pub(crate) fn hyprland_bind(binds: &str) -> Option<Vec<String>> {
     const SUPER: u64 = 64;
     let binds: serde_json::Value = serde_json::from_str(binds).ok()?;
     binds.as_array()?.iter().find_map(|b| {
-        (b["modmask"].as_u64() == Some(SUPER)
-            && b["key"]
+        if b["modmask"].as_u64() != Some(SUPER)
+            || !b["key"]
                 .as_str()
                 .is_some_and(|k| k.eq_ignore_ascii_case("return"))
-            && b["dispatcher"].as_str() == Some("exec"))
-        .then(|| {
-            b["arg"]
-                .as_str()
-                .unwrap_or("")
-                .split_whitespace()
-                .take(32)
-                .map(|w| w.rsplit('/').next().unwrap_or(w).to_lowercase())
-                .collect()
-        })
+        {
+            return None;
+        }
+        let dispatcher = b["dispatcher"].as_str()?;
+        let arg = b["arg"].as_str()?.trim();
+        match dispatcher {
+            "exec" => {}
+            // Hyprland can report a Lua registry reference instead of the
+            // command. It cannot be resolved from the binds response.
+            "HL.Dispatcher(exec_cmd)" if !arg.bytes().all(|b| b.is_ascii_digit()) => {}
+            _ => return None,
+        }
+        let words: Vec<_> = arg
+            .split_whitespace()
+            .take(32)
+            .filter_map(|w| w.rsplit('/').next().filter(|w| !w.is_empty()))
+            .map(str::to_lowercase)
+            .collect();
+        (!words.is_empty()).then_some(words)
     })
 }
 /// One way the desktop names its preferred terminal.

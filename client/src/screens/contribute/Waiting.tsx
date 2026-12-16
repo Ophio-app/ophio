@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// Handoffs from Clankerhub waiting on this phone, at the top of Tasks
-// (CH-016 D-7): each until it's opened, dismissed or expires, and nothing
+// Handoffs from Clankerhub waiting on this phone, at the top of Tasks:
+// each until it's opened, dismissed or expires, and nothing
 // while none waits. They belong to no project yet, so they're the phone's own
 // rows, not the computer's alerts. Scanning a code is one of New's kinds.
 

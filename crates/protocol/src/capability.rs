@@ -135,9 +135,26 @@ pub enum InputScope {
 pub enum HarnessKind {
     ClaudeCode,
     Codex,
+    /// Google's Antigravity CLI (`agy`), driven over the Agent Client
+    /// Protocol; its models are Google's Gemini and others on the account.
+    Antigravity,
     Hermes,
     OpenClaw,
     Pi,
+}
+
+impl HarnessKind {
+    /// The agent's own name, as people know it.
+    pub fn display_name(self) -> &'static str {
+        match self {
+            Self::ClaudeCode => "Claude Code",
+            Self::Codex => "Codex",
+            Self::Antigravity => "Antigravity",
+            Self::Hermes => "Hermes",
+            Self::OpenClaw => "OpenClaw",
+            Self::Pi => "Pi",
+        }
+    }
 }
 
 /// Catalog entry for one harness on this host.
@@ -155,6 +172,17 @@ pub struct HarnessInfo {
     /// file's presence alone when the native tool can report it).
     pub account: AccountReadiness,
     pub models: Vec<ModelOption>,
+    /// Model identity and route availability projected from this host's catalog.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    #[ts(
+        as = "Option<std::collections::BTreeMap<String, ModelIdentity>>",
+        optional
+    )]
+    pub model_identities: std::collections::BTreeMap<String, ModelIdentity>,
+    /// Omitted by older hosts and tools that do not report their helper controls.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub helper_support: Option<HelperSupport>,
     pub efforts: Vec<String>,
     pub capabilities: HarnessCapabilities,
     /// Empty on older hosts: only Work may be assumed, if start_run is available.
@@ -174,6 +202,28 @@ pub struct HarnessInfo {
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
 #[ts(export)]
+pub struct ModelIdentity {
+    pub key: String,
+    pub maker_tool: Option<HarnessKind>,
+    pub hidden_by_default: bool,
+    pub show_route: Option<bool>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[ts(export)]
+pub struct HelperSupport {
+    /// Ophio can replace native helpers with an enforced list.
+    pub availability: Availability,
+    pub disable: Availability,
+    pub per_helper_effort: bool,
+    /// Whether this tool has an eligible sign-in and a read-only helper profile.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub managed_target: Option<Availability>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[ts(export)]
 pub struct UsageLimit {
     pub reached_at: crate::time::Timestamp,
     /// When the agent tool said usage resets, if it said.
@@ -187,6 +237,11 @@ pub struct ModeSupport {
     pub availability: Availability,
     /// The actual native/tool restriction; unavailable modes state the missing guarantee.
     pub enforcement: String,
+    /// An unavailable mode that an update would make available, so the
+    /// person is offered that update.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub update: Option<crate::error::UpdateNeeded>,
 }
 
 #[derive(

@@ -58,6 +58,7 @@ import { RunAll } from "./RunAll";
 import { ReviewerPick, useReviewer } from "./Reviewer";
 import { TaskWhenGreen, WHEN_GREEN_UPDATE, WhenGreenPick, useWhenGreen } from "./WhenGreen";
 import "../settings/settings.css";
+import { updateAction } from "../../app/updates";
 
 
 /** Git projects, by name; one-offs aren't kept long enough to link. */
@@ -123,7 +124,13 @@ function ProjectGithub({ project, shown }: { project: Project; shown: Shown }) {
           {error ? <Notice tone="unknown" action={<Button size="sm" disabled={!online} onClick={reload}>Try again</Button>}>{error}</Notice>
             : !view ? <div className="screen__loading" aria-busy="true" aria-label="Loading GitHub" />
               : <>
-                <Problems view={view} reload={reload} />
+                {!view.login && (
+                  <Notice tone="warn" icon={KeyRound} title="No GitHub account"
+                    action={<Button size="sm" onClick={() => ui.push({ screen: "accounts" })}>Open Accounts</Button>}>
+                    Sign in to GitHub under Accounts on {profile.name} first. The agent works as that account.
+                  </Notice>
+                )}
+                {view.problem && <Notice tone="unknown" action={<Button size="sm" disabled={!online} onClick={reload}>Try again</Button>}>{view.problem}</Notice>}
                 {repo && (off
                   ? <TurnOn settings={githubSettings} disabled={!online || !admin} />
                   : shown === "issues" && <MergeSwitch view={view} settings={githubSettings} online={online} admin={admin} busy={busy} run={act} />)}
@@ -136,17 +143,6 @@ function ProjectGithub({ project, shown }: { project: Project; shown: Shown }) {
       <SettingsSheet open={settings} onClose={() => setSettings(false)} project={project} view={view} error={error} busy={busy} run={act} reload={reload} settings={githubSettings} />
     </Screen>
   );
-  function Problems({ view, reload }: { view: GithubProjectView; reload: () => void }) {
-    return <>
-      {!view.login && (
-        <Notice tone="warn" icon={KeyRound} title="No GitHub account"
-          action={<Button size="sm" onClick={() => ui.push({ screen: "accounts" })}>Open Accounts</Button>}>
-          Sign in to GitHub under Accounts on {profile.name} first. The agent works as that account.
-        </Notice>
-      )}
-      {view.problem && <Notice tone="unknown" action={<Button size="sm" disabled={!online} onClick={reload}>Try again</Button>}>{view.problem}</Notice>}
-    </>;
-  }
 }
 
 const MERGING = "Letting the agent merge once checks pass";
@@ -179,7 +175,7 @@ function MergeSwitch({ view, settings, online, admin, busy, run }: {
     let ok = await merge(true);
     if (ok) {
       const a = answerWarning(view, true);
-      ok = await run(a.action, MERGING, a.done);
+      ok = await run(a.action, a.label, a.done);
     }
     if (!ok) setSaid(false);
   };
@@ -478,7 +474,7 @@ function Waiting({ task, project, onClose }: { task: Task; project: Project; onC
       await commandResult(session, await session.command({ command: "queue_set_authorization", item_id: item.item_id, authorization: "auto_start" },
         { label: "Letting an issue start by itself", expectedRevision: queue.revision }));
       toast("It starts by itself in its turn");
-    } catch (e) { toast(describeError(e, profile.name), { tone: "stop" }); } finally { setSending(false); }
+    } catch (e) { toast(describeError(e, profile.name), { tone: "stop", action: updateAction(e, ui) }); } finally { setSending(false); }
   };
   return (
     <Notice tone={asks ? "warn" : "info"} title={asks ? "Waiting for your go-ahead" : "Waiting in Next up"}

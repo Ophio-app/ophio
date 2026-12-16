@@ -79,6 +79,48 @@ impl Drop for Upload {
         }
     }
 }
+/// A read-only attachment for the existing ResumeAt/Finish exchange. A
+/// reconnecting phone can get back its receipt without reopening the file.
+struct CompletedUpload {
+    hub: CompanionHub,
+    caller: Caller,
+    id: TransferId,
+    project: bool,
+    size: u64,
+    sha256: String,
+}
+#[async_trait]
+impl UploadSink for CompletedUpload {
+    fn resume_at(&self) -> u64 {
+        self.size
+    }
+    async fn write(&mut self, _: &[u8]) -> Result<(), ProtocolError> {
+        Err(error(ErrorCode::Conflict, "Upload is already complete"))
+    }
+    async fn finish(self: Box<Self>) -> Result<UploadDone, ProtocolError> {
+        let caller = self
+            .hub
+            .authorize(&self.caller, |g| g.transfers && (!self.project || g.tasks))?;
+        self.hub.transfer_owner(&caller, self.id)?;
+        let artifact_id = self.hub.read(|r| {
+            // Older completed artifacts have no saved association. Do not
+            // guess from the digest: different uploads can have identical bytes.
+            let id: Option<ArtifactId> = r.get("transfer_artifact", self.id)?;
+            if let Some(id) = id
+                && let Some(meta) = r.get::<ArtifactMeta>("artifact", id)?
+                && CompanionHub::sees_artifact(r, &caller, &meta)?
+            {
+                return Ok(Some(id));
+            }
+            Ok(None)
+        })?;
+        Ok(UploadDone {
+            sha256: self.sha256,
+            artifact_id,
+        })
+    }
+}
+
 impl CompanionHub {
     pub(crate) fn artifact_path(&self, sha: &str) -> Result<PathBuf, ProtocolError> {
         valid_hash(sha)?;
@@ -119,11 +161,16 @@ impl CompanionHub {
         }
         let folder = match destination {
             TransferDestination::Artifact => None,
-            TransferDestination::Inbox => Some(self.inbox_folder()?),
+            TransferDestination::Inbox => {
+                let inbox = self.inbox_folder()?;
+                not_command_settings(&inbox, "", name)?;
+                Some(inbox)
+            }
             TransferDestination::ProjectDir { project_id, dir } => {
                 relative(dir, true)?;
                 let project: protocol::model::Project = tx.read().require("project", project_id)?;
                 project_folder(&project, dir)?;
+                not_command_settings(Path::new(&project.host_path), dir, name)?;
                 Some(PathBuf::from(project.host_path).join(dir))
             }
         };
@@ -572,6 +619,7 @@ impl CompanionHub {
         }
         tx.delete("artifact", artifact_id)?;
         tx.delete("artifact_creator", artifact_id)?;
+        // Earlier versions also kept a provenance row that nothing read.
         tx.delete("artifact_provenance", artifact_id)?;
         tx.emit(Event::ArtifactDeleted { artifact_id })?;
         Ok(())
@@ -675,11 +723,6 @@ impl CompanionHub {
         self.write(|tx| {
             tx.put("artifact", meta.artifact_id, &meta)?;
             tx.put("artifact_creator", meta.artifact_id, &created_by)?;
-            tx.put(
-                "artifact_provenance",
-                meta.artifact_id,
-                &protocol::model::Provenance::Observed,
-            )?;
             tx.emit(Event::ArtifactCreated {
                 artifact: meta.clone(),
             })?;
@@ -714,13 +757,16 @@ impl CompanionHub {
     ) -> Result<Box<dyn UploadSink>, ProtocolError> {
         let caller = self.authorize(caller, |g| g.transfers)?;
         self.transfer_owner(&caller, id)?;
-        let guard = self.transfer_lock(id)?.try_lock_owned().map_err(|_| {
-            error(
+        let guard = self.transfer_lock(id)?.try_lock_owned().ok();
+        let record: TransferRecord = self.read(|r| r.require("transfer", id))?;
+        // The committed receipt can be read even while the original writer
+        // still holds its lock to finish cleaning up staging.
+        if guard.is_none() && record.state != TransferState::Completed {
+            return Err(error(
                 ErrorCode::Conflict,
                 "Transfer already has an attached writer",
-            )
-        })?;
-        let record: TransferRecord = self.read(|r| r.require("transfer", id))?;
+            ));
+        }
         if matches!(record.state, TransferState::ReconciliationRequired { .. })
             || (record.state != TransferState::Cancelled
                 && self.read(|r| Ok(r.get::<bool>("publication_started", id)?.unwrap_or(false)))?)
@@ -731,19 +777,37 @@ impl CompanionHub {
             ));
         }
 
-        if record.direction != TransferDirection::PhoneToHost
-            || !matches!(
-                record.state,
-                TransferState::Pending | TransferState::Paused | TransferState::InProgress
-            )
-        {
+        if record.direction != TransferDirection::PhoneToHost {
             return Err(error(ErrorCode::Conflict, "Transfer cannot accept bytes"));
         }
-        if matches!(
+        let project = matches!(
             record.destination,
             Some(TransferDestination::ProjectDir { .. })
-        ) {
+        );
+        if project {
             self.authorize(&caller, |g| g.tasks)?;
+        }
+        if record.state == TransferState::Completed {
+            if record.transferred != record.size {
+                return Err(internal(
+                    "completed upload size differs from its declaration",
+                ));
+            }
+            let sha256 = record.sha256.ok_or_else(|| internal("missing digest"))?;
+            return Ok(Box::new(CompletedUpload {
+                hub: self.clone(),
+                caller,
+                id,
+                project,
+                size: record.size,
+                sha256,
+            }));
+        }
+        if !matches!(
+            record.state,
+            TransferState::Pending | TransferState::Paused | TransferState::InProgress
+        ) {
+            return Err(error(ErrorCode::Conflict, "Transfer cannot accept bytes"));
         }
         let path = self.stage_path(id);
         tokio::fs::create_dir_all(path.parent().ok_or_else(|| internal("stage"))?)
@@ -771,7 +835,7 @@ impl CompanionHub {
             file,
             offset,
             last_progress: self.inner.clock.monotonic(),
-            guard: Some(guard),
+            guard,
         }))
     }
     fn transfer_progress(
@@ -957,7 +1021,8 @@ impl CompanionHub {
         Ok(())
     }
     /// A blob is kept while an artifact names it, a download may still read
-    /// it, or an upload is publishing it. Publication holds `blobs` for
+    /// it, or an upload is publishing it, and an agent's copy of a picture
+    /// (`crate::agent_images`) while its blob is. Publication holds `blobs` for
     /// reading until its record is stored, so a blob is never judged between
     /// being written and being named.
     pub(crate) async fn collect_blobs(&self) -> Result<(), ProtocolError> {
@@ -1006,7 +1071,12 @@ impl CompanionHub {
             }
             let mut blobs = tokio::fs::read_dir(shard.path()).await.map_err(internal)?;
             while let Some(blob) = blobs.next_entry().await.map_err(internal)? {
-                if !named.contains(&*blob.file_name().to_string_lossy()) {
+                let name = blob.file_name();
+                let name = name.to_string_lossy();
+                // An agent's copy of a picture goes with the picture.
+                let kept = named.contains(&*name)
+                    || crate::agent_images::copy_of(&name).is_some_and(|sha| named.contains(sha));
+                if !kept {
                     remove_if_present(&blob.path()).await?;
                 }
             }
@@ -1066,6 +1136,49 @@ fn outside_read_only_roots(roots: &[LibraryRoot], folder: &Path) -> Result<(), P
         )),
         None => Ok(()),
     }
+}
+/// A phone never puts a file where Git, an agent or an editor would find
+/// commands to run, just as Library never changes one there (see
+/// [`ports::library::protected`]): not as a new file, and not in place of
+/// one. `dir` is a folder inside `root`; the folder a link in it leads to
+/// counts too, and so does any folder around it that is a repository's own,
+/// or that a repository runs its hooks from by its `core.hooksPath`, and a
+/// settings file a repository includes.
+fn not_command_settings(root: &Path, dir: &str, name: &str) -> Result<(), ProtocolError> {
+    use ports::library::protected::{
+        entry_at, hooks_folders, repository_folder, repository_mark, repository_markers,
+        runs_commands, within,
+    };
+    let path = if dir.is_empty() {
+        name.to_owned()
+    } else {
+        format!("{dir}/{name}")
+    };
+    let folder = root.join(dir);
+    let real = ports::library::canonical(&folder).unwrap_or(folder);
+    let target = real.join(name);
+    let home = std::env::home_dir();
+    if runs_commands(root, &path)
+        || runs_commands(&real, name)
+        || real.ancestors().any(repository_folder)
+        || (repository_mark(name) && repository_markers(|mark| entry_at(&real, mark)) > 0)
+        || within(
+            &target,
+            &hooks_folders(
+                &target,
+                &ports::library::canonical(root).unwrap_or_else(|_| root.to_owned()),
+                home.as_deref(),
+            ),
+        )
+    {
+        return Err(error(
+            ErrorCode::PathNotAllowed,
+            format!(
+                "A file named “{name}” there could change which commands Git, an agent or an editor runs on this computer, so a phone can’t send it there. Send it to another folder."
+            ),
+        ));
+    }
+    Ok(())
 }
 fn task_artifact(meta: &ArtifactMeta) -> bool {
     meta.task_id.is_some() || !meta.links.is_empty()
@@ -1439,6 +1552,9 @@ impl Upload {
                     None => Vec::new(),
                 };
                 outside_read_only_roots(&roots, &root_path.join(&relative_dir))?;
+                // Checked again as the file is placed: the folder may have
+                // changed since the upload was declared.
+                not_command_settings(&root_path, &relative_dir, &t.name)?;
                 let root = match destination {
                     TransferDestination::ProjectDir { .. } => open_project_root(&root_path),
                     _ => Dir::open_ambient_dir(&root_path, ambient_authority()),
@@ -1572,12 +1688,8 @@ impl Upload {
                     capture: None,
                 };
                 tx.put("artifact", id, &artifact)?;
+                tx.put("transfer_artifact", self.id, &id)?;
                 tx.put("artifact_creator", id, &self.caller.principal)?;
-                tx.put(
-                    "artifact_provenance",
-                    id,
-                    &protocol::model::Provenance::Observed,
-                )?;
                 tx.emit(Event::ArtifactCreated { artifact })?;
             }
             let mut t: TransferRecord = tx.read().require("transfer", self.id)?;

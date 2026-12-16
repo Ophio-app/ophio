@@ -9,6 +9,7 @@ import type { TerminalEvent, TerminalLink } from "../../host/link";
 import { RouteProvider } from "../../shell/Screen";
 import { terminalTitle } from "./terminalTitle";
 import Terminal from "./Terminal";
+import { controlPart } from "./parts";
 
 /** The last terminal mounted, its scroll position, how often it was taken to the latest row and the rows it was scrolled by. */
 const xterm = vi.hoisted(() => ({ buffer: { active: { viewportY: 0, baseY: 0 } }, toLatest: 0, scrolled: () => {}, lines: [] as number[] }));
@@ -37,7 +38,7 @@ vi.mock("@xterm/addon-fit", () => ({ FitAddon: class { fit() {} } }));
 let app: App;
 const advance = (ms: number) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 beforeEach(async () => {
-  vi.useFakeTimers(); localStorage.clear();
+  vi.useFakeTimers(); localStorage.clear(); controlPart.set("screens");
   Object.assign(xterm, { buffer: { active: { viewportY: 0, baseY: 0 } }, toLatest: 0, scrolled: () => {}, lines: [] });
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
@@ -291,6 +292,7 @@ it("ended terminals have no Detach or running-programs promise", async () => {
   expect(screen.getByText(/Closed by you ·/)).toBeTruthy();
   expect(screen.queryByText(/This terminal exited with code 0/)).toBeNull();
   expect(app.ui.route()).toEqual({ screen: "control" });
+  expect(controlPart.get()).toBe("terminals");
   expect(screen.queryByRole("button", { name: "Detach" })).toBeNull();
   expect(screen.queryByText(/Detach leaves programs running/)).toBeNull();
 });

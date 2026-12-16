@@ -3,7 +3,7 @@
 // Review's GitHub row: what GitHub work a new task is for. Issues and pull
 // requests can be picked from the open ones or typed as a number or link.
 
-import { useEffect, useState } from "react";
+import { useEffect, useId, useState } from "react";
 import { CircleDot, GitPullRequest, GitPullRequestArrow, Layers, ListChecks, Search, SearchCheck, Unlink } from "lucide-react";
 import { FOCUS_HINT, FOCUS_WORDS, focusesFor, parseNumber, useGithubItems, useGithubReviewSupported } from "../../app/github";
 import { Button } from "../../design/Button";
@@ -103,6 +103,7 @@ function FindStep({ value, fixWith, onPick }: { value: Extract<GithubLink, { typ
   const [path, setPath] = useState(value?.scope.scope === "folder" ? value.scope.path : "");
   const [pr, setPr] = useState(value?.scope.scope === "pr" ? String(value.scope.number) : "");
   const [focus, setFocus] = useState<FindFocus | null>(value?.focus ?? null);
+  const focusLabel = useId();
   const focuses = focusesFor(useGithubReviewSupported());
   const prNumber = parseNumber(pr);
   const folder = path.trim().replace(/^\.?\/+/, "");
@@ -118,8 +119,8 @@ function FindStep({ value, fixWith, onPick }: { value: Extract<GithubLink, { typ
       {scope === "folder" && <TextField label="Folder" value={path} onChange={setPath} autoComplete="off" autoCapitalize="off" spellCheck={false} error={path ? folderError : null} />}
       {scope === "pr" && <TextField label="Pull request number" value={pr} onChange={setPr} inputMode="numeric" error={pr ? prError : null} />}
       <div className="field">
-        <span className="field__label" id="find-focus">Reviewer</span>
-        <div className="github-focus" role="group" aria-labelledby="find-focus">
+        <span className="field__label" id={focusLabel}>Reviewer</span>
+        <div className="github-focus" role="group" aria-labelledby={focusLabel}>
           <Chip selected={focus === null} onClick={() => setFocus(null)}>Default</Chip>
           {focuses.map((f) => (
             <Chip key={f} selected={focus === f} onClick={() => setFocus(f)}>{FOCUS_WORDS[f]}</Chip>

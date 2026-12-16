@@ -3,13 +3,45 @@ use super::*;
 use ports::sandbox::*;
 use std::sync::Mutex;
 #[derive(Debug, Default)]
-struct Tracked(Mutex<Vec<&'static str>>, bool, bool, bool);
+struct Tracked(Mutex<Vec<&'static str>>, bool, History, bool, Option<bool>);
+
+#[derive(Debug, Default, Clone, Copy)]
+enum History {
+    #[default]
+    Saved,
+    CopyFailed,
+    AlreadyDiverged,
+    DivergesOnFinish,
+}
 
 pub(super) fn with_skills() -> Arc<dyn Sandbox> {
-    Arc::new(Tracked(Mutex::new(vec![]), false, false, true))
+    Arc::new(Tracked(
+        Mutex::new(vec![]),
+        false,
+        History::Saved,
+        true,
+        None,
+    ))
+}
+pub(super) fn managed_helper(writes: bool) -> Arc<dyn Sandbox> {
+    // Report shared skills to ensure a managed helper does not enable them,
+    // even if the wrapper's metadata claimed that it mounted them.
+    Arc::new(Tracked(
+        Mutex::new(vec![]),
+        false,
+        History::Saved,
+        true,
+        Some(writes),
+    ))
 }
 #[async_trait::async_trait]
 impl Sandbox for Tracked {
+    fn is_managed_helper(&self) -> bool {
+        self.4.is_some()
+    }
+    fn managed_helper_writes(&self) -> bool {
+        self.4 == Some(true)
+    }
     fn relay(&self) -> Option<RelayEndpoint> {
         self.1.then_some(RelayEndpoint {
             provider: RelayProvider::Anthropic,
@@ -34,6 +66,12 @@ impl Sandbox for Tracked {
             ],
         })
     }
+    fn wrap_fork(&self, request: WrapRequest<'_>, source: &str) -> Result<Wrapped, HarnessError> {
+        assert_eq!(request.resume, None);
+        assert_eq!(source, "outside-fixture");
+        self.0.lock().unwrap().push("fork");
+        self.wrap(request)
+    }
     fn prepare(&self, _: &mut std::process::Command) -> std::io::Result<()> {
         self.0.lock().unwrap().push("prepare");
         Ok(())
@@ -49,9 +87,16 @@ impl Sandbox for Tracked {
     async fn update(&self, _: Reach) -> Applied {
         Applied::Applied
     }
+    fn session_history_diverged(&self) -> bool {
+        match self.2 {
+            History::AlreadyDiverged => true,
+            History::DivergesOnFinish => self.0.lock().unwrap().contains(&"finished"),
+            History::Saved | History::CopyFailed => false,
+        }
+    }
     async fn finished(&self) -> Result<(), HarnessError> {
         self.0.lock().unwrap().push("finished");
-        if self.2 {
+        if matches!(self.2, History::CopyFailed) {
             return Err(HarnessError::SpawnFailed(
                 "History copy failed: disk full.".into(),
             ));
@@ -60,9 +105,45 @@ impl Sandbox for Tracked {
     }
 }
 #[tokio::test]
+async fn sandbox_fork_seeds_the_source_separately_and_never_registers_it() {
+    for confirmed in [true, false] {
+        let (dir, adapter, mut spec) = fixture();
+        let sandbox = Arc::new(Tracked::default());
+        spec.sandbox = Some(sandbox.clone());
+        spec.resume_session = None;
+        spec.fork_from = Some("outside-fixture".into());
+        spec.prompt.text = "complete".into();
+        if !confirmed {
+            std::fs::write(
+                dir.path().join("fork-init.json"),
+                r#"{"session_id":"outside-fixture"}"#,
+            )
+            .unwrap();
+        }
+        let mut run = adapter.start_run(spec).await.unwrap();
+        loop {
+            if let HarnessEvent::Exited { exit, .. } = event(&mut run.events).await {
+                assert_eq!(matches!(exit, RunExit::Completed), confirmed, "{exit:?}");
+                break;
+            }
+        }
+        let calls = sandbox.0.lock().unwrap();
+        assert_eq!(calls.first(), Some(&"fork"));
+        assert_eq!(calls.contains(&"session"), confirmed);
+        assert_eq!(calls.last(), Some(&"finished"));
+    }
+}
+
+#[tokio::test]
 async fn sandbox_wrap_and_lifecycle_surround_the_native_process() {
     let (dir, adapter, mut spec) = fixture();
-    let sandbox = Arc::new(Tracked(Mutex::new(vec![]), false, false, true));
+    let sandbox = Arc::new(Tracked(
+        Mutex::new(vec![]),
+        false,
+        History::Saved,
+        true,
+        None,
+    ));
     spec.sandbox = Some(sandbox.clone());
     spec.prompt.text = "wait".into();
     let mut run = adapter.start_run(spec).await.unwrap();
@@ -94,7 +175,13 @@ async fn sandbox_wrap_and_lifecycle_surround_the_native_process() {
 async fn relay_uses_dummy_auth_without_account_credentials_or_subscription() {
     let (dir, adapter, mut spec) = fixture();
     std::fs::write(dir.path().join("api-auth"), "fixture").unwrap();
-    spec.sandbox = Some(Arc::new(Tracked(Mutex::new(vec![]), true, false, false)));
+    spec.sandbox = Some(Arc::new(Tracked(
+        Mutex::new(vec![]),
+        true,
+        History::Saved,
+        false,
+        None,
+    )));
     spec.bridge = None;
     spec.resume_session = None;
     spec.env = ports::RunEnv(vec![
@@ -129,7 +216,8 @@ impl Sandbox for LocalCapability {
         })
     }
     fn wrap(&self, request: WrapRequest<'_>) -> Result<Wrapped, HarnessError> {
-        let mut wrapped = Tracked(Mutex::new(vec![]), true, false, false).wrap(request)?;
+        let mut wrapped =
+            Tracked(Mutex::new(vec![]), true, History::Saved, false, None).wrap(request)?;
         wrapped.env.extend([
             (
                 "ANTHROPIC_API_KEY".into(),
@@ -210,7 +298,13 @@ async fn relay_preserves_only_the_wrapped_local_capability() {
 async fn history_copy_warning_reports_the_error_without_claiming_start_failed() {
     for stopped in [false, true] {
         let (_dir, adapter, mut spec) = fixture();
-        spec.sandbox = Some(Arc::new(Tracked(Mutex::new(vec![]), false, true, false)));
+        spec.sandbox = Some(Arc::new(Tracked(
+            Mutex::new(vec![]),
+            false,
+            History::CopyFailed,
+            false,
+            None,
+        )));
         spec.prompt.text = if stopped { "wait" } else { "complete" }.into();
         let mut run = adapter.start_run(spec).await.unwrap();
         let mut warnings = Vec::new();
@@ -233,6 +327,45 @@ async fn history_copy_warning_reports_the_error_without_claiming_start_failed() 
             }
         }
         assert_eq!(warnings, ["History copy failed: disk full."]);
+    }
+}
+
+#[tokio::test]
+async fn history_divergence_warns_once_when_detected() {
+    for (history, expected) in [
+        (History::AlreadyDiverged, &[false][..]),
+        (History::DivergesOnFinish, &[true][..]),
+        (History::Saved, &[][..]),
+    ] {
+        let (_dir, adapter, mut spec) = fixture();
+        spec.sandbox = Some(Arc::new(Tracked(
+            Mutex::new(vec![]),
+            false,
+            history,
+            false,
+            None,
+        )));
+        spec.prompt.text = "complete".into();
+        let mut run = adapter.start_run(spec).await.unwrap();
+        let mut started = false;
+        let mut warnings = Vec::new();
+        loop {
+            match event(&mut run.events).await {
+                HarnessEvent::TurnStarted => started = true,
+                HarnessEvent::Warning { text } if text.contains("outside Øphio") => {
+                    assert!(text.contains("Claude Code’s history"), "{text}");
+                    assert!(text.contains("turns here stay in this chat"), "{text}");
+                    warnings.push(started);
+                }
+                HarnessEvent::Exited { exit, .. } => {
+                    assert_eq!(exit, RunExit::Completed);
+                    break;
+                }
+                _ => {}
+            }
+        }
+        assert!(started);
+        assert_eq!(warnings, expected, "{history:?}");
     }
 }
 

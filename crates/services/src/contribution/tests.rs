@@ -1571,6 +1571,22 @@ mod engine {
         }
     }
     #[tokio::test]
+    async fn a_damaged_record_of_staged_files_counts_them_changed_without_panicking() {
+        let f = Fixture::new().await;
+        let first = f.review().await;
+        f.source.proceed.add_permits(1);
+        let done = f.complete(&first.operation_id).await;
+        assert_eq!(done.code, Code::Prepared);
+        let mut manifest = f.record(&done.operation_id).manifest.unwrap();
+        // As many object IDs as files, but under other names.
+        manifest.object_ids = (manifest.object_ids.into_values().enumerate())
+            .map(|(n, id)| (format!("elsewhere{n}"), id))
+            .collect();
+        let detail = workspace::details(&manifest, &|| Ok(())).unwrap();
+        assert!(detail.changed.is_some_and(|n| n > 0), "{detail:?}");
+        f.close().await;
+    }
+    #[tokio::test]
     async fn index_parser_bounds_and_required_extensions_fail_closed() {
         let f = Fixture::new().await;
         let first = f.review().await;

@@ -6,6 +6,8 @@ import type { Route } from "../app/ui";
 import { Button } from "../design/Button";
 import { Age } from "../design/Age";
 import { Notice } from "../design/Notice";
+import { localNetworkBlocked } from "../platform/localNetwork";
+import { LocalNetworkRecovery } from "../platform/LocalNetworkAccess";
 import { Screen } from "./Screen";
 import "./offline.css";
 
@@ -13,7 +15,7 @@ export function lastReached(profileId: string): number | null {
   try { const value = Number(localStorage.getItem(`last-reached.${profileId}`)); return Number.isFinite(value) && value > 0 ? value : null; } catch { return null; }
 }
 export function ColdStartOffline({ route, children }: { route: Route; children: ReactNode }) {
-  const { profile, session, ui } = useApp();
+  const { profile, session, ui, platform } = useApp();
   const link = useLink(), host = useHost((s) => s.host);
   const shown = !host && ["talk", "work", "control", "todo"].includes(route.screen) && link.state !== "online";
   const heard = useHeardInBackground(shown)?.[profile.profileId];
@@ -33,18 +35,19 @@ export function ColdStartOffline({ route, children }: { route: Route; children: 
   if (!shown) return children;
   const last = later(lastReached(profile.profileId), heard);
   const incompatible = link.state === "failed" && link.reason === "incompatible_version";
+  const networkBlocked = localNetworkBlocked(link);
   return <Screen title="Connection" footer={<div className="offline-foot">{incompatible
     ? <Button variant="primary" block onClick={() => ui.push({ screen: "settings", section: "settings-versions" })}>Check updates</Button>
     : <Button variant="primary" block onClick={() => session.reconnect("person")}>Retry connection</Button>}
   </div>}><div className="offline-card">
     <h1>{incompatible ? "An update is needed" : `Can’t reach ${profile.name}`}</h1>
-    {incompatible
+    {networkBlocked ? <LocalNetworkRecovery platform={platform} /> : incompatible
       ? <p>This app and Øphio on {profile.name} use different versions that cannot connect. Check which one needs updating.</p>
       : <p>{attempts.current ? `Still trying, attempt ${attempts.current}.` : "Connecting…"}</p>}
-    {!incompatible && <p>Check that {profile.name} is switched on and not asleep, that Øphio is running on it, and that this phone is online. It keeps trying by itself.</p>}
+    {!incompatible && !networkBlocked && <p>Check that {profile.name} is switched on and not asleep, that Øphio is running on it, and that this phone is online. It keeps trying by itself.</p>}
     <p className="muted">{last ? <>Last reached <Age at={last} suffix=" ago" /></> : "This device hasn’t recorded a successful connection yet."}</p>
     {link.state === "offline" && <Notice tone="warn">{link.reason}</Notice>}
-    {link.state === "failed" && <Notice tone="warn">{link.detail}</Notice>}
+    {link.state === "failed" && !networkBlocked && <Notice tone="warn">{link.detail}</Notice>}
     <p>Drafts, Inbox items and downloaded files stay on your device. Reading task content needs a copy already cached on this device.</p>
     <div className="offline-card__actions"><Button onClick={() => ui.push({ screen: "inbox" }, "work")}>Open Inbox</Button><Button onClick={() => ui.push({ screen: "settings", section: incompatible ? "settings-versions" : undefined })}>Settings</Button></div>
     <p className="mono offline-card__address">{profile.addresses.join(", ")}</p>

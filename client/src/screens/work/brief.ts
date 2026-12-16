@@ -4,7 +4,7 @@ import { isActiveTask, type HostState } from "../../state/projection";
 import { runMode } from "./logic";
 import { unstartedQueueItem } from "./queueStatus";
 
-export interface ReturnBrief {
+interface ReturnBrief {
   finished: string[];
   /** Finished Plan runs: a plan was proposed and nothing was carried out. */
   proposed: string[];

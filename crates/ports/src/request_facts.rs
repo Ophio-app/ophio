@@ -130,6 +130,32 @@ pub fn facts(subject: &Subject, place: &Place) -> Vec<ApprovalFact> {
     render(out, place)
 }
 
+/// How a shell command deletes with `rm` or `rmdir`. Claude Code checks
+/// such a command itself, and asks the person, even with its permission
+/// prompts off, when a path may be empty or holds the folder its shell is in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Removal {
+    /// Every path is written out.
+    Written,
+    /// A path is built from a variable or a command's output.
+    Built,
+}
+
+/// Whether `command` deletes with `rm` or `rmdir` on this computer, anywhere
+/// in it, and how it writes the paths.
+pub fn removal(command: &str) -> Option<Removal> {
+    let place = Place::default();
+    let mut ctx = Ctx {
+        place: &place,
+        cwd: None,
+        on: None,
+        depth: 0,
+    };
+    let mut out = Out::default();
+    read_text(command, &mut ctx, &mut out);
+    out.removal
+}
+
 // ---------------------------------------------------------------------------
 // Reading a command
 
@@ -354,7 +380,7 @@ impl Parser {
                     break;
                 }
                 ')' => return Err(Fail::Unreadable),
-                '(' if self.at(1) == Some('(') => {
+                '(' if self.at(1) == Some('(') && self.is_arithmetic() => {
                     // An arithmetic command runs nothing, unless a command
                     // is written inside it.
                     if self.arithmetic()? {
@@ -376,6 +402,25 @@ impl Parser {
         }
         self.depth -= 1;
         Ok(Script(items))
+    }
+
+    /// Whether the `((` next opens arithmetic: its parentheses close with
+    /// `))` together. Otherwise, as in `((rm x); true)`, the shell reads it
+    /// as a subshell inside a subshell and runs what it holds.
+    fn is_arithmetic(&self) -> bool {
+        let mut open = 0usize;
+        let mut at = self.i;
+        while let Some(&c) = self.s.get(at) {
+            at += 1;
+            match c {
+                '(' => open += 1,
+                ')' if open == 2 => return self.s.get(at) == Some(&')'),
+                ')' => open -= 1,
+                _ => {}
+            }
+        }
+        // Never closed: unreadable either way, as arithmetic says.
+        true
     }
 
     /// Past a `((…))` or `$((…))` whose first `(` is next; true when a
@@ -587,7 +632,7 @@ impl Parser {
     fn dollar(&mut self, w: &mut Word, quoted: bool) -> Result<(), Fail> {
         self.i += 1;
         match self.peek() {
-            Some('(') if self.at(1) == Some('(') => {
+            Some('(') if self.at(1) == Some('(') && self.is_arithmetic() => {
                 w.expansion();
                 if self.arithmetic()? {
                     w.hidden = Some(IN_SUM);
@@ -804,6 +849,8 @@ const RUNS_OTHER_CODE: &str =
 #[derive(Default)]
 struct Out {
     effects: Vec<(Effect, Option<String>)>,
+    /// How it deletes with `rm` or `rmdir` on this computer, if it does.
+    removal: Option<Removal>,
     /// Every program it starts, for when there is nothing else to say.
     programs: Vec<String>,
     /// What the last process substitution read downloads, if it does.
@@ -1078,6 +1125,8 @@ const LOADS_CODE: &[&str] = &[
     "GIT_PROXY_COMMAND",
     "GIT_TEMPLATE_DIR",
     "LESSOPEN",
+    "EDITOR",
+    "VISUAL",
 ];
 
 /// Values that make a pager, editor or hook setting do nothing of note.
@@ -1105,7 +1154,7 @@ fn loads_code(word: &Word, name: &str) -> bool {
         && (word.dynamic
             || !(matches!(
                 name,
-                "PAGER" | "GIT_PAGER" | "GIT_EDITOR" | "GIT_SEQUENCE_EDITOR"
+                "PAGER" | "GIT_PAGER" | "GIT_EDITOR" | "GIT_SEQUENCE_EDITOR" | "EDITOR" | "VISUAL"
             ) && HARMLESS_VALUES.contains(&value.trim())))
 }
 
@@ -1402,10 +1451,21 @@ fn command(mut args: &[Word], ctx: &mut Ctx, out: &mut Out, input: Input) -> Opt
             return None;
         }
         match name {
-            "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "{" | "}"
-            | "time" | "fi" | "done" | "nohup" | "builtin" | "setsid" | "unbuffer"
-            | "caffeinate" | "chronic" | "noglob" => {
+            "if" | "then" | "elif" | "else" | "do" | "while" | "until" | "!" | "{" | "}" | "fi"
+            | "done" | "nohup" | "builtin" | "setsid" | "unbuffer" | "caffeinate" | "chronic"
+            | "noglob" => {
                 args = rest;
+                continue;
+            }
+            "time" => {
+                // The shell's `time -p` and the program's own options, one
+                // of which writes its report to a file.
+                if let Some(file) = option_value(rest, "-o", "--output")
+                    && let Some(t) = locate(&file, ctx)
+                {
+                    out.push(Effect::Change(t), ctx);
+                }
+                args = skip_options(rest, &["-f", "--format", "-o", "--output"]);
                 continue;
             }
             "for" | "select" | "esac" => return None,
@@ -1417,8 +1477,16 @@ fn command(mut args: &[Word], ctx: &mut Ctx, out: &mut Out, input: Input) -> Opt
                 out.push(Effect::Sudo, ctx);
                 args = skip_options(
                     rest,
-                    &["-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T"],
+                    &[
+                        "-u", "-g", "-C", "-D", "-h", "-p", "-r", "-t", "-U", "-T", "--chdir",
+                    ],
                 );
+                let options = &rest[..rest.len() - args.len()];
+                if let Some(cwd) = moved_to(options, "-D", ctx) {
+                    let mut inner = ctx.clone();
+                    inner.cwd = cwd;
+                    return command(args, &mut inner, out, input);
+                }
                 continue;
             }
             "su" => {
@@ -1439,7 +1507,15 @@ fn command(mut args: &[Word], ctx: &mut Ctx, out: &mut Out, input: Input) -> Opt
                         || w.text == "--unset"
                     {
                         at += 2;
-                    } else if w.text == "-S" || w.text.starts_with("--split-string") {
+                    } else if w.text.starts_with("--split-string")
+                        || (!w.text.starts_with("--")
+                            && w.text.starts_with('-')
+                            && w.text[1..]
+                                .chars()
+                                .take_while(|c| !matches!(c, 'u' | 'C'))
+                                .any(|c| c == 'S'))
+                    {
+                        // `-S`, alone or among other flags: `-iS`.
                         out.unclear(WORKED_OUT, ctx);
                         return None;
                     } else if w.text.starts_with('-') || assignment(w).is_some() {
@@ -1457,6 +1533,11 @@ fn command(mut args: &[Word], ctx: &mut Ctx, out: &mut Out, input: Input) -> Opt
                 if args.is_empty() {
                     out.program("env", ctx);
                     return None;
+                }
+                if let Some(cwd) = moved_to(&rest[..at.min(rest.len())], "-C", ctx) {
+                    let mut inner = ctx.clone();
+                    inner.cwd = cwd;
+                    return command(args, &mut inner, out, input);
                 }
                 continue;
             }
@@ -1590,6 +1671,36 @@ fn program_name(text: &str) -> (String, bool) {
 }
 
 /// The words after a program's options, skipping each option's value.
+/// The folder an option among `options` runs the command in: `short DIR`,
+/// `shortDIR`, `--chdir DIR` or `--chdir=DIR`. None when no option moves
+/// it; Some(None) when the command doesn't show where it goes.
+fn moved_to(options: &[Word], short: &str, ctx: &Ctx) -> Option<Option<PathBuf>> {
+    let mut found = None;
+    for (at, w) in options.iter().enumerate() {
+        let (dir, text) = if w.text == short || w.text == "--chdir" {
+            let Some(dir) = options.get(at + 1) else {
+                found = Some(None);
+                continue;
+            };
+            (dir, dir.text.as_str())
+        } else if let Some(text) = w
+            .text
+            .strip_prefix("--chdir=")
+            .or_else(|| w.text.strip_prefix(short).filter(|t| !t.is_empty()))
+        {
+            (w, text)
+        } else {
+            continue;
+        };
+        found = Some(if dir.dynamic || ctx.on.is_some() {
+            None
+        } else {
+            resolve_dir(text, ctx)
+        });
+    }
+    found
+}
+
 fn skip_options<'w>(args: &'w [Word], takes: &[&str]) -> &'w [Word] {
     let mut at = 0;
     while let Some(w) = args.get(at) {
@@ -1727,7 +1838,17 @@ fn run(name: &str, rest: &[Word], ctx: &mut Ctx, out: &mut Out, input: Input) ->
             } else {
                 rest
             };
-            for w in positional(args, &[]) {
+            let targets = positional(args, &[]);
+            if matches!(name, "rm" | "rmdir") && ctx.on.is_none() {
+                let built =
+                    out.removal == Some(Removal::Built) || targets.iter().any(|w| w.dynamic);
+                out.removal = Some(if built {
+                    Removal::Built
+                } else {
+                    Removal::Written
+                });
+            }
+            for w in targets {
                 if let Some(t) = locate(w, ctx) {
                     out.push(Effect::Delete(t), ctx);
                 }
@@ -1805,19 +1926,11 @@ fn run(name: &str, rest: &[Word], ctx: &mut Ctx, out: &mut Out, input: Input) ->
             {
                 out.push(Effect::Change(t), ctx);
             }
+            if name == "rsync" {
+                rsync_removes_sources(rest, &files, ctx, out);
+            }
             if name == "rsync"
-                && has_flag(
-                    rest,
-                    &[
-                        "--delete",
-                        "--delete-after",
-                        "--delete-before",
-                        "--delete-during",
-                        "--delete-excluded",
-                        "--del",
-                    ],
-                    '\0',
-                )
+                && has_flag(rest, RSYNC_DELETES, '\0')
                 && let Some(dest) = dest
                 && let Some(mut t) = locate(dest, ctx)
             {
@@ -1861,29 +1974,67 @@ fn run(name: &str, rest: &[Word], ctx: &mut Ctx, out: &mut Out, input: Input) ->
             }
         }
         "sed" | "gsed" => {
-            let in_place = rest.iter().any(|w| {
-                w.text.starts_with("--in-place")
-                    || (w.text.starts_with('-')
-                        && !w.text.starts_with("--")
-                        && w.text[1..].contains('i'))
-            });
-            let scripted = rest
+            // A short flag group's own flags, before one that takes the
+            // rest as its value: `-ni`, `-es/i/x/`.
+            let short = |t: &str| -> String {
+                match t.strip_prefix('-') {
+                    Some(flags) if !flags.starts_with('-') => flags
+                        .chars()
+                        .take_while(|c| !matches!(c, 'e' | 'f' | 'l'))
+                        .collect(),
+                    _ => String::new(),
+                }
+            };
+            let in_place = rest
                 .iter()
-                .any(|w| matches!(w.text.as_str(), "-e" | "-f" | "--expression" | "--file"));
+                .any(|w| w.text.starts_with("--in-place") || short(&w.text).contains('i'));
+            // The program given as an option: `-e P`, `-eP`, `--expression=P`.
+            let mut programs: Vec<&str> = Vec::new();
+            // Words that are a program given as the option's next word.
+            let mut taken: Vec<usize> = Vec::new();
+            let mut from_file = false;
+            for (at, w) in rest.iter().enumerate() {
+                let t = w.text.as_str();
+                let given = short(t);
+                let value_at = given.len() + 1;
+                if t == "--expression" {
+                    programs.extend(rest.get(at + 1).map(|w| w.text.as_str()));
+                    taken.push(at + 1);
+                } else if let Some(program) = t.strip_prefix("--expression=") {
+                    programs.push(program);
+                } else if t == "--file" || t.starts_with("--file=") {
+                    from_file = true;
+                } else if t.starts_with('-') && !t.starts_with("--") && t.len() > value_at {
+                    match t[value_at..].chars().next() {
+                        Some('e') if t.len() > value_at + 1 => programs.push(&t[value_at + 1..]),
+                        Some('e') => {
+                            programs.extend(rest.get(at + 1).map(|w| w.text.as_str()));
+                            taken.push(at + 1);
+                        }
+                        Some('f') => from_file = true,
+                        _ => {}
+                    }
+                }
+            }
+            let scripted = from_file || !programs.is_empty();
             let mut files = positional(
                 rest,
                 &["-e", "-f", "--expression", "--file", "-l", "--line-length"],
             );
+            files.retain(|w| {
+                !taken
+                    .iter()
+                    .any(|&at| rest.get(at).is_some_and(|t| std::ptr::eq(t, *w)))
+            });
             if !scripted && !files.is_empty() {
                 let program = files.remove(0);
                 sed_program(&program.text, ctx, out);
             }
-            for (at, w) in rest.iter().enumerate() {
-                if matches!(w.text.as_str(), "-e" | "--expression")
-                    && let Some(program) = rest.get(at + 1)
-                {
-                    sed_program(&program.text, ctx, out);
-                }
+            for program in programs {
+                sed_program(program, ctx, out);
+            }
+            if from_file {
+                out.unclear(SED_UNCLEAR, ctx);
             }
             for w in files {
                 if in_place {
@@ -1908,18 +2059,31 @@ fn run(name: &str, rest: &[Word], ctx: &mut Ctx, out: &mut Out, input: Input) ->
                     "--field-separator",
                     "-i",
                     "--include",
+                    "-e",
+                    "--source",
                 ],
             );
-            if !scripted && !files.is_empty() {
-                let program = files.remove(0).text.as_str();
-                if program.contains("system")
+            // gawk's program text given as an option, after which every
+            // plain word is a file it reads.
+            let mut sources: Vec<&str> = Vec::new();
+            for (at, w) in rest.iter().enumerate() {
+                if w.text == "-e" || w.text == "--source" {
+                    sources.extend(rest.get(at + 1).map(|w| w.text.as_str()));
+                } else if let Some(code) = w.text.strip_prefix("--source=") {
+                    sources.push(code);
+                }
+            }
+            if !scripted && sources.is_empty() && !files.is_empty() {
+                sources.push(files.remove(0).text.as_str());
+            }
+            let risky = |program: &str| {
+                program.contains("system")
                     || program.contains('|')
                     || program.contains("getline")
                     || program.contains('>')
-                {
-                    out.unclear("Ophio can't check what its awk program does", ctx);
-                }
-            } else if scripted {
+            };
+            // A program read from a file can't be checked at all.
+            if scripted || sources.into_iter().any(risky) {
                 out.unclear("Ophio can't check what its awk program does", ctx);
             }
             let in_place = rest
@@ -1960,6 +2124,15 @@ fn run(name: &str, rest: &[Word], ctx: &mut Ctx, out: &mut Out, input: Input) ->
             copy_between(&files, ctx, out);
         }
         "curl" | "wget" | "http" | "https" | "xh" | "xhs" | "httpie" | "aria2c" => {
+            // Commands a download runs: aria2c's `--on-download-complete`
+            // and the like, and wget's password program.
+            let hooks = rest.iter().any(|w| {
+                (name == "aria2c" && w.text.starts_with("--on-"))
+                    || (name == "wget" && w.text.starts_with("--use-askpass"))
+            });
+            if hooks {
+                out.unclear(RUNS_OTHER_CODE, ctx);
+            }
             return download(name, rest, ctx, out);
         }
         "nc" | "ncat" | "netcat" | "telnet" | "ftp" | "ping" | "ping6" | "dig" | "nslookup"
@@ -2132,6 +2305,29 @@ fn run(name: &str, rest: &[Word], ctx: &mut Ctx, out: &mut Out, input: Input) ->
         }
         "kill" | "pkill" | "killall" | "xkill" => out.push(Effect::Stops, ctx),
         "tar" | "bsdtar" | "gtar" => {
+            // Options whose value is a command tar runs. GNU tar's `-F` and
+            // `-I` are two of them; bsdtar's `-I` names a list of files.
+            let mut runs = vec![
+                "--to-command",
+                "--rsh-command",
+                "--info-script",
+                "--new-volume-script",
+                "--use-compress-program",
+            ];
+            if name != "bsdtar" {
+                runs.extend(["-F", "-I"]);
+            }
+            for code in option_values(rest, &runs) {
+                inline_shell(&code, ctx, out);
+            }
+            for action in option_values(rest, &["--checkpoint-action"]) {
+                if let Some(code) = action.text.strip_prefix("exec=") {
+                    let from = action.text.len() - code.len();
+                    if let Some(code) = part_of(&action, from, action.text.len()) {
+                        inline_shell(&code, ctx, out);
+                    }
+                }
+            }
             // Old-style `tar xzf file` puts its letters first, without a dash.
             let old = rest
                 .first()
@@ -2170,10 +2366,8 @@ fn run(name: &str, rest: &[Word], ctx: &mut Ctx, out: &mut Out, input: Input) ->
                     .iter()
                     .any(|w| w.text == "--extract" || w.text == "--get")
             {
-                let dir = rest
-                    .iter()
-                    .position(|w| w.text == "-C" || w.text == "--directory")
-                    .and_then(|at| rest.get(at + 1));
+                let dir = option_value(rest, "-C", "--directory");
+                let dir = dir.as_ref();
                 let into = match dir {
                     Some(dir) => locate(dir, ctx),
                     None => cwd_target(ctx),
@@ -2220,6 +2414,10 @@ fn run(name: &str, rest: &[Word], ctx: &mut Ctx, out: &mut Out, input: Input) ->
         }
         "7z" | "7za" | "7zr" | "7zz" | "unrar" => archiver(name, rest, ctx, out, input),
         "zip" => {
+            // The command `-T` tests the archive with.
+            for code in option_values(rest, &["-TT", "--unzip-command"]) {
+                inline_shell(&code, ctx, out);
+            }
             // `zip [options] archive files…`; `-d` deletes names from it.
             let words = positional(
                 rest,
@@ -2244,6 +2442,8 @@ fn run(name: &str, rest: &[Word], ctx: &mut Ctx, out: &mut Out, input: Input) ->
                     "--exclude",
                     "-i",
                     "--include",
+                    "-TT",
+                    "--unzip-command",
                 ],
             );
             let output = rest
@@ -2393,20 +2593,48 @@ fn run(name: &str, rest: &[Word], ctx: &mut Ctx, out: &mut Out, input: Input) ->
             }
         }
         _ if READS_FILES.contains(&name) => {
-            for w in positional(
-                rest,
-                &[
+            // Each program's own options that take a value. A flag that
+            // doesn't, read as one that does, would hide the file after it:
+            // `cat -n ~/.ssh/id_rsa`.
+            let takes: &[&str] = match name {
+                "cat" | "tac" | "wc" | "md5sum" | "sha1sum" | "sha256sum" | "sha512sum"
+                | "b2sum" | "cksum" | "realpath" | "readlink" | "comm" | "zcat" | "bzcat"
+                | "xzcat" => &[],
+                "head" | "tail" => &["-n", "-c", "--lines", "--bytes"],
+                "sort" => &["-t", "-k", "-o", "-S", "-T", "--output"],
+                "uniq" => &["-f", "-s", "-w"],
+                "cut" => &["-d", "-f", "-c", "-b"],
+                "ls" => &["-I", "-w", "-T", "--ignore", "--hide"],
+                "diff" => &["-I", "-L", "-U", "-C", "-F", "-x", "-X", "-S", "--label"],
+                "xxd" => &["-c", "-g", "-l", "-s", "-o", "-n"],
+                "tree" => &["-L", "-P", "-I", "-o", "--filelimit"],
+                "du" => &["-d", "-t", "-B", "-X", "--max-depth"],
+                "base64" => &["-w", "-b", "-i", "-o", "--input", "--output"],
+                "iconv" => &["-f", "-t", "-o", "--output"],
+                _ => &[
                     "-n", "-c", "-t", "-k", "-o", "-d", "-f", "-s", "-w", "-I", "-L", "--output",
                 ],
-            ) {
+            };
+            let mut files = positional(rest, takes);
+            // What it writes: the second file uniq and xxd are given, or
+            // the file named by an output option.
+            let written = match name {
+                "uniq" | "xxd" if files.len() >= 2 => Some(files.remove(1).clone()),
+                "sort" | "tree" | "iconv" => option_value(rest, "-o", "--output"),
+                // macOS's `base64 -i IN -o OUT`.
+                "base64" => {
+                    if let Some(input) = option_value(rest, "-i", "--input") {
+                        read(&input, ctx, out);
+                    }
+                    option_value(rest, "-o", "--output")
+                }
+                _ => None,
+            };
+            for w in files {
                 read(w, ctx, out);
             }
-            if name == "sort"
-                && let Some(o) = rest
-                    .iter()
-                    .position(|w| w.text == "-o")
-                    .and_then(|at| rest.get(at + 1))
-                && let Some(t) = locate(o, ctx)
+            if let Some(w) = written
+                && let Some(t) = locate(&w, ctx)
             {
                 out.push(Effect::Change(t), ctx);
             }
@@ -2518,6 +2746,13 @@ fn tar_inputs(rest: &[Word], old: bool, file_at: Option<usize>, ctx: &Ctx, out: 
             }
         } else if t == "--" {
             ended = true;
+        } else if t.starts_with("--directory=") || (t.starts_with("-C") && t.len() > 2) {
+            let value = option_value(std::slice::from_ref(w), "-C", "--directory");
+            here.cwd = match value {
+                Some(value) if !value.dynamic => resolve_dir(&value.text, &here),
+                Some(_) => None,
+                None => here.cwd.clone(),
+            };
         } else if let Some(value) = rest.get(at + 1).filter(|_| TAKES.contains(&t)) {
             match t {
                 "-C" | "--directory" => {
@@ -2687,16 +2922,76 @@ fn unpacks_download(
 
 /// GNU sed's `e` command and `w` file run or write as it goes.
 fn sed_program(program: &str, ctx: &Ctx, out: &mut Out) {
-    let executes = program.lines().any(|line| {
-        let line = line.trim_start();
-        line.starts_with('e') || line.starts_with('w') || line.starts_with('W')
-    }) || program.contains("/e")
-        || program.contains("/w ")
-        || program.contains(";e")
-        || program.contains("; e");
-    if executes {
-        out.unclear("Ophio can't check what its sed program does", ctx);
+    if sed_runs_or_writes(program) {
+        out.unclear(SED_UNCLEAR, ctx);
     }
+}
+
+const SED_UNCLEAR: &str = "Ophio can't check what its sed program does";
+
+/// Whether a sed program may run a command or write a file: the `e`, `w`
+/// and `W` commands, after any address, and the `e` and `w` flags of `s`,
+/// whatever its delimiter. A command this doesn't know counts as one that
+/// may.
+fn sed_runs_or_writes(program: &str) -> bool {
+    let c: Vec<char> = program.chars().collect();
+    // Past text that ends at an unescaped `end`, from `i`.
+    let past = |mut i: usize, end: char| {
+        while let Some(&ch) = c.get(i) {
+            i += if ch == '\\' { 2 } else { 1 };
+            if ch == end {
+                break;
+            }
+        }
+        i
+    };
+    // Past the rest of the line, or of the command when `semicolon`. A
+    // backslash carries text on to the next line: `a\`.
+    let line_end = |mut i: usize, semicolon: bool| {
+        while let Some(&ch) = c.get(i) {
+            if ch == '\n' || (semicolon && ch == ';') {
+                break;
+            }
+            i += if ch == '\\' { 2 } else { 1 };
+        }
+        i
+    };
+    let mut i = 0;
+    while let Some(&ch) = c.get(i) {
+        // Addresses: `1`, `$`, `/re/I`, `\%re%`, `1,+3`, `0~2`, and `!`.
+        match ch {
+            _ if ch.is_ascii_digit() || ch.is_whitespace() => i += 1,
+            '$' | ',' | '~' | '+' | '!' | ';' | '{' | '}' | 'I' | 'M' => i += 1,
+            '/' => i = past(i + 1, '/'),
+            '\\' => match c.get(i + 1) {
+                Some(&d) => i = past(i + 2, d),
+                None => return true,
+            },
+            'e' | 'w' | 'W' => return true,
+            's' | 'y' => {
+                let Some(&d) = c.get(i + 1) else {
+                    return true;
+                };
+                i = past(past(i + 2, d), d);
+                if ch == 's' {
+                    while let Some(&flag) = c.get(i) {
+                        match flag {
+                            'e' | 'w' => return true,
+                            ';' | '\n' | '}' => break,
+                            _ => i += 1,
+                        }
+                    }
+                }
+            }
+            // Text, a file it reads, or a label: the rest of the line.
+            'a' | 'i' | 'c' | 'r' | 'R' | ':' | '#' => i = line_end(i + 1, false),
+            'b' | 't' | 'T' => i = line_end(i + 1, true),
+            'd' | 'D' | 'g' | 'G' | 'h' | 'H' | 'n' | 'N' | 'p' | 'P' | 'x' | 'z' | '=' | 'F'
+            | 'l' | 'L' | 'q' | 'Q' | 'v' => i += 1,
+            _ => return true,
+        }
+    }
+    false
 }
 
 /// A program Ophio has no particular reading of: what it is, and whether it
@@ -2818,6 +3113,17 @@ fn tool(name: &str, rest: &[Word], ctx: &Ctx, out: &mut Out) {
 }
 
 fn find(rest: &[Word], ctx: &mut Ctx, out: &mut Out, input: Input) {
+    // Options that come before the folders it starts from.
+    let mut lead = 0;
+    while let Some(w) = rest.get(lead) {
+        match w.text.as_str() {
+            "-H" | "-L" | "-P" => lead += 1,
+            "-D" => lead += 2,
+            t if t.starts_with("-O") => lead += 1,
+            _ => break,
+        }
+    }
+    let rest = &rest[lead.min(rest.len())..];
     let roots: Vec<&Word> = rest
         .iter()
         .take_while(|w| {
@@ -2893,6 +3199,8 @@ fn find(rest: &[Word], ctx: &mut Ctx, out: &mut Out, input: Input) {
 fn git(rest: &[Word], ctx: &mut Ctx, out: &mut Out) {
     let mut at = 0;
     let mut dir: Option<&Word> = None;
+    // The folder whose files git checks out, resets and removes.
+    let mut tree: Option<Word> = None;
     while let Some(w) = rest.get(at) {
         match w.text.as_str() {
             "-C" => {
@@ -2915,7 +3223,14 @@ fn git(rest: &[Word], ctx: &mut Ctx, out: &mut Out) {
                 if w.text == "--config-env" {
                     out.unclear(RUNS_OTHER_CODE, ctx);
                 }
+                if w.text == "--work-tree" {
+                    tree = rest.get(at + 1).cloned();
+                }
                 at += 2;
+            }
+            t if t.starts_with("--work-tree=") => {
+                tree = part_of(w, "--work-tree=".len(), t.len());
+                at += 1;
             }
             // Where git finds its own commands: any of them could be other code.
             t if t.starts_with("--exec-path=") => {
@@ -2942,6 +3257,14 @@ fn git(rest: &[Word], ctx: &mut Ctx, out: &mut Out) {
             None
         } else {
             resolve_dir(&dir.text, ctx)
+        };
+    }
+    let elsewhere = dir.is_some() || tree.is_some();
+    if let Some(tree) = tree {
+        here.cwd = if tree.dynamic || here.cwd.is_none() {
+            None
+        } else {
+            resolve_dir(&tree.text, &here)
         };
     }
     let repo = || cwd_target(&here);
@@ -2975,6 +3298,28 @@ fn git(rest: &[Word], ctx: &mut Ctx, out: &mut Out) {
         .map(|w| remote_name(&w.text))
         .unwrap_or_else(|| "its remote".into())
     };
+    // Options whose value is a command git runs: on the other side of a
+    // fetch or push, for each file it compares, or on each commit it
+    // rewrites.
+    let runs: &[&str] = match sub.text.as_str() {
+        "clone" => &["-u", "--upload-pack"],
+        "fetch" | "pull" | "ls-remote" | "archive" => &["--upload-pack", "--exec"],
+        "push" | "send-pack" => &["--receive-pack", "--exec"],
+        "difftool" | "mergetool" => &["-x", "--extcmd"],
+        "filter-branch" => &[
+            "--env-filter",
+            "--tree-filter",
+            "--index-filter",
+            "--parent-filter",
+            "--msg-filter",
+            "--commit-filter",
+            "--tag-name-filter",
+        ],
+        _ => &[],
+    };
+    for code in option_values(args, runs) {
+        inline_shell(&code, &here, out);
+    }
     match sub.text.as_str() {
         "commit" | "cherry-pick" | "revert" | "am" | "merge" => {
             if sub.text == "commit" && has_flag(args, &["--amend"], '\0') {
@@ -3285,7 +3630,7 @@ fn git(rest: &[Word], ctx: &mut Ctx, out: &mut Out) {
     // A repository outside the project is worth saying whatever happens in it.
     if let Some(t) = cwd_target(&here)
         && t.at.reaches_out()
-        && dir.is_some()
+        && elsewhere
     {
         out.push(Effect::Use(t), ctx);
     }
@@ -3629,6 +3974,41 @@ fn copy_between(files: &[&Word], ctx: &Ctx, out: &mut Out) {
     }
 }
 
+/// rsync's options that delete files in the destination that aren't in the
+/// source. `--delay-updates` and the like aren't among them.
+const RSYNC_DELETES: &[&str] = &[
+    "--delete",
+    "--delete-after",
+    "--delete-before",
+    "--delete-during",
+    "--delete-delay",
+    "--delete-excluded",
+    "--delete-missing-args",
+    "--del",
+];
+
+/// `--remove-source-files` deletes each source file once it is copied.
+fn rsync_removes_sources(rest: &[Word], sources: &[&Word], ctx: &Ctx, out: &mut Out) {
+    if !has_flag(rest, &["--remove-source-files"], '\0') {
+        return;
+    }
+    for source in sources {
+        let target = match remote_host(&source.text) {
+            Some(host) => Some(Target {
+                shown: format!("files it copies from {host}"),
+                at: Where::Remote,
+            }),
+            None => locate(source, ctx).map(|mut t| {
+                t.shown = format!("files it copies from {}", t.shown);
+                t
+            }),
+        };
+        if let Some(t) = target {
+            out.push(Effect::Delete(t), ctx);
+        }
+    }
+}
+
 fn rsync_remote(rest: &[Word], ctx: &Ctx, out: &mut Out) -> bool {
     let files = positional(
         rest,
@@ -3656,8 +4036,12 @@ fn rsync_remote(rest: &[Word], ctx: &Ctx, out: &mut Out) -> bool {
         return false;
     }
     copy_between(&files, ctx, out);
-    let deletes = rest.iter().any(|w| w.text.starts_with("--del"));
-    if deletes && let Some(dest) = files.last() {
+    if let Some((_, sources)) = files.split_last() {
+        rsync_removes_sources(rest, sources, ctx, out);
+    }
+    if has_flag(rest, RSYNC_DELETES, '\0')
+        && let Some(dest) = files.last()
+    {
         match remote_host(&dest.text) {
             Some(host) => out.push(
                 Effect::Delete(Target {
@@ -4121,6 +4505,54 @@ fn sent_file(key: &str, value: &Word) -> Option<Word> {
 
 /// The part of `word` from byte `from` to `to`, as a word of its own; None
 /// when it is empty or `-`.
+/// Every value given to one of `names` among `args`: `--long VALUE` and
+/// `--long=VALUE`, or `-s VALUE` and `-sVALUE`.
+fn option_values(args: &[Word], names: &[&str]) -> Vec<Word> {
+    let mut found = Vec::new();
+    for (at, w) in args.iter().enumerate() {
+        let t = w.text.as_str();
+        if t == "--" {
+            break;
+        }
+        for name in names {
+            if t == *name {
+                found.extend(args.get(at + 1).cloned());
+            } else if let Some(value) = t.strip_prefix(name).and_then(|v| {
+                if name.starts_with("--") {
+                    v.strip_prefix('=')
+                } else {
+                    Some(v).filter(|v| !v.is_empty())
+                }
+            }) {
+                found.extend(part_of(w, t.len() - value.len(), t.len()));
+            } else {
+                continue;
+            }
+            break;
+        }
+    }
+    found
+}
+
+/// The value of the first `short VALUE`, `shortVALUE`, `long VALUE` or
+/// `long=VALUE` among `args`.
+fn option_value(args: &[Word], short: &str, long: &str) -> Option<Word> {
+    for (at, w) in args.iter().enumerate() {
+        let t = w.text.as_str();
+        if t == short || t == long {
+            return args.get(at + 1).cloned();
+        }
+        if let Some(value) = t
+            .strip_prefix(long)
+            .and_then(|v| v.strip_prefix('='))
+            .or_else(|| t.strip_prefix(short).filter(|v| !v.is_empty()))
+        {
+            return part_of(w, t.len() - value.len(), t.len());
+        }
+    }
+    None
+}
+
 fn part_of(word: &Word, from: usize, to: usize) -> Option<Word> {
     let text = word.text.get(from..to)?;
     if text.is_empty() || text == "-" || text == "." {
@@ -4161,6 +4593,14 @@ fn shell(name: &str, rest: &[Word], ctx: &Ctx, out: &mut Out, input: Input) {
         if t == "--" {
             at += 1;
             break;
+        }
+        if let Some(code) = t.strip_prefix("--command=") {
+            // fish's `--command=CODE`.
+            match part_of(w, t.len() - code.len(), t.len()) {
+                Some(code) => inline_shell(&code, ctx, out),
+                None => out.unclear(UNREADABLE, ctx),
+            }
+            return;
         }
         if t.starts_with("--") {
             at += if matches!(t, "--rcfile" | "--init-file" | "--init-command") {
@@ -4301,7 +4741,12 @@ fn interpreter(name: &str, rest: &[Word], ctx: &Ctx, out: &mut Out, input: Input
             break;
         }
         let perlish = matches!(name, "perl" | "ruby");
-        if inline_flags.contains(&t)
+        // `--eval=CODE` as well as `--eval CODE`.
+        let option = match t.split_once('=') {
+            Some((option, _)) if t.starts_with("--") => option,
+            _ => t,
+        };
+        if inline_flags.contains(&option)
             || (perlish && !t.starts_with("--") && (t.contains('e') || t.contains('E')))
             || (language == "Python" && !t.starts_with("--") && t.ends_with('c'))
         {
@@ -4430,8 +4875,15 @@ fn home_path(text: &str, home: Option<&Path>) -> Option<Option<PathBuf>> {
     Some(home.map(|h| h.join(rest)))
 }
 
+/// Whether `text` starts with a `~` other than the person's own home
+/// folder: `~sam/x`, `~root`, `~+`, `~-`. The shell turns each into a
+/// folder this can't see, never into one under where the command runs.
+fn other_tilde(text: &str) -> bool {
+    text.starts_with('~') && home_path(text, None).is_none()
+}
+
 fn resolve_dir(text: &str, ctx: &Ctx) -> Option<PathBuf> {
-    if text.contains('$') && home_path(text, None).is_none() {
+    if (text.contains('$') && home_path(text, None).is_none()) || other_tilde(text) {
         return None;
     }
     let path = match home_path(text, ctx.place.home.as_deref()) {
@@ -4446,7 +4898,12 @@ fn resolve_dir(text: &str, ctx: &Ctx) -> Option<PathBuf> {
 fn resolve(word: &Word, ctx: &Ctx) -> Option<PathBuf> {
     let text = word.text.as_str();
     let home_only = home_path(text, None).is_some() && text.matches('$').count() <= 1;
-    if ctx.on.is_some() || word.glob || (word.dynamic && !home_only) || text == "-" {
+    if ctx.on.is_some()
+        || word.glob
+        || (word.dynamic && !home_only)
+        || text == "-"
+        || other_tilde(text)
+    {
         return None;
     }
     let path = match home_path(text, ctx.place.home.as_deref()) {
@@ -4484,11 +4941,11 @@ fn locate_as_written(word: &Word, ctx: &Ctx) -> Option<Target> {
     };
     // A pattern stays within the folder before it; a variable could hold
     // anything, `..` included.
-    let home_only = (text.starts_with("$HOME") || text.starts_with("${HOME}"))
+    let home_only = home_path(text, None).is_some()
         && text.matches('$').count() == 1
         && word.ticks.is_empty()
         && word.subs.is_empty();
-    if word.dynamic && !home_only {
+    if (word.dynamic && !home_only) || other_tilde(text) {
         return Some(unknown());
     }
     // A pattern stays in its folder unless it climbs out with `..` or a

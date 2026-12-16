@@ -169,7 +169,7 @@ export async function sendReviewedClip(
         ),
       })),
   }).catch((error: unknown) => {
-    if (error instanceof TransferError && !error.resumable)
+    if (error instanceof TransferError && !error.resumable && !error.unconfirmed)
       store.record(id, (d) => ({
         ...d,
         sources: d.sources.map((s) =>

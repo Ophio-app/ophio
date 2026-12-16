@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, it } from "vitest";
 import { tasks, approvals, runs, targets, control, capabilities, hostInfo } from "../dev/sim/scenario";
-import { applyEvent, applyLive, emptyHostState, openAttention, pendingApprovals, reviewAttention, unresolvedAttention, type HostState } from "./projection";
+import { applyEvent, applyLive, boundCommandStages, emptyHostState, MAX_OTHER_COMMAND_STAGES, openAttention, pendingApprovals, reviewAttention, unresolvedAttention, type HostState } from "./projection";
 
 it.each(["Waiting for your reply", "Choose an agent to start", "Question waiting"])("exposes %s once in Needs you and its badge, until answered", status_line => {
   const task = { ...tasks(1000)[0]!, state: "awaiting_decision" as const, status_line };
@@ -142,4 +142,22 @@ it("invalidates only a changed checklist project, and every checklist after a sn
   const refreshed = refreshFromSnapshot(s, { journal_head: 1, host: hostInfo(20), projects: [], tasks: [], runs: [], approvals: [], attention: [], targets: [], control: [], library_roots: [], withheld_approvals: [] }, 20);
   expect(refreshed.checklistEpoch).toBe(s.checklistEpoch);
   expect(refreshed.checklistsRevision).toBe(s.checklistsRevision);
+});
+
+it("keeps every stage of this phone's own commands and only the newest of the rest", () => {
+  const progress = (s: HostState, id: string, seq: number, stage: "accepted" | "observed" = "observed") => applyEvent(s, {
+    seq, at: seq, event: { type: "command_progress", command_id: id, stage, detail: null, result: null, error: null },
+  } as never, seq);
+  let s = progress(emptyHostState, "mine", 1);
+  for (let i = 0; i < MAX_OTHER_COMMAND_STAGES + 50; i++) s = progress(s, `other-${i}`, i + 2);
+  // An older command heard of again counts as recent.
+  s = progress(s, "other-0", 1000, "observed");
+  s = boundCommandStages(s, { mine: {} });
+  const ids = Object.keys(s.commandStages);
+  expect(ids).toHaveLength(MAX_OTHER_COMMAND_STAGES + 1);
+  expect(s.commandStages.mine?.stage).toBe("observed");
+  expect(ids).toContain("other-0");
+  expect(ids).not.toContain("other-1");
+  expect(ids).toContain(`other-${MAX_OTHER_COMMAND_STAGES + 49}`);
+  expect(boundCommandStages(s, { mine: {} })).toBe(s);
 });

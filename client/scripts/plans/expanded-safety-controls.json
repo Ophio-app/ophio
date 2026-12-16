@@ -1,6 +1,6 @@
 [
   {
-    "name": "U23-3-expanded-2-200",
+    "name": "expanded-2-200",
     "width": 360,
     "height": 780,
     "text": 2,
@@ -41,7 +41,7 @@
     ]
   },
   {
-    "name": "U23-3-expanded-3-200",
+    "name": "expanded-3-200",
     "width": 360,
     "height": 780,
     "text": 2,
@@ -86,7 +86,7 @@
     ]
   },
   {
-    "name": "U23-4-archive",
+    "name": "archive",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -122,7 +122,7 @@
     ]
   },
   {
-    "name": "U23-4-keep-draft",
+    "name": "keep-draft",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -171,7 +171,7 @@
     ]
   },
   {
-    "name": "U23-5-voice",
+    "name": "voice",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -191,7 +191,7 @@
     ]
   },
   {
-    "name": "U23-1-DP1",
+    "name": "DP1",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -211,7 +211,7 @@
     ]
   },
   {
-    "name": "U23-1-leave-control",
+    "name": "leave-control",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -271,7 +271,7 @@
     ]
   },
   {
-    "name": "U23-2-force-stop",
+    "name": "force-stop",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -331,7 +331,7 @@
     ]
   },
   {
-    "name": "U23-6-close-terminal",
+    "name": "close-terminal",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -339,6 +339,26 @@
       [
         "clickSel",
         ".nav button:nth-child(2)"
+      ],
+      [
+        "wait",
+        400
+      ],
+      [
+        "click",
+        "Terminals",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      [
+        "wait",
+        200
+      ],
+      [
+        "eval",
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
       ],
       [
         "wait",
@@ -366,7 +386,11 @@
       ],
       [
         "eval",
-        "const c=document.querySelector('.tab:not(.is-hidden) .route:not(.is-hidden) .control-screen');if(!c||c.classList.contains('terminal-screen'))throw Error('Did not return to terminal list');if(!c.textContent.includes('Closed by you'))throw Error('User close missing');document.querySelector('#control-terminals').scrollIntoView({block:'start'});"
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      [
+        "eval",
+        "const c=document.querySelector('.tab:not(.is-hidden) .route:not(.is-hidden) .control-screen');if(!c||c.classList.contains('terminal-screen'))throw Error('Did not return to terminal list');if(!c.textContent.includes('Closed by you'))throw Error('User close missing');"
       ],
       [
         "shot",
@@ -387,7 +411,7 @@
     ]
   },
   {
-    "name": "U23-6-exited-terminal",
+    "name": "exited-terminal",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -395,6 +419,26 @@
       [
         "clickSel",
         ".nav button:nth-child(2)"
+      ],
+      [
+        "wait",
+        400
+      ],
+      [
+        "click",
+        "Terminals",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      [
+        "wait",
+        200
+      ],
+      [
+        "eval",
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
       ],
       [
         "wait",
@@ -439,7 +483,11 @@
       ],
       [
         "eval",
-        "document.querySelector('#control-terminals').scrollIntoView({block:'start'});if(!document.querySelector('.control-list').textContent.includes('Exited with code 7 \u00b7 observed'))throw Error('Exit time missing');"
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      [
+        "eval",
+        "if(!document.querySelector('.control-part').textContent.includes('Exited with code 7 \u00b7 observed'))throw Error('Exit time missing');"
       ]
     ]
   }

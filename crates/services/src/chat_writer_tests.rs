@@ -332,7 +332,7 @@ async fn blocked_chat_hears_hold_once_keeps_tools_and_hears_release_once() {
         .finish_run(second.run_id, RunState::Completed, None)
         .unwrap();
     let notes = f.hub.read(|r| r.journal(0)).unwrap().events.into_iter().filter(|e| matches!(
-        &e.event, Event::TimelineAppended { task_id, item } if *task_id == chat && matches!(&item.item, TimelineBody::Note {text} if text.contains("so replies here can read it"))
+        &e.event, Event::TimelineAppended { task_id, item } if *task_id == chat && matches!(&item.item, TimelineBody::Note {text, ..} if text.contains("so replies here can read it"))
     )).count();
     assert_eq!(notes, 1);
     f.hub

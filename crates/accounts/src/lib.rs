@@ -5,6 +5,7 @@
 //! Keys and refresh tokens live in the [`vault`]; tools keep their own logins
 //! in their own stores (agents) or in a private folder per account (other
 //! command-line tools). The phone sees names, identities and states.
+pub mod antigravity;
 pub mod check;
 pub mod desktop;
 mod files;
@@ -18,17 +19,18 @@ pub mod tool;
 pub mod totp;
 pub mod vault;
 
+use antigravity::{ANTIGRAVITY_ACCOUNT, ANTIGRAVITY_KEY_ENV, AntigravityAuth, Tier};
 use check::Checked;
 use desktop::Opener;
 use ports::accounts::{Accounts, AccountsError, RunAccounts};
 use profiles::{GOOGLE_CREDENTIALS, Method, Profile};
-use protocol::TaskId;
 use protocol::accounts::{
     Account, AccountAction, AccountEvent, AccountHistoryEntry, AccountKind, AccountNeed,
-    AccountState, AccountsView, Secret, ServiceProfile, SignIn, SignInStage,
+    AccountSignInMethod, AccountState, AccountsView, Secret, ServiceProfile, SignIn, SignInStage,
 };
 use protocol::capability::HarnessKind;
 use protocol::time::Timestamp;
+use protocol::{RunId, TaskId};
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -112,6 +114,7 @@ impl std::fmt::Debug for ComputerAccounts {
 
 struct Shared {
     config: Config,
+    antigravity: Option<Arc<dyn AntigravityAuth>>,
     store: Store,
     browser: Option<String>,
     state: Mutex<State>,
@@ -130,7 +133,9 @@ struct State {
     sign_in: Option<SignIn>,
     running: Option<Running>,
     used_by: BTreeMap<String, BTreeSet<TaskId>>,
-    runs: HashMap<TaskId, Vec<String>>,
+    /// Each run going, its task and the accounts it was given. A task can
+    /// have more than one run at a time.
+    runs: HashMap<RunId, (TaskId, Vec<String>)>,
     /// Tokens fetched for runs and masking: a tool's token, an access token.
     tokens: HashMap<String, Cached>,
     /// Every value read or kept since start, by account and what it is, with
@@ -268,6 +273,8 @@ pub const CODEX_DEVICE_CODE_SETTINGS: &str = "https://chatgpt.com/settings/secur
 /// The longest code the phone may paste back. Claude Code's is about 100
 /// characters.
 const MAX_PASTED_CODE: usize = 1024;
+/// Antigravity also accepts a full callback URL with query parameters.
+const MAX_ANTIGRAVITY_CODE: usize = 4096;
 
 /// An account's epoch and generation.
 type Fence = (u64, u64);
@@ -290,6 +297,14 @@ fn stopping(profile: &Profile) -> AccountsError {
 
 impl ComputerAccounts {
     pub fn new(config: Config) -> Self {
+        Self::new_with_antigravity(config, None)
+    }
+
+    pub fn with_antigravity(config: Config, auth: Arc<dyn AntigravityAuth>) -> Self {
+        Self::new_with_antigravity(config, Some(auth))
+    }
+
+    fn new_with_antigravity(config: Config, antigravity: Option<Arc<dyn AntigravityAuth>>) -> Self {
         let store = Store::new(&config.dir);
         let saved = store.load().unwrap_or_else(|| {
             // Which were paused is lost: none is used until the owner says.
@@ -321,6 +336,7 @@ impl ComputerAccounts {
         Self {
             shared: Arc::new(Shared {
                 config,
+                antigravity,
                 store,
                 browser,
                 state: Mutex::new(State {
@@ -378,6 +394,12 @@ impl ComputerAccounts {
         self.config().dir.join("config").join(id)
     }
 
+    /// Where files written for one run, such as a Google service's
+    /// credentials, are kept until it ends.
+    fn run_dir(&self, run: RunId) -> PathBuf {
+        self.config().dir.join("runs").join(run.to_string())
+    }
+
     /// Whether what was just fetched for `profile` may still be handed out:
     /// it hasn't been paused, signed out or deleted since `epoch`.
     fn still_on(&self, profile: &Profile, epoch: u64) -> Result<(), AccountsError> {
@@ -400,6 +422,55 @@ impl ComputerAccounts {
                 "{} was signed out.",
                 profile.name
             )));
+        }
+        Ok(())
+    }
+
+    /// Whether a run may still start once its accounts are fetched: its
+    /// agent's account wasn't paused meanwhile and, for Antigravity, its
+    /// sign-in is as it was at `agy_fence` and its key, if it uses one, is
+    /// still checked.
+    fn still_starts(
+        state: &State,
+        agent: Option<&Profile>,
+        agy_fence: Option<Fence>,
+        agy_key: bool,
+    ) -> Result<(), AccountsError> {
+        if let Some(agent) = agent
+            && state
+                .saved
+                .accounts
+                .get(&agent.id)
+                .is_some_and(|k| k.paused)
+        {
+            return Err(AccountsError::NotReady(format!(
+                "{} is paused in Accounts. Resume it to start tasks on it.",
+                agent.name
+            )));
+        }
+        if let Some(fence) = agy_fence
+            && (state.fence(ANTIGRAVITY_ACCOUNT) != fence
+                || state.stopping.contains(ANTIGRAVITY_ACCOUNT)
+                || state
+                    .running
+                    .as_ref()
+                    .is_some_and(|run| run.account_id == ANTIGRAVITY_ACCOUNT))
+        {
+            return Err(AccountsError::NotReady(
+                "Antigravity's sign-in is changing. Try again after it finishes.".into(),
+            ));
+        }
+        if agy_key
+            && !state
+                .saved
+                .accounts
+                .get(ANTIGRAVITY_ACCOUNT)
+                .is_some_and(|kept| kept.status == Status::SignedIn)
+        {
+            return Err(AccountsError::NotReady(
+                "Antigravity's Gemini API key could not be checked. Check the account in Accounts."
+                    .into(),
+            ));
         }
         Ok(())
     }
@@ -455,8 +526,12 @@ impl ComputerAccounts {
             .unwrap_or_default();
         // Paused shows first, so it can be resumed; what needs attention
         // shows again once it is.
+        let refused = profiles::refused(profile);
         let state_now = match &kept.status {
             _ if kept.paused => AccountState::Paused,
+            _ if refused.is_some() => AccountState::NeedsAttention {
+                reason: refused.unwrap_or_default(),
+            },
             Status::Attention { reason } => AccountState::NeedsAttention {
                 reason: reason.clone(),
             },
@@ -468,6 +543,9 @@ impl ComputerAccounts {
                 }
             }
             Status::SignedIn => AccountState::Active,
+            Status::Unchecked if profile.is_antigravity() => AccountState::NeedsAttention {
+                reason: "Antigravity's sign-in hasn't been checked yet.".into(),
+            },
             Status::SignedOut | Status::Unchecked => AccountState::SignedOut,
         };
         let needs = match profile.needs() {
@@ -478,7 +556,20 @@ impl ComputerAccounts {
             .note
             .clone()
             .filter(|_| state_now == AccountState::Active);
+        let antigravity = profile.is_antigravity();
+        let antigravity_enabled = antigravity && self.shared.antigravity.is_some();
+        let (plan, plan_id) = kept.antigravity_plan.unwrap_or_default();
         Account {
+            api_key_sign_in: antigravity_enabled && self.config().vault.supports_protected_keys(),
+            sign_in_method: if antigravity && kept.antigravity_key {
+                Some(AccountSignInMethod::GeminiApiKey)
+            } else if antigravity && kept.status == Status::SignedIn {
+                Some(AccountSignInMethod::Google)
+            } else {
+                None
+            },
+            plan: plan.as_deref().map(|value| state.masked(value)),
+            plan_id: plan_id.as_deref().map(|value| state.masked(value)),
             account_id: profile.id.clone(),
             service: profile.name.clone(),
             kind: profile.kind(),
@@ -487,11 +578,16 @@ impl ComputerAccounts {
             identity: kept.identity.as_deref().map(|i| state.masked(i)),
             state: state_now,
             checked_at: kept.checked_at,
-            variables: profile.variables(),
+            variables: if antigravity && kept.antigravity_key {
+                vec![ANTIGRAVITY_KEY_ENV.into()]
+            } else {
+                profile.variables()
+            },
             manage_url: profile.manage_url.clone(),
             needs,
             browser_sign_in: profile.browser_sign_in(),
-            phone_sign_in: profile.phone_sign_in().is_some(),
+            phone_sign_in: profile.phone_sign_in().is_some()
+                && (!antigravity || antigravity_enabled),
             note,
             used_by: state
                 .used_by
@@ -538,6 +634,17 @@ impl ComputerAccounts {
     /// Checks `profile`, keeping what is found only if it hasn't been signed
     /// out or in again since `fence`.
     async fn check_at(&self, profile: &Profile, fence: Fence) -> Checked {
+        if profile.is_antigravity() {
+            let use_key = self
+                .lock()
+                .saved
+                .accounts
+                .get(&profile.id)
+                .is_some_and(|kept| kept.antigravity_key);
+            let (checked, plan) = self.check_antigravity(use_key).await;
+            self.apply(profile, &checked, fence, plan);
+            return checked;
+        }
         let checked = match &profile.method {
             Method::Agent { .. } => check::tool(profile, &self.config().tools, Path::new("")).await,
             Method::Cli { .. } => {
@@ -568,13 +675,13 @@ impl ComputerAccounts {
             self.lock().tokens.remove(&profile.id);
             let _ = self.tool_token(profile).await;
         }
-        self.apply(profile, &checked, fence);
+        self.apply(profile, &checked, fence, None);
         checked
     }
 
     /// Keeps what a check found, unless the account was signed out, or
     /// signed in again, since `fence`, when the check began.
-    fn apply(&self, profile: &Profile, checked: &Checked, fence: Fence) {
+    fn apply(&self, profile: &Profile, checked: &Checked, fence: Fence, plan: Option<Tier>) {
         let mut state = self.lock();
         if state.fence(&profile.id) != fence {
             return;
@@ -586,6 +693,10 @@ impl ComputerAccounts {
             .cloned()
             .unwrap_or_default();
         let mut kept = previous.clone();
+        kept.antigravity_plan = plan.map(|(name, id)| {
+            let masked = |value: String| state.masked(&value);
+            (name.map(masked), id.map(masked))
+        });
         match checked {
             Checked::In { identity, note } => {
                 kept.status = Status::SignedIn;
@@ -605,6 +716,11 @@ impl ComputerAccounts {
             Checked::Out | Checked::Missing(_) => {
                 kept.status = Status::SignedOut;
                 kept.identity = None;
+            }
+            Checked::Unknown(reason) if profile.is_antigravity() => {
+                kept.status = Status::Attention {
+                    reason: state.masked(reason),
+                };
             }
             Checked::Unknown(reason) => {
                 let reason = state.masked(reason);
@@ -836,8 +952,11 @@ impl ComputerAccounts {
 
     async fn sign_in(&self, id: &str, by: &str, on_phone: bool) -> Result<(), AccountsError> {
         let profile = self.profile(id)?;
+        if profile.is_antigravity() && self.shared.antigravity.is_none() {
+            return Err(AccountsError::NotReady(antigravity::NOT_CONFIGURED.into()));
+        }
         let phone = match profile.phone_sign_in() {
-            Some(phone) if on_phone => Some(phone.clone()),
+            Some(phone) if on_phone || profile.is_antigravity() => Some(phone.clone()),
             None if on_phone => {
                 return Err(AccountsError::Invalid(format!(
                     "{} can't be signed in from the phone. Finish it on the computer's screen.",
@@ -861,6 +980,12 @@ impl ComputerAccounts {
             }
             _ => {}
         }
+        // Serialize a competing API-key write with the start of the Google flow.
+        let writing = if profile.is_antigravity() {
+            Some(self.shared.writes.lock().await)
+        } else {
+            None
+        };
         let (cancel, epoch, phone_codes) = {
             let mut state = self.lock();
             if state.running.is_some() {
@@ -894,6 +1019,7 @@ impl ComputerAccounts {
             });
             (watching, epoch, pasted)
         };
+        drop(writing);
         self.bump();
         let this = self.clone();
         let by = by.to_owned();
@@ -929,7 +1055,12 @@ impl ComputerAccounts {
                 "Paste the code from the sign-in page first.".into(),
             ));
         }
-        if code.len() > MAX_PASTED_CODE || code.chars().any(char::is_control) {
+        let limit = if account_id == ANTIGRAVITY_ACCOUNT {
+            MAX_ANTIGRAVITY_CODE
+        } else {
+            MAX_PASTED_CODE
+        };
+        if code.len() > limit || code.chars().any(char::is_control) {
             return Err(AccountsError::Invalid(
                 "That isn't a sign-in code. Copy the whole code from the sign-in page and paste it again."
                     .into(),
@@ -1003,7 +1134,7 @@ impl ComputerAccounts {
             None => (None, None),
         };
         let on_phone = phone.is_some();
-        let (argv, pty, extra) = match &profile.method {
+        let (argv, pty, mut extra) = match &profile.method {
             Method::Agent { .. } if phone_argv.is_some() => {
                 let (argv, pty) = phone_argv.as_ref().expect("checked");
                 (argv, *pty, Vec::new())
@@ -1042,11 +1173,20 @@ impl ComputerAccounts {
             }
             Method::ApiKey { .. } => unreachable!("refused before starting"),
         };
+        if profile.is_antigravity() {
+            let (name, value) = antigravity::NO_SELF_UPDATE;
+            extra.push((name.into(), value.into()));
+        }
         let ended = signin::run(
             signin::Run {
                 argv,
                 extra,
                 pty,
+                remove_env: if profile.is_antigravity() {
+                    antigravity::KEY_VARIABLES
+                } else {
+                    &[]
+                },
                 tools: &config.tools,
                 opener: config.opener.as_ref(),
                 scratch: config.dir.join("signin"),
@@ -1072,7 +1212,28 @@ impl ComputerAccounts {
             state.replaced_sign_in(&profile.id);
             (epoch, state.generation(&profile.id))
         };
-        let checked = self.check_at(profile, fence).await;
+        let checked = if profile.is_antigravity() && success {
+            // Probe the Google account directly, not a previously selected key.
+            let (checked, plan) = self.check_antigravity(false).await;
+            if matches!(checked, Checked::In { .. }) {
+                let fence = match self.keep_antigravity_google(epoch).await {
+                    Ok(fence) => fence,
+                    Err(error) => return sign_in_failed(error.to_string()),
+                };
+                self.apply(profile, &checked, fence, plan);
+            } else if !self
+                .lock()
+                .saved
+                .accounts
+                .get(&profile.id)
+                .is_some_and(|kept| kept.antigravity_key)
+            {
+                self.apply(profile, &checked, fence, plan);
+            }
+            checked
+        } else {
+            self.check_at(profile, fence).await
+        };
         if !success {
             // A login from before isn't this sign-in succeeding.
             return match refused.filter(|_| on_phone) {
@@ -1203,6 +1364,7 @@ impl ComputerAccounts {
                 note: None,
             },
             fence,
+            None,
         );
         SignInStage::Done {
             identity: tokens.identity,
@@ -1319,6 +1481,7 @@ impl ComputerAccounts {
         let mut still_open = true;
         let mut trouble = None;
         match &profile.method {
+            Method::Agent { .. } if profile.is_antigravity() => {}
             Method::Agent { sign_out, .. } => {
                 match tools.run(sign_out, &[], SIGN_OUT_LIMIT).await {
                     Ok(out) if out.success => {}
@@ -1349,31 +1512,61 @@ impl ComputerAccounts {
         // What is kept goes under the write lock, so nothing begun earlier
         // writes it back after.
         let writing = self.shared.writes.lock().await;
-        match &profile.method {
-            Method::Agent { .. } => {}
-            Method::Cli { .. } => {
-                if let Err(e) = std::fs::remove_dir_all(self.config_dir(id))
-                    && e.kind() != std::io::ErrorKind::NotFound
-                {
-                    trouble = Some(format!(
-                        "Ophio could not remove {}'s sign-in: {e}",
-                        profile.name
-                    ));
-                }
-            }
-            Method::ApiKey { .. } => vault.remove(id, Item::Key).await.map_err(failed)?,
-            Method::Oauth { revoke_url, .. } => {
-                if let (Some(url), Some(refresh)) = (revoke_url, self.refresh_token(id).await?) {
-                    match oauth::revoke(&self.config().http, url, &refresh).await {
-                        Ok(()) => still_open = false,
-                        Err(e) => tracing::info!("accounts: {id} was not revoked: {e}"),
+        let removed: Result<(), AccountsError> = async {
+            match &profile.method {
+                Method::Agent { .. } if profile.is_antigravity() => {
+                    let use_key = self
+                        .lock()
+                        .saved
+                        .accounts
+                        .get(id)
+                        .is_some_and(|kept| kept.antigravity_key);
+                    if use_key {
+                        vault.remove(id, Item::Key).await.map_err(failed)?;
+                    } else if let Some(auth) = &self.shared.antigravity {
+                        trouble = auth.logout(tools).await.err();
+                        still_open = false;
+                    } else {
+                        trouble = Some(antigravity::NOT_CONFIGURED.into());
                     }
                 }
-                vault.remove(id, Item::Refresh).await.map_err(failed)?;
-                if delete {
-                    vault.remove(id, Item::Client).await.map_err(failed)?;
+                Method::Agent { .. } => {}
+                Method::Cli { .. } => {
+                    if let Err(e) = std::fs::remove_dir_all(self.config_dir(id))
+                        && e.kind() != std::io::ErrorKind::NotFound
+                    {
+                        trouble = Some(format!(
+                            "Ophio could not remove {}'s sign-in: {e}",
+                            profile.name
+                        ));
+                    }
+                }
+                Method::ApiKey { .. } => vault.remove(id, Item::Key).await.map_err(failed)?,
+                Method::Oauth { revoke_url, .. } => {
+                    if let (Some(url), Some(refresh)) = (revoke_url, self.refresh_token(id).await?)
+                    {
+                        match oauth::revoke(&self.config().http, url, &refresh).await {
+                            Ok(()) => still_open = false,
+                            Err(e) => tracing::info!("accounts: {id} was not revoked: {e}"),
+                        }
+                    }
+                    vault.remove(id, Item::Refresh).await.map_err(failed)?;
+                    if delete {
+                        vault.remove(id, Item::Client).await.map_err(failed)?;
+                    }
                 }
             }
+            Ok(())
+        }
+        .await;
+        if let Err(e) = removed {
+            // Not signed out, but nothing fetched before is handed out
+            // again from memory: the next run fetches afresh, from what
+            // the vault still keeps.
+            let mut state = self.lock();
+            state.next_epoch(id);
+            state.tokens.remove(id);
+            return Err(e);
         }
         {
             let mut state = self.lock();
@@ -1392,6 +1585,7 @@ impl ComputerAccounts {
             if trouble.is_none() {
                 kept.status = Status::SignedOut;
                 kept.identity = None;
+                kept.antigravity_plan = None;
                 kept.checked_at = Some(Timestamp::now());
             }
             if delete {
@@ -1459,9 +1653,20 @@ impl ComputerAccounts {
     }
 
     async fn set_key(&self, id: &str, key: &Secret, by: &str) -> Result<(), AccountsError> {
+        if id == ANTIGRAVITY_ACCOUNT {
+            if self.shared.antigravity.is_none() {
+                return Err(AccountsError::NotReady(antigravity::NOT_CONFIGURED.into()));
+            }
+            return self
+                .keep_antigravity_key(&self.profile(id)?, key.expose().trim(), by)
+                .await;
+        }
         let writing = self.shared.writes.lock().await;
         // Looked up under the lock: a delete just before leaves nothing to set.
         let profile = self.profile(id)?;
+        if let Some(why) = profiles::refused(&profile) {
+            return Err(AccountsError::Invalid(why));
+        }
         if self.lock().stopping.contains(id) {
             return Err(stopping(&profile));
         }
@@ -1588,7 +1793,7 @@ impl ComputerAccounts {
     async fn give(
         &self,
         profile: &Profile,
-        task: TaskId,
+        run: RunId,
     ) -> Result<(Vec<(String, String)>, Vec<String>, Vec<PathBuf>), AccountsError> {
         match &profile.method {
             Method::Agent { .. } => Ok((Vec::new(), Vec::new(), Vec::new())),
@@ -1641,7 +1846,7 @@ impl ComputerAccounts {
                         .oauth_client(&profile.id)
                         .await?
                         .ok_or_else(|| failed("no client"))?;
-                    let dir = self.config().dir.join("runs").join(task.to_string());
+                    let dir = self.run_dir(run);
                     files::private_dir(&dir).map_err(failed)?;
                     let path = dir.join(format!("{}.json", profile.id));
                     files::write_private(
@@ -1675,6 +1880,9 @@ impl ComputerAccounts {
         for profile in profiles {
             let id = &profile.id;
             let still_open = match &profile.method {
+                Method::Agent { .. } if profile.is_antigravity() => {
+                    !matches!(vault.get(id, Item::Key).await, Ok(None))
+                }
                 Method::Agent { .. } => false,
                 Method::Cli {
                     sign_out,
@@ -1883,14 +2091,20 @@ impl Accounts for ComputerAccounts {
         }
     }
 
-    async fn for_run(
+    async fn for_run_without(
         &self,
         harness: HarnessKind,
         task: TaskId,
+        run: RunId,
+        without: &[&str],
     ) -> Result<RunAccounts, AccountsError> {
-        let (profiles, kept) = {
+        let (profiles, kept, agy_fence) = {
             let state = self.lock();
-            (Self::profiles(&state.saved), state.saved.accounts.clone())
+            (
+                Self::profiles(&state.saved),
+                state.saved.accounts.clone(),
+                state.fence(ANTIGRAVITY_ACCOUNT),
+            )
         };
         let kept_of = |id: &str| kept.get(id).cloned().unwrap_or_default();
         let agent = profiles
@@ -1904,15 +2118,31 @@ impl Accounts for ComputerAccounts {
                 agent.name
             )));
         }
+        let agy = harness == HarnessKind::Antigravity;
+        let agy_key = if agy && kept_of(ANTIGRAVITY_ACCOUNT).antigravity_key {
+            if kept_of(ANTIGRAVITY_ACCOUNT).status != Status::SignedIn {
+                return Err(AccountsError::NotReady("Antigravity's Gemini API key is not ready. Check the account or set a new key in Accounts.".into()));
+            }
+            Some(self.antigravity_key().await?.ok_or_else(|| {
+                AccountsError::NotReady("Antigravity's Gemini API key was removed. Set a new key or sign in with Google in Accounts.".into())
+            })?)
+        } else {
+            None
+        };
         let mut given = RunAccounts::default();
         let mut gifts = Vec::new();
-        for profile in profiles.iter().filter(|p| p.kind() != AccountKind::Agent) {
+        for profile in profiles.iter().filter(|p| {
+            p.kind() != AccountKind::Agent
+                && !without.contains(&p.id.as_str())
+                // Added by an older Ophio under a name tasks may no longer get.
+                && profiles::refused(p).is_none()
+        }) {
             let kept = kept_of(&profile.id);
             if kept.paused || kept.status != Status::SignedIn {
                 continue;
             }
             let epoch = self.lock().epoch(&profile.id);
-            match self.give(profile, task).await {
+            match self.give(profile, run).await {
                 Ok((env, secrets, files)) => {
                     // Masked even if it isn't given after all.
                     given.secrets.extend(secrets);
@@ -1922,18 +2152,21 @@ impl Accounts for ComputerAccounts {
             }
         }
         let mut state = self.lock();
-        // Paused while the task's accounts were fetched.
-        if let Some(agent) = agent
-            && state
-                .saved
-                .accounts
-                .get(&agent.id)
-                .is_some_and(|k| k.paused)
+        if let Err(e) =
+            Self::still_starts(&state, agent, agy.then_some(agy_fence), agy_key.is_some())
         {
-            return Err(AccountsError::NotReady(format!(
-                "{} is paused in Accounts. Resume it to start tasks on it.",
-                agent.name
-            )));
+            // A Google service's credentials file was written for the run
+            // already: it goes too.
+            drop(state);
+            let _ = std::fs::remove_dir_all(self.run_dir(run));
+            return Err(e);
+        }
+        if let Some(key) = agy_key {
+            given
+                .env
+                .0
+                .push((ANTIGRAVITY_KEY_ENV.into(), key.to_string()));
+            given.secrets.push(key.to_string());
         }
         let mut names = HashSet::new();
         // The task runs on its agent's account too.
@@ -1945,7 +2178,10 @@ impl Accounts for ComputerAccounts {
                 continue;
             }
             for (name, value) in env {
-                if names.insert(name.clone()) {
+                // Only the selected account's key can set agy's provider.
+                if !(agy && antigravity::KEY_VARIABLES.contains(&name.as_str()))
+                    && names.insert(name.clone())
+                {
                     given.env.0.push((name, value));
                 }
             }
@@ -1955,19 +2191,19 @@ impl Accounts for ComputerAccounts {
         for id in &ids {
             state.used_by.entry(id.clone()).or_default().insert(task);
         }
-        state.runs.insert(task, ids);
+        state.runs.insert(run, (task, ids));
         drop(state);
         self.bump();
         Ok(given)
     }
 
-    async fn renew(&self, task: TaskId, account: &str) -> Result<String, AccountsError> {
+    async fn renew(&self, run: RunId, account: &str) -> Result<String, AccountsError> {
         let profile = self.find(account)?;
         let given = self
             .lock()
             .runs
-            .get(&task)
-            .is_some_and(|ids| ids.contains(&profile.id));
+            .get(&run)
+            .is_some_and(|(_, ids)| ids.contains(&profile.id));
         if !given {
             return Err(AccountsError::NotFound(format!(
                 "This task wasn't given {}.",
@@ -1975,8 +2211,8 @@ impl Accounts for ComputerAccounts {
             )));
         }
         let token = self.token(&profile.id).await?;
-        // The task ended while it was fetched.
-        if !self.lock().runs.contains_key(&task) {
+        // The run ended while it was fetched.
+        if !self.lock().runs.contains_key(&run) {
             return Err(AccountsError::NotFound(
                 "This task has ended, so it can't renew its accounts.".into(),
             ));
@@ -1988,12 +2224,18 @@ impl Accounts for ComputerAccounts {
         self.lock().seen.clone()
     }
 
-    fn run_ended(&self, task: TaskId) {
+    fn run_ended(&self, run: RunId) {
         let mut state = self.lock();
-        let Some(ids) = state.runs.remove(&task) else {
+        let Some((task, ids)) = state.runs.remove(&run) else {
             return;
         };
         for id in ids {
+            // Still used by the task while another of its runs was given it.
+            let still_used =
+                (state.runs.values()).any(|(other, given)| *other == task && given.contains(&id));
+            if still_used {
+                continue;
+            }
             if let Some(tasks) = state.used_by.get_mut(&id) {
                 tasks.remove(&task);
                 if tasks.is_empty() {
@@ -2002,7 +2244,7 @@ impl Accounts for ComputerAccounts {
             }
         }
         drop(state);
-        let _ = std::fs::remove_dir_all(self.config().dir.join("runs").join(task.to_string()));
+        let _ = std::fs::remove_dir_all(self.run_dir(run));
         self.bump();
     }
 

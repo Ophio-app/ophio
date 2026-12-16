@@ -2,8 +2,10 @@
 
 The Mac download is experimental. It is not a beta support promise: Øphio's
 beta is for Android phones and Linux computers. It is for Macs with Apple
-silicon (M1 or later), and needs macOS 13 or later, but it has been tested
-on one Mac, running macOS 27.2, only.
+silicon (M1 or later) running macOS 13 or later. The 0.4.0 programs were
+checked on one Mac. The tests did not cover installation, running at login
+or controlling the screen. See the
+[Mac test results](https://github.com/Ophio-app/ophio/blob/v0.4.0/docs/qualification/windows-macos.md#040-checks).
 
 The programs are not signed with an Apple Developer ID and are not
 notarized by Apple. They carry only an ad hoc signature, which needs no
@@ -21,7 +23,7 @@ it and runs the installer. Run it in Terminal as your ordinary user:
 curl -fsSL https://raw.githubusercontent.com/ophio-app/ophio/main/scripts/get-ophio.sh | sh
 ```
 
-It is [scripts/get-ophio.sh](../../scripts/get-ophio.sh) in the source. It
+It is [scripts/get-ophio.sh](https://github.com/Ophio-app/ophio/blob/v0.4.0/scripts/get-ophio.sh) in the source. It
 ends by printing `ophio service install` and `ophio pair`, the last steps of
 [Install](#install) below.
 
@@ -31,8 +33,8 @@ To do it by hand, in Terminal, download the archive and `SHA256SUMS` from the re
 then check the archive against the published hash:
 
 ```sh
-curl -LO https://github.com/ophio-app/ophio/releases/download/v0.3.0/ophio-0.3.0-aarch64-macos.tar.gz
-curl -LO https://github.com/ophio-app/ophio/releases/download/v0.3.0/SHA256SUMS
+curl -LO https://github.com/ophio-app/ophio/releases/download/v0.4.0/ophio-0.4.0-aarch64-macos.tar.gz
+curl -LO https://github.com/ophio-app/ophio/releases/download/v0.4.0/SHA256SUMS
 grep aarch64-macos SHA256SUMS | shasum -a 256 -c
 ```
 
@@ -43,7 +45,7 @@ as coming from the internet, so macOS runs the programs in it.
 Remove the browser's mark from the archive first, and only then unpack it:
 
 ```sh
-xattr -d com.apple.quarantine ophio-0.3.0-aarch64-macos.tar.gz
+xattr -d com.apple.quarantine ophio-0.4.0-aarch64-macos.tar.gz
 ```
 
 If a program from a marked archive has already been started, macOS shows
@@ -58,15 +60,18 @@ Unpack the archive, enter the folder it makes, and run the installer as your
 ordinary user:
 
 ```sh
-tar -xzf ophio-0.3.0-aarch64-macos.tar.gz
-cd ophio-0.3.0-aarch64-macos
+tar -xzf ophio-0.4.0-aarch64-macos.tar.gz
+cd ophio-0.4.0-aarch64-macos
 sh install.sh
 ```
 
 `install.sh` runs `./ophio install`, which puts `ophio` and `computer-mcp` in
 `~/.local/opt/ophio/bin` and links the `ophio` command to them from
-`~/.local/bin`. It changes nothing else. If the installer says `~/.local/bin`
-is not on your PATH, add this line to `~/.zshrc` and open a new terminal:
+`~/.local/bin`. The release archive also includes `ophio.apk`, the Android
+app the computer can offer to your phone. You don't need to open it on the Mac.
+
+If the installer says `~/.local/bin` is not on your PATH, add this line to
+`~/.zshrc` and open a new terminal:
 
 ```sh
 export PATH="$HOME/.local/bin:$PATH"
@@ -78,11 +83,17 @@ writes a launchd agent to `~/Library/LaunchAgents/app.ophio.plist`. Then run
 
 ## Updating
 
+Before updating from 0.3.0 to 0.4.0, read "Going back to 0.3.0" in
+[Upgrading](https://github.com/Ophio-app/ophio/blob/v0.4.0/docs/upgrading.md#going-back-to-030). Let work finish, stop
+Øphio and back up `~/Library/Application Support/ophio`. Keep the copy private:
+it can contain unencrypted passwords. 0.3.0 can't open some new records,
+including tasks that used Antigravity.
+
 Download and check the new archive as above, and give it to `ophio update`
 without unpacking it, using the name of the file you downloaded:
 
 ```sh
-ophio update ophio-0.3.1-aarch64-macos.tar.gz
+ophio update ophio-0.4.0-aarch64-macos.tar.gz
 ```
 
 This works for a browser download too: what `ophio update` installs carries

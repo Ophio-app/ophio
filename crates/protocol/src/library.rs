@@ -85,6 +85,10 @@ pub struct DirListing {
     pub root_id: LibraryRootId,
     /// Root-relative directory, "/"-separated, "" for the root.
     pub dir: String,
+    /// Native settings cannot be changed even in a shared writable root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub read_only: Option<bool>,
     pub entries: Vec<DirEntry>,
 }
 
@@ -97,6 +101,10 @@ pub struct DirEntry {
     pub hidden: bool,
     pub path: String,
     pub kind: EntryKind,
+    /// Native settings cannot be changed even in a shared writable root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub read_only: Option<bool>,
     #[schemars(range(max = crate::MAX_SAFE_INTEGER))]
     pub size: u64,
     pub modified_at: Option<Timestamp>,
@@ -131,6 +139,10 @@ pub struct FileContent {
     pub encoding: TextEncoding,
     pub newline: NewlineStyle,
     pub has_bom: bool,
+    /// Native settings cannot be changed even in a shared writable root.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub read_only: Option<bool>,
     pub modified_at: Option<Timestamp>,
     #[schemars(range(max = crate::MAX_SAFE_INTEGER))]
     pub size: u64,

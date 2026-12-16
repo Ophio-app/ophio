@@ -6,4 +6,8 @@ export type DirListing = { root_id: LibraryRootId,
 /**
  * Root-relative directory, "/"-separated, "" for the root.
  */
-dir: string, entries: Array<DirEntry>, };
+dir: string, 
+/**
+ * Native settings cannot be changed even in a shared writable root.
+ */
+read_only?: boolean, entries: Array<DirEntry>, };

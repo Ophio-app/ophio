@@ -41,7 +41,7 @@ const set = (sessionId: string, next: HandOff | null) =>
   });
 
 /** Why this device can't hand a command to a computer-use agent now, or null. */
-export function handOffBlocker(online: boolean, projectId: string | null, caps: HostCapabilities | null, grants: Grants | null): string | null {
+function handOffBlocker(online: boolean, projectId: string | null, caps: HostCapabilities | null, grants: Grants | null): string | null {
   if (!online) return "Reconnect to the computer to hand this to an agent.";
   if (!grants?.tasks || !grants.computer_use || !grants.view || !grants.control_input) return "This device doesn’t have permission to start computer use.";
   if (caps?.computer_use.state !== "available") {

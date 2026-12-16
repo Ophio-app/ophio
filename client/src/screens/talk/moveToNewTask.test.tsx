@@ -85,3 +85,15 @@ it("carrying words to the new-task draft keeps a start whose answer was lost", a
   expect(started()).toBe(1);
   expect(received.mock.calls.some(([env]) => env.body.command === "create_task" && env.body.prompt === later)).toBe(true);
 });
+
+it("carrying a draft to a new task takes its attached files with the words", async () => {
+  const file = { key: "f1", name: "notes.txt", size: 12, mediaType: "text/plain", blobKey: "b1" };
+  app.ui.saveDraft(ids.pTide, ids.tReadme, { text: later, files: [file] });
+  app.ui.selectTask(ids.pTide, ids.tReadme);
+  render(<AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: 0, active: true, route: { screen: "talk" } }}><Talk route={{ screen: "talk" }} /></RouteProvider></AppProvider>);
+  await tick(900);
+  fireEvent.click(screen.getByRole("button", { name: "Review" }));
+  await tick();
+  expect(app.ui.draft(ids.pTide, null)).toMatchObject({ text: later, files: [file] });
+  expect(app.ui.draft(ids.pTide, ids.tReadme)?.files).toBeUndefined();
+});

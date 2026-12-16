@@ -1,6 +1,6 @@
 [
  {
-  "name": "U33-1-receipt-390x844-light",
+  "name": "receipt-390x844-light-case-1",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -56,7 +56,7 @@
   ]
  },
  {
-  "name": "U33-1-receipt-390x844-dark",
+  "name": "receipt-390x844-dark-case-1",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -113,7 +113,7 @@
   "dark": true
  },
  {
-  "name": "U33-1-receipt-360x780-200-light",
+  "name": "receipt-360x780-200-light-case-1",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -170,7 +170,7 @@
   ]
  },
  {
-  "name": "U33-1-receipt-1280x800-light",
+  "name": "receipt-1280x800-light-case-1",
   "settle": 900,
   "width": 1280,
   "height": 800,
@@ -227,7 +227,7 @@
   ]
  },
  {
-  "name": "U33-2-talk-360x780-200-light",
+  "name": "talk-360x780-200-light",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -304,7 +304,7 @@
   ]
  },
  {
-  "name": "U33-2-talk-offline-360x780-200-light",
+  "name": "talk-offline-360x780-200-light",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -337,7 +337,7 @@
   ]
  },
  {
-  "name": "U33-2-talk-360x780-200-dark",
+  "name": "talk-360x780-200-dark",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -415,7 +415,7 @@
   "dark": true
  },
  {
-  "name": "U33-2-talk-offline-360x780-200-dark",
+  "name": "talk-offline-360x780-200-dark",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -449,7 +449,7 @@
   "dark": true
  },
  {
-  "name": "U33-2-talk-844x390-200-light",
+  "name": "talk-844x390-200-light",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -526,7 +526,7 @@
   ]
  },
  {
-  "name": "U33-2-talk-offline-844x390-200-light",
+  "name": "talk-offline-844x390-200-light",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -559,7 +559,7 @@
   ]
  },
  {
-  "name": "U33-2-talk-844x390-200-dark",
+  "name": "talk-844x390-200-dark",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -637,7 +637,7 @@
   "dark": true
  },
  {
-  "name": "U33-2-talk-offline-844x390-200-dark",
+  "name": "talk-offline-844x390-200-dark",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -671,7 +671,7 @@
   "dark": true
  },
  {
-  "name": "U33-2-talk-390x844-light",
+  "name": "talk-390x844-light",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -715,7 +715,7 @@
   ]
  },
  {
-  "name": "U33-2-talk-844x390-light",
+  "name": "talk-844x390-light",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -759,7 +759,7 @@
   ]
  },
  {
-  "name": "U33-2-talk-1280x800-light",
+  "name": "talk-1280x800-light",
   "settle": 900,
   "width": 1280,
   "height": 800,
@@ -804,7 +804,7 @@
   ]
  },
  {
-  "name": "U33-2-sheet-approval-360x780-200-light",
+  "name": "sheet-approval-360x780-200-light",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -849,7 +849,7 @@
   ]
  },
  {
-  "name": "U33-2-sheet-deny-360x780-200-light",
+  "name": "sheet-deny-360x780-200-light",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -914,7 +914,7 @@
   ]
  },
  {
-  "name": "U33-2-sheet-notes-360x780-200-light",
+  "name": "sheet-notes-360x780-200-light",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -963,7 +963,7 @@
   ]
  },
  {
-  "name": "U33-2-sheet-link-360x780-200-light",
+  "name": "sheet-link-360x780-200-light",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -1032,7 +1032,7 @@
   ]
  },
  {
-  "name": "U33-2-sheet-chooser-360x780-200-light",
+  "name": "sheet-chooser-360x780-200-light",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -1077,7 +1077,7 @@
   ]
  },
  {
-  "name": "U33-2-sheet-approval-360x780-200-dark",
+  "name": "sheet-approval-360x780-200-dark",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -1123,7 +1123,7 @@
   "dark": true
  },
  {
-  "name": "U33-2-sheet-deny-360x780-200-dark",
+  "name": "sheet-deny-360x780-200-dark",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -1189,7 +1189,7 @@
   "dark": true
  },
  {
-  "name": "U33-2-sheet-notes-360x780-200-dark",
+  "name": "sheet-notes-360x780-200-dark",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -1239,7 +1239,7 @@
   "dark": true
  },
  {
-  "name": "U33-2-sheet-link-360x780-200-dark",
+  "name": "sheet-link-360x780-200-dark",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -1309,7 +1309,7 @@
   "dark": true
  },
  {
-  "name": "U33-2-sheet-chooser-360x780-200-dark",
+  "name": "sheet-chooser-360x780-200-dark",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -1355,7 +1355,7 @@
   "dark": true
  },
  {
-  "name": "U33-2-sheet-approval-844x390-200-light",
+  "name": "sheet-approval-844x390-200-light",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -1400,7 +1400,7 @@
   ]
  },
  {
-  "name": "U33-2-sheet-deny-844x390-200-light",
+  "name": "sheet-deny-844x390-200-light",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -1465,7 +1465,7 @@
   ]
  },
  {
-  "name": "U33-2-sheet-notes-844x390-200-light",
+  "name": "sheet-notes-844x390-200-light",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -1514,7 +1514,7 @@
   ]
  },
  {
-  "name": "U33-2-sheet-link-844x390-200-light",
+  "name": "sheet-link-844x390-200-light",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -1583,7 +1583,7 @@
   ]
  },
  {
-  "name": "U33-2-sheet-chooser-844x390-200-light",
+  "name": "sheet-chooser-844x390-200-light",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -1628,7 +1628,7 @@
   ]
  },
  {
-  "name": "U33-2-sheet-approval-844x390-200-dark",
+  "name": "sheet-approval-844x390-200-dark",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -1674,7 +1674,7 @@
   "dark": true
  },
  {
-  "name": "U33-2-sheet-deny-844x390-200-dark",
+  "name": "sheet-deny-844x390-200-dark",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -1740,7 +1740,7 @@
   "dark": true
  },
  {
-  "name": "U33-2-sheet-notes-844x390-200-dark",
+  "name": "sheet-notes-844x390-200-dark",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -1790,7 +1790,7 @@
   "dark": true
  },
  {
-  "name": "U33-2-sheet-link-844x390-200-dark",
+  "name": "sheet-link-844x390-200-dark",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -1860,7 +1860,7 @@
   "dark": true
  },
  {
-  "name": "U33-2-sheet-chooser-844x390-200-dark",
+  "name": "sheet-chooser-844x390-200-dark",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -1906,7 +1906,7 @@
   "dark": true
  },
  {
-  "name": "U33-2-sheet-approval-390x844-light",
+  "name": "sheet-approval-390x844-light",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -1934,7 +1934,7 @@
   ]
  },
  {
-  "name": "U33-2-sheet-approval-844x390-light",
+  "name": "sheet-approval-844x390-light",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -1962,7 +1962,7 @@
   ]
  },
  {
-  "name": "U33-2-sheet-approval-1280x800-light",
+  "name": "sheet-approval-1280x800-light",
   "settle": 900,
   "width": 1280,
   "height": 800,
@@ -1991,7 +1991,7 @@
   ]
  },
  {
-  "name": "U33-2-terminal-844x390-200-light",
+  "name": "terminal-844x390-200-light",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -2032,7 +2032,7 @@
   ]
  },
  {
-  "name": "U33-2-terminal-844x390-200-dark",
+  "name": "terminal-844x390-200-dark",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -2074,7 +2074,7 @@
   "dark": true
  },
  {
-  "name": "U33-2-terminal-844x390-light",
+  "name": "terminal-844x390-light",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -2094,7 +2094,7 @@
   ]
  },
  {
-  "name": "U33-2-receipt-steps-360x780-200-light",
+  "name": "receipt-steps-360x780-200-light",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -2139,7 +2139,7 @@
   ]
  },
  {
-  "name": "U33-2-task-rows-360x780-200-light",
+  "name": "task-rows-360x780-200-light",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -2168,7 +2168,7 @@
   ]
  },
  {
-  "name": "U33-2-receipt-steps-360x780-200-dark",
+  "name": "receipt-steps-360x780-200-dark",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -2214,7 +2214,7 @@
   "dark": true
  },
  {
-  "name": "U33-2-task-rows-360x780-200-dark",
+  "name": "task-rows-360x780-200-dark",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -2244,7 +2244,7 @@
   "dark": true
  },
  {
-  "name": "U33-3-mode-844x390-light",
+  "name": "mode-844x390-light",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -2320,7 +2320,7 @@
   ]
  },
  {
-  "name": "U33-3-mode-844x390-dark",
+  "name": "mode-844x390-dark",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -2397,7 +2397,7 @@
   "dark": true
  },
  {
-  "name": "U33-3-mode-844x390-200-light",
+  "name": "mode-844x390-200-light",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -2474,7 +2474,7 @@
   ]
  },
  {
-  "name": "U33-3-mode-360x780-200-light",
+  "name": "mode-360x780-200-light",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -2551,7 +2551,7 @@
   ]
  },
  {
-  "name": "U33-3-mode-1280x800-light",
+  "name": "mode-1280x800-light",
   "settle": 900,
   "width": 1280,
   "height": 800,
@@ -2628,7 +2628,7 @@
   ]
  },
  {
-  "name": "U33-4-settings-360x780-200-light",
+  "name": "settings-360x780-200-light",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -2645,7 +2645,7 @@
   ]
  },
  {
-  "name": "U33-4-settings-360x780-200-dark",
+  "name": "settings-360x780-200-dark",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -2663,7 +2663,7 @@
   "dark": true
  },
  {
-  "name": "U33-4-settings-1280x800-light",
+  "name": "settings-1280x800-light",
   "settle": 900,
   "width": 1280,
   "height": 800,
@@ -2680,7 +2680,7 @@
   ]
  },
  {
-  "name": "U33-4-settings-1280x800-dark",
+  "name": "settings-1280x800-dark",
   "settle": 900,
   "width": 1280,
   "height": 800,
@@ -2698,7 +2698,7 @@
   "dark": true
  },
  {
-  "name": "U33-5-readiness-390x844-light",
+  "name": "readiness-390x844-light",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -2742,7 +2742,7 @@
   ]
  },
  {
-  "name": "U33-5-readiness-390x844-dark",
+  "name": "readiness-390x844-dark",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -2787,7 +2787,7 @@
   "dark": true
  },
  {
-  "name": "U33-5-readiness-360x780-200-light",
+  "name": "readiness-360x780-200-light",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -2832,7 +2832,7 @@
   ]
  },
  {
-  "name": "U33-5-readiness-844x390-light",
+  "name": "readiness-844x390-light",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -2876,7 +2876,7 @@
   ]
  },
  {
-  "name": "U33-6-receipt-360x780-200-light",
+  "name": "receipt-360x780-200-light-case-2",
   "settle": 900,
   "width": 360,
   "height": 780,
@@ -2913,7 +2913,7 @@
   ]
  },
  {
-  "name": "U33-6-receipt-390x844-light",
+  "name": "receipt-390x844-light-case-2",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -2949,7 +2949,7 @@
   ]
  },
  {
-  "name": "U33-6-receipt-390x844-dark",
+  "name": "receipt-390x844-dark-case-2",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -2986,7 +2986,7 @@
   "dark": true
  },
  {
-  "name": "U33-6-receipt-844x390-light",
+  "name": "receipt-844x390-light",
   "settle": 900,
   "width": 844,
   "height": 390,
@@ -3022,7 +3022,7 @@
   ]
  },
  {
-  "name": "U33-6-receipt-1280x800-light",
+  "name": "receipt-1280x800-light-case-2",
   "settle": 900,
   "width": 1280,
   "height": 800,
@@ -3059,7 +3059,7 @@
   ]
  },
  {
-  "name": "U33-7-previews-390x844-light",
+  "name": "previews-390x844-light",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -3087,7 +3087,7 @@
   ]
  },
  {
-  "name": "U33-7-work-390x844-light",
+  "name": "work-390x844-light",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -3107,7 +3107,7 @@
   ]
  },
  {
-  "name": "U33-7-talk-390x844-dark",
+  "name": "talk-390x844-dark",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -3128,7 +3128,7 @@
   "dark": true
  },
  {
-  "name": "U33-7-how-to-send-390x844-light",
+  "name": "how-to-send-390x844-light",
   "settle": 900,
   "width": 390,
   "height": 844,
@@ -3156,7 +3156,7 @@
   ]
  },
  {
-  "name": "U33-7-desktop-hint-390x844-light",
+  "name": "desktop-hint-390x844-light",
   "settle": 900,
   "width": 390,
   "height": 844,

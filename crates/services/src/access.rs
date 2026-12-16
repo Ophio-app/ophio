@@ -235,7 +235,15 @@ impl CompanionHub {
                 was_unrestricted,
             ))
         })?;
-        let result = if needs_writer {
+        let helpers_lose_writes = self.model_helpers_lose_writes(run_id, &reach);
+        if helpers_lose_writes {
+            // Deny new helper calls and signal those already admitted before
+            // waiting for either the parent or the helpers to stop.
+            self.close_model_helpers(run_id);
+        }
+        let result = if helpers_lose_writes {
+            Applied::NeedsRestart("The turn's helpers need to drop project write access.".into())
+        } else if needs_writer {
             // Never grant live write access without reserving the project.
             // The next turn either claims it or snapshots its current holder.
             Applied::NeedsRestart(
@@ -253,21 +261,50 @@ impl CompanionHub {
         };
         // Terminate, not SIGSTOP or a native interrupt: open file descriptors
         // must close before the smaller grant can be considered enforced.
-        self.write(|tx| {
-            if let Some((caller, id, _)) = &allowed {
-                crate::switch_work::settle_allowed(
-                    tx,
-                    *id,
-                    caller.principal,
-                    self.inner.clock.now(),
-                )?;
+        // A goal's turn ended here carries on in the fresh one: its end
+        // waits for that, and is acted on once this is over.
+        let mut restart = None;
+        let stop_parent = async {
+            let marked = self.write(|tx| {
+                if let Some((caller, id, _)) = &allowed {
+                    crate::switch_work::settle_allowed(
+                        tx,
+                        *id,
+                        caller.principal,
+                        self.inner.clock.now(),
+                    )?;
+                }
+                crate::run_struggle::mark_stopped(tx, run_id)?;
+                crate::goal::Restart::mark(tx, run_id)
+            })?;
+            // Only now, with the write committed and the database free: the
+            // guard writes when dropped.
+            restart = crate::goal::Restart::after(self, marked, run_id);
+            control
+                .terminate()
+                .await
+                .map_err(|e| error(ErrorCode::NativeFailure, e.to_string()))
+        };
+        let stop_helpers = async {
+            if helpers_lose_writes {
+                self.stop_model_helpers(run_id).await
+            } else {
+                Ok(())
             }
-            tx.put("stopped", run_id, &true)
-        })?;
-        control
-            .terminate()
-            .await
-            .map_err(|e| error(ErrorCode::NativeFailure, e.to_string()))?;
+        };
+        let (parent_stopped, helpers_stopped) = tokio::join!(stop_parent, stop_helpers);
+        if let Err(mut helper_error) = helpers_stopped {
+            // The parent stop must still run. Leave unresolved helper cleanup
+            // to the old run's finalizer, without starting a replacement turn.
+            if let Err(parent_error) = parent_stopped {
+                helper_error.message.push_str(&format!(
+                    " Ophio could not confirm that the previous turn stopped: {}",
+                    parent_error.message
+                ));
+            }
+            return Err(helper_error);
+        }
+        parent_stopped?;
         tokio::time::timeout(Duration::from_secs(30), async {
             while self.inner.runs.lock().await.contains_key(&run_id) {
                 tokio::time::sleep(Duration::from_millis(10)).await;
@@ -301,7 +338,15 @@ impl CompanionHub {
             if previous.native_session.is_none() {
                 return Err(error(ErrorCode::OutcomeUnknown,"The agent ended before reporting a native session; send the request again").into());
             }
-            let next = self.new_run(tx, &mut task, command, Some(text.clone()), None, side)?;
+            // Applying access did not ask for a new run. This replacement is automatic.
+            let next = self.new_run(
+                tx,
+                &mut task,
+                crate::runs::RunTrigger::automatic(command),
+                Some(text.clone()),
+                None,
+                side,
+            )?;
             // The same request carries on: the turn is the person's if the one it replaces was.
             if crate::proposals::is_person_turn(&tx.read(), run_id)? {
                 crate::proposals::person_turn(tx, next)?;
@@ -309,10 +354,11 @@ impl CompanionHub {
             tx.put("task", task_id, &task)?;
             tx.emit(Event::TaskUpserted { task })?;
             tx.emit(Event::TimelineAppended { task_id, item: TimelineItem { seq:0, at:self.inner.clock.now(), run_id:Some(next),
-                item:TimelineBody::Note { text:"Access changed. Continuing the same agent session with the new permissions.".into() } } })?;
+                item:TimelineBody::Note { text:"Access changed. Continuing the same agent session with the new permissions.".into(), update: None } } })?;
             Ok(Some(next))
         })?;
         drop(guard);
+        drop(restart);
         if let Some(next) = next {
             self.dispatch_task(task_id, next).await?;
         }
@@ -328,13 +374,10 @@ impl CompanionHub {
         resumes: bool,
         reach: &Reach,
         scratch: bool,
+        github_held: bool,
     ) -> Result<Option<(String, ConversationAccess)>, ProtocolError> {
         let Some(access) = task.access.as_ref() else {
             return Ok(None);
-        };
-        let told: Option<ConversationAccess> = match resumes {
-            true => self.read(|r| r.get(TOLD, task.task_id))?,
-            false => None,
         };
         let project: Project = self.read(|r| r.require("project", task.project_id))?;
         let home = std::env::var_os("HOME").and_then(|home| std::fs::canonicalize(home).ok());
@@ -342,6 +385,26 @@ impl CompanionHub {
             cwd: Path::new(&project.host_path),
             home: home.as_deref(),
             scratch,
+        };
+        // A GitHub hold removes the tool for asking for access. Remind even
+        // resumed sessions: a wake can refer to work started before the hold.
+        if github_held {
+            let outside =
+                self.read(|r| r.get::<bool>(crate::github_access::UNTRUSTED, task.task_id))?;
+            let why = if outside.unwrap_or(false) {
+                "Ophio applied a safety limit to this task because it couldn't verify all GitHub content, such as a check's name or link. The protection continues on later turns."
+            } else {
+                "This GitHub task has its own access limits."
+            };
+            let reaches = reached(reach, &at);
+            let text = format!(
+                "{why} Use this turn's access, not an earlier turn's or Chat's. {reaches} Ophio tools, including access requests and reminders, are unavailable even if a reminder says otherwise. Don't work around limits, assume the person changed them or suggest changing Chat settings. Finish what you can locally. If a local check needs more access, name the check and the minimum it needs. After review, the person can run it separately or tap this task's Read and Change line under its title to adjust that permission."
+            );
+            return Ok(Some((text, access.clone())));
+        }
+        let told: Option<ConversationAccess> = match resumes {
+            true => self.read(|r| r.get(TOLD, task.task_id))?,
+            false => None,
         };
         let what = match task.conversation {
             true => "conversation",

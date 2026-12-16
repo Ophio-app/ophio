@@ -46,6 +46,36 @@ An existing configured Codex-home `skills` directory is also offered for legacy
 installations; its presence is not proof that the current native tool loads it.
 No Codex agent-definition directory is invented.
 
+## Antigravity
+
+The native CLI recognizes `GEMINI.md` and `AGENTS.md` in the Gemini home and
+its `config/` subdirectory, plus at each directory from the repository root to
+the working directory. The project chain starts at the nearest ancestor with
+a `.git` marker; without one the inspector considers only the working directory.
+Both names are shown without claiming either wins or that they are inserted into
+the prompt in the display order. Native changelogs describe deduplication of
+global paths that refer to the same file; the inspector does not follow links.
+
+Customization folders are `.agents/`, `.agent/`, `_agents/` and `_agent/`
+along the same project chain, and `config/` in the Gemini home. The native
+customization guide gives this precedence, highest first: automatic workspace
+discovery, explicit workspace manifests, automatic global discovery, bundled
+customizations, and explicit global manifests. The inspector does not resolve
+conflicts, parse manifest references, expand native rule includes or evaluate
+plugin activation. Existing Markdown rule, skill and agent definitions are
+candidates, not evidence that the agent applied them. Bundled skill copies
+under `antigravity-cli/builtin/skills/` are displayed when present but the agent
+mounts its built-ins by name, not by scanning that directory.
+
+Settings and manifests are checked for existence without reading their
+contents. Explicitly granted Antigravity Library roots expose the known JSON
+settings and manifests as editable text alongside Markdown; the same existing
+root watchers observe both formats. Other files do not acquire an Antigravity
+format classification. Revisions come from disk reads, not from native loading.
+
+Sources: [CLI configuration reference](https://antigravity.google/docs/cli/reference),
+Antigravity CLI 1.5.13's embedded customization guide and changelog.
+
 ## Authority and observations
 
 `Discovered` means readable now, `Missing` means absent, and `Unknown` covers

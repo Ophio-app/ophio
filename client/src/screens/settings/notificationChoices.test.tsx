@@ -9,6 +9,7 @@ import { AppProvider, type App } from "../../app/context";
 import { UiStore, type Route } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
+import type { PushStatus } from "../../host/link";
 import { HostSession } from "../../host/session";
 import { parseOpenRoute } from "../../platform/notifications";
 import { alertsFor, bundlesFor, withProject } from "../../platform/notificationSettings";
@@ -90,7 +91,13 @@ it("lists Settings as pages, and a link to a section opens its page", async () =
 const group = (name: string) => within(screen.getByRole("radiogroup", { name }));
 const checked = (name: string) => group(name).getAllByRole("radio").find((r) => r.getAttribute("aria-checked") === "true")?.textContent;
 
+function advertiseDigest() {
+  const capabilities = app.session.state.get().capabilities!;
+  act(() => app.session.state.set(s => ({ ...s, capabilities: { ...capabilities, features: [...new Set([...capabilities.features, "schedule_digest_v1"])] } })));
+}
+
 it("lists every type in plain words under its heading, each with Alert, Silent and Off and the recommended one marked", async () => {
+  advertiseDigest();
   show({ screen: "settings", section: "settings-notifications" }); await advance();
   for (const heading of ["This phone", "What notifies you", "Projects", "How they look", "Elsewhere"])
     expect(screen.getByRole("heading", { level: 2, name: heading })).toBeTruthy();
@@ -139,6 +146,267 @@ it("puts choices first and keeps background controls in a closed, truthful deliv
   await advance();
   expect(window.__sim!.device.alerts.settings?.enabled).toBe(false);
   expect(summary.textContent).toContain("Background delivery is off.");
+});
+
+it("has a switch, on by default, for the quiet note that alerts are paused, which flips at once", async () => {
+  show({ screen: "settings", section: "settings-notifications" }); await advance();
+  const delivery = screen.getByText("Background delivery and phone settings").closest("details")!;
+  fireEvent.click(delivery.querySelector("summary")!);
+  const toggle = screen.getByRole("checkbox", { name: "Say when alerts are paused" }) as HTMLInputElement;
+  expect(toggle.checked).toBe(true);
+  expect(screen.getByText(/can’t reach a computer for about a minute, a quiet notification says so/)).toBeTruthy();
+  fireEvent.click(toggle);
+  // On the tap, before the phone answers.
+  expect(toggle.checked).toBe(false);
+  await advance();
+  expect(window.__sim!.device.alerts.pausedNotice).toBe(false);
+  expect(toggle.checked).toBe(false);
+  expect(screen.getByText("Off: nothing says when a computer is out of reach and its notifications wait.")).toBeTruthy();
+  fireEvent.click(toggle);
+  await advance();
+  expect(window.__sim!.device.alerts.pausedNotice).toBe(true);
+  expect(toggle.checked).toBe(true);
+});
+
+it("flips the paused-note switch back, saying why, when the phone refuses it", async () => {
+  vi.spyOn(app.platform.alerts!, "pausedNotice").mockRejectedValue(new Error("The phone couldn’t save that."));
+  show({ screen: "settings", section: "settings-notifications" }); await advance();
+  fireEvent.click(screen.getByText("Background delivery and phone settings").closest("details")!.querySelector("summary")!);
+  const toggle = screen.getByRole("checkbox", { name: "Say when alerts are paused" }) as HTMLInputElement;
+  fireEvent.click(toggle);
+  await advance();
+  expect(toggle.checked).toBe(true);
+  expect(screen.getByText("The phone couldn’t save that.")).toBeTruthy();
+  expect(window.__sim!.device.alerts.pausedNotice).toBe(true);
+});
+
+it("hides the paused-note switch while alerts are off, and from an app that predates it", async () => {
+  const device = window.__sim!.device;
+  device.setAlerts({ settings: { ...device.alerts.settings!, enabled: false } });
+  show({ screen: "settings", section: "settings-notifications" }); await advance();
+  fireEvent.click(screen.getByText("Background delivery and phone settings").closest("details")!.querySelector("summary")!);
+  expect(screen.queryByRole("checkbox", { name: "Say when alerts are paused" })).toBeNull();
+  cleanup();
+  device.setAlerts({ settings: { ...device.alerts.settings!, enabled: true }, pausedNotice: undefined });
+  show({ screen: "settings", section: "settings-notifications" }); await advance();
+  fireEvent.click(screen.getByText("Background delivery and phone settings").closest("details")!.querySelector("summary")!);
+  expect(screen.getByRole("checkbox", { name: "Notify me when Øphio is closed" })).toBeTruthy();
+  expect(screen.queryByRole("checkbox", { name: "Say when alerts are paused" })).toBeNull();
+});
+
+const awayLabel = "Alerts when away";
+async function showBackgroundDelivery() {
+  show({ screen: "settings", section: "settings-notifications" });
+  await advance();
+  fireEvent.click(screen.getByText("Background delivery and phone settings"));
+}
+
+it("does not show an away alerts switch on older apps", async () => {
+  window.__sim!.device.setAlerts({ push: undefined });
+  await showBackgroundDelivery();
+  expect(screen.queryByRole("checkbox", { name: awayLabel })).toBeNull();
+});
+
+it("hides away alerts on a phone that can't use a push app", async () => {
+  const device = window.__sim!.device;
+  device.setAlerts({ push: { ...device.alerts.push!, available: false } });
+  await showBackgroundDelivery();
+  expect(screen.queryByRole("checkbox", { name: awayLabel })).toBeNull();
+});
+
+it("disables away alerts while background alerts are off and says why", async () => {
+  window.__sim!.device.setAlerts({ settings: { enabled: false, detail: "minimal" } });
+  const save = vi.spyOn(app.platform.alerts!, "push");
+  await showBackgroundDelivery();
+  const toggle = screen.getByRole("checkbox", { name: awayLabel }) as HTMLInputElement;
+  expect(toggle.checked).toBe(false);
+  expect(toggle.disabled).toBe(true);
+  expect(document.getElementById(toggle.getAttribute("aria-describedby")!)?.textContent).toBe("Turn on “Notify me when Øphio is closed” first.");
+  expect(save).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("checkbox", { name: "Notify me when Øphio is closed" }));
+  await advance();
+  expect(toggle.disabled).toBe(false);
+});
+
+it("opens the folded delivery controls directly from the away alert settings route", async () => {
+  show({ screen: "settings", section: "settings-alerts-when-away" });
+  await advance();
+  expect(screen.getByRole("heading", { name: "Notifications", level: 1 })).toBeTruthy();
+  expect(screen.getByRole("checkbox", { name: awayLabel }).closest("details")?.open).toBe(true);
+});
+
+it("explains how to set up a push app and what its server sees, and opens the public setup guide", async () => {
+  const open = vi.spyOn(app.platform, "openExternal").mockResolvedValue(undefined);
+  await showBackgroundDelivery();
+  expect(screen.getByText(/a free push app such as ntfy/)).toBeTruthy();
+  // Enough to set it up without the guide.
+  expect(screen.getByText(/install ntfy, then turn this on.*public server, ntfy\.sh, unless you set your own server.*HTTPS address/)).toBeTruthy();
+  const seen = screen.getByText(/can’t read your alerts/).textContent!;
+  expect(seen).not.toMatch(/\bonly\b/);
+  for (const part of [/when each locked message arrives and its size/, /internet address it came from/,
+    /new alert or clears one/, /how long it may wait/, /same for every message from the same computer/, /Øphio sent it/]) {
+    expect(seen).toMatch(part);
+  }
+  const guide = screen.getByRole("link", { name: "Read the setup guide" });
+  const url = "https://github.com/ophio-app/ophio/blob/main/docs/alerts-when-away.md";
+  expect(guide.getAttribute("href")).toBe(url);
+  fireEvent.click(guide);
+  expect(open).toHaveBeenCalledExactlyOnceWith(url);
+});
+
+it("links to ntfy if no push app is installed and allows enabling away alerts anyway", async () => {
+  const device = window.__sim!.device;
+  const open = vi.spyOn(app.platform, "openExternal").mockResolvedValue(undefined);
+  device.setAlerts({ push: { ...device.alerts.push!, distributors: [], distributor: null } });
+  await showBackgroundDelivery();
+  expect(screen.getByText("No push app is installed. Away alerts won’t work until you install one.")).toBeTruthy();
+  const link = screen.getByRole("link", { name: "Get ntfy" });
+  expect(link.getAttribute("href")).toBe("https://ntfy.sh/");
+  fireEvent.click(link);
+  expect(open).toHaveBeenCalledExactlyOnceWith("https://ntfy.sh/");
+  const toggle = screen.getByRole("checkbox", { name: awayLabel }) as HTMLInputElement;
+  expect(toggle.disabled).toBe(false);
+  fireEvent.click(toggle);
+  await advance();
+  expect(device.alerts.push?.on).toBe(true);
+  expect(device.alerts.push?.computers).toEqual({});
+});
+
+it("doesn't say a computer sends alerts when away while no push app is installed", async () => {
+  const device = window.__sim!.device;
+  device.setAlerts({ push: { ...device.alerts.push!, on: true, distributors: [], distributor: null,
+    computers: { [app.profile.profileId]: "working" } } });
+  await showBackgroundDelivery();
+  expect(screen.getByText("No push app is installed. Away alerts won’t work until you install one.")).toBeTruthy();
+  expect(screen.queryByRole("list", { name: "Away alerts by computer" })).toBeNull();
+  expect(screen.queryByText(/Sends alerts when away/)).toBeNull();
+});
+
+it("lets the person pick or change a push app without turning on away alerts", async () => {
+  const device = window.__sim!.device;
+  const save = vi.spyOn(app.platform.alerts!, "pushDistributor");
+  device.setAlerts({ push: { ...device.alerts.push!, distributor: null,
+    distributors: [{ id: "ntfy", name: "ntfy" }, { id: "other-app", name: "Other push app" }] } });
+  await showBackgroundDelivery();
+  const picker = within(screen.getByRole("group", { name: "Push app" }));
+  const ntfy = picker.getByRole("radio", { name: "ntfy" }) as HTMLInputElement;
+  const other = picker.getByRole("radio", { name: "Other push app" }) as HTMLInputElement;
+  expect(ntfy.checked).toBe(false);
+  expect(other.checked).toBe(false);
+  expect(screen.getByText("Choose which push app should deliver alerts.")).toBeTruthy();
+  fireEvent.click(ntfy);
+  await advance();
+  expect(save).toHaveBeenCalledExactlyOnceWith("ntfy");
+  expect(ntfy.checked).toBe(true);
+  expect(device.alerts.push?.distributor).toBe("ntfy");
+  fireEvent.click(other);
+  await advance();
+  expect(save).toHaveBeenLastCalledWith("other-app");
+  expect(other.checked).toBe(true);
+  expect(device.alerts.push?.distributor).toBe("other-app");
+  expect(device.alerts.push?.on).toBe(false);
+});
+
+it("flips away alerts at once, keeps the choice during a status read, and settles to the phone's answer", async () => {
+  const native = app.platform.alerts!;
+  const push = native.push!.bind(native);
+  const save = vi.spyOn(native, "push").mockImplementationOnce(async (on) => {
+    await new Promise((resolve) => setTimeout(resolve, 3000));
+    return push(on);
+  });
+  await showBackgroundDelivery();
+  const toggle = screen.getByRole("checkbox", { name: awayLabel }) as HTMLInputElement;
+  expect(toggle.checked).toBe(false);
+  fireEvent.click(toggle);
+  expect(save).toHaveBeenCalledWith(true);
+  expect(toggle.checked).toBe(true);
+  await advance(2000);
+  expect(window.__sim!.device.alerts.push?.on).toBe(false);
+  expect(toggle.checked).toBe(true);
+  await advance(1000);
+  expect(toggle.disabled).toBe(false);
+  expect(toggle.checked).toBe(true);
+  expect(window.__sim!.device.alerts.push).toMatchObject({ on: true, available: true, computers: { [app.profile.profileId]: "working" } });
+  expect(screen.getByText("Push app: ntfy")).toBeTruthy();
+  fireEvent.click(toggle);
+  expect(save).toHaveBeenLastCalledWith(false);
+  expect(toggle.checked).toBe(false);
+  await advance();
+  expect(toggle.checked).toBe(false);
+  expect(window.__sim!.device.alerts.push?.on).toBe(false);
+});
+
+const awayComputers = () => within(screen.getByRole("list", { name: "Away alerts by computer" }));
+
+it.each<[PushStatus, string]>([
+  ["working", "{name}: Sends alerts when away"],
+  ["waiting", "{name}: Setting up…"],
+  ["too_old", "{name} needs an update before it can send alerts this way."],
+  ["off", "Alerts when away are turned off on {name}."],
+  ["not_allowed", "{name} won’t send to your push server. It sends only to public https servers, and its owner may have limited which ones."],
+  ["refused", "Your push server refused {name}’s alerts."],
+  ["unreachable", "{name} couldn’t reach your push server."],
+  ["failed", "Your push app couldn’t set up alerts for {name}."],
+  ["other", "{name} can’t send alerts this way right now."],
+  ["new_status" as PushStatus, "{name} can’t send alerts this way right now."],
+])("explains the computer’s away alert status: %s", async (status, message) => {
+  const device = window.__sim!.device;
+  device.setAlerts({ push: { ...device.alerts.push!, on: true, computers: { [app.profile.profileId]: status } } });
+  await showBackgroundDelivery();
+  const row = within(awayComputers().getByRole("listitem"));
+  expect(row.getByRole("paragraph").textContent).toBe(message.replace("{name}", app.profile.name));
+  const updates = row.queryByRole("button", { name: "Open updates" });
+  if (status === "too_old") {
+    fireEvent.click(updates!);
+    expect(top()).toEqual({ screen: "settings", section: "settings-versions" });
+  } else expect(updates).toBeNull();
+  expect(!!row.queryByRole("button", { name: "Try again" })).toBe(["refused", "unreachable", "failed"].includes(status));
+});
+
+it("retries only the chosen computer and refreshes its status", async () => {
+  const device = window.__sim!.device;
+  const retry = vi.spyOn(app.platform.alerts!, "pushRetry");
+  const second = { ...app.profile, profileId: "other-computer", name: "Other computer" };
+  app.profiles = [...app.profiles, second];
+  device.setAlerts({ push: { ...device.alerts.push!, on: true,
+    computers: { [app.profile.profileId]: "refused", [second.profileId]: "unreachable", "not-paired": "failed" } } });
+  await showBackgroundDelivery();
+  const rows = awayComputers().getAllByRole("listitem");
+  expect(rows).toHaveLength(2);
+  fireEvent.click(within(rows[0]!).getByRole("button", { name: "Try again" }));
+  await advance();
+  expect(retry).toHaveBeenCalledExactlyOnceWith(app.profile.profileId);
+  expect(rows[0]?.textContent).toBe(`${app.profile.name}: Sends alerts when away`);
+  expect(rows[1]?.textContent).toContain("Other computer couldn’t reach your push server.");
+});
+
+it("clears a failed retry's pending state and explains the error", async () => {
+  const device = window.__sim!.device;
+  device.setAlerts({ push: { ...device.alerts.push!, on: true, computers: { [app.profile.profileId]: "failed" } } });
+  vi.spyOn(app.platform.alerts!, "pushRetry").mockImplementationOnce(async () => { throw "unavailable"; });
+  await showBackgroundDelivery();
+  const retry = awayComputers().getByRole("button", { name: "Try again" }) as HTMLButtonElement;
+  fireEvent.click(retry);
+  expect(retry.disabled).toBe(true);
+  await advance();
+  expect(retry.disabled).toBe(false);
+  expect(screen.getByText("Away alerts couldn’t be set up again.")).toBeTruthy();
+});
+
+it("flips away alerts back and shows the error if the phone refuses the change", async () => {
+  vi.spyOn(app.platform.alerts!, "push").mockRejectedValue(new Error("The phone couldn’t save that."));
+  await showBackgroundDelivery();
+  const toggle = screen.getByRole("checkbox", { name: awayLabel }) as HTMLInputElement;
+  fireEvent.click(toggle);
+  expect(toggle.checked).toBe(true);
+  await advance();
+  expect(toggle.checked).toBe(false);
+  expect(screen.getByText("The phone couldn’t save that.")).toBeTruthy();
+});
+
+it("opens the notification settings from the note that alerts are paused", () => {
+  expect(parseOpenRoute({ kind: "alerts_paused", profileId: "p1" })).toEqual({ kind: "alerts_paused", profileId: "p1" });
+  expect(parseOpenRoute({ kind: "alerts_paused" })).toBeNull();
 });
 
 it("keeps blocked notification permission visible while delivery details are closed", async () => {
@@ -221,6 +489,19 @@ it("changes a type on the tap, tells Android at once, goes back with a toast whe
   expect(checked("Merged pull requests")).toBe("Off, recommended");
   await advance(0);
   expect(device.alerts.tiers?.merged).toBe("off");
+});
+
+it("shows an independent silent digest choice only on a computer that supports it", async () => {
+  const capabilities = app.session.state.get().capabilities!;
+  act(() => app.session.state.set(s => ({ ...s, capabilities: { ...capabilities, features: capabilities.features.filter(f => f !== "schedule_digest_v1") } })));
+  show({ screen: "settings", section: "settings-notifications" }); await advance();
+  expect(screen.queryByRole("radiogroup", { name: "Morning schedule digest" })).toBeNull();
+  advertiseDigest();
+  expect(checked("Morning schedule digest")).toBe("Silent, recommended");
+  expect(checked("Finished tasks")).toBe("Off, recommended");
+  fireEvent.click(group("Morning schedule digest").getByRole("radio", { name: "Off" }));
+  await advance(0);
+  expect(window.__sim!.device.tierChanges).toEqual([{ alertType: "schedule_digest", tier: "off" }]);
 });
 
 it("keeps the choices on this device where there is no watcher, and says they apply while Øphio is open", async () => {

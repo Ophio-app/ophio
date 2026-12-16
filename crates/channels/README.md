@@ -117,7 +117,9 @@ owns deduplication. SQLite WAL with FULL synchronization atomically persists
 Telegram offsets, reply associations, button references and notification cursors.
 State includes inbound task prompts for replay and platform identity IDs; it
 contains no bot or interaction tokens. Keep it private and back it up with the
-companion. Records are currently retained indefinitely.
+companion. Button references are forgotten when a connector starts once
+they have expired or the computer has restarted since they were made; other
+records are currently retained indefinitely.
 
 ## Platform disclosure and approval policy
 
@@ -227,7 +229,8 @@ Direct dependency declarations (versions are compatible lower bounds):
 | reqwest, rustls only | 0.12.28 | Apache-2.0 OR MIT |
 | tokio-tungstenite, rustls only | 0.29.0 | MIT |
 | futures-util | 0.3.31 | Apache-2.0 OR MIT |
-| rusqlite, bundled SQLite | 0.38.0 | MIT; SQLite public domain |
+| zeroize | 1.9 | Apache-2.0 OR MIT |
+| rusqlite, bundled SQLite | 0.41.0 | MIT; SQLite public domain |
 | axum (tests) | 0.8.8 | MIT |
 | tempfile (tests) | 3.24.0 | Apache-2.0 OR MIT |
 

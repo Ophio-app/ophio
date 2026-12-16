@@ -1,0 +1,139 @@
+<!doctype html>
+<!-- SPDX-License-Identifier: Apache-2.0 -->
+<html lang="en">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Preview motion check</title>
+<style>
+  body { font: 18px sans-serif; }
+  section { background: white; color: black; }
+  button { display: block; min-height: 48px; margin: 10px; }
+  button[hidden] { display: none; }
+  iframe { display: block; width: 95%; height: 42px; }
+</style>
+<section id="stage">
+  <h1>Preview motion check</h1>
+  <pre id="readings" hidden></pre>
+  <button id="lock" hidden>Enter fullscreen and lock portrait</button>
+  <button id="unlock" hidden>Unlock page orientation</button>
+  <button id="exit" hidden>Exit page fullscreen</button>
+  <button id="navigate" hidden>Load another page</button>
+</section>
+<script>
+const mode = new URLSearchParams(location.search).get('mode');
+const frameId = new URLSearchParams(location.search).get('frame');
+const features = ['accelerometer', 'gyroscope', 'magnetometer'];
+const policy = document.permissionsPolicy ?? document.featurePolicy;
+const samples = {};
+const sensors = [];
+const state = {
+  secure: isSecureContext,
+  opaque: self.origin === 'null',
+  permissionAPI: typeof window.DeviceOrientationEvent?.requestPermission,
+  policy: policy ? Object.fromEntries(features.map(name => [name, policy.allowsFeature(name)])) : null,
+  motion: {supported: typeof DeviceMotionEvent === 'function', count: 0},
+  orientation: {supported: typeof DeviceOrientationEvent === 'function', count: 0},
+  generic: {},
+};
+addEventListener('devicemotion', event => {
+  const gravity = event.accelerationIncludingGravity;
+  state.motion.count++;
+  state.motion.values = [gravity?.x, gravity?.y, gravity?.z];
+});
+addEventListener('deviceorientation', event => {
+  state.orientation.count++;
+  state.orientation.values = [event.alpha, event.beta, event.gamma];
+});
+for (const name of ['Accelerometer', 'Gyroscope', 'Magnetometer']) {
+  const reading = state.generic[name] = {supported: typeof window[name] === 'function', count: 0};
+  if (!reading.supported) continue;
+  try {
+    const sensor = new window[name]({ frequency: 10 });
+    sensors.push(sensor);
+    sensor.addEventListener('reading', () => {
+      reading.count++;
+      reading.values = [sensor.x, sensor.y, sensor.z];
+    });
+    sensor.addEventListener('error', event => { reading.error = event.error.name; });
+    sensor.start();
+  } catch (error) { reading.error = error.name; }
+}
+const takeSample = () => ({
+  ...state, screen: screen.orientation?.type, angle: screen.orientation?.angle,
+  fullscreen: document.fullscreenElement?.id ?? null, fullscreenEnabled: document.fullscreenEnabled,
+  focused: document.hasFocus(), viewport: [innerWidth, innerHeight],
+});
+if (frameId) {
+  setInterval(() => parent.postMessage({fixture: 'preview-motion', sample: takeSample()}, '*'), 150);
+} else if (mode === 'motion') {
+  const readings = document.querySelector('#readings');
+  readings.hidden = false;
+  setInterval(() => {
+    const values = (reading) => reading?.values?.map(value => value?.toFixed(1)).join(', ') ?? 'waiting';
+    readings.textContent = 'Motion: ' + values(state.motion) + '\nOrientation: ' + values(state.orientation) +
+      '\nScreen: ' + screen.orientation?.type;
+  }, 200);
+  const frames = new Map();
+  addEventListener('message', event => {
+    const id = frames.get(event.source);
+    if (id && event.data?.fixture === 'preview-motion') {
+      samples[id] = { ...event.data.sample, messageOrigin: event.origin };
+    }
+  });
+  for (const [id, allow] of [
+    ['noAllow', ''],
+    ['standardAllow', features.join('; ')],
+    ['wildcardAllow', features.map(name => name + ' *').join('; ')],
+  ]) {
+    const frame = document.createElement('iframe');
+    frame.title = id;
+    frame.setAttribute('sandbox', 'allow-scripts');
+    if (allow) frame.setAttribute('allow', allow);
+    frame.src = '/frame/view?frame=' + id;
+    document.body.append(frame);
+    frames.set(frame.contentWindow, id);
+  }
+} else if (mode === 'orientation') {
+  const stage = document.querySelector('#stage');
+  const lock = document.querySelector('#lock');
+  const unlock = document.querySelector('#unlock');
+  const exit = document.querySelector('#exit');
+  const navigate = document.querySelector('#navigate');
+  state.navigated = new URLSearchParams(location.search).has('next');
+  navigate.addEventListener('click', () => { location.search = '?mode=orientation&next=1'; });
+  lock.hidden = false;
+  state.screenChanges = 0;
+  screen.orientation?.addEventListener('change', () => state.screenChanges++);
+  async function outcome(action) {
+    try { await action(); return 'ok'; }
+    catch (error) { return error.name; }
+  }
+  state.lockAPI = typeof screen.orientation?.lock;
+  outcome(() => screen.orientation.lock('portrait')).then(result => { state.outsideLock = result; });
+  lock.addEventListener('click', async event => {
+    const result = state.enter = {
+      trusted: event.isTrusted, activation: navigator.userActivation?.isActive, fullscreen: 'pending',
+    };
+    result.fullscreen = await outcome(() => stage.requestFullscreen());
+    if (result.fullscreen === 'ok') result.lock = await outcome(() => screen.orientation.lock('portrait'));
+  });
+  unlock.addEventListener('click', () => {
+    outcome(() => screen.orientation.unlock()).then(result => { state.unlock = result; });
+  });
+  exit.addEventListener('click', () => {
+    outcome(() => document.exitFullscreen()).then(result => { state.exit = result; });
+  });
+  document.addEventListener('fullscreenchange', () => {
+    lock.hidden = !!document.fullscreenElement;
+    unlock.hidden = exit.hidden = navigate.hidden = !document.fullscreenElement;
+  });
+}
+window.previewMotionSample = () => {
+  const targets = {};
+  for (const button of document.querySelectorAll('button:not([hidden])')) {
+    const rect = button.getBoundingClientRect();
+    targets[button.id] = [rect.x + rect.width / 2, rect.y + rect.height / 2];
+  }
+  return { top: { ...takeSample(), targets }, ...samples };
+};
+</script>
+</html>

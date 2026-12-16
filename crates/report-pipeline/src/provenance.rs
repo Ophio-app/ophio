@@ -251,36 +251,44 @@ impl std::fmt::Debug for PipelineKey {
     }
 }
 impl PipelineKey {
+    /// Loads the key from `directory`, creating it the first time. The caller
+    /// must be the only one using the directory, as the fixer is while it
+    /// holds its worker lock.
     pub fn load_or_create(directory: &Path) -> Result<Self> {
         #[cfg(unix)]
         {
-            use std::os::unix::fs::{MetadataExt, OpenOptionsExt, PermissionsExt};
+            use std::os::unix::fs::{MetadataExt, PermissionsExt};
             use std::{
                 fs::{self, OpenOptions},
-                io::{Read, Write},
+                io::Read,
             };
             use zeroize::Zeroizing;
+            let private = |found: &fs::Metadata| {
+                found.is_file()
+                    && !found.file_type().is_symlink()
+                    && found.permissions().mode() & 0o777 == 0o600
+                    && found.nlink() == 1
+            };
             let directory = directory.canonicalize()?;
             let path = directory.join("report-pipeline.ed25519");
-            let mut options = OpenOptions::new();
-            options.write(true).create_new(true).mode(0o600);
-            match options.open(&path) {
-                Ok(mut file) => {
-                    let mut bytes = Zeroizing::new([0u8; 32]);
-                    getrandom::fill(bytes.as_mut())
-                        .map_err(|_| Error::Invalid("randomness unavailable"))?;
-                    file.write_all(bytes.as_ref())?;
-                    file.sync_all()?;
+            match fs::symlink_metadata(&path) {
+                // Versions before the key was written whole wrote it in place,
+                // so a crash during that first write could leave it short.
+                // Nothing was ever signed with such a file: a key is only
+                // loaded once it is exactly 32 bytes. Replacing it loses
+                // nothing; a file of full length is never replaced.
+                Ok(found) if private(&found) && found.len() < 32 => {
+                    fs::remove_file(&path)?;
+                    create_key(&directory, &path)?;
                 }
-                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+                Ok(_) => {}
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                    create_key(&directory, &path)?;
+                }
                 Err(e) => return Err(e.into()),
             }
             let before = fs::symlink_metadata(&path)?;
-            if !before.is_file()
-                || before.file_type().is_symlink()
-                || before.permissions().mode() & 0o777 != 0o600
-                || before.nlink() != 1
-            {
+            if !private(&before) {
                 return Err(Error::Invalid(
                     "pipeline key must be a private regular 0600 file",
                 ));
@@ -325,6 +333,30 @@ impl PipelineKey {
             signature: self.0.sign(&bytes).to_bytes().to_vec(),
         })
     }
+}
+/// Writes a new key to `path` whole or not at all: it is written and synced
+/// under a temporary name first, then given its name only if nothing has
+/// that name yet, so an existing key is never replaced.
+#[cfg(unix)]
+fn create_key(directory: &Path, path: &Path) -> Result<()> {
+    use std::{io::Write, os::unix::fs::PermissionsExt};
+    use zeroize::Zeroizing;
+    let mut bytes = Zeroizing::new([0u8; 32]);
+    getrandom::fill(bytes.as_mut()).map_err(|_| Error::Invalid("randomness unavailable"))?;
+    let mut temp = tempfile::Builder::new()
+        .prefix(".report-pipeline.ed25519.")
+        .permissions(std::fs::Permissions::from_mode(0o600))
+        .tempfile_in(directory)?;
+    temp.write_all(bytes.as_ref())?;
+    temp.as_file().sync_all()?;
+    match temp.persist_noclobber(path) {
+        Ok(_) => {}
+        Err(e) if e.error.kind() == std::io::ErrorKind::AlreadyExists => return Ok(()),
+        Err(e) => return Err(e.error.into()),
+    }
+    // Keep the new name after a power cut, so the key is not made again.
+    std::fs::File::open(directory)?.sync_all()?;
+    Ok(())
 }
 pub fn verify(signed: &SignedStatement, trusted_key: [u8; 32]) -> Result<()> {
     signed.statement.validate()?;

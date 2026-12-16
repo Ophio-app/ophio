@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
+import { localNetworkChoice } from "../platform/localNetwork";
 import { Computers, PARK_AFTER_MS } from "./computers";
 import { outOfReach } from "./fleet";
 import { FakeLink, platform, profile } from "../platform/lifecycle.fixtures";
@@ -151,4 +152,64 @@ it("counts a computer trying again after it went offline as out of reach, as the
   expect(outOfReach({ state: "offline", since: 1, reason: "Offline", retryAt: null })).toBe(true);
   expect(outOfReach({ state: "failed", reason: "revoked", detail: "" })).toBe(true);
   expect(outOfReach({ state: "online", since: 1 })).toBe(false);
+});
+
+it("waits once for a shared local network choice while independent addresses connect", async () => {
+  fake.value.localNetworkNeeded = vi.fn(async addresses => addresses !== laptop.addresses);
+  fake.value.requestLocalNetwork = vi.fn(async () => "granted" as const);
+  const computers = new Computers(fake.value, [profile, spare, laptop]);
+  const release = computers.hold();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(computers.peek(profile.profileId)?.link.get().state).toBe("idle");
+  expect(computers.peek(spare.profileId)?.link.get().state).toBe("idle");
+  expect(computers.peek(laptop.profileId)?.link.get().state).toBe("online");
+  const choice = localNetworkChoice(fake.value);
+  expect(choice.get()).toBe("offer");
+  computers.peek(profile.profileId)?.reconnect("person");
+  expect(computers.peek(profile.profileId)?.link.get().state).toBe("idle");
+  expect(fake.value.requestLocalNetwork).not.toHaveBeenCalled();
+  await choice.request();
+  expect(fake.value.requestLocalNetwork).toHaveBeenCalledOnce();
+  expect(computers.peek(profile.profileId)?.link.get().state).toBe("online");
+  expect(computers.peek(spare.profileId)?.link.get().state).toBe("online");
+  release();
+  await vi.advanceTimersByTimeAsync(0);
+});
+
+it("tries without access, then reconnects a permission-blocked computer on resume only if granted", async () => {
+  let granted = false;
+  let foreground: (() => void) | undefined;
+  const open = fake.value.control;
+  const connect = vi.fn();
+  fake.value.control = id => {
+    const link = open(id) as FakeLink;
+    const original = link.connect.bind(link);
+    link.connect = () => {
+      connect();
+      if (granted) original();
+      else link.emit({ type: "state", state: { state: "failed", reason: "local_network_permission", detail: "Needed for Wi-Fi." } });
+    };
+    return link;
+  };
+  fake.value.localNetworkNeeded = vi.fn(async () => !granted);
+  fake.value.requestLocalNetwork = vi.fn(async () => "denied" as const);
+  fake.value.onForeground = fn => { foreground = fn; return () => { foreground = undefined; }; };
+  const computers = new Computers(fake.value, [profile]);
+  const release = computers.hold();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(localNetworkChoice(fake.value).get()).toBe("offer");
+  localNetworkChoice(fake.value).skip();
+  expect(connect).toHaveBeenCalledTimes(1);
+  expect(computers.peek(profile.profileId)?.link.get()).toMatchObject({ state: "failed", reason: "local_network_permission" });
+  foreground?.();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(connect).toHaveBeenCalledTimes(1);
+  granted = true;
+  foreground?.(); foreground?.();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(connect).toHaveBeenCalledTimes(2);
+  expect(computers.peek(profile.profileId)?.link.get().state).toBe("online");
+  expect(fake.value.requestLocalNetwork).not.toHaveBeenCalled();
+  release();
+  await vi.advanceTimersByTimeAsync(0);
 });

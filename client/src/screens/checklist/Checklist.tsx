@@ -12,62 +12,31 @@
 
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
-  ArrowRight, Bot, Check, ChevronDown, Clock, Copy, ExternalLink, Eye, FileDown, FolderDown, ListChecks, MessageCircleQuestion, OctagonAlert, RotateCcw, Send, Smartphone, Trash2,
+  ArrowRight, Bot, Check, ChevronDown, Clock, Copy, ExternalLink, Eye, FileDown, FolderDown, MessageCircleQuestion, OctagonAlert, RotateCcw, Send, Smartphone, Trash2,
 } from "lucide-react";
 import {
-  allItems, arranged, CHECKLIST_UPDATE, deliveryWords, DELIVER_WAIT_MS, DONE_SECTION, luminance, nextItem, ready, unanswered, waitingOnPerson, useChecklist, useFileDelivery, type Pending,
+  allItems, arranged, deliveryWords, DELIVER_WAIT_MS, DONE_SECTION, luminance, nextItem, ready, unanswered, waitingOnPerson, useFileDelivery, type Pending,
 } from "../../app/checklist";
 import { describeError, useApp, useHost } from "../../app/context";
 import { announce } from "../../design/Announcer";
 import { Button } from "../../design/Button";
 import { Pill } from "../../design/Chip";
 import { TextArea } from "../../design/Field";
-import { Empty, ListRow } from "../../design/ListRow";
-import { Markdown } from "../../design/Markdown";
+import { ListRow } from "../../design/ListRow";
+import { ExternalMarkdown, useOpenExternalLink } from "../../app/Markdown";
 import { Notice } from "../../design/Notice";
+import { PictureViewer } from "../../design/PictureViewer";
 import { Sheet } from "../../design/Sheet";
 import { toast } from "../../design/Toast";
 import { commandResult } from "../../host/commandResult";
 import { download } from "../../host/transfer";
 import type { Checklist, ChecklistFile, ChecklistItem, ChecklistNote, ChecklistStep, ChecklistTheme, Command, CommandResult, FileDeliveryView, Project } from "../../protocol/types";
-import { NotAllowed, useMay } from "../../shell/NotAllowed";
-import { Screen } from "../../shell/Screen";
+import { useMay } from "../../shell/NotAllowed";
 import { bytes } from "../library/model";
 import { saveBlob } from "../settings/helpers";
-import type { RouteProps } from "../types";
-import { RequestChecklist } from "./RequestChecklist";
 import "./checklist.css";
 
-export type SendFn = (command: Command, label: string, change?: Pending, waitMs?: number) => Promise<CommandResult | null>;
-
-export default function ChecklistScreen({ route }: RouteProps<"checklist">) {
-  const { profile } = useApp();
-  const project = useHost((s) => s.projects[route.projectId] ?? null);
-  const allowed = useMay("tasks");
-  const { list, error, reload, send, supported, online } = useChecklist(route.projectId);
-  const done = list ? allItems(list).filter((i) => i.owner !== "agent" && i.done_at !== undefined).length : 0;
-  const total = list ? allItems(list).filter((i) => i.owner !== "agent").length : 0;
-  const subtitle = [project?.name ?? profile.name, list && total > 0 && `${done} of ${total} done`].filter(Boolean).join(" · ");
-  return (
-    <Screen title={list?.title ?? "Checklist"} subtitle={subtitle} className="checklist-screen">
-      {!project ? <Notice tone="unknown">This project isn’t on {profile.name} any more.</Notice>
-        : !allowed ? <NotAllowed what="see and tick off checklists" permission="tasks" />
-          : !supported ? <Notice tone="warn" title="Update the computer">{CHECKLIST_UPDATE}</Notice>
-            : <>
-              {error && <Notice tone="unknown" action={<Button size="sm" disabled={!online} onClick={reload}>Try again</Button>}>{error}</Notice>}
-              {list === undefined && !error && (online
-                ? <div className="screen__loading" aria-busy="true" aria-label="Reading the checklist" />
-                : <Notice tone="unknown">Connect to {profile.name} to read the checklist.</Notice>)}
-              {list === null && (
-                <Empty icon={ListChecks} title="No checklist yet" action={<RequestChecklist project={project} />}>
-                  When an agent needs you to do something yourself, such as sign in, make a key or choose, it goes here with every step. Ask an agent for one now.
-                </Empty>
-              )}
-              {list && <ChecklistBody list={list} project={project} send={send} focus={route.itemId} />}
-            </>}
-    </Screen>
-  );
-}
+type SendFn = (command: Command, label: string, change?: Pending, waitMs?: number) => Promise<CommandResult | null>;
 
 const FONTS: Record<NonNullable<ChecklistTheme["font"]>, string> = {
   sans: "var(--font-ui)",
@@ -79,7 +48,7 @@ const FONTS: Record<NonNullable<ChecklistTheme["font"]>, string> = {
 /** The project's look, laid over Øphio's: the accent fills what is the
  * person's to tap, with text on it in whichever of white or near-black
  * reads, and the surface only behind the heading, in the scheme it suits. */
-export function themeStyle(theme: ChecklistTheme | undefined): { style?: CSSProperties; className: string } {
+function themeStyle(theme: ChecklistTheme | undefined): { style?: CSSProperties; className: string } {
   const accent = luminance(theme?.accent);
   if (!theme || accent === null) return { className: "checklist" };
   const style: Record<string, string> = {
@@ -295,7 +264,7 @@ export function ChecklistEntry({ list, project, item, send, focus, projectLabel,
     headRef={(el) => { head.current = el; }} projectLabel={projectLabel} theme={theme} canGo={!!onGo} />;
 }
 
-export function ChecklistItemFold({ item, list, project, send, delivery, open, onToggle, onFinished, onReopened, onGo, headRef, projectLabel, theme, waitedOn = false, canGo = true }: {
+function ChecklistItemFold({ item, list, project, send, delivery, open, onToggle, onFinished, onReopened, onGo, headRef, projectLabel, theme, waitedOn = false, canGo = true }: {
   item: ChecklistItem; list: Checklist; project: Project; send: SendFn; delivery: FileDeliveryView | null;
   open: boolean; onToggle: () => void; onFinished: () => void; onReopened?: () => void; onGo: (id: string) => void; headRef: (el: HTMLElement | null) => void; projectLabel?: ReactNode; theme?: ReturnType<typeof themeStyle>; waitedOn?: boolean; canGo?: boolean;
 }) {
@@ -409,9 +378,8 @@ function dueWords(due: string): string {
 }
 
 function Step({ step, n, projectId, delivery, onTick, readOnly = false }: { step: ChecklistStep; n: number; projectId: string; delivery: FileDeliveryView | null; onTick: (done: boolean) => void; readOnly?: boolean }) {
-  const { platform } = useApp();
+  const open = useOpenExternalLink();
   const done = step.done_at !== undefined;
-  const open = (url: string) => void platform.openExternal(url).catch(() => toast("That page didn’t open. Copy it instead.", { tone: "stop" }));
   return (
     <li className={`cl-step${done ? " is-done" : ""}`}>
       {readOnly ? <span className="cl-step__marker" aria-label={`Step ${n}${done ? ", done" : ""}`}>
@@ -421,21 +389,22 @@ function Step({ step, n, projectId, delivery, onTick, readOnly = false }: { step
         {done ? <Check aria-hidden size={14} strokeWidth={3} /> : <span aria-hidden>{n}</span>}
       </button>}
       <div className="cl-step__body">
-        <Markdown className="cl-step__text" text={step.text} onLink={open} />
+        <ExternalMarkdown className="cl-step__text" text={step.text} />
         {step.url && (
           <Button size="sm" icon={ExternalLink} className="cl-step__link" onClick={() => open(step.url!)}>
             Open {hostOf(step.url)}
           </Button>
         )}
         {step.copy && <CopyBox text={step.copy} />}
-        {step.file && <FileBox file={step.file} projectId={projectId} delivery={delivery} />}
+        {/* Another file under the same step starts afresh, not with the last one's download. */}
+        {step.file && <FileBox key={step.file.sha256} file={step.file} projectId={projectId} delivery={delivery} />}
       </div>
     </li>
   );
 }
 
 /** Where a link goes, as a person reads it: the site's name, or the address. */
-export function hostOf(url: string): string {
+function hostOf(url: string): string {
   try {
     const u = new URL(url);
     if (u.protocol === "mailto:") return `email to ${u.pathname}`;
@@ -491,7 +460,6 @@ function FileBox({ file, projectId, delivery }: { file: ChecklistFile; projectId
   const [error, setError] = useState<string | null>(null);
   const [shown, setShown] = useState<{ url: string; text?: string } | null>(null);
   const [broken, setBroken] = useState(false);
-  const [actual, setActual] = useState(false);
   // Open and Save share one download.
   const fetched = useRef<Blob | null>(null);
   const transfers = useMay("transfers");
@@ -510,7 +478,7 @@ function FileBox({ file, projectId, delivery }: { file: ChecklistFile; projectId
     try {
       const blob = await take();
       const text = kind === "text" ? await blob.text() : undefined;
-      setBroken(false); setActual(false);
+      setBroken(false);
       setShown({ url: URL.createObjectURL(blob), text });
     } catch (e) {
       setError(describeError(e, profile.name));
@@ -560,7 +528,7 @@ function FileBox({ file, projectId, delivery }: { file: ChecklistFile; projectId
       </div>
       {!transfers && !elsewhere && <p className="cl-file__note">This phone may not take files. Allow it Transfers in Settings › Connections, or choose another place in Where files go.</p>}
       {error && !shown && <Notice tone="stop" className="cl-file__error">{error}</Notice>}
-      <Sheet open={!!shown} onClose={() => setShown(null)} title={file.name} subtitle={bytes(file.size)} size="full" className="cl-viewer"
+      <Sheet open={!!shown} onClose={() => setShown(null)} title={file.name} subtitle={bytes(file.size)} size="full" className={kind === "image" && !broken ? "cl-viewer picture-viewer-sheet" : "cl-viewer"}
         footer={<div className="cl-viewer__foot">
           {error && <Notice tone="stop">{error}</Notice>}
           {got && <p className="fine" role="status">{got}</p>}
@@ -569,11 +537,7 @@ function FileBox({ file, projectId, delivery }: { file: ChecklistFile; projectId
         {shown && (broken ? <Notice tone="warn">Ophio can’t show this file. Save it to this phone to open it in another app.</Notice>
           : kind === "text" ? <pre className="cl-viewer__text">{shown.text}</pre>
           : kind === "video" ? <video className="cl-viewer__media" src={shown.url} controls playsInline onError={() => setBroken(true)} />
-          : <div className={`cl-viewer__frame${actual ? " is-actual" : ""}`}>
-              <button type="button" className="cl-viewer__zoom" aria-label={actual ? "Fit to the screen" : "Show at full size"} onClick={() => setActual((a) => !a)}>
-                <img className="cl-viewer__media" src={shown.url} alt={file.name} onError={() => setBroken(true)} />
-              </button>
-            </div>)}
+          : <PictureViewer src={shown.url} alt={file.name} onError={() => setBroken(true)} />)}
       </Sheet>
     </div>
   );
@@ -635,7 +599,7 @@ function Notes({ notes }: { notes?: ChecklistNote[] }) {
       {notes.map((n) => (
         <li key={n.note_id} className={`cl-note cl-note--${n.from}`}>
           <span className="cl-note__who">{n.from === "person" ? "You asked" : "The agent"}</span>
-          <Markdown className="cl-note__text" text={n.text} />
+          <ExternalMarkdown className="cl-note__text" text={n.text} />
         </li>
       ))}
       {waiting && <li className="cl-note cl-note--wait">The agent answers here. You can go on with the checklist meanwhile.</li>}

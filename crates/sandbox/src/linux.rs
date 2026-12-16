@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::{
-    error,
-    history::History,
+    antigravity, antigravity_sign_in, error,
+    history::{History, HistoryOutcome},
     own::{self, OwnSettings},
     program,
     proxy::{Policy, Proxy},
@@ -17,13 +17,17 @@ use ports::{
 };
 use protocol::capability::HarnessKind;
 use std::{
+    collections::HashMap,
     ffi::OsString,
     fs::File,
     io::{self, Write},
     net::{SocketAddr, TcpStream},
     os::{
         fd::AsRawFd,
-        unix::{fs::FileExt, net::UnixStream},
+        unix::{
+            fs::{FileExt, OpenOptionsExt},
+            net::UnixStream,
+        },
     },
     path::{Path, PathBuf},
     process::Command,
@@ -35,8 +39,17 @@ use std::{
 struct Run {
     reach: Reach,
     history: Option<History>,
+    history_diverged_on_finish: bool,
     session: Option<String>,
     namespaces: Option<sys::Namespaces>,
+    /// The candidates that can change during a turn, each held by the
+    /// folder it is mounted in (see [`sys::Namespaces::pin`]), or why it
+    /// couldn't be.
+    pinned: HashMap<PathBuf, io::Result<sys::Pinned>>,
+    /// The candidates with another of the sandbox's own mounts inside, as
+    /// the agent's settings folder or a program bound read-only under Home.
+    /// Those keep their own access, so these change only with a restart.
+    holding: Vec<PathBuf>,
     wrapped: bool,
     prepared: bool,
     restart: bool,
@@ -45,17 +58,115 @@ struct Run {
 pub(crate) struct LinuxSandbox {
     spec: SandboxSpec,
     shim: PathBuf,
+    /// The shim the computer runs to connect into the sandbox, held open:
+    /// see [`LinuxSandbox::holding_shim`].
+    held_shim: Arc<File>,
     disk: Option<Arc<crate::DiskBudget>>,
+    helper: bool,
     proxy: Option<Proxy>,
     relay: Option<Relay>,
-    native: Option<tempfile::TempDir>,
+    native: Option<Native>,
     info: File,
     gate_read: UnixStream,
     gate_write: Mutex<UnixStream>,
     run: Mutex<Run>,
     /// Where the agent's own settings are, once its command is built.
     own: Mutex<Option<OwnSettings>>,
+    /// The sign-in this run was given, carried back once it ends.
+    sign_in: Mutex<Option<crate::sign_in::Given>>,
+    /// Antigravity's copy of the person's Google sign-in, removed once the
+    /// run ends: see [`crate::antigravity_sign_in`].
+    google_sign_in: Mutex<Option<PathBuf>>,
+    /// A helper's copy of its sign-in as the run left it, kept open from the
+    /// end of the run so a renewal saved there is cleared from its answer.
+    helper_left: Mutex<Option<io::Result<Option<File>>>>,
+    /// Every sign-in a helper's copy held while it ran: see
+    /// [`crate::sign_in::Given::held`].
+    helper_held: Mutex<Vec<Vec<u8>>>,
+    /// What an Antigravity helper was given of the person's Google sign-in,
+    /// in a file with no name, so its answer can be cleared of it after the
+    /// copy the run saw is gone.
+    google_given: Mutex<Option<File>>,
 }
+
+/// The settings folder of an agent that keeps no history of its own here.
+#[derive(Debug)]
+enum Native {
+    /// A relayed or offline run's, removed with its sandbox.
+    Run(tempfile::TempDir),
+    /// A managed helper's, `native` in its state folder, like a chat's: its
+    /// copy of a sign-in, and a renewal saved there, is where [`settle`]
+    /// finds it, and stays until the state folder is settled and removed by
+    /// its owner, not with the sandbox, so a renewal that couldn't go back
+    /// yet isn't lost.
+    Helper(PathBuf),
+}
+
+impl Native {
+    fn path(&self) -> &Path {
+        match self {
+            Native::Run(folder) => folder.path(),
+            Native::Helper(folder) => folder,
+        }
+    }
+}
+
+/// A file with no name anywhere, in memory, holding `bytes`, read from the
+/// start: what a helper's answer is cleared of, kept so that nothing on disk,
+/// its state folder removed or not, is needed to read it.
+fn unnamed(bytes: &[u8]) -> io::Result<File> {
+    let mut file = sys::memory_file(c"ophio-helper-sign-in")?;
+    file.write_all(bytes)?;
+    io::Seek::rewind(&mut file)?;
+    Ok(file)
+}
+
+/// A run that never started, failed to, or ended in a way that skipped
+/// [`Sandbox::finished`] (a panic, or its start given up on) leaves no copy
+/// of the person's Google sign-in behind.
+impl Drop for LinuxSandbox {
+    fn drop(&mut self) {
+        self.remove_google_sign_in();
+    }
+}
+
+/// Removes what runs which never finished left of the person's sign-ins in
+/// the sandbox state folders under `states`: copies of the Google sign-in,
+/// the private folders its renewal used, and copies of a Claude Code or
+/// Codex sign-in, whose renewal goes back first by the rule the next run in
+/// the conversation would use (see [`crate::sign_in::settle`]). A state
+/// folder is one of Øphio's own, so a link in one is removed, never followed.
+pub(crate) fn sweep(states: &Path) {
+    let Ok(entries) = std::fs::read_dir(states) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        if !entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            continue;
+        }
+        if let Err(e) = settle(&entry.path()) {
+            tracing::warn!(error = %e, "couldn't settle a limited chat's sign-in left by a run that never finished");
+        }
+    }
+}
+
+/// [`sweep`] for one state folder, `state`, a chat's or a managed helper's.
+/// The error is a renewal that couldn't go back yet, which stays.
+pub(crate) fn settle(state: &Path) -> io::Result<()> {
+    let copy = state.join("native").join(antigravity_sign_in::FILE);
+    match crate::sign_in::remove(&copy) {
+        Ok(()) => {}
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => {
+            tracing::warn!(error = %e, "couldn't remove a stale copy of a Google sign-in");
+        }
+    }
+    antigravity_sign_in::sweep(state);
+    crate::sign_in::settle(state)
+}
+
+/// How often a run's sign-in and the person's are brought into step.
+const SIGN_IN_STEP: Duration = Duration::from_secs(1);
 
 pub fn runtime_paths() -> &'static [&'static str] {
     &[
@@ -114,19 +225,65 @@ fn level(reach: &Reach, cwd: &Path, path: &Path) -> u8 {
 }
 
 impl LinuxSandbox {
+    /// Runs `held`, the shim as it was when the companion started, when the
+    /// computer connects into this sandbox, rather than whatever is at the
+    /// shim's path by then. An agent that may write a folder above the shim
+    /// can't change the shim itself, which the sandbox holds read-only, but
+    /// it can rename that folder on the disk and put a program of its own
+    /// where the shim was, which the computer would run outside the sandbox.
+    pub(crate) fn holding_shim(mut self, held: Option<Arc<File>>) -> Self {
+        if let Some(held) = held {
+            self.held_shim = held;
+        }
+        self
+    }
     #[cfg(test)]
     pub(crate) fn new(spec: SandboxSpec, shim: PathBuf) -> Result<Self, HarnessError> {
         Self::with_disk_budget(spec, shim, None)
     }
-    pub(crate) fn with_disk_budget(
-        mut spec: SandboxSpec,
+    pub(crate) fn helper(
+        spec: SandboxSpec,
         shim: PathBuf,
         disk: Option<Arc<crate::DiskBudget>>,
     ) -> Result<Self, HarnessError> {
-        if !matches!(spec.harness, HarnessKind::ClaudeCode | HarnessKind::Codex) {
+        if spec.offline
+            || spec.reach.whole_read
+            || spec.reach.whole_write
+            || (!spec.reach.write.is_empty() && spec.reach.write.as_slice() != [spec.cwd.as_path()])
+            || !spec.reach.read.is_empty()
+            || spec.reach.internet
+            || spec.reach.local_network
+            || !spec.given.is_empty()
+            || !spec.always.is_empty()
+            || !spec.programs.is_empty()
+            || !spec.candidates.is_empty()
+            || spec.on_blocked.is_some()
+            || spec.relay.is_some()
+        {
             return Err(error(
-                "only Claude Code and Codex provider policies are supported",
+                "helpers require a fresh sandbox limited to the project with no additional grants",
             ));
+        }
+        Self::build_profile(spec, shim, disk, true)
+    }
+    pub(crate) fn with_disk_budget(
+        spec: SandboxSpec,
+        shim: PathBuf,
+        disk: Option<Arc<crate::DiskBudget>>,
+    ) -> Result<Self, HarnessError> {
+        Self::build_profile(spec, shim, disk, false)
+    }
+    fn build_profile(
+        mut spec: SandboxSpec,
+        shim: PathBuf,
+        disk: Option<Arc<crate::DiskBudget>>,
+        helper: bool,
+    ) -> Result<Self, HarnessError> {
+        if !matches!(
+            spec.harness,
+            HarnessKind::ClaudeCode | HarnessKind::Codex | HarnessKind::Antigravity
+        ) {
+            return Err(error("unsupported provider"));
         }
         spec.cwd = canonical(&spec.cwd)?;
         spec.reach = normalize(spec.reach)?;
@@ -165,9 +322,11 @@ impl LinuxSandbox {
         }
         let shim = canonical(&shim)?;
         if let Some(relay) = &mut spec.relay {
-            if (relay.provider == RelayProvider::Anthropic)
-                != (spec.harness == HarnessKind::ClaudeCode)
-            {
+            if !matches!(
+                (spec.harness, relay.provider),
+                (HarnessKind::ClaudeCode, RelayProvider::Anthropic)
+                    | (HarnessKind::Codex, RelayProvider::OpenAi)
+            ) {
                 return Err(error("relay provider does not match the harness"));
             }
             if spec.reach.whole_read || spec.reach.whole_write {
@@ -199,13 +358,23 @@ impl LinuxSandbox {
             .map(|relay| Relay::start(&spec.state, relay))
             .transpose()
             .map_err(error)?;
-        let native = if relay.is_some() || spec.offline {
-            Some(
+        let native = if helper {
+            // A helper's state folder is its own and fresh, so there is
+            // nothing here yet; anything that is refuses it.
+            use std::os::unix::fs::DirBuilderExt;
+            let folder = spec.state.join("native");
+            std::fs::DirBuilder::new()
+                .mode(0o700)
+                .create(&folder)
+                .map_err(error)?;
+            Some(Native::Helper(folder))
+        } else if relay.is_some() || spec.offline {
+            Some(Native::Run(
                 tempfile::Builder::new()
                     .prefix("relay-native-")
                     .tempdir_in(&spec.state)
                     .map_err(error)?,
-            )
+            ))
         } else {
             None
         };
@@ -226,15 +395,20 @@ impl LinuxSandbox {
         let run = Run {
             reach: spec.reach.clone(),
             history: None,
+            history_diverged_on_finish: false,
             session: None,
             namespaces: None,
+            pinned: HashMap::new(),
+            holding: Vec::new(),
             wrapped: false,
             prepared: false,
             restart: false,
         };
         Ok(Self {
             disk,
+            helper,
             spec,
+            held_shim: Arc::new(File::open(&shim).map_err(error)?),
             shim,
             proxy,
             relay,
@@ -244,12 +418,56 @@ impl LinuxSandbox {
             gate_write: Mutex::new(gate_write),
             run: Mutex::new(run),
             own: Mutex::new(None),
+            sign_in: Mutex::new(None),
+            google_sign_in: Mutex::new(None),
+            helper_left: Mutex::new(None),
+            helper_held: Mutex::new(Vec::new()),
+            google_given: Mutex::new(None),
         })
     }
+    fn wrap_history(
+        &self,
+        request: WrapRequest<'_>,
+        fork: Option<&str>,
+    ) -> Result<Wrapped, HarnessError> {
+        let mut run = self.run.lock().unwrap();
+        if run.wrapped {
+            return Err(error("a sandbox is single-use; create one per run"));
+        }
+        let (wrapped, history) = self.build(request, &run.reach, fork)?;
+        run.holding = (self.spec.candidates.iter())
+            .filter(|p| holds_mounts(&wrapped.args, p))
+            .cloned()
+            .collect();
+        run.history = history;
+        run.wrapped = true;
+        Ok(wrapped)
+    }
+
     fn build(
         &self,
         request: WrapRequest<'_>,
         reach: &Reach,
+        fork: Option<&str>,
+    ) -> Result<(Wrapped, Option<History>), HarnessError> {
+        self.build_with_env(
+            request,
+            reach,
+            fork,
+            |key| std::env::var(key).ok(),
+            crate::sys::sockets_can_be_shut(),
+        )
+    }
+    /// [`Self::build`], with `host_env` for Øphio's environment and
+    /// `shut_sockets` for whether the kernel can keep the agent from the
+    /// Unix sockets made outside the sandbox.
+    fn build_with_env(
+        &self,
+        request: WrapRequest<'_>,
+        reach: &Reach,
+        fork: Option<&str>,
+        host_env: impl Fn(&str) -> Option<String>,
+        shut_sockets: bool,
     ) -> Result<(Wrapped, Option<History>), HarnessError> {
         let env = |key: &str| {
             request
@@ -259,7 +477,7 @@ impl LinuxSandbox {
                 .rev()
                 .find(|(k, _)| k == key)
                 .map(|(_, v)| v.clone())
-                .or_else(|| std::env::var(key).ok())
+                .or_else(|| host_env(key))
         };
         let home = canonical(&PathBuf::from(
             env("HOME").ok_or_else(|| error("HOME is required"))?,
@@ -271,11 +489,15 @@ impl LinuxSandbox {
             HarnessKind::Codex => env("CODEX_HOME")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".codex")),
+            HarnessKind::Antigravity => home.join(antigravity::HOME_DIR),
             _ => return Err(error("unsupported provider")),
         };
         let host_config = config;
         let config = if self.native.is_some() {
             PathBuf::from("/run/ophio-provider")
+        } else if fork.is_some() {
+            sys::folder(&host_config).map_err(error)?;
+            host_config.clone()
         } else {
             // The agent makes its settings folder on first use; a sandboxed
             // first use needs it to exist already, so it is made here, owner-only.
@@ -290,11 +512,33 @@ impl LinuxSandbox {
             canonical(&host_config)?
         };
         let mut private = private_paths(&home)?;
+        private.push(self.spec.state.clone());
         private.extend(self.spec.private.iter().cloned());
+        if self.helper {
+            if request.resume.is_some() || !request.env.0.is_empty() {
+                return Err(error(
+                    "helpers cannot inherit settings or resume the parent's session",
+                ));
+            }
+            // The only extra files the native adapters can supply are their
+            // generated empty tool manifest and local settings overrides.
+            if request.visible.iter().any(|path| !helper_config_file(path)) {
+                return Err(error("helpers cannot mount additional files"));
+            }
+            // A project must not be an alias for a broad filesystem grant.
+            // In particular, do not mount the real home and try to find all
+            // other credentials, sockets, and configuration files under it.
+            if home.starts_with(&self.spec.cwd) {
+                return Err(error(
+                    "helpers need a project folder smaller than the home folder",
+                ));
+            }
+        }
         // A home grant must not expose the other provider's conversations.
         for path in [
             home.join(".claude"),
             home.join(".codex"),
+            home.join(antigravity::HOME_DIR),
             env("CLAUDE_CONFIG_DIR")
                 .map(PathBuf::from)
                 .unwrap_or_else(|| home.join(".claude")),
@@ -312,6 +556,25 @@ impl LinuxSandbox {
         private.retain(|p| p.exists());
         private.sort();
         private.dedup();
+        if self.helper
+            && private
+                .iter()
+                .any(|p| p.starts_with(&self.spec.cwd) || self.spec.cwd.starts_with(p))
+        {
+            return Err(error(
+                "a helper project cannot include or be part of private application state",
+            ));
+        }
+        let mut t3_private = Vec::new();
+        for path in crate::t3_private_paths(&home, env("T3CODE_HOME").as_deref()) {
+            match path.canonicalize() {
+                Ok(path) => t3_private.push(path),
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+                Err(e) => return Err(error(format!("{}: {e}", path.display()))),
+            }
+        }
+        t3_private.sort();
+        t3_private.dedup();
         if self.relay.is_some() {
             let relay = self.spec.relay.as_ref().unwrap();
             let mut protected = vec![
@@ -320,6 +583,7 @@ impl LinuxSandbox {
                 host_config.clone(),
                 home.join(".claude"),
                 home.join(".codex"),
+                home.join(antigravity::HOME_DIR),
                 home.join(".claude.json"),
             ];
             protected.extend(self.spec.given.iter().cloned());
@@ -375,7 +639,12 @@ impl LinuxSandbox {
             }
         }
         for path in &self.spec.candidates {
-            if private.iter().any(|p| path.starts_with(p)) || path.starts_with(&config) {
+            if private
+                .iter()
+                .chain(&t3_private)
+                .any(|p| path.starts_with(p))
+                || path.starts_with(&config)
+            {
                 return Err(error(
                     "grants must not expose provider configuration or Ophio private data",
                 ));
@@ -387,12 +656,22 @@ impl LinuxSandbox {
             "--unshare-net",
             "--unshare-ipc",
             "--die-with-parent",
+            // Without a terminal of its own, an agent can't push typed
+            // input into the terminal Ophio was started from, which older
+            // kernels allow.
+            "--new-session",
             "--cap-drop",
             "ALL",
         ]
         .into_iter()
         .map(Into::into)
         .collect();
+        // agy looks for the keyring on the session bus, by this address or
+        // the account's own socket under /run, which is empty here. Neither
+        // is reached, and the address isn't passed on to tell of one.
+        if self.spec.harness == HarnessKind::Antigravity {
+            args.extend(["--unsetenv".into(), "DBUS_SESSION_BUS_ADDRESS".into()]);
+        }
         if reach.whole_read {
             bind(
                 &mut args,
@@ -407,7 +686,23 @@ impl LinuxSandbox {
         } else {
             // An empty root prevents a project outside HOME from leaking via ro-bind /.
             args.extend(["--tmpfs".into(), "/".into()]);
-            for path in runtime_paths() {
+            let runtime = if self.helper {
+                &[
+                    "/usr",
+                    "/bin",
+                    "/sbin",
+                    "/lib",
+                    "/lib64",
+                    "/etc/ssl/certs",
+                    "/etc/ca-certificates",
+                    "/etc/pki/tls/certs",
+                    "/etc/pki/ca-trust/extracted",
+                    "/etc/ld.so.cache",
+                ][..]
+            } else {
+                runtime_paths()
+            };
+            for path in runtime {
                 if Path::new(path).exists() {
                     bind(&mut args, "--ro-bind", Path::new(path), Path::new(path));
                 }
@@ -439,6 +734,28 @@ impl LinuxSandbox {
         // Mask private host state before restoring only this run's explicit files.
         for path in &private {
             cover(&mut args, path);
+        }
+        // The agent is kept from the Unix sockets made outside the sandbox,
+        // by the kernel where it can (see `crate::sys::shut_sockets`), and
+        // otherwise by hiding the folders that commonly hold them, wherever
+        // the run could see them.
+        let seen = |path: &PathBuf| {
+            (reach.whole_read || self.spec.candidates.iter().any(|c| path.starts_with(c)))
+                && !self.spec.candidates.iter().any(|c| c.starts_with(path))
+        };
+        let (socket_folders, socket_files): (Vec<PathBuf>, Vec<PathBuf>) = if shut_sockets {
+            Default::default()
+        } else {
+            (
+                socket_folders(&home).into_iter().filter(seen).collect(),
+                socket_files(&home).into_iter().filter(seen).collect(),
+            )
+        };
+        for path in &socket_folders {
+            cover(&mut args, path);
+        }
+        for path in &socket_files {
+            bind(&mut args, "--ro-bind", Path::new("/dev/null"), path);
         }
         for path in &self.spec.always {
             bind(&mut args, "--bind", path, path);
@@ -495,24 +812,65 @@ impl LinuxSandbox {
                 return Err(error("relay runs start with fresh provider state"));
             }
             bind(&mut args, "--bind", native.path(), &config);
+            if self.helper && self.spec.harness == HarnessKind::Antigravity {
+                // Only ever the access token, in the helper's own empty
+                // settings folder: see `give_google_sign_in`.
+                self.give_google_sign_in(request.program, &home, &host_config, native.path())?;
+            } else if self.helper {
+                // Match ordinary sandboxed runs: a copy of its own (see
+                // `give_sign_in`). Do not follow a login symlink or read an
+                // arbitrary file.
+                let file = helper_login_in(self.spec.harness, &host_config)?;
+                *self.sign_in.lock().unwrap() = self.give_sign_in(&file, native.path())?;
+            }
             places.push((config.clone(), native.path().to_owned()));
             own_places.push(native.path().to_owned());
             None
         } else {
-            let history = History::isolated(
-                self.spec.harness,
-                &config,
-                &self.spec.state,
-                &self.spec.cwd,
-                request.resume,
-            )
+            let history = match fork {
+                Some(source) => History::fork(
+                    self.spec.harness,
+                    &config,
+                    &self.spec.state,
+                    &self.spec.cwd,
+                    source,
+                ),
+                None => History::isolated(
+                    self.spec.harness,
+                    &config,
+                    &self.spec.state,
+                    &self.spec.cwd,
+                    request.resume,
+                ),
+            }
             .map_err(|e| match e.get_ref() {
                 Some(unsaved) if unsaved.is::<crate::history::Unsaved>() => error(unsaved),
                 _ => error(format!("native history: {e}")),
             })?;
+            // Antigravity's sign-in isn't among these: it is given a copy,
+            // below, read from the keyring or agy's own file.
+            let credential =
+                crate::history::credential(self.spec.harness).map(|name| config.join(name));
+            // The sign-in is a copy of the run's own, never the person's
+            // file mounted: see `give_sign_in`.
             for (source, destination) in &history.binds {
+                if credential.as_ref() == Some(destination) {
+                    continue;
+                }
                 bind(&mut args, "--bind", source, destination);
                 places.push((destination.clone(), source.clone()));
+            }
+            if let Some(credential) = &credential {
+                *self.sign_in.lock().unwrap() =
+                    self.give_sign_in(credential, &self.spec.state.join("native"))?;
+            }
+            if self.spec.harness == HarnessKind::Antigravity {
+                self.give_google_sign_in(
+                    request.program,
+                    &home,
+                    &host_config,
+                    &self.spec.state.join("native"),
+                )?;
             }
             own_places.extend([
                 self.spec.state.join("native"),
@@ -562,7 +920,7 @@ impl LinuxSandbox {
         // Legacy Claude account/project metadata must not reappear through a
         // home/whole-computer grant. Authentication lives in .credentials.json.
         let legacy = home.join(".claude.json");
-        if self.relay.is_none() && legacy.exists() {
+        if !self.helper && self.relay.is_none() && legacy.exists() {
             let profile = self.spec.state.join("claude-profile.json");
             let mut file = sys::history_file(&profile, true).map_err(error)?;
             if file.metadata().map_err(error)?.len() == 0 {
@@ -573,6 +931,11 @@ impl LinuxSandbox {
             own_places.push(profile);
             own_files.push(legacy);
         }
+        // T3 Code has no sign-in or run files to restore. Mask its state last
+        // so a broad mount above it can't put that state back.
+        for path in &t3_private {
+            cover(&mut args, path);
+        }
         // Parent masks stay writable only during construction, so nested
         // scratch/program bind destinations can be created. Seal before exec.
         for path in self
@@ -581,6 +944,8 @@ impl LinuxSandbox {
             .iter()
             .filter(|p| level(reach, &self.spec.cwd, p) == 0)
             .chain(&private)
+            .chain(&t3_private)
+            .chain(&socket_folders)
         {
             args.extend(["--remount-ro".into(), path.as_os_str().into()]);
         }
@@ -641,19 +1006,51 @@ impl LinuxSandbox {
             ));
             env.push(("LANG".into(), "C.UTF-8".into()));
         }
+        if self.helper {
+            env.push(("PATH".into(), "/usr/bin:/bin".into()));
+            env.push(("LANG".into(), "C.UTF-8".into()));
+        }
         // Always set, empty when nothing is shared, so a copy in Ophio's own
         // environment never reaches the sandbox's check.
         env.push((setup::VARIABLE.into(), shared_check));
-        env.push(("HOME".into(), home.to_string_lossy().into_owned()));
+        // Always set, for the same reason. The sockets Øphio puts in on
+        // purpose, its tool bridge's, stay reachable.
         env.push((
-            if self.spec.harness == HarnessKind::ClaudeCode {
-                "CLAUDE_CONFIG_DIR"
+            crate::shim::SOCKETS.into(),
+            if shut_sockets {
+                crate::shim::sockets_value(self.spec.always.iter().map(PathBuf::as_path).filter(
+                    |path| {
+                        use std::os::unix::fs::FileTypeExt;
+                        std::fs::metadata(path).is_ok_and(|m| m.file_type().is_socket())
+                    },
+                ))
             } else {
-                "CODEX_HOME"
-            }
-            .into(),
-            config.to_string_lossy().into_owned(),
+                String::new()
+            },
         ));
+        env.push(("HOME".into(), home.to_string_lossy().into_owned()));
+        let variable = match self.spec.harness {
+            HarnessKind::ClaudeCode => "CLAUDE_CONFIG_DIR",
+            HarnessKind::Codex => "CODEX_HOME",
+            HarnessKind::Antigravity => antigravity::GEMINI_DIR,
+            _ => return Err(error("unsupported provider")),
+        };
+        if self.spec.harness == HarnessKind::Antigravity && config.to_str().is_none() {
+            return Err(error("Antigravity's settings path must be valid UTF-8"));
+        }
+        env.push((variable.into(), config.to_string_lossy().into_owned()));
+        if self.spec.harness == HarnessKind::Antigravity {
+            // Where the folder agy is told about really is, for Ophio's own
+            // checks: a helper's is mounted from its private folder.
+            let state = match &self.native {
+                Some(native) => native.path().to_owned(),
+                None => self.spec.state.join("native"),
+            };
+            let state = state
+                .to_str()
+                .ok_or_else(|| error("Antigravity's settings path must be valid UTF-8"))?;
+            env.push((antigravity::GEMINI_STATE.into(), state.into()));
+        }
         *self.own.lock().unwrap() = Some(OwnSettings {
             harness: self.spec.harness,
             folder: config,
@@ -667,13 +1064,195 @@ impl LinuxSandbox {
                 program: "/usr/bin/bwrap".into(),
                 args,
                 env,
-                clear_env: self.relay.is_some() || self.spec.offline,
-                shared_skills: history
-                    .as_ref()
-                    .is_some_and(|h| h.shared.iter().any(|s| s.relative.starts_with("skills"))),
+                clear_env: self.relay.is_some() || self.spec.offline || self.helper,
+                shared_skills: history.as_ref().is_some_and(|h| {
+                    h.shared.iter().any(|s| {
+                        s.relative.starts_with("skills") || antigravity::is_skill(&s.relative)
+                    })
+                }),
             },
             history,
         ))
+    }
+}
+pub(crate) fn helper_login(harness: HarnessKind) -> Result<PathBuf, HarnessError> {
+    let (var, dot) = match harness {
+        HarnessKind::ClaudeCode => ("CLAUDE_CONFIG_DIR", ".claude"),
+        HarnessKind::Codex => ("CODEX_HOME", ".codex"),
+        _ => return Err(error("unsupported helper account")),
+    };
+    let dir = if let Ok(path) = std::env::var(var) {
+        PathBuf::from(path)
+    } else {
+        let home = std::env::var("HOME").map_err(|_| error("HOME is required"))?;
+        PathBuf::from(home).join(dot)
+    };
+    helper_login_in(harness, &dir)
+}
+fn helper_login_in(harness: HarnessKind, dir: &Path) -> Result<PathBuf, HarnessError> {
+    let name =
+        crate::history::credential(harness).ok_or_else(|| error("unsupported helper account"))?;
+    let file = canonical(dir)?.join(name);
+    if !file.symlink_metadata().is_ok_and(|m| m.is_file()) {
+        return Err(error(
+            "the native tool's login file is not available for a read-only helper",
+        ));
+    }
+    Ok(file)
+}
+fn helper_config_file(path: &Path) -> bool {
+    path.is_absolute()
+        && path.symlink_metadata().is_ok_and(|m| m.is_file())
+        && path
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|name| {
+                name.ends_with(".json")
+                    && ["ophio-mcp-", "ophio-settings-"]
+                        .iter()
+                        .any(|prefix| name.starts_with(prefix))
+            })
+}
+impl LinuxSandbox {
+    /// Sets up a run's sign-in: a copy of its part of the person's sign-in
+    /// file at `real`, in the folder `native` the agent sees as its settings
+    /// folder, with the same name. The person's file is never mounted: a run
+    /// could then read and replace all of it, Claude Code's sign-ins for MCP
+    /// servers too, with anything at all. Nothing else of the person's folder
+    /// is reached.
+    ///
+    /// While a run lasts, a chat's or a helper's, the copy and the person's
+    /// file are kept in step every [`SIGN_IN_STEP`]: a renewal goes back once it is checked to be
+    /// one, and a renewal another conversation's run made comes in, so runs
+    /// at once never hold a renewal token already used. [`Self::return_sign_in`]
+    /// carries the last renewal back once the run ends. See
+    /// [`crate::sign_in::Given`].
+    fn give_sign_in(
+        &self,
+        real: &Path,
+        native: &Path,
+    ) -> Result<Option<crate::sign_in::Given>, HarnessError> {
+        let name = real
+            .file_name()
+            .ok_or_else(|| error("a sign-in file has a name"))?;
+        let shape = crate::sign_in::Shape::named(name)
+            .ok_or_else(|| error("unsupported sign-in for this agent"))?;
+        let given = crate::sign_in::give(
+            &self.spec.state.join(crate::sign_in::RECORD),
+            real,
+            &native.join(name),
+            shape,
+        )
+        .map_err(|e| error(format!("the agent's sign-in: {e}")))?;
+        // A helper's answer is cleared of every sign-in its copy held, the
+        // ones it was handed mid-run included (see `helper_held_logins`).
+        Ok(given.map(|mut given| {
+            if self.helper {
+                given.remember();
+            }
+            given.watch(SIGN_IN_STEP);
+            given
+        }))
+    }
+
+    /// Gives an Antigravity run its part of the person's Google sign-in, in
+    /// the conversation's own settings folder where agy looks for it when it
+    /// has no keyring, owner-only: the access token alone, renewed first by
+    /// `agy` if it runs out soon. `gemini` is the person's agy settings
+    /// folder, under `home`; agy's keyring entry is read only for the
+    /// account's own home. `native` is the folder the run sees as its own
+    /// settings folder. A copy an earlier run left is removed first, so a
+    /// run refused here leaves none, and so does a person signed out.
+    /// Whatever the agent left in the copy's place is replaced, not followed.
+    /// A helper is refused when the person is signed out, and keeps what it
+    /// was given for [`Sandbox::helper_renewed_login`].
+    /// See [`crate::antigravity_sign_in`].
+    fn give_google_sign_in(
+        &self,
+        agy: &Path,
+        home: &Path,
+        gemini: &Path,
+        native: &Path,
+    ) -> Result<(), HarnessError> {
+        let failed = |e: io::Error| error(format!("your Google sign-in for Antigravity: {e}"));
+        let (folder, name) = antigravity_sign_in::FILE
+            .split_once('/')
+            .expect("agy's sign-in is in a folder");
+        let copy = native.join(folder).join(name);
+        let parent = sys::folder(native).map_err(failed)?;
+        match sys::folder_at(&parent, folder.as_ref(), false) {
+            Ok(_) => crate::sign_in::remove(&copy).map_err(failed)?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            // Something the agent left in the folder's place goes aside.
+            Err(_) => setup::aside(&parent, folder.as_ref()).map_err(failed)?,
+        }
+        let keyring = antigravity_sign_in::own_home(home);
+        let Some(person) = antigravity_sign_in::person(gemini, keyring).map_err(failed)? else {
+            if self.helper {
+                return Err(error(
+                    "Antigravity isn’t signed in with Google on this computer",
+                ));
+            }
+            return Ok(());
+        };
+        let given =
+            antigravity_sign_in::for_sandbox(agy, &person, &self.spec.state).map_err(failed)?;
+        drop(person);
+        if self.helper {
+            *self.google_given.lock().unwrap() = Some(unnamed(&given).map_err(failed)?);
+        }
+        drop(sys::folder_at(&parent, folder.as_ref(), true).map_err(failed)?);
+        // Noted before it is written, so a failure part way still removes it.
+        *self.google_sign_in.lock().unwrap() = Some(copy.clone());
+        crate::sign_in::place(&copy, &given).map_err(failed)
+    }
+
+    /// Removes the copy of the person's Google sign-in an Antigravity run was
+    /// given. Nothing goes back: see [`crate::antigravity_sign_in`].
+    fn remove_google_sign_in(&self) {
+        // Also called while a panic unwinds, so a poisoned lock is no reason
+        // to keep the copy.
+        let copy = self
+            .google_sign_in
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .take();
+        if let Some(copy) = copy
+            && let Err(e) = crate::sign_in::remove(&copy)
+        {
+            // The next run in this chat replaces it.
+            tracing::warn!(error = %e, "couldn't remove a limited chat's copy of a Google sign-in");
+        }
+    }
+
+    /// Carries a sign-in the run renewed back over the person's, only over
+    /// the one the run was given. One that can't go back yet stays for the
+    /// conversation's next run, which tries again.
+    fn return_sign_in(&self) -> Result<(), HarnessError> {
+        let Some(given) = self.sign_in.lock().unwrap().take() else {
+            return Ok(());
+        };
+        let finished = if self.helper {
+            *self.helper_left.lock().unwrap() = Some(given.left());
+            let (finished, held) = given.finish_held();
+            *self.helper_held.lock().unwrap() = held;
+            finished
+        } else {
+            given.finish()
+        };
+        finished.map_err(|e| {
+            error(if self.helper {
+                format!(
+                    "Øphio couldn't put the helper's renewed sign-in back on this computer yet ({e}). \
+                     It is kept, and Øphio tries again as it next starts."
+                )
+            } else {
+                format!(
+                    "Øphio couldn't put the agent's renewed sign-in back on this computer yet ({e}). \
+                     It stays for this chat, and its next reply tries again."
+                )
+            })
+        })
     }
 }
 fn bind(args: &mut Vec<OsString>, mode: &str, source: &Path, destination: &Path) {
@@ -834,6 +1413,49 @@ fn link(args: &mut Vec<OsString>, path: &Path, real: &Path) -> Result<(), Harnes
     }
     Ok(())
 }
+/// The folders, in their real spelling, where programs that act as the
+/// person commonly keep their Unix sockets: SSH and GnuPG agents and
+/// connection sharing, Docker Desktop, Colima, Lima, Rancher Desktop,
+/// 1Password's SSH agent, LXD and Incus. Those under `/run` and `/tmp` need
+/// none: a sandbox has its own of both.
+fn socket_folders(home: &Path) -> Vec<PathBuf> {
+    let in_home = [
+        ".ssh",
+        ".gnupg",
+        ".docker",
+        ".colima",
+        ".lima",
+        ".rd",
+        ".1password",
+    ];
+    let elsewhere = ["/var/lib/incus", "/var/lib/lxd", "/var/snap/lxd/common/lxd"];
+    let mut folders: Vec<PathBuf> = (in_home.iter().map(|name| home.join(name)))
+        .chain(elsewhere.iter().map(PathBuf::from))
+        .filter_map(|path| path.canonicalize().ok())
+        .filter(|path| path.is_dir())
+        .collect();
+    folders.sort();
+    folders.dedup();
+    folders
+}
+/// The Unix sockets right in the home folder, in their real spelling, such
+/// as Bitwarden's SSH agent's.
+fn socket_files(home: &Path) -> Vec<PathBuf> {
+    use std::os::unix::fs::FileTypeExt;
+    let Ok(home) = home.canonicalize() else {
+        return Vec::new();
+    };
+    let Ok(entries) = std::fs::read_dir(&home) else {
+        return Vec::new();
+    };
+    let mut files: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_type().is_ok_and(|t| t.is_socket()))
+        .map(|entry| entry.path())
+        .collect();
+    files.sort();
+    files
+}
 fn private_paths(home: &Path) -> Result<Vec<PathBuf>, HarnessError> {
     let mut paths = vec![
         home.join(".local/share/ophio"),
@@ -852,6 +1474,33 @@ fn private_paths(home: &Path) -> Result<Vec<PathBuf>, HarnessError> {
     paths.dedup();
     Ok(paths)
 }
+/// Whether `args` mount anything strictly inside `path`. A change to
+/// `path`'s access during the turn reaches every mount below it, so one
+/// placed there with access of its own, such as a read-only program under a
+/// writable Home or the agent's writable settings under a read-only one,
+/// would lose it.
+fn holds_mounts(args: &[OsString], path: &Path) -> bool {
+    let mut i = 0;
+    while i < args.len() {
+        let operands = |n: usize| args.get(i + 1..i + 1 + n).unwrap_or_default();
+        // As in `shown`, operands are paths or numbers, never option names.
+        let (destination, step) = match args[i].to_str() {
+            Some(
+                "--bind" | "--ro-bind" | "--dev-bind" | "--bind-try" | "--ro-bind-try"
+                | "--dev-bind-try",
+            ) => (operands(2).get(1), 3),
+            Some("--tmpfs" | "--proc" | "--dev" | "--mqueue" | "--remount-ro") => {
+                (operands(1).first(), 2)
+            }
+            _ => (None, 1),
+        };
+        if destination.is_some_and(|d| Path::new(d) != path && Path::new(d).starts_with(path)) {
+            return true;
+        }
+        i += step;
+    }
+    false
+}
 fn restart(reason: impl ToString) -> Applied {
     Applied::NeedsRestart(reason.to_string())
 }
@@ -860,13 +1509,83 @@ fn mount_failure(e: io::Error) -> Applied {
         restart(
             "An open writer prevents a read-only remount. Stop the contained turn to close its descriptors; SIGSTOP alone cannot clear EBUSY.",
         )
+    } else if e.raw_os_error() == Some(libc::ENOSYS) {
+        // mount_setattr arrived in Linux 5.12.
+        restart(
+            "This computer's Linux is too old to change a folder's access during a turn (5.12 or newer can), so the change takes effect when the turn ends.",
+        )
     } else {
         restart(format!("Mount change failed; stop the contained turn: {e}"))
     }
 }
 
+/// The folder `pinned` holds, or why it can't change during the turn.
+fn held(pinned: Option<&io::Result<sys::Pinned>>) -> Result<&sys::Pinned, Applied> {
+    match pinned {
+        Some(Ok(pinned)) => Ok(pinned),
+        // openat2 arrived in Linux 5.6, before mount_setattr.
+        Some(Err(e)) if e.raw_os_error() == Some(libc::ENOSYS) => {
+            Err(mount_failure(io::Error::from_raw_os_error(libc::ENOSYS)))
+        }
+        _ => Err(restart(
+            "this folder could not be held open to change during the turn",
+        )),
+    }
+}
+
 #[async_trait::async_trait]
 impl Sandbox for LinuxSandbox {
+    fn internet(&self) -> Option<bool> {
+        // What the proxy was last told: `update` moves both together.
+        Some(!self.spec.offline && self.run.lock().unwrap().reach.internet)
+    }
+    fn is_managed_helper(&self) -> bool {
+        self.helper
+    }
+    fn managed_helper_writes(&self) -> bool {
+        self.helper && self.spec.reach.writes()
+    }
+    fn helper_login_file(&self) -> Option<File> {
+        if !self.helper {
+            return None;
+        }
+        let source = helper_login(self.spec.harness).ok()?;
+        let file = File::options()
+            .read(true)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+            .open(source)
+            .ok()?;
+        file.metadata().ok()?.is_file().then_some(file)
+    }
+    fn helper_held_logins(&self) -> io::Result<Vec<File>> {
+        if !self.helper {
+            return Ok(Vec::new());
+        }
+        let held = match &*self.sign_in.lock().unwrap() {
+            // Asked before the run's end.
+            Some(given) => given.held(),
+            None => self.helper_held.lock().unwrap().clone(),
+        };
+        // Asked after the run's end, once its state folder may be gone.
+        held.iter().map(|sign_in| unnamed(sign_in)).collect()
+    }
+    fn helper_renewed_login(&self) -> io::Result<Option<File>> {
+        if let Some(left) = self.helper_left.lock().unwrap().take() {
+            return left;
+        }
+        // Antigravity's helper can't renew what it was given: it has no
+        // renewal token. What it was given is all it could reveal.
+        if let Some(given) = &*self.google_given.lock().unwrap() {
+            let mut given = given.try_clone()?;
+            io::Seek::rewind(&mut given)?;
+            return Ok(Some(given));
+        }
+        // Asked before the run's end: the copy is still where it was given.
+        match &*self.sign_in.lock().unwrap() {
+            Some(given) if self.helper => given.left(),
+            _ => Ok(None),
+        }
+    }
     fn relay(&self) -> Option<RelayEndpoint> {
         self.spec.relay.as_ref().map(|relay| RelayEndpoint {
             provider: relay.provider,
@@ -877,14 +1596,18 @@ impl Sandbox for LinuxSandbox {
         self.relay.as_ref().map(Relay::totals)
     }
     fn wrap(&self, request: WrapRequest<'_>) -> Result<Wrapped, HarnessError> {
-        let mut run = self.run.lock().unwrap();
-        if run.wrapped {
-            return Err(error("a sandbox is single-use; create one per run"));
+        self.wrap_history(request, None)
+    }
+    fn wrap_fork(&self, request: WrapRequest<'_>, source: &str) -> Result<Wrapped, HarnessError> {
+        if request.resume.is_some() {
+            return Err(error("an outside conversation must be copied, not resumed"));
         }
-        let (wrapped, history) = self.build(request, &run.reach)?;
-        run.history = history;
-        run.wrapped = true;
-        Ok(wrapped)
+        if self.native.is_some() || self.helper {
+            return Err(HarnessError::Unsupported(
+                "This sandbox cannot safely copy outside conversations.".into(),
+            ));
+        }
+        self.wrap_history(request, Some(source))
     }
     fn own_settings_file(&self, path: &Path) -> bool {
         self.own
@@ -919,11 +1642,37 @@ impl Sandbox for LinuxSandbox {
                     .and_then(|p| u32::try_from(p).ok())
                     .filter(|p| *p > 0)
                     .ok_or_else(|| error("bwrap did not report a child pid"))?;
+                // bubblewrap reports its pid before it builds the sandbox.
+                // The sandbox's root, and everything found through it, is
+                // only the sandbox's once that is done, and the agent can't
+                // start until the gate below opens.
+                while !sys::built(pid).map_err(error)? {
+                    if Instant::now() >= deadline {
+                        return Err(error("timed out waiting for bwrap namespace setup"));
+                    }
+                    tokio::time::sleep(Duration::from_millis(5)).await;
+                }
                 let namespaces = sys::Namespaces::open(pid).map_err(error)?;
                 if let Some(disk) = &self.disk {
                     disk.attach(namespaces.root()).map_err(error)?;
                 }
-                self.run.lock().unwrap().namespaces = Some(namespaces);
+                // Only a candidate with none inside it or around it changes
+                // without a restart; see `update`.
+                let candidates = &self.spec.candidates;
+                let mut run = self.run.lock().unwrap();
+                let pinned = candidates
+                    .iter()
+                    .filter(|p| {
+                        !candidates
+                            .iter()
+                            .any(|q| q != *p && (q.starts_with(p) || p.starts_with(q)))
+                            && !run.holding.contains(p)
+                    })
+                    .map(|p| (p.clone(), namespaces.pin(p)))
+                    .collect();
+                run.namespaces = Some(namespaces);
+                run.pinned = pinned;
+                drop(run);
                 self.gate_write
                     .lock()
                     .unwrap()
@@ -938,6 +1687,13 @@ impl Sandbox for LinuxSandbox {
         }
     }
     async fn update(&self, reach: Reach) -> Applied {
+        if self.helper {
+            return if reach == self.spec.reach {
+                Applied::Applied
+            } else {
+                restart("A helper's project access cannot change during its run")
+            };
+        }
         if self.spec.offline
             && (reach.internet || reach.local_network || reach.whole_read || reach.whole_write)
         {
@@ -1005,20 +1761,32 @@ impl Sandbox for LinuxSandbox {
         for path in &self.spec.candidates {
             let before = level(&run.reach, &self.spec.cwd, path);
             let after = level(&reach, &self.spec.cwd, path);
-            let operations: &[&str] = match (before, after) {
-                (0, 1) => &["uncover"],
-                (0, 2) => &["uncover", "write"],
-                (1, 2) => &["write"],
-                (2, 1) => &["read"],
+            use sys::Change::{Read, Uncover, Write};
+            let changes: &[sys::Change] = match (before, after) {
+                (0, 1) => &[Uncover],
+                (0, 2) => &[Uncover, Write],
+                (1, 2) => &[Write],
+                (2, 1) => &[Read],
                 _ => &[],
             };
-            for operation in operations {
-                if let Err(e) = run
-                    .namespaces
-                    .as_ref()
-                    .unwrap()
-                    .change(&self.shim, operation, path)
-                {
+            if changes.is_empty() {
+                continue;
+            }
+            if run.holding.contains(path) {
+                run.restart = true;
+                return restart(
+                    "this folder holds folders and files the sandbox placed with their own access, so it changes when the turn ends",
+                );
+            }
+            let pinned = match held(run.pinned.get(path)) {
+                Ok(pinned) => pinned,
+                Err(applied) => {
+                    run.restart = true;
+                    return applied;
+                }
+            };
+            for change in changes {
+                if let Err(e) = run.namespaces.as_ref().unwrap().change(pinned, *change) {
                     run.restart = true;
                     return mount_failure(e);
                 }
@@ -1036,21 +1804,39 @@ impl Sandbox for LinuxSandbox {
         {
             return Err(error("invalid native session id"));
         }
-        self.run.lock().unwrap().session = Some(id.into());
+        let mut run = self.run.lock().unwrap();
+        if let Some(history) = &run.history {
+            history
+                .check_started(id, run.session.as_deref())
+                .map_err(error)?;
+        }
+        run.session = Some(id.into());
         Ok(())
     }
-    async fn finished(&self) -> Result<(), HarnessError> {
+    fn session_history_diverged(&self) -> bool {
         let run = self.run.lock().unwrap();
+        run.history_diverged_on_finish || run.history.as_ref().is_some_and(History::newly_diverged)
+    }
+    async fn finished(&self) -> Result<(), HarnessError> {
+        self.remove_google_sign_in();
+        let sign_in = self.return_sign_in();
+        let mut run = self.run.lock().unwrap();
         if let Some(history) = &run.history {
-            history.finished(run.session.as_deref()).map_err(|e| {
+            let outcome = history.finished(run.session.as_deref()).map_err(|e| {
                 error(format!(
                     "Øphio couldn't copy this turn into the agent's own history on this computer ({e})."
                 ))
             })?;
+            run.history_diverged_on_finish |= matches!(outcome, HistoryOutcome::Diverged);
         }
-        Ok(())
+        sign_in
     }
     async fn connect(&self, addresses: &[SocketAddr]) -> Result<TcpStream, HarnessError> {
+        if self.helper {
+            return Err(HarnessError::Unsupported(
+                "The computer cannot connect to a helper's network.".into(),
+            ));
+        }
         if addresses.is_empty() || !addresses.iter().all(|a| a.ip().is_loopback()) {
             return Err(error("only the sandbox's own loopback can be reached"));
         }
@@ -1058,7 +1844,7 @@ impl Sandbox for LinuxSandbox {
             Some(namespaces) => namespaces.try_clone().map_err(error)?,
             None => return Err(error("sandbox has not started")),
         };
-        let shim = self.shim.clone();
+        let shim = self.held_shim.clone();
         let addresses = addresses.to_vec();
         tokio::task::spawn_blocking(move || namespaces.connect(&shim, &addresses))
             .await
@@ -1070,6 +1856,17 @@ impl Sandbox for LinuxSandbox {
 #[cfg(test)]
 mod tests {
     use super::*;
+    /// A managed helper's own fresh state folder, in `parent`, as its owner
+    /// makes one for each helper.
+    fn helper_state(parent: &Path) -> PathBuf {
+        std::fs::create_dir_all(parent).unwrap();
+        tempfile::Builder::new()
+            .prefix("helper-")
+            .tempdir_in(parent)
+            .unwrap()
+            .keep()
+    }
+
     fn reach() -> Reach {
         Reach {
             read: vec![],
@@ -1096,7 +1893,11 @@ mod tests {
                 std::fs::create_dir_all(path).unwrap();
             }
             std::fs::write(given.join("auth.json"), "fixture-account-key").unwrap();
-            std::fs::write(home.join(".claude/.credentials.json"), "fixture-login").unwrap();
+            std::fs::write(
+                home.join(".claude/.credentials.json"),
+                crate::sign_in::shape::fixtures::claude("fixture"),
+            )
+            .unwrap();
             let key_file = root.path().join("key");
             std::fs::write(&key_file, "fixture-provider-key").unwrap();
             let spec = SandboxSpec {
@@ -1139,6 +1940,459 @@ mod tests {
         }
     }
     #[test]
+    fn helper_mounts_only_its_project_and_own_writable_sign_in() {
+        use std::io::Read;
+        let f = RelayFixture::new();
+        let home = f.spec.cwd.parent().unwrap();
+        let off_project = home.join("account");
+        let provider_dirs = [home.join(".claude"), home.join(".codex")];
+        let user_skill = provider_dirs[0].join("skills/private-recipe");
+        // The configured T3 data sits inside an otherwise legitimate project.
+        // Mounting the project must not reveal it, even to a writable helper.
+        let custom_t3 = f.spec.cwd.join("custom-t3");
+        let t3_private = [home.join(".t3"), custom_t3.clone()].map(|root| {
+            ["userdata", "dev", "caches"].map(|folder| {
+                let path = root.join(folder);
+                std::fs::create_dir_all(&path).unwrap();
+                std::fs::write(path.join("private"), "fixture").unwrap();
+                path
+            })
+        });
+        std::fs::create_dir_all(&user_skill).unwrap();
+        std::fs::write(provider_dirs[0].join("settings.json"), "fixture-settings").unwrap();
+        use crate::sign_in::shape::fixtures::{claude, claude_renewed, codex};
+        std::fs::write(provider_dirs[1].join("auth.json"), codex("acct", "u", "a")).unwrap();
+        std::fs::write(provider_dirs[1].join("config.toml"), "fixture-settings").unwrap();
+        for (harness, provider_dir, writes) in [
+            (HarnessKind::ClaudeCode, &provider_dirs[0], false),
+            (HarnessKind::ClaudeCode, &provider_dirs[0], true),
+            (HarnessKind::Codex, &provider_dirs[1], false),
+            (HarnessKind::Codex, &provider_dirs[1], true),
+        ] {
+            let mut spec = f.spec.clone();
+            spec.state = helper_state(&f.spec.state);
+            let state = spec.state.clone();
+            spec.harness = harness;
+            spec.relay = None;
+            spec.given.clear();
+            if writes {
+                spec.reach.write.push(spec.cwd.clone());
+            }
+            let box_ = LinuxSandbox::helper(spec, "/usr/bin/true".into(), None).unwrap();
+            assert!(box_.is_managed_helper());
+            assert_eq!(box_.managed_helper_writes(), writes);
+            assert!(matches!(
+                box_.wrap_fork(
+                    WrapRequest {
+                        disabled: &ports::Disabled::default(),
+                        program: Path::new("/usr/bin/true"),
+                        visible: &[],
+                        env: &ports::RunEnv::default(),
+                        resume: None,
+                    },
+                    "outside-source",
+                ),
+                Err(HarnessError::Unsupported(_))
+            ));
+            let (wrapped, history) = box_
+                .build_with_env(
+                    WrapRequest {
+                        disabled: &ports::Disabled::default(),
+                        program: Path::new("/usr/bin/true"),
+                        visible: &[],
+                        env: &ports::RunEnv::default(),
+                        resume: None,
+                    },
+                    &box_.spec.reach,
+                    None,
+                    |key| match key {
+                        "HOME" => home.to_str().map(str::to_owned),
+                        "T3CODE_HOME" => custom_t3.to_str().map(str::to_owned),
+                        "OPENAI_API_KEY" | "OPHIO_OWNER_SOCKET" => Some("fixture-secret".into()),
+                        _ => None,
+                    },
+                    true,
+                )
+                .unwrap();
+            assert!(wrapped.clear_env);
+            assert!(history.is_none() && !wrapped.shared_skills);
+            assert!(!wrapped.env.iter().any(|(_, v)| v == "fixture-secret"));
+            let bindings: Vec<_> = wrapped
+                .args
+                .windows(3)
+                .filter(|w| w[0] == "--bind" || w[0] == "--ro-bind")
+                .collect();
+            let provider_bindings: Vec<_> = bindings
+                .iter()
+                .filter(|w| {
+                    provider_dirs
+                        .iter()
+                        .any(|dir| Path::new(&w[1]).starts_with(dir))
+                })
+                .collect();
+            let auth = crate::history::credential(harness).unwrap();
+            let (person, given, renewed) = match harness {
+                HarnessKind::Codex => (
+                    codex("acct", "u", "a"),
+                    codex("acct", "u", "a"),
+                    codex("acct", "u", "b"),
+                ),
+                _ => (
+                    claude("fixture"),
+                    claude_renewed("fixture"),
+                    claude_renewed("renewed"),
+                ),
+            };
+            // The person's sign-in file is never mounted: the helper is
+            // given a copy of its part of it, in its own folder.
+            assert!(provider_bindings.is_empty(), "writes={writes}");
+            let native = bindings
+                .iter()
+                .find(|w| w[0] == "--bind" && w[2] == "/run/ophio-provider")
+                .unwrap();
+            // Where `settle` finds it.
+            assert_eq!(Path::new(&native[1]), state.join("native"));
+            let copy = Path::new(&native[1]).join(auth);
+            assert_eq!(std::fs::read(&copy).unwrap(), given);
+            let mut left = Vec::new();
+            box_.helper_renewed_login()
+                .unwrap()
+                .unwrap()
+                .read_to_end(&mut left)
+                .unwrap();
+            assert_eq!(left, given);
+            // Kept in step like a chat: another run's renewal is handed to
+            // it, and its answer is cleared of that one too.
+            let (handed_person, handed) = match harness {
+                HarnessKind::Codex => (codex("acct", "u", "h"), codex("acct", "u", "h")),
+                _ => (claude("handed"), claude_renewed("handed")),
+            };
+            let real = provider_dir.join(auth);
+            std::fs::write(&real, &handed_person).unwrap();
+            let deadline = std::time::Instant::now() + Duration::from_secs(30);
+            while std::fs::read(&copy).unwrap() != handed {
+                assert!(std::time::Instant::now() < deadline, "never handed");
+                std::thread::sleep(Duration::from_millis(50));
+            }
+            let held: Vec<Vec<u8>> = box_
+                .helper_held_logins()
+                .unwrap()
+                .into_iter()
+                .map(|mut file| {
+                    let mut held = Vec::new();
+                    file.read_to_end(&mut held).unwrap();
+                    held
+                })
+                .collect();
+            assert_eq!(held, [given.clone(), handed.clone()]);
+            // Codex renews by renaming a new file over its copy; the end
+            // of the run carries it back, and keeps the copy readable
+            // for the helper's answer to be cleared of it.
+            let renewing = Path::new(&native[1]).join("renewing");
+            std::fs::write(&renewing, &renewed).unwrap();
+            std::fs::rename(&renewing, &copy).unwrap();
+            tokio::runtime::Builder::new_current_thread()
+                .build()
+                .unwrap()
+                .block_on(box_.finished())
+                .unwrap();
+            assert!(!copy.exists());
+            // Then, as the helper's owner does before the answer goes out,
+            // its state folder is settled and removed: what the answer is
+            // cleared of doesn't need it.
+            settle(&state).unwrap();
+            std::fs::remove_dir_all(&state).unwrap();
+            let back: serde_json::Value =
+                serde_json::from_slice(&std::fs::read(&real).unwrap()).unwrap();
+            let renewed_json: serde_json::Value = serde_json::from_slice(&renewed).unwrap();
+            match harness {
+                HarnessKind::Codex => assert_eq!(back["tokens"], renewed_json["tokens"]),
+                _ => {
+                    assert_eq!(back["claudeAiOauth"], renewed_json["claudeAiOauth"]);
+                    assert!(back.get("mcpOAuth").is_some(), "the person's others stay");
+                }
+            }
+            let mut left = Vec::new();
+            box_.helper_renewed_login()
+                .unwrap()
+                .unwrap()
+                .read_to_end(&mut left)
+                .unwrap();
+            assert_eq!(left, renewed);
+            let held: Vec<Vec<u8>> = box_
+                .helper_held_logins()
+                .unwrap()
+                .into_iter()
+                .map(|mut file| {
+                    let mut held = Vec::new();
+                    file.read_to_end(&mut held).unwrap();
+                    held
+                })
+                .collect();
+            // The last renewal too, which is also what the run left.
+            assert_eq!(held, [given.clone(), handed.clone(), renewed.clone()]);
+            std::fs::write(&real, &person).unwrap();
+            let project_bind = wrapped
+                .args
+                .windows(3)
+                .position(|w| {
+                    w[0] == if writes { "--bind" } else { "--ro-bind" }
+                        && w[1] == box_.spec.cwd.as_os_str()
+                        && w[2] == box_.spec.cwd.as_os_str()
+                })
+                .unwrap();
+            for path in t3_private.iter().flatten() {
+                let where_arg = |flag| {
+                    wrapped
+                        .args
+                        .windows(2)
+                        .position(|w| w[0] == flag && w[1] == path.as_os_str())
+                        .unwrap_or_else(|| panic!("missing {flag} for {}", path.display()))
+                };
+                let mask = where_arg("--tmpfs");
+                let seal = where_arg("--remount-ro");
+                assert!(project_bind < mask && mask < seal, "{}", path.display());
+            }
+            for dir in &provider_dirs {
+                assert!(
+                    wrapped
+                        .args
+                        .windows(2)
+                        .any(|w| { w[0] == "--tmpfs" && w[1] == dir.as_os_str() })
+                );
+            }
+            assert!(!bindings.iter().any(|w| {
+                Path::new(&w[1]).starts_with(&off_project)
+                    || Path::new(&w[1]) == Path::new("/etc")
+                    || Path::new(&w[1]) == Path::new("/etc/passwd")
+            }));
+        }
+    }
+
+    /// A helper's renewal that can't go back as it ends waits in its state
+    /// folder, where settling it finds it, through its sandbox going, until
+    /// it can.
+    #[test]
+    fn a_helpers_renewal_that_cant_go_back_yet_waits_in_its_state_to_be_settled() {
+        use crate::sign_in::shape::fixtures::codex;
+        use std::os::unix::fs::PermissionsExt;
+        let f = RelayFixture::new();
+        let home = f.spec.cwd.parent().unwrap();
+        let real = home.join(".codex/auth.json");
+        std::fs::write(&real, codex("acct", "u", "a")).unwrap();
+        std::fs::write(home.join(".codex/config.toml"), "fixture-settings").unwrap();
+        let mut spec = f.spec.clone();
+        spec.harness = HarnessKind::Codex;
+        spec.relay = None;
+        spec.given.clear();
+        spec.state = helper_state(&f.spec.state);
+        let state = spec.state.clone();
+        let box_ = LinuxSandbox::helper(spec, "/usr/bin/true".into(), None).unwrap();
+        box_.build_with_env(
+            WrapRequest {
+                disabled: &ports::Disabled::default(),
+                program: Path::new("/usr/bin/true"),
+                visible: &[],
+                env: &ports::RunEnv::default(),
+                resume: None,
+            },
+            &box_.spec.reach,
+            None,
+            |key| match key {
+                "HOME" => home.to_str().map(str::to_owned),
+                _ => None,
+            },
+            true,
+        )
+        .unwrap();
+        let copy = state.join("native/auth.json");
+        assert_eq!(std::fs::read(&copy).unwrap(), codex("acct", "u", "a"));
+        // The person's file can't be read as the helper renews and ends.
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o000)).unwrap();
+        if std::fs::read(&real).is_ok() {
+            // Run with the power to read anything: nothing to show here.
+            return;
+        }
+        let renewed = codex("acct", "u", "b");
+        std::fs::write(&copy, &renewed).unwrap();
+        let ended = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(box_.finished())
+            .unwrap_err()
+            .to_string();
+        assert!(ended.contains("the helper's renewed sign-in"), "{ended}");
+        // Neither settling it while it still can't, nor the sandbox going,
+        // loses it.
+        assert!(settle(&state).is_err());
+        drop(box_);
+        assert_eq!(std::fs::read(&copy).unwrap(), renewed);
+        assert!(state.join(crate::sign_in::RECORD).exists());
+        // Once it can, settling carries it back and leaves no copy.
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o600)).unwrap();
+        settle(&state).unwrap();
+        let back: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&real).unwrap()).unwrap();
+        let renewed: serde_json::Value = serde_json::from_slice(&renewed).unwrap();
+        assert_eq!(back["tokens"], renewed["tokens"]);
+        assert!(!copy.exists());
+        assert!(!state.join(crate::sign_in::RECORD).exists());
+    }
+
+    #[tokio::test]
+    async fn helper_refuses_extra_grants_and_cannot_be_widened() {
+        let f = RelayFixture::new();
+        let mut spec = f.spec.clone();
+        spec.relay = None;
+        spec.given.clear();
+        let mut extra = spec.clone();
+        extra
+            .reach
+            .write
+            .push(f.spec.cwd.parent().unwrap().to_owned());
+        assert!(LinuxSandbox::helper(extra, "/usr/bin/true".into(), None).is_err());
+        let box_ = LinuxSandbox::helper(spec, "/usr/bin/true".into(), None).unwrap();
+        let mut greater = reach();
+        greater.write.push(f.spec.cwd.clone());
+        assert!(matches!(
+            box_.update(greater).await,
+            Applied::NeedsRestart(_)
+        ));
+        let mut greater = reach();
+        greater.internet = true;
+        assert!(matches!(
+            box_.update(greater).await,
+            Applied::NeedsRestart(_)
+        ));
+    }
+
+    #[test]
+    fn antigravity_helper_reads_only_its_project_with_only_an_access_token() {
+        use std::io::Read;
+        let f = RelayFixture::new();
+        let home = f.spec.cwd.parent().unwrap().to_owned();
+        let gemini = home.join(antigravity::HOME_DIR);
+        std::fs::create_dir_all(gemini.join("antigravity-cli")).unwrap();
+        let real = gemini.join(antigravity_sign_in::FILE);
+        let token =
+            br#"{"token":{"access_token":"fixture-access","refresh_token":"fixture-renewal"}}"#;
+        std::fs::write(&real, token).unwrap();
+        let mut spec = f.spec.clone();
+        spec.harness = HarnessKind::Antigravity;
+        spec.relay = None;
+        spec.given.clear();
+        let build = |sandbox: &LinuxSandbox| {
+            sandbox.build_with_env(
+                WrapRequest {
+                    disabled: &ports::Disabled::default(),
+                    program: Path::new("/usr/bin/true"),
+                    visible: &[],
+                    env: &ports::RunEnv::default(),
+                    resume: None,
+                },
+                &sandbox.spec.reach,
+                None,
+                |key| match key {
+                    "HOME" => home.to_str().map(str::to_owned),
+                    "GEMINI_API_KEY" | "OPHIO_OWNER_SOCKET" => Some("fixture-secret".into()),
+                    _ => None,
+                },
+                true,
+            )
+        };
+        let mut first = spec.clone();
+        first.state = helper_state(&spec.state);
+        let box_ = LinuxSandbox::helper(first, "/usr/bin/true".into(), None).unwrap();
+        assert!(box_.is_managed_helper() && !box_.managed_helper_writes());
+        let (wrapped, history) = build(&box_).unwrap();
+        assert!(wrapped.clear_env && history.is_none());
+        assert!(!wrapped.env.iter().any(|(_, v)| v == "fixture-secret"));
+        let bindings: Vec<_> = wrapped
+            .args
+            .windows(3)
+            .filter(|w| w[0] == "--bind" || w[0] == "--ro-bind")
+            .collect();
+        // The project, read-only, and nothing of the person's agy folder.
+        assert!(bindings.iter().any(|w| w[0] == "--ro-bind"
+            && w[1] == box_.spec.cwd.as_os_str()
+            && w[2] == box_.spec.cwd.as_os_str()));
+        assert!(
+            !bindings
+                .iter()
+                .any(|w| w[0] == "--bind" && w[1] == box_.spec.cwd.as_os_str())
+        );
+        assert!(
+            !bindings
+                .iter()
+                .any(|w| Path::new(&w[1]).starts_with(&gemini))
+        );
+        // agy is told its own empty folder, and Ophio checks where that is.
+        let native = bindings
+            .iter()
+            .find(|w| w[0] == "--bind" && w[2] == "/run/ophio-provider")
+            .map(|w| PathBuf::from(&w[1]))
+            .unwrap();
+        let told = |key: &str| {
+            wrapped
+                .env
+                .iter()
+                .rev()
+                .find(|(k, _)| k == key)
+                .map(|(_, v)| PathBuf::from(v))
+        };
+        assert_eq!(
+            told(antigravity::GEMINI_DIR).unwrap(),
+            Path::new("/run/ophio-provider")
+        );
+        assert_eq!(told(antigravity::GEMINI_STATE).unwrap(), native);
+        // The access token alone, never the renewal token.
+        let given = br#"{"token":{"access_token":"fixture-access"}}"#;
+        let copy = native.join(antigravity_sign_in::FILE);
+        assert_eq!(std::fs::read(&copy).unwrap(), given);
+        let left = || {
+            let mut text = Vec::new();
+            box_.helper_renewed_login()
+                .unwrap()
+                .expect("what the helper was given")
+                .read_to_end(&mut text)
+                .unwrap();
+            text
+        };
+        assert_eq!(left(), given);
+        // Whatever agy leaves in the copy's place, what it was given is still
+        // known once the copy is gone, and the person's sign-in is untouched.
+        std::fs::write(&copy, b"fixture-other").unwrap();
+        tokio::runtime::Builder::new_current_thread()
+            .build()
+            .unwrap()
+            .block_on(box_.finished())
+            .unwrap();
+        assert!(!copy.exists());
+        assert_eq!(left(), given);
+        assert_eq!(std::fs::read(&real).unwrap(), token);
+
+        // Signed out, a helper doesn't start without a sign-in.
+        std::fs::remove_file(&real).unwrap();
+        let mut spec = spec;
+        spec.state = helper_state(&spec.state);
+        let box_ = LinuxSandbox::helper(spec, "/usr/bin/true".into(), None).unwrap();
+        let refused = build(&box_).unwrap_err();
+        assert!(refused.to_string().contains("isn’t signed in"), "{refused}");
+        assert!(box_.helper_renewed_login().unwrap().is_none());
+    }
+
+    #[test]
+    fn antigravity_cannot_use_another_providers_model_relay() {
+        for provider in [RelayProvider::Anthropic, RelayProvider::OpenAi] {
+            let f = RelayFixture::new();
+            let mut spec = f.spec;
+            spec.harness = HarnessKind::Antigravity;
+            spec.relay.as_mut().unwrap().provider = provider;
+            let error = LinuxSandbox::new(spec, "/usr/bin/true".into()).unwrap_err();
+            assert!(error.to_string().contains("relay provider does not match"));
+        }
+    }
+    #[test]
     fn offline_mounts_no_egress_socket_and_uses_fresh_provider_state() {
         let f = RelayFixture::new();
         let mut spec = f.spec.clone();
@@ -1158,6 +2412,7 @@ mod tests {
                     resume: None,
                 },
                 &reach(),
+                None,
             )
             .unwrap();
         assert!(history.is_none());
@@ -1175,7 +2430,11 @@ mod tests {
         let f = RelayFixture::new();
         let home = f._root.path().join("fresh-home");
         std::fs::create_dir(&home).unwrap();
-        for harness in [HarnessKind::Codex, HarnessKind::ClaudeCode] {
+        for harness in [
+            HarnessKind::Codex,
+            HarnessKind::ClaudeCode,
+            HarnessKind::Antigravity,
+        ] {
             let mut spec = f.spec.clone();
             spec.offline = true;
             spec.relay = None;
@@ -1203,13 +2462,22 @@ mod tests {
                         resume: None,
                     },
                     &reach(),
+                    None,
                 )
                 .unwrap();
             assert!(history.is_none());
-            assert!(wrapped.env.iter().any(|(key, value)| {
-                (key == "CODEX_HOME" || key == "CLAUDE_CONFIG_DIR")
-                    && value == "/run/ophio-provider"
-            }));
+            let expected = match harness {
+                HarnessKind::ClaudeCode => "CLAUDE_CONFIG_DIR",
+                HarnessKind::Codex => "CODEX_HOME",
+                HarnessKind::Antigravity => antigravity::GEMINI_DIR,
+                _ => unreachable!(),
+            };
+            assert!(
+                wrapped
+                    .env
+                    .iter()
+                    .any(|(key, value)| { key == expected && value == "/run/ophio-provider" })
+            );
             // Nothing is shared, and the check list says so whatever Ophio's
             // own environment holds.
             assert!(
@@ -1221,6 +2489,7 @@ mod tests {
         }
         assert!(!home.join(".codex").exists());
         assert!(!home.join(".claude").exists());
+        assert!(!home.join(antigravity::HOME_DIR).exists());
     }
     #[test]
     fn relay_mounts_no_accounts_login_folders_key_or_log_and_has_no_proxy() {
@@ -1242,6 +2511,7 @@ mod tests {
                     resume: None,
                 },
                 &f.spec.reach,
+                None,
             )
             .unwrap();
         assert!(history.is_none());
@@ -1320,7 +2590,8 @@ mod tests {
                             env: &f.env,
                             resume: None,
                         },
-                        &f.spec.reach
+                        &f.spec.reach,
+                        None,
                     )
                     .is_err(),
                 "{kind}"
@@ -1361,6 +2632,7 @@ mod tests {
                         resume: Some("one"),
                     },
                     &reach(),
+                    None,
                 )
             };
             let HarnessError::SpawnFailed(why) = build().unwrap_err() else {
@@ -1436,6 +2708,7 @@ mod tests {
                     resume: None,
                 },
                 &reach(),
+                None,
             )
             .unwrap();
         for folder in config.ancestors().take_while(|p| *p != home) {
@@ -1458,7 +2731,7 @@ mod tests {
             }
             let instructions = if claude { "CLAUDE.md" } else { "AGENTS.md" };
             std::fs::write(config.join(instructions), "the person's own").unwrap();
-            let credential = crate::history::credential(harness);
+            let credential = crate::history::credential(harness).unwrap();
             std::fs::write(config.join(credential), "{}").unwrap();
             std::fs::write(home.join(".claude.json"), "{}").unwrap();
             let spec = SandboxSpec {
@@ -1505,6 +2778,7 @@ mod tests {
                         resume: None,
                     },
                     &reach(),
+                    None,
                 )
                 .unwrap();
             assert!(
@@ -1530,6 +2804,195 @@ mod tests {
                 assert!(!sandbox.own_settings_file(&path), "{}", path.display());
             }
         }
+    }
+    #[tokio::test]
+    async fn antigravity_is_given_a_copy_of_the_google_sign_in_and_no_session_bus() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path().canonicalize().unwrap();
+        let home = root.join("home");
+        let gemini = home.join(antigravity::HOME_DIR);
+        let cwd = root.join("project");
+        let state = root.join("state");
+        let token = br#"{"token":{"access_token":"a","refresh_token":"r"}}"#;
+        std::fs::create_dir_all(gemini.join("antigravity-cli")).unwrap();
+        std::fs::create_dir_all(&cwd).unwrap();
+        let real = gemini.join(antigravity_sign_in::FILE);
+        std::fs::write(&real, token).unwrap();
+        let copy = state.join("native").join(antigravity_sign_in::FILE);
+        let run = |planted: Option<&dyn Fn()>| {
+            let spec = SandboxSpec {
+                offline: false,
+                reach: reach(),
+                harness: HarnessKind::Antigravity,
+                cwd: cwd.clone(),
+                state: state.clone(),
+                always: vec![],
+                programs: vec![],
+                candidates: vec![],
+                private: vec![],
+                given: vec![],
+                relay: None,
+                on_blocked: None,
+            };
+            let sandbox = LinuxSandbox::new(spec, PathBuf::from("/usr/bin/true")).unwrap();
+            if let Some(plant) = planted {
+                plant();
+            }
+            let env = ports::harness::RunEnv(vec![
+                ("HOME".into(), home.to_str().unwrap().into()),
+                (
+                    "DBUS_SESSION_BUS_ADDRESS".into(),
+                    "unix:path=/run/user/1/bus".into(),
+                ),
+            ]);
+            let (wrapped, _) = sandbox
+                .build(
+                    WrapRequest {
+                        disabled: &ports::Disabled::default(),
+                        program: Path::new("/usr/bin/true"),
+                        visible: &[],
+                        env: &env,
+                        resume: None,
+                    },
+                    &reach(),
+                    None,
+                )
+                .unwrap();
+            assert!(
+                wrapped
+                    .args
+                    .windows(2)
+                    .any(|w| w[0] == "--unsetenv" && w[1] == "DBUS_SESSION_BUS_ADDRESS"),
+                "the bus's address isn't passed on"
+            );
+            // Where agy's settings really are, for the adapter to check.
+            assert!(wrapped.env.iter().any(
+                |(k, v)| k == antigravity::GEMINI_STATE && Path::new(v) == state.join("native")
+            ));
+            // Nothing of the person's settings folder is mounted: the
+            // conversation's own is, where agy looks.
+            assert!(!wrapped.args.windows(2).any(|w| {
+                ["--bind", "--ro-bind"].iter().any(|f| w[0] == *f)
+                    && Path::new(&w[1]).starts_with(&gemini)
+            }));
+            sandbox
+        };
+        // The access token alone: never the renewal token.
+        let given = br#"{"token":{"access_token":"a"}}"#;
+        let sandbox = run(None);
+        assert_eq!(std::fs::read(&copy).unwrap(), given);
+        let mode = std::fs::metadata(&copy).unwrap().permissions().mode();
+        assert_eq!(mode & 0o777, 0o600, "owner-only");
+        // Whatever agy writes there, nothing goes back, and the copy goes.
+        std::fs::write(&copy, br#"{"token":{"access_token":"b"}}"#).unwrap();
+        sandbox.finished().await.unwrap();
+        assert!(!copy.exists());
+        assert_eq!(std::fs::read(&real).unwrap(), token);
+
+        // A run that never gets to finish, refused or given up on after its
+        // command was made, leaves none either.
+        let sandbox = run(None);
+        assert!(copy.exists());
+        drop(sandbox);
+        assert!(!copy.exists(), "dropped without finishing");
+
+        // Nor does one refused while the copy is made: an earlier run's
+        // goes first.
+        std::fs::write(&real, b"not a sign-in").unwrap();
+        std::fs::write(&copy, given).unwrap();
+        let sandbox = LinuxSandbox::new(
+            SandboxSpec {
+                offline: false,
+                reach: reach(),
+                harness: HarnessKind::Antigravity,
+                cwd: cwd.clone(),
+                state: state.clone(),
+                always: vec![],
+                programs: vec![],
+                candidates: vec![],
+                private: vec![],
+                given: vec![],
+                relay: None,
+                on_blocked: None,
+            },
+            PathBuf::from("/usr/bin/true"),
+        )
+        .unwrap();
+        let refused = sandbox.build(
+            WrapRequest {
+                disabled: &ports::Disabled::default(),
+                program: Path::new("/usr/bin/true"),
+                visible: &[],
+                env: &ports::harness::RunEnv(vec![("HOME".into(), home.to_str().unwrap().into())]),
+                resume: None,
+            },
+            &reach(),
+            None,
+        );
+        assert!(refused.is_err(), "a sign-in agy couldn't use is refused");
+        assert!(!copy.exists(), "and leaves no earlier copy behind");
+        drop(sandbox);
+        std::fs::write(&real, token).unwrap();
+
+        // A link the agent left where the copy goes is replaced, not followed.
+        let elsewhere = root.join("elsewhere");
+        std::fs::write(&elsewhere, "the agent's").unwrap();
+        let plant = || std::os::unix::fs::symlink(&elsewhere, &copy).unwrap();
+        let sandbox = run(Some(&plant));
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"the agent's");
+        assert!(!std::fs::symlink_metadata(&copy).unwrap().is_symlink());
+        sandbox.finished().await.unwrap();
+        assert!(elsewhere.exists());
+
+        // So is a file in place of agy's settings folder for it.
+        let folder = state.join("native/antigravity-cli");
+        let plant = || {
+            std::fs::remove_dir_all(&folder).unwrap();
+            std::fs::write(&folder, "not a folder").unwrap();
+        };
+        let sandbox = run(Some(&plant));
+        assert_eq!(std::fs::read(&copy).unwrap(), given);
+        sandbox.finished().await.unwrap();
+
+        // Signed out: a copy an unfinished run left doesn't keep the chat
+        // signed in.
+        std::fs::remove_file(&real).unwrap();
+        let plant = || std::fs::write(&copy, token).unwrap();
+        let sandbox = run(Some(&plant));
+        assert!(!copy.exists());
+        sandbox.finished().await.unwrap();
+    }
+
+    /// A copy a run left when the companion stopped mid-run is removed as
+    /// the companion starts again; nothing else in the state folders is, and
+    /// a link there isn't followed.
+    #[test]
+    fn stale_copies_of_the_google_sign_in_are_swept() {
+        let dir = tempfile::tempdir().unwrap();
+        let states = dir.path().join("sandboxes");
+        let copy = |task: &str| {
+            states
+                .join(task)
+                .join("native")
+                .join(antigravity_sign_in::FILE)
+        };
+        for task in ["one", "two"] {
+            std::fs::create_dir_all(copy(task).parent().unwrap()).unwrap();
+        }
+        std::fs::write(copy("one"), "sign-in").unwrap();
+        let elsewhere = dir.path().join("elsewhere");
+        std::fs::write(&elsewhere, "the person's").unwrap();
+        std::os::unix::fs::symlink(&elsewhere, copy("two")).unwrap();
+        let kept = states.join("one/native/antigravity-cli/history.db");
+        std::fs::write(&kept, "kept").unwrap();
+        std::fs::write(states.join("not-a-folder"), "kept").unwrap();
+        sweep(&states);
+        assert!(!copy("one").exists());
+        assert!(std::fs::symlink_metadata(copy("two")).is_err());
+        assert_eq!(std::fs::read(&elsewhere).unwrap(), b"the person's");
+        assert!(kept.exists());
+        sweep(&dir.path().join("none"));
     }
     #[test]
     fn command_masks_candidates_and_binds_only_native_history() {
@@ -1570,6 +3033,7 @@ mod tests {
                     resume: None,
                 },
                 &reach(),
+                None,
             )
             .unwrap();
         let args: Vec<_> = wrapped
@@ -1671,6 +3135,7 @@ mod tests {
                     resume: None,
                 },
                 &reach(),
+                None,
             )
             .unwrap();
         let args: Vec<_> = wrapped
@@ -1733,6 +3198,7 @@ mod tests {
                     resume: None,
                 },
                 &reach(),
+                None,
             )
             .unwrap();
         let args: Vec<_> = wrapped.args.iter().map(PathBuf::from).collect();
@@ -1816,6 +3282,7 @@ mod tests {
                         resume: None,
                     },
                     &sandbox.spec.reach,
+                    None,
                 )
                 .unwrap();
             wrapped.args.iter().map(PathBuf::from).collect()
@@ -1838,6 +3305,82 @@ mod tests {
         Reach {
             read: vec![folder.to_owned()],
             ..reach()
+        }
+    }
+    #[test]
+    fn the_agent_is_kept_from_sockets_made_outside_by_the_kernel_or_hidden_folders() {
+        let f = Install::new();
+        for folder in [".ssh", ".docker/run", ".1password"] {
+            std::fs::create_dir_all(f.home.join(folder)).unwrap();
+        }
+        let agent = f.home.join(".bitwarden-ssh-agent.sock");
+        let _agent = std::os::unix::net::UnixListener::bind(&agent).unwrap();
+        let bridge = f.root.join("bridge.sock");
+        let _bridge = std::os::unix::net::UnixListener::bind(&bridge).unwrap();
+        // A folder the person granted on its own is theirs to share.
+        let granted = f.home.join(".1password");
+        let spec = SandboxSpec {
+            offline: true,
+            reach: reading(&f.home),
+            harness: HarnessKind::Codex,
+            cwd: f.home.join("project"),
+            state: f.root.join("state"),
+            always: vec![bridge.clone()],
+            programs: vec![],
+            candidates: vec![f.home.clone(), granted.clone()],
+            private: vec![],
+            given: vec![],
+            relay: None,
+            on_blocked: None,
+        };
+        let env = ports::RunEnv(vec![("HOME".into(), f.home.to_string_lossy().into_owned())]);
+        for shut in [true, false] {
+            let sandbox = LinuxSandbox::new(spec.clone(), "/usr/bin/true".into()).unwrap();
+            let (wrapped, _) = sandbox
+                .build_with_env(
+                    WrapRequest {
+                        disabled: &ports::Disabled::default(),
+                        program: &f.codex,
+                        visible: &[],
+                        env: &env,
+                        resume: None,
+                    },
+                    &sandbox.spec.reach,
+                    None,
+                    |_| None,
+                    shut,
+                )
+                .unwrap();
+            let sockets = wrapped
+                .env
+                .iter()
+                .find(|(key, _)| key == crate::shim::SOCKETS)
+                .map(|(_, value)| value.as_str());
+            let hidden = |path: &Path| {
+                wrapped
+                    .args
+                    .windows(2)
+                    .any(|w| w[0] == "--tmpfs" && w[1] == path.as_os_str())
+                    && wrapped
+                        .args
+                        .windows(2)
+                        .any(|w| w[0] == "--remount-ro" && w[1] == path.as_os_str())
+            };
+            let nulled = wrapped
+                .args
+                .windows(3)
+                .any(|w| w[0] == "--ro-bind" && w[1] == "/dev/null" && w[2] == agent.as_os_str());
+            if shut {
+                // The tool bridge's socket, put in on purpose, stays reachable.
+                assert_eq!(sockets, Some(format!("own\n{}", bridge.display()).as_str()));
+                assert!(!hidden(&f.home.join(".ssh")) && !hidden(&f.home.join(".docker")));
+                assert!(!nulled);
+            } else {
+                assert_eq!(sockets, Some(""));
+                assert!(hidden(&f.home.join(".ssh")) && hidden(&f.home.join(".docker")));
+                assert!(!hidden(&granted));
+                assert!(nulled, "a socket right in the home folder is covered");
+            }
         }
     }
     #[test]
@@ -1978,6 +3521,49 @@ mod tests {
         ] {
             assert_eq!(shown(&args, Path::new(path)), expected, "{path}");
         }
+    }
+    #[test]
+    fn a_kernel_without_live_mount_changes_says_so() {
+        let Applied::NeedsRestart(reason) =
+            mount_failure(io::Error::from_raw_os_error(libc::ENOSYS))
+        else {
+            panic!("a failed change must end the turn");
+        };
+        assert!(reason.contains("too old"), "{reason}");
+        // Nor can it hold a folder open to change it.
+        let failed = Err(io::Error::from_raw_os_error(libc::ENOSYS));
+        let Err(Applied::NeedsRestart(reason)) = held(Some(&failed)) else {
+            panic!("a folder that wasn't held can't change");
+        };
+        assert!(reason.contains("too old"), "{reason}");
+        let failed = Err(io::Error::from_raw_os_error(libc::ENOENT));
+        let Err(Applied::NeedsRestart(reason)) = held(Some(&failed)) else {
+            panic!("a folder that wasn't held can't change");
+        };
+        assert!(reason.contains("could not be held open"), "{reason}");
+    }
+    #[test]
+    fn a_folder_holds_only_mounts_strictly_inside_it() {
+        let args: Vec<OsString> = [
+            "--ro-bind",
+            "/home/you/a",
+            "/home/you/a",
+            "--ro-bind",
+            "/data/f",
+            "/home/you/a/f",
+            "--tmpfs",
+            "/home/you/b",
+            "--chdir",
+            "/home/you/c/d",
+        ]
+        .map(OsString::from)
+        .to_vec();
+        assert!(holds_mounts(&args, Path::new("/home/you/a")));
+        assert!(holds_mounts(&args, Path::new("/home/you")));
+        assert!(!holds_mounts(&args, Path::new("/home/you/a/f")));
+        assert!(!holds_mounts(&args, Path::new("/home/you/b")));
+        assert!(!holds_mounts(&args, Path::new("/home/you/c")));
+        assert!(!holds_mounts(&args, Path::new("/home/you/ab")));
     }
     #[test]
     fn accepts_nested_candidates_for_restart_based_changes() {

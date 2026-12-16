@@ -64,7 +64,7 @@ it("removes a preview from Control, saying its server keeps running", async () =
   void app.session.command({ command: "register_preview", project_id: project, label: "Dev server", url: "http://127.0.0.1:5173/" });
   await advance(2000);
   const added = host.previews.find((p) => p.label === "Dev server")!;
-  render(<Previews previews={[added]} compact title={null} />, { wrapper: OnControl });
+  render(<Previews previews={[added]} />, { wrapper: OnControl });
   fireEvent.click(screen.getByRole("button", { name: "Remove Dev server" }));
   const sheet = within(screen.getByRole("dialog", { name: "Remove Dev server?" }));
   expect(sheet.getByText(/Its server keeps running/)).toBeTruthy();

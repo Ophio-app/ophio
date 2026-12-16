@@ -31,6 +31,9 @@ export interface ReportDraft {
   previewRevision: number;
   signatureSide: ReportSide;
   taskId?: string;
+  /** False once the computer has said this phone may not read tasks, so it
+   * can't add a task's conversation or real names. */
+  mayReadTasks?: boolean;
 }
 export interface QueuedReport { bundle: ReportBundle; profileId: string | null; computerSending: boolean }
 export interface ReportsState { queued: QueuedReport[]; direct: ReportSummary[]; sent: Record<string, ReportBundle>; tasks: Record<string, { taskId: string; profileId: string | null }>; settings: ReportSettings; error: string | null }
@@ -144,8 +147,11 @@ export class ReportService extends Store<ReportsState> {
     const session = this.#sessionFor(draft.profileId);
     const revision = ++draft.previewRevision;
     if (!this.#reachable(session) || session?.profileId !== draft.profileId) return;
+    // A conversation or real names need Tasks; without it the computer
+    // still adds its own diagnostics.
+    draft.mayReadTasks = session.state.get().grants?.tasks !== false;
     try {
-      const result = await session.query({ kind: "report_preview", salt: draft.salt, extras: structuredClone(draft.extras) });
+      const result = await session.query({ kind: "report_preview", salt: draft.salt, extras: draft.mayReadTasks ? structuredClone(draft.extras) : [] });
       if (revision !== draft.previewRevision) return;
       const allowedTasks = await Promise.all(draft.extras.flatMap(e => e.type === "task_transcript" ? [pseudonym(draft.salt, "task", e.task_id)] : []));
       if (revision !== draft.previewRevision) return;

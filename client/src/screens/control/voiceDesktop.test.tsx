@@ -136,6 +136,8 @@ it("a view of the display neither takes touch input under voice control nor rele
 });
 
 it("starts voice control from the live desktop, keeps the picture watch-only and stops it there", async () => {
+  let allowMic!: (granted: boolean) => void;
+  app.platform.requestSpeechMicrophone = vi.fn(() => new Promise<boolean>(resolve => { allowMic = resolve; }));
   render(<Desktop route={{ screen: "desktop", targetId: ids.tgHdmi }} />, { wrapper });
   await advance(300);
   fireEvent.click(screen.getByRole("button", { name: "Voice" }));
@@ -143,6 +145,10 @@ it("starts voice control from the live desktop, keeps the picture watch-only and
   expect(screen.getByText(/including touch input from this device/)).toBeTruthy();
   fireEvent.click(screen.getByLabelText("Preview only · send no input"));
   fireEvent.click(screen.getByRole("button", { name: "Accept and take over" }));
+  await advance(4000);
+  expect(app.platform.requestSpeechMicrophone).toHaveBeenCalledOnce();
+  expect(commands()).not.toContain("voice");
+  allowMic(true);
   await advance(1500);
   expect(commands()).toContain("voice");
   expect(screen.getByText("Voice control · touch off")).toBeTruthy();

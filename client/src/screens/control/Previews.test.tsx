@@ -19,6 +19,7 @@ import * as fx from "../../dev/sim/scenario";
 import Previews, { PreviewCard, pictureTaskLabel, pictureTasks, pictureTarget, samePage } from "./Previews";
 import { previewDrafts, type PreviewDraft } from "./previewDrafts";
 import { previewAnnotation } from "./previewAnnotation";
+import { controlPart } from "./parts";
 
 const native = vi.hoisted(() => ({ invoke: vi.fn() }));
 vi.mock("@tauri-apps/api/core", () => ({ invoke: native.invoke, Channel: class {} }));
@@ -100,6 +101,25 @@ it("keeps the native session open until dismissal, then saves every picture and 
   expect(app.ui.route()).toEqual({ screen: "annotate", annotationId: "annotation" });
 });
 
+it("lets the viewer copy the computer's address without changing the tunnel request", async () => {
+  const url = "http://localhost:3000/demo?theme=dark#start";
+  await mount({ ...preview, url });
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Open Notes" })));
+  expect(native.invoke).toHaveBeenCalledWith("preview_open", expect.objectContaining({ path: "/demo?theme=dark" }));
+  expect(native.invoke).toHaveBeenCalledWith("preview_show", expect.objectContaining({ sourceUrl: url }));
+  await act(async () => dismiss({ pictures: [] }));
+});
+
+it("opens previews with a non-loopback address directly in the system browser", async () => {
+  const url = "https://example.com/demo?theme=dark#start";
+  app.platform.openExternal = vi.fn(async () => {});
+  await mount({ ...preview, url });
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Open Notes in browser" })));
+  expect(app.platform.openExternal).toHaveBeenCalledExactlyOnceWith(url);
+  expect(app.session.command).not.toHaveBeenCalled();
+  expect(native.invoke).not.toHaveBeenCalledWith("preview_open", expect.anything());
+});
+
 it("opens the editor with the picture chosen from the native preview's confirmation", async () => {
   await mount();
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Open Notes" })));
@@ -109,6 +129,20 @@ it("opens the editor with the picture chosen from the native preview's confirmat
   expect(order).toEqual(["save:first", "ack:first", "save:second", "ack:second", "close", "save:second"]);
   expect(previewAnnotation).toHaveBeenCalledExactlyOnceWith(delivered.get("second"), app.ui);
   expect(app.ui.route()).toEqual({ screen: "annotate", annotationId: "annotation" });
+});
+
+it("keeps a capture from Chat with that chat, even if the selected task is working", async () => {
+  const working = app.session.state.get().tasks[fx.ids.tDash]!;
+  const chat = { ...working, task_id: "chat", conversation: true, title: "Review chat", state: "completed" as const };
+  app.session.state.set(s => ({ ...s, tasks: { chat, [working.task_id]: { ...working, state: "working" } } }));
+  await act(async () => { render(<AppProvider app={app}><OnControl><PreviewCard preview={preview} feedbackChatId="chat" /></OnControl></AppProvider>); });
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Open Notes" })));
+  expect(native.invoke).toHaveBeenCalledWith("preview_show", expect.objectContaining({ taskId: "chat" }));
+  const picture = { id: "feedback", size: 3, taskId: "chat", capturedAt: 100 };
+  pending.set(picture.id, picture);
+  await act(async () => dismiss({ pictures: [picture], annotate: picture.id }));
+  expect(previewAnnotation).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ id: "feedback", taskId: "chat" }), app.ui);
+  expect(delivered.get(picture.id)?.taskId).toBe("chat");
 });
 
 it("annotates for the task running when Annotate is chosen, not when the preview opened", async () => {
@@ -206,9 +240,31 @@ it("offers to start a shown preview's stopped server with the agent's command, t
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Start server" })));
   expect(vi.mocked(app.session.command).mock.calls).toEqual([
     [{ command: "check_preview", preview_id: "preview" }, { label: "Check preview before opening" }],
-    [{ command: "check_preview", preview_id: "preview", start: true }, { label: "Start the server for Notes" }]]);
+    [{ command: "check_preview", preview_id: "preview", start: true, shown: "npx vite --port 3000", warned: true }, { label: "Start the server for Notes" }]]);
   expect(native.invoke).toHaveBeenCalledWith("preview_show", expect.anything());
   expect(screen.queryByText("Computer couldn’t reach Notes")).toBeNull();
+});
+
+it("says before starting a server that a limited chat's agent may have given its command", async () => {
+  native.invoke.mockImplementation(async (command: string) => {
+    if (command === "preview_open")
+      throw { code: "conflict", message: "The computer hasn’t confirmed this preview is reachable. Check it again.", detail: { reason: null } };
+    throw Error(`Unexpected command ${command}`);
+  });
+  const held = /An agent in a limited chat gave this command/;
+  const unknown = /didn’t record whether an agent in a limited chat gave this command/;
+  const shown = async (start_sandboxed: boolean | undefined) => {
+    await mount({ ...preview, start: "npx vite --port 3000", start_sandboxed });
+    await act(async () => fireEvent.click(screen.getByRole("button", { name: "Open Notes" })));
+    expect(screen.getByRole("button", { name: "Start server" })).toBeTruthy();
+    const said = [!!screen.queryByText(held), !!screen.queryByText(unknown)];
+    cleanup();
+    return said;
+  };
+  expect(await shown(true)).toEqual([true, false]);
+  // A computer that didn't say, as an older one, may have run a held agent.
+  expect(await shown(undefined)).toEqual([false, true]);
+  expect(await shown(false)).toEqual([false, false]);
 });
 
 it("shows the start command without offering to run it to a device that can't open terminals", async () => {
@@ -224,6 +280,26 @@ it("shows the start command without offering to run it to a device that can't op
   expect(screen.getByText(/This device can’t open terminals there/)).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Start server" })).toBeNull();
   expect(screen.getByRole("button", { name: "Check again" })).toBeTruthy();
+});
+
+it("views an existing capture without opening the live preview or changing the saved draft", async () => {
+  pending.set("saved", { id: "saved", size: 3, taskId: fx.ids.tDash });
+  await mount();
+  const saved = delivered.get("saved");
+  const readOnlyActions = [...order];
+  fireEvent.click(screen.getByRole("button", { name: "View picture: Picture taken in this preview" }));
+  const viewer = screen.getByRole("dialog");
+  expect(within(viewer).getByRole("img", { name: "Picture taken in this preview" }).getAttribute("src")).toBe("blob:preview");
+  expect(app.session.command).not.toHaveBeenCalled();
+  expect(previewAnnotation).not.toHaveBeenCalled();
+  expect(order).toEqual(readOnlyActions);
+  expect(delivered.get("saved")).toBe(saved);
+
+  fireEvent.click(within(viewer).getByRole("button", { name: /close/i }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(screen.getByRole("button", { name: "Open Notes" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Annotate picture" })).toBeTruthy();
+  expect(screen.getByRole("button", { name: /^Remove from this device/ })).toBeTruthy();
 });
 
 it("counts each saved web-preview picture and resets when reopened", async () => {
@@ -398,6 +474,22 @@ it.each([
   }
 });
 
+it("forgets a sent picture's delivery record, with its copy of the bundle, when the picture is removed", async () => {
+  vi.spyOn(previewDrafts, "remove").mockImplementation(async id => { delivered.delete(id); });
+  pending.set("removed-picture", { id: "removed-picture", size: 3, taskId: fx.ids.tDash, capturedAt: 100 });
+  previewDeliveries("pictures").set({ kept: { taskId: fx.ids.tDash, taskTitle: "Other", at: 50 } });
+  await mount();
+  const bundle: AnnotationBundle = { bundle_id: "removed-markup", revision: 1, sources: [{ key: "S1", artifact_id: "source", sha256: "0".repeat(64), media_type: "image/png", width: 600, height: 400, captured_at: 100, derived_from: null, derivation: null,
+    origin: { kind: "preview_capture", capture_id: "removed-picture", host_id: "host", computer_name: "Computer", preview_id: "preview", preview_label: "Notes", captured_at: 100 } }], marks: [], comments: [], steps: [], general_note: null, speech: null };
+  act(() => recordPreviewSend(app, { command: "send_message", task_id: fx.ids.tDash, text: "Picture", bundle, delivery: "next_turn" }, { command_id: "message", status: "accepted", seq: 1, result: null, error: null }));
+  expect(JSON.parse(localStorage.getItem("preview-deliveries.pictures")!)).toHaveProperty("removed-picture");
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: /^Remove from this device/ })));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Remove picture" })));
+  expect(previewDrafts.remove).toHaveBeenCalledWith("removed-picture");
+  expect(Object.keys(JSON.parse(localStorage.getItem("preview-deliveries.pictures")!))).toEqual(["kept"]);
+  expect(Object.keys(previewDeliveries("pictures").get())).toEqual(["kept"]);
+});
+
 it("never treats a legacy acceptance record as delivered", async () => {
   pending.set("legacy-delivery", { id: "legacy-delivery", size: 3, taskId: fx.ids.tDash });
   previewDeliveries("pictures").set({ "legacy-delivery": { taskId: fx.ids.tDash, taskTitle: "wait", at: 100 } });
@@ -489,7 +581,10 @@ it("says once per project that a server may still serve the old version after a 
   const view = await section();
   expect(screen.getAllByText(`“${title}” changed files`, { exact: false })).toHaveLength(1);
   expect(screen.getByText(/its server may not reload changed files. Restart it on Computer/)).toBeTruthy();
-  expect(screen.getByRole("button", { name: "Go to Terminals" })).toBeTruthy();
+  controlPart.set("previews");
+  fireEvent.click(screen.getByRole("button", { name: "Go to Terminals" }));
+  expect(controlPart.get()).toBe("terminals");
+  controlPart.set("screens");
   fireEvent.click(screen.getByRole("button", { name: "Got it" }));
   expect(screen.queryByText(/its server may not reload/)).toBeNull();
   view.unmount();
@@ -519,7 +614,7 @@ it("lists no found site that has stopped, though someone's own stays to be check
   expect(screen.getByRole("button", { name: "Open Shop" })).toBeTruthy();
   expect(screen.queryByText("Old")).toBeNull();
   view.rerender(section([{ ...found, reachable: false }]));
-  expect(screen.getByText("No sites running")).toBeTruthy();
+  expect(document.querySelector(".control-none")?.textContent).toMatch(/^No sites running/);
   view.rerender(section([{ ...preview, reachable: false }]));
   expect(screen.getByText(/Could not be reached/)).toBeTruthy();
 });
@@ -527,12 +622,13 @@ it("lists no found site that has stopped, though someone's own stays to be check
 it("says sites started in a project appear by themselves where the computer finds them", async () => {
   const section = () => render(<AppProvider app={app}><OnControl><Previews previews={[]} /></OnControl></AppProvider>);
   const view = await act(async () => section());
-  expect(screen.getByText("No previews added")).toBeTruthy();
+  const empty = () => document.querySelector(".control-none")?.textContent;
+  expect(empty()).toMatch(/^No previews (added|in )/);
+  expect(empty()).not.toMatch(/appears here by itself/);
   view.unmount();
   act(() => app.session.state.set((s) => ({ ...s, capabilities: { ...fx.capabilities(), features: ["found_previews_v1"] } })));
   await act(async () => section());
-  expect(screen.getByText("No sites running")).toBeTruthy();
-  expect(screen.getByText(/appears here by itself. Add one running elsewhere on Computer/)).toBeTruthy();
+  expect(empty()).toMatch(/^No sites running.* appears here by itself\. Add a preview$/);
   expect(screen.getByRole("button", { name: "Add a preview" })).toBeTruthy();
 });
 

@@ -155,6 +155,7 @@ async fn implementation_release_and_reverse_transitions_leave_execution_authorit
             Query::Snapshot {
                 reads_withheld: None,
                 account_items: false,
+                schedule_digest: false,
             },
         )
         .await
@@ -192,6 +193,7 @@ async fn implementation_release_and_reverse_transitions_leave_execution_authorit
                 Query::Snapshot {
                     reads_withheld: None,
                     account_items: false,
+                    schedule_digest: false,
                 },
             )
             .await
@@ -248,6 +250,7 @@ async fn agent_completion_claim_cannot_promote_a_project() {
                 usage: None,
                 report: None,
                 verification: None,
+                struggle: None,
             }),
         )
         .unwrap();

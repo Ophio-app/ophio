@@ -20,7 +20,7 @@ vi.mock("../../app/context", () => ({
 }));
 vi.mock("../../shell/Screen", () => ({ useRoute: () => ({ active: true }) }));
 const draft = { id: "d", createdAt: 0 } as AnnotationDraft;
-const store = { update: vi.fn(), record: vi.fn() } as unknown as AnnotationStore;
+const store = { arrive: vi.fn() } as unknown as AnnotationStore;
 beforeEach(() => {
   localStorage.clear();
   HTMLDialogElement.prototype.showModal = function () { this.open = true; };

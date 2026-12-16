@@ -113,7 +113,7 @@ function CheckSheet({ project, view, onClose }: { project: ProjectChecksView; vi
   const [starting, setStarting] = useState(false);
   const [confirmingStopped, setConfirmingStopped] = useState(false);
   const [recordingStopped, setRecordingStopped] = useState(false);
-  const { online } = useChecks(project.project_id);
+  const online = useLink().state === "online";
   const canWrite = useHost((s) => !!s.grants?.library_write);
   const writable = online && canWrite && !busy;
   useEffect(() => {

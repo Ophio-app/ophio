@@ -51,7 +51,8 @@ export function useLocalText(key: string, initial = "") {
   ] as const;
 }
 
-/** Freeze a visit’s cutoff; save only the last event observed when leaving.
+/** Freeze a visit’s cutoff; save only the last event observed when leaving,
+ * or when the app goes to the background.
  * `heardAt` is read then, so the screen need not render each time it moves. */
 export function useVisitCutoff(
   key: string,
@@ -78,9 +79,13 @@ export function useVisitCutoff(
       const at = heard.current();
       if (at !== null) writeLocal(key, at);
     };
+    // Android may end an app in the background without a pagehide.
+    const hidden = () => { if (document.visibilityState === "hidden") save(); };
     window.addEventListener("pagehide", save);
+    document.addEventListener("visibilitychange", hidden);
     return () => {
       window.removeEventListener("pagehide", save);
+      document.removeEventListener("visibilitychange", hidden);
       save();
     };
   }, [active, key]);

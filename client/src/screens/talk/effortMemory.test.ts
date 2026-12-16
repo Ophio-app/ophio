@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-import { beforeEach, expect, it } from "vitest";
+import { beforeEach, expect, it, vi } from "vitest";
 import { runs, tasks } from "../../dev/sim/scenario";
 import type { Run, Task } from "../../protocol/types";
-import { conversationMemory, readEffortMemory, saveEffortMemory } from "./effortMemory";
+import { conversationMemory, KEPT_CONVERSATIONS, readEffortMemory, saveEffortMemory } from "./effortMemory";
 
 beforeEach(() => localStorage.clear());
 const task = (extra: Partial<Task> = {}): Task => ({ ...tasks(0)[0]!, task_id: "chat", conversation: true, harness: "codex", model: "gpt-6-astra", effort: "low", current_run: "current", updated_at: 30, ...extra });
@@ -48,4 +48,25 @@ it("keeps the saved current task choice, including explicit agent defaults, ahea
   const memory = conversationMemory(task({ model: null, effort: null }), { current: run() }, cached);
   expect(memory.models.codex).toBeNull();
   expect(memory.efforts["codex/default"]).toBeNull();
+});
+
+it("keeps only the most recently used chats' choices, and doesn't rewrite what hasn't changed", () => {
+  const saveChat = (id: string, at: number) =>
+    saveEffortMemory("host", conversationMemory(task({ task_id: id, current_run: id, updated_at: at }), { [id]: run({ task_id: id, run_id: id, admitted_at: at }) }), id);
+  for (let i = 0; i < KEPT_CONVERSATIONS; i++) saveChat(`chat-${i}`, 1000 + i);
+  saveEffortMemory("other-host", conversationMemory(task(), { current: run() }), "chat");
+  const kept = () => Object.keys(localStorage).filter(k => k.startsWith("talk.applied-effort.host.conversation.")).length;
+  expect(kept()).toBe(KEPT_CONVERSATIONS);
+  // A new chat makes room by dropping the one used longest ago, not another computer's.
+  saveChat("newest", 5000);
+  expect(kept()).toBe(KEPT_CONVERSATIONS);
+  expect(localStorage.getItem("talk.applied-effort.host.conversation.chat-0")).toBeNull();
+  expect(readEffortMemory("host", "chat-1").models.codex).toBe("gpt-6-astra");
+  expect(readEffortMemory("host", "newest").models.codex).toBe("gpt-6-astra");
+  expect(readEffortMemory("other-host", "chat").models.codex).toBe("gpt-6-astra");
+  // Saving the same choices again writes nothing.
+  const setItem = vi.spyOn(Storage.prototype, "setItem");
+  saveChat("newest", 5000);
+  expect(setItem).not.toHaveBeenCalled();
+  setItem.mockRestore();
 });

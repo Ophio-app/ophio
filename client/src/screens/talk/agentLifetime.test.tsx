@@ -36,7 +36,7 @@ it.each([false, true])("a queued task keeps its own agent; the next change start
   const mounted = review(ids.pTide);
   await tick(); unfold();
   fireEvent.click(screen.getByRole("button", { name: /^Claude Code · Opus/ }));
-  fireEvent.click(screen.getByRole("button", { name: /^Codex/ }));
+  fireEvent.click(screen.getByRole("button", { name: "Default model · Codex" }));
   fireEvent.click(screen.getByRole("button", { name: "Medium" }));
   if (remember) fireEvent.click(screen.getByRole("button", { name: "Also use this agent, model and effort for new tasks in tidewater-api" }));
   fireEvent.click(screen.getByRole("button", { name: "Use this agent" }));
@@ -45,7 +45,7 @@ it.each([false, true])("a queued task keeps its own agent; the next change start
   await tick();
   expect(app.ui.draft(ids.pTide, null)).toBeNull();
   const queued = Object.values(app.session.state.get().tasks).find(t => t.title === "Check the layout");
-  expect(queued).toMatchObject({ harness: "codex", effort: "medium", state: "accepted" });
+  expect(queued).toMatchObject({ harness: "codex", model: "gpt-6-astra", effort: "medium", state: "accepted" });
   mounted.unmount();
   const next = review(ids.pTide);
   await tick(); unfold();

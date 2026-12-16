@@ -103,6 +103,12 @@ pub struct ServerDeps {
     pub addresses: Addresses,
     pub limits: Limits,
     pub owner: Option<Arc<dyn crate::local::OwnerRuntime>>,
+    /// Pushes alerts to phones that can't reach this computer, when pushing
+    /// is on.
+    pub push: Option<Arc<crate::push::Pusher>>,
+    /// When the pairing window an agent's program opened closes, while
+    /// that window is the latest; `None` once the person opens one.
+    agent_window: Arc<tokio::sync::Mutex<Option<protocol::time::Timestamp>>>,
 }
 impl std::fmt::Debug for ServerDeps {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
@@ -145,10 +151,34 @@ impl ServerDeps {
             addresses: Addresses::default(),
             limits: Limits::default(),
             owner: None,
+            push: None,
+            agent_window: Arc::default(),
         })
     }
     pub async fn pairing_offer(&self) -> Result<auth::PairingOffer> {
-        let ticket = self.hub.open_pairing(&Caller::local_owner()).await?;
+        self.open_pairing(None).await
+    }
+    /// Opens a pairing window, for the person or, with the refusal to give
+    /// otherwise, for whoever may be an agent: a program an agent may have
+    /// started, or the person's own terminal while an agent uses the screen.
+    /// A setup skill sends a phone the link, so they may open one; but they
+    /// may replace only a window of an agent's that no device is waiting
+    /// in. Opening another would end the person's pairing, and could put an
+    /// agent's own request where theirs was.
+    pub(crate) async fn open_pairing(
+        &self,
+        agent: Option<ProtocolError>,
+    ) -> Result<auth::PairingOffer> {
+        let owner = Caller::local_owner();
+        let mut agent_window = self.agent_window.lock().await;
+        if let Some(refusal) = &agent
+            && let Some((closes, waiting)) = self.hub.pairing_window(&owner).await?
+            && (waiting || *agent_window != Some(closes))
+        {
+            return Err(refusal.clone().into());
+        }
+        let ticket = self.hub.open_pairing(&owner).await?;
+        *agent_window = agent.map(|_| ticket.expires_at);
         Ok(auth::PairingOffer {
             host_id: self.hub.host_id(),
             host_name: self.hub.host_name(),
@@ -612,8 +642,7 @@ async fn connection(mut wire: Wire, app: App, binding: Binding, kind: Connection
                 &app.deps,
                 caller.clone(),
                 &app.shutdown,
-                false,
-                false,
+                crate::started::Origin::Remote,
             )
             .await;
             drop(control);

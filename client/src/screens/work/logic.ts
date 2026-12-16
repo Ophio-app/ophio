@@ -4,8 +4,6 @@ import type {
   ArtifactMeta,
   ChildAgent,
   HarnessInfo,
-  LibraryRoot,
-  Project,
   QueueItem,
   Run,
   Task,
@@ -114,7 +112,7 @@ export function modelLabel(
   return displayModel(run.actual_model, harnesses.find((h) => h.kind === run.harness), "Model not reported", agent);
 }
 export function harnessLabel(kind: Task["harness"]): string {
-  return { claude_code: "Claude Code", codex: "Codex", hermes: "Hermes", open_claw: "OpenClaw", pi: "Pi" }[kind];
+  return { claude_code: "Claude Code", codex: "Codex", antigravity: "Antigravity", hermes: "Hermes", open_claw: "OpenClaw", pi: "Pi" }[kind];
 }
 export function childProvenance(child: ChildAgent, run: Run): string {
   return child.provenance === "native"
@@ -263,22 +261,6 @@ export function dependencyError(
     ? "Those dependencies form a cycle. Each item must be able to finish before the next one."
     : null;
 }
-export function moveError(
-  items: QueueItem[],
-  itemId: string,
-  position: number,
-): string | null {
-  const source = items.findIndex((i) => i.item_id === itemId);
-  if (source < 0) return "That item has left Next up.";
-  if (!Number.isInteger(position) || position < 0 || position >= items.length)
-    return "Choose a position in this queue.";
-  if (
-    items[source]?.state.state === "started" ||
-    items[position]?.state.state === "started"
-  )
-    return "A started item cannot be reordered.";
-  return null;
-}
 export function hostPathError(path: string, os: string | null): string | null {
   if (!os)
     return "The computer hasn’t reported its operating system. Connect before adding a folder.";
@@ -297,26 +279,4 @@ export function hostPathError(path: string, os: string | null): string | null {
   } else if (!path.startsWith("/") || /(^|\/)\.\.?($|\/)/.test(path))
     return "Use an absolute path, such as /home/sam/Projects/app, without relative segments.";
   return null;
-}
-export function libraryLocation(
-  path: string,
-  project: Project | undefined,
-  roots: LibraryRoot[],
-): { rootId: string; path: string } | null {
-  if (!project || !path || /(^|[\\/])\.\.($|[\\/])/.test(path)) return null;
-  const normal = (s: string) => s.replace(/\\/g, "/").replace(/\/$/, "");
-  const full = /^(?:\/|[A-Za-z]:[\\/])/.test(path)
-    ? normal(path)
-    : `${normal(project.host_path)}/${normal(path)}`;
-  const windows = /^[A-Za-z]:/.test(full) || full.startsWith("//");
-  const key = (s: string) => (windows ? s.toLowerCase() : s);
-  const root = [...roots]
-    .sort((a, b) => b.host_path.length - a.host_path.length)
-    .find((r) => key(full).startsWith(`${key(normal(r.host_path))}/`));
-  return root
-    ? {
-        rootId: root.root_id,
-        path: full.slice(normal(root.host_path).length + 1),
-      }
-    : null;
 }

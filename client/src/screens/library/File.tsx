@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { lazy, Suspense, useEffect, useRef, useState } from "react";
+import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Download, Pencil, Star } from "lucide-react";
 import { describeError, useApp, useHost, useLink, useUi } from "../../app/context";
 import { useStore } from "../../state/store";
@@ -22,8 +22,9 @@ import {
   isMarkdown,
   lf,
   READ_LIMIT,
+  RUNS_COMMANDS,
 } from "./model";
-import { draftStart, fileKey } from "./drafts";
+import { draftStart, fileKey, type FileDraft } from "./drafts";
 import {
   Breadcrumbs,
   ConnectionNote,
@@ -40,7 +41,7 @@ import {
 } from "./shared";
 import { DisableControl } from "./Disabled";
 import { listedDisabled, useDisabled } from "../../app/disabled";
-import { mergeMarkersLeft } from "./diff";
+import { mergeMarkersLeft, paneMarkersLeft } from "./diff";
 import { saveDraft, checkSave, compareWithComputer } from "./save";
 import { transferManager } from "../transfers/manager";
 import type { RouteProps } from "../types";
@@ -51,6 +52,7 @@ import { UncheckedSaves } from "./UncheckedSaves";
 import "./library.css";
 import { useWarning } from "../../app/warnings";
 import { InlineCode } from "../../design/InlineCode";
+import { updateAction } from "../../app/updates";
 const Editor = lazy(() => import("./Editor"));
 
 export default function File({ route }: RouteProps<"file">) {
@@ -94,11 +96,11 @@ export default function File({ route }: RouteProps<"file">) {
   const storageError = useStore(store, (s) => s.storageError);
   const [view, setView] = useState<"rendered" | "source">("rendered"),
     [editing, setEditing] = useState(false),
-    [review, setReview] = useState(false),
+    [review, setReview] = useState<FileDraft | null>(null),
     [closing, setClosing] = useState(false),
     [discard, setDiscard] = useState(false),
+    [discardTarget, setDiscardTarget] = useState<FileDraft | null>(null),
     [busy, setBusy] = useState(false),
-    [composing, setComposing] = useState(false),
     [saved, setSaved] = useState(false),
     [message, setMessage] = useState<string | null>(null),
     [error, setError] = useState<string | null>(null);
@@ -106,11 +108,13 @@ export default function File({ route }: RouteProps<"file">) {
   const online = link.state === "online",
     unknown = draft?.phase === "unknown",
     sending = draft?.phase === "sending",
-    conflict = draft?.phase === "conflict",
-    writable = root?.writable && grants?.library_write !== false;
+    conflict = draft?.phase === "conflict";
   // After a conflict the reader shows what the computer reported, not the
   // version the draft started from.
   const display = conflict ? (draft.current ?? undefined) : (file ?? draft?.base);
+  const nativeSetting = file?.read_only || display?.read_only || draft?.base.read_only ||
+    folder.cached?.value.read_only || folder.cached?.value.entries.find((e) => e.path === route.path)?.read_only;
+  const writable = root?.writable && grants?.library_write !== false && !nativeSetting;
   const editable =
     markdownFile &&
     !!display &&
@@ -137,9 +141,44 @@ export default function File({ route }: RouteProps<"file">) {
       setEditing(true);
     }
   }, [active, draft?.movedTo, draft?.reviewMerge, draft?.reviewRecovery]);
+  const currentDraft = () => store.draft(route.rootId, route.path);
+  const hasEditor = editing && active && !!draft;
+  const attached = useRef(false);
+  const ownComposition = useRef(false);
+  const draftKey = fileKey(route.rootId, route.path);
+  const composing = useStore(store.compositions, (counts) => !!counts[draftKey]);
+  const setComposing = (value: boolean) => {
+    if (!attached.current || ownComposition.current === value) return;
+    ownComposition.current = value;
+    store.updateComposition(route.rootId, route.path, value ? 1 : -1);
+  };
+  useLayoutEffect(() => {
+    if (!hasEditor) return;
+    attached.current = true;
+    const detach = store.attachEditor(route.rootId, route.path);
+    return () => {
+      attached.current = false;
+      if (ownComposition.current) {
+        ownComposition.current = false;
+        store.updateComposition(route.rootId, route.path, -1);
+      }
+      detach();
+    };
+  }, [hasEditor, store, route.rootId, route.path]);
+  const keepEditorAfterSave = () => ownComposition.current ||
+    store.editorCount(route.rootId, route.path) > (attached.current ? 1 : 0);
+  const hasDraft = !!draft;
+  useEffect(() => {
+    if (!hasDraft) {
+      setEditing(false);
+      setReview(null);
+      setClosing(false);
+      setDiscard(false);
+    }
+  }, [hasDraft]);
   const edit = () => {
     if (!display || !editable) return;
-    if (!draft)
+    if (!currentDraft())
       store.saveDraft({
         base: display,
         text: lf(display.text),
@@ -160,51 +199,80 @@ export default function File({ route }: RouteProps<"file">) {
     edit();
   });
   const leaveEditor = () => {
-    if (draft?.phase === "draft" && lf(draft.text) === lf(draft.base.text)) {
-      store.discardDraft(route.rootId, route.path);
+    if (ownComposition.current) return;
+    const latest = currentDraft();
+    if (latest?.phase === "draft" && lf(latest.text) === lf(latest.base.text)) {
+      // Closing an untouched editor must not take the shared draft away from
+      // a sibling editor that is still open (or composing its first change).
+      if (store.editorCount(route.rootId, route.path) <= 1)
+        store.discardDraft(route.rootId, route.path);
       setEditing(false);
-    } else if (draft) setClosing(true);
-    else setEditing(false);
+    } else if (latest) {
+      setDiscardTarget(latest);
+      setClosing(true);
+    } else setEditing(false);
   };
   const keep = () => {
+    if (ownComposition.current) return;
     setClosing(false);
     setEditing(false);
-    if (draft?.reviewMerge || draft?.reviewRecovery) store.saveDraft({ ...draft, reviewMerge: false, reviewRecovery: undefined });
+    const latest = currentDraft();
+    if (latest && (latest.reviewMerge || latest.reviewRecovery) &&
+        store.editorCount(route.rootId, route.path) <= 1)
+      store.saveDraft({ ...latest, reviewMerge: false, reviewRecovery: undefined });
+  };
+  const discardShared = (expected: FileDraft | null, confirmed = false) => {
+    if (!expected || !store.discardDraft(route.rootId, route.path, expected)) return;
+    if (confirmed) warn.agreed();
+    setClosing(false);
+    setDiscard(false);
+    setEditing(false);
   };
   const resolveConflict = () => {
+    if (ownComposition.current) return;
     setEditing(false);
-    setReview(false);
+    setReview(null);
     ui.push({ screen: "conflict", rootId: route.rootId, path: route.path });
   };
   const handleResult = (r: Awaited<ReturnType<typeof checkSave>>) => {
     if (r.kind === "rebased") {
       setSaved(false);
-      setReview(false);
+      setReview(null);
       setMessage("The earlier save is confirmed. Your newer edits are kept on this device. Review and save them when ready.");
     }
     if (r.kind === "saved") {
       setSaved(true);
-      setReview(false);
-      setEditing(false);
+      setReview(null);
+      if (!ownComposition.current) setEditing(false);
       setMessage(null);
     }
-    if (r.kind === "conflict") resolveConflict();
-    if (r.kind === "unknown") setReview(false);
+    if (r.kind === "conflict") {
+      setReview(null);
+      resolveConflict();
+    }
+    if (r.kind === "unknown") setReview(null);
+    if (r.kind === "superseded") {
+      setReview(null);
+      setMessage("The draft changed. Review the latest version before saving.");
+    }
     if (r.kind === "unchanged")
       setMessage(
         "The computer still has the original version. Review and save your draft when ready.",
       );
   };
   const save = async (check = false) => {
-    if (!draft) return;
+    const latest = currentDraft();
+    const selected = check ? draft : review;
+    if (!selected || latest !== selected || (check ? latest.phase !== "unknown" : latest.phase !== "draft") ||
+        (check ? ownComposition.current : !!store.compositions.get()[draftKey])) return;
     setBusy(true);
     setError(null);
     setMessage(null);
     try {
       handleResult(
         check
-          ? await checkSave(session, store, draft)
-          : await saveDraft(session, store, draft),
+          ? await checkSave(session, store, selected, keepEditorAfterSave)
+          : await saveDraft(session, store, selected, keepEditorAfterSave),
       );
     } catch (e) {
       setError(describeError(e, profile.name));
@@ -237,7 +305,7 @@ export default function File({ route }: RouteProps<"file">) {
       title="The computer hasn’t confirmed this save"
       action={
         <Button
-          disabled={!online || busy}
+          disabled={!online || busy || ownComposition.current}
           pending={busy}
           onClick={() => void save(true)}
         >
@@ -312,12 +380,18 @@ export default function File({ route }: RouteProps<"file">) {
   );
   const markersLeft =
     !!draft && mergeMarkersLeft(draft.text, draft.base.text, draft.mergeMarkers === true);
-  const canSave =
-    !!draft &&
+  const paneConflict = !!draft && paneMarkersLeft(draft.text, draft.base.text);
+  const paneConflictNotice = paneConflict && (
+    <Notice tone="warn" title="Both panes changed the same text">
+      Both versions are kept between marked lines in the draft. In the editor, keep the text you want and remove the marker lines before saving.
+    </Notice>
+  );
+  const reviewChanged = !!review && review !== draft && !busy;
+  const discardChanged = !!discardTarget && discardTarget !== draft;
+  const canReview =
+    !!draft && (draft.phase === "draft" || conflict) &&
     online &&
     grants?.library_write === true &&
-    !unknown &&
-    !sending &&
     !draft.movedTo &&
     writable &&
     !composing &&
@@ -325,6 +399,8 @@ export default function File({ route }: RouteProps<"file">) {
   const writeAccessNote = grants?.library_write === false ? (
     <NotAllowed what="save Library changes" permission="library-write"
       detail="Library write access is unavailable. Your draft stays on this device." />
+  ) : nativeSetting ? (
+    <Notice title="This file is read only">{RUNS_COMMANDS} Your draft stays on this device.</Notice>
   ) : root?.writable === false ? (
     <Notice title="This Library folder is read only">Your draft stays on this device. Ask the computer’s owner to allow writes to this folder.</Notice>
   ) : null;
@@ -337,8 +413,10 @@ export default function File({ route }: RouteProps<"file">) {
       <Button
         block
         variant="primary"
-        disabled={!canSave || busy || untouched}
-        onClick={() => setReview(true)}
+        disabled={!canReview || busy || untouched}
+        onClick={() => {
+          if (draft && currentDraft() === draft) setReview(draft);
+        }}
       >
         Review changes
       </Button>
@@ -432,6 +510,7 @@ export default function File({ route }: RouteProps<"file">) {
         {q.error && <LoadError error={q.error} retry={q.refresh} />}
         {status}
         {conflictNotice(true)}
+        {paneConflictNotice}
         {changedNotice}
         {unknownNotice}
         <UncheckedSaves rootId={route.rootId} path={route.path} />
@@ -444,11 +523,19 @@ export default function File({ route }: RouteProps<"file">) {
               <Button onClick={edit} disabled={!editable}>
                 Open draft
               </Button>
-              <Button variant="quiet" onClick={() => warn.ask(() => setDiscard(true), () => {
-                // A save still being checked keeps its warning, which says so.
-                if (draft.phase === "sending" || draft.phase === "unknown") setDiscard(true);
-                else store.discardDraft(route.rootId, route.path);
-              })}>
+              <Button variant="quiet" onClick={() => {
+                const confirm = () => {
+                  setDiscardTarget(draft);
+                  setDiscard(true);
+                };
+                warn.ask(confirm, () => {
+                  // A save still being checked or a draft open in another pane
+                  // always gets a confirmation, even if the warning was skipped.
+                  if (draft.phase === "sending" || draft.phase === "unknown" ||
+                      store.editorCount(route.rootId, route.path) > 0) confirm();
+                  else discardShared(draft);
+                });
+              }}>
                 Discard draft{warn.more}
               </Button>
             </div>
@@ -482,7 +569,7 @@ export default function File({ route }: RouteProps<"file">) {
                     if (/^https?:\/\//i.test(href))
                       void platform
                         .openExternal(href)
-                        .catch((e) => toast(describeError(e, profile.name)));
+                        .catch((e) => toast(describeError(e, profile.name), { action: updateAction(e, ui) }));
                     else toast("Open linked files from their Library folder.");
                   }}
                 />
@@ -498,7 +585,9 @@ export default function File({ route }: RouteProps<"file">) {
             )}
             {!writable && (
               <Notice title="Read only">
-                {root?.writable
+                {nativeSetting
+                  ? RUNS_COMMANDS
+                  : root?.writable
                   ? "This device isn’t granted Library writes."
                   : "This folder is shared for reading only."}
               </Notice>
@@ -549,7 +638,7 @@ export default function File({ route }: RouteProps<"file">) {
       <Sheet
         className="library-sheet library-editor-sheet"
         size="full"
-        open={editing && active}
+        open={hasEditor}
         title="Edit Markdown"
         subtitle={tight ? undefined : `${root?.label ?? "Root"} › ${route.path}`}
         closeLabel="Close editor"
@@ -559,6 +648,7 @@ export default function File({ route }: RouteProps<"file">) {
         <div className="lib-stack lib-editor-content">
           <StorageNote />
           {conflictNotice(false)}
+          {paneConflictNotice}
           {changedNotice}
           {unknownNotice}
           {draft?.reviewRecovery && (
@@ -579,20 +669,9 @@ export default function File({ route }: RouteProps<"file">) {
             <Suspense fallback={<p>Opening editor…</p>}>
               <Editor
                 initialText={lf(draft.text)}
+                currentText={() => lf(currentDraft()?.text ?? draft.text)}
                 onComposing={setComposing}
-                onChange={(text) => {
-                  const current = store.draft(route.rootId, route.path);
-                  if (current && current.phase !== "sending")
-                    store.saveDraft({
-                      ...current,
-                      text,
-                      updatedAt: Date.now(),
-                      // With the merge's markers gone, a new "=======" underline is the writer's own.
-                      ...(current.mergeMarkers && {
-                        mergeMarkers: mergeMarkersLeft(text, current.base.text, true),
-                      }),
-                    });
-                }}
+                onChange={(text, previous) => store.editDraft(draft, previous, text)}
               />
             </Suspense>
           )}
@@ -604,12 +683,12 @@ export default function File({ route }: RouteProps<"file">) {
       </Sheet>
       <Sheet
         className="library-sheet"
-        open={review && active}
+        open={!!review && active}
         size="tall"
         title="Review save"
         subtitle={`${root?.label} › ${route.path}`}
         onClose={() => {
-          if (!busy) setReview(false);
+          if (!busy) setReview(null);
         }}
         footer={
           <div className="lib-stack">
@@ -617,7 +696,7 @@ export default function File({ route }: RouteProps<"file">) {
           <Button
             block
             variant="primary"
-            disabled={!canSave}
+            disabled={!canReview || conflict || reviewChanged}
             pending={busy}
             onClick={() => void save()}
           >
@@ -629,17 +708,23 @@ export default function File({ route }: RouteProps<"file">) {
         <div className="lib-stack">
           {conflictNotice(false)}
           {changedNotice}
-          {draft && (
+          {reviewChanged && (
+            <Notice tone="warn" title="The draft changed after you opened this review"
+              action={<Button onClick={() => setReview(null)}>Back to draft</Button>}>
+              Review the latest changes before saving to the computer.
+            </Notice>
+          )}
+          {review && (
             <p className="lib-meta">
-              {draft.reviewMerge
+              {review.reviewMerge
                 ? "Compared with the computer’s version you merged with"
-                : draft.reviewRecovery
+                : review.reviewRecovery
                   ? "Compared with the computer’s version you reviewed for recovery"
                   : "Compared with the version you opened"}{" "}
-              · Revision <InlineCode>{draft.base.revision.slice(0, 10)}</InlineCode>
+              · Revision <InlineCode>{review.base.revision.slice(0, 10)}</InlineCode>
             </p>
           )}
-          {draft && <Diff base={draft.base.text} text={draft.text} />}
+          {review && <Diff base={review.base.text} text={review.text} />}
           {category(route.path, root?.kind) !== "Documents" && (
             <Notice title="Agent instructions">
               Saving may affect how agents work in this folder. It does not
@@ -677,22 +762,20 @@ export default function File({ route }: RouteProps<"file">) {
             <Button
               block
               variant="stop-outline"
-              disabled={sending}
-              onClick={() => {
-                if (discard) warn.agreed();
-                store.discardDraft(route.rootId, route.path);
-                setClosing(false);
-                setDiscard(false);
-                setEditing(false);
-              }}
+              disabled={sending || discardChanged || composing}
+              onClick={() => discardShared(discardTarget, discard)}
             >
               Discard draft for {basename(route.path)}
             </Button>
           </div>
         }
       >
+        {discardChanged && (
+          <Notice tone="warn">The draft changed after you opened this confirmation. Close it and review the latest draft before discarding.</Notice>
+        )}
+        {composing && <Notice tone="warn">Wait for typing to finish before discarding this draft.</Notice>}
         <p>
-          Discarding permanently removes only this device’s draft.
+          Discarding permanently removes this device’s shared draft from every open pane.
           {unknown ? " The earlier save may already have changed the computer’s file. Its status stays unconfirmed until checked."
             : " It does not undo any save on the computer."}
         </p>

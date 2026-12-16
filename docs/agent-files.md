@@ -51,8 +51,11 @@ one-off.
 Each folder joins Library reaching only these files: in a skill's folder, only
 its Markdown. Settings, credentials, past sessions and history kept beside
 them, such as `settings.json`, `.credentials.json`, `history.jsonl`, session
-transcripts or `auth.json`, are never listed, read or written. Nothing in a
-skill's folder is run.
+transcripts or `auth.json`, are never listed, read or written. Nor are a
+skill's scripts, keys and other files beside its Markdown. Nothing in a
+skill's folder is run. Library opens the Markdown files already there; it
+doesn't make new files in these folders, so **New agent** and copied skills
+go to `~/Ophio/Agents` and `~/Ophio/Skills`.
 
 A folder Ophio keeps its own data in, or one around it, is never reached. A
 file in a folder already in Library opens through that folder. These folders
@@ -78,7 +81,9 @@ instructions and skills are shared into that copy read-only: Claude Code's
 remove or rename them. Nothing else in `~/.claude` or `~/.codex` is shared:
 settings, plugins, MCP servers, hooks, agents, commands, history, sessions,
 memory and Codex's `rules/` (which say what Codex may do without asking) stay
-out, and only the agent's own sign-in file is shared to write. On a Mac, if
+out. On Linux the agent is given a copy of its own sign-in, and only a
+renewal of that same sign-in goes back into your file; on a Mac its sign-in
+file is shared to write. On a Mac, if
 the agent renews its sign-in during a reply and Øphio stops before the reply
 ends (a restart or an update, say), the next reply in that chat puts the renewed
 sign-in back first, so you aren't signed out; if you signed in again yourself

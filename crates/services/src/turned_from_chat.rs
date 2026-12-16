@@ -31,36 +31,88 @@ const MAX_ENTRIES: usize = 1_000;
 
 /// Read backwards so even a very long chat keeps its newest messages.
 pub(crate) fn snapshot(read: &store::Read<'_>, chat: TaskId) -> store::Result<String> {
-    let mut newest = Vec::new();
-    let mut used = 0;
+    let mut entries: Vec<(&'static str, String)> = Vec::new();
+    let mut replies = Replies::default();
     walk_recent(read, chat, None, |item| {
-        let (who, text) = match item.item {
+        match item.item {
             TimelineBody::UserMessage { text, .. } => {
                 // Ophio's own answers and reminders are not the person's words.
-                if read
+                if !read
                     .get::<bool>(OPHIO_MESSAGE, format!("{chat}/{}", item.seq))?
                     .unwrap_or(false)
                 {
-                    return Ok(true);
+                    entries.push(("The person: ", text));
                 }
-                ("The person: ", text)
             }
             TimelineBody::AgentMessage {
                 text,
-                partial: false,
+                partial,
+                message_key,
                 ..
-            } => ("The agent: ", text),
-            TimelineBody::AgentMessage {
-                text,
-                partial: true,
-                ..
-            } => ("The agent (partial reply): ", text),
-            _ => return Ok(true),
-        };
-        Ok(push_bounded(&mut newest, &mut used, who, &text))
+            } => {
+                let piece = replies.piece(item.run_id, message_key);
+                if let Some(index) = piece.earlier_of {
+                    entries[index].1.insert_str(0, &text);
+                } else {
+                    piece.anchor(entries.len());
+                    let who = if partial {
+                        "The agent (partial reply): "
+                    } else {
+                        "The agent: "
+                    };
+                    entries.push((who, text));
+                }
+            }
+            _ => {}
+        }
+        Ok(true)
     })?;
+    let mut newest = Vec::new();
+    let mut used = 0;
+    for (who, text) in entries {
+        if !push_bounded(&mut newest, &mut used, who, &text) {
+            break;
+        }
+    }
     newest.reverse();
     Ok(newest.join("\n\n"))
+}
+
+/// The pieces of one streamed agent reply, read newest first. A reply the
+/// person interrupted, or one saved as it streamed, is stored as partial
+/// pieces followed by a final message that holds only the rest; each
+/// earlier piece belongs in front of the entry for its newest piece.
+#[derive(Default)]
+struct Replies {
+    entries: HashMap<(protocol::RunId, String), usize>,
+}
+
+struct Piece<'a> {
+    replies: &'a mut Replies,
+    key: Option<(protocol::RunId, String)>,
+    /// The entry this piece is an earlier part of.
+    earlier_of: Option<usize>,
+}
+
+impl Replies {
+    fn piece(&mut self, run: Option<protocol::RunId>, key: Option<String>) -> Piece<'_> {
+        let key = run.zip(key);
+        let earlier_of = key.as_ref().and_then(|key| self.entries.get(key).copied());
+        Piece {
+            replies: self,
+            key,
+            earlier_of,
+        }
+    }
+}
+
+impl Piece<'_> {
+    /// Earlier pieces of this reply go in front of the entry at `index`.
+    fn anchor(self, index: usize) {
+        if let Some(key) = self.key {
+            self.replies.entries.insert(key, index);
+        }
+    }
 }
 
 /// Visits at most the same 1,000 most recent timeline entries in reverse order.
@@ -106,6 +158,7 @@ pub(crate) fn handover(
     let mut candidates = Vec::new();
     let mut deliveries = HashMap::new();
     let mut harnesses = HashMap::new();
+    let mut replies = Replies::default();
     walk_recent(read, chat, Some(through_seq.saturating_add(1)), |item| {
         match item.item {
             TimelineBody::Delivery {
@@ -132,9 +185,22 @@ pub(crate) fn handover(
             }
             TimelineBody::AgentMessage {
                 text,
-                partial: false,
+                partial,
+                message_key,
                 ..
-            } if after_seq.is_none_or(|after| item.seq > after) => {
+            } => {
+                // A reply interrupted by the person's message is stored in
+                // pieces, the last of them final: the whole reply is passed
+                // on. A reply that never finished is not.
+                let piece = replies.piece(item.run_id, message_key);
+                if let Some(index) = piece.earlier_of {
+                    candidates[index].2.insert_str(0, &text);
+                    return Ok(true);
+                }
+                if partial || after_seq.is_some_and(|after| item.seq <= after) {
+                    return Ok(true);
+                }
+                piece.anchor(candidates.len());
                 let label = match item.run_id {
                     Some(id) => {
                         let harness = if let Some(harness) = harnesses.get(&id) {
@@ -247,6 +313,7 @@ mod tests {
                 None,
                 TimelineBody::Note {
                     text: "hidden".into(),
+                    update: None,
                 },
             ),
         );
@@ -409,6 +476,7 @@ mod tests {
                 None,
                 TimelineBody::Note {
                     text: "private metadata".into(),
+                    update: None,
                 },
             ),
         );
@@ -476,6 +544,7 @@ mod tests {
                 None,
                 TimelineBody::Note {
                     text: "prior run ended".into(),
+                    update: None,
                 },
             ),
         );
@@ -512,6 +581,72 @@ mod tests {
                 "{text}"
             );
             assert_eq!(handover(r, chat, Some(through), through)?, "");
+            Ok(())
+        })
+        .unwrap();
+    }
+
+    /// The person wrote while the agent was replying: the reply so far was
+    /// shown as partial pieces and the final message holds only the rest.
+    #[test]
+    fn a_reply_split_by_the_persons_message_is_passed_on_whole() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut db = Store::open(dir.path().join("chat.sqlite"), Retention::default()).unwrap();
+        let chat = TaskId::new();
+        let run = RunId::new();
+        let piece = |text: &str, partial: bool, offset: u64| {
+            item(
+                Some(run),
+                TimelineBody::AgentMessage {
+                    message_key: Some("generation".into()),
+                    text_offset: Some(offset),
+                    text: text.into(),
+                    partial,
+                },
+            )
+        };
+        add(
+            &mut db,
+            chat,
+            item(None, user("asked", DeliveryState::NativeDelivered)),
+        );
+        add(&mut db, chat, piece("The first half, ", true, 0));
+        add(&mut db, chat, piece("the middle, ", true, 16));
+        add(
+            &mut db,
+            chat,
+            item(None, user("meanwhile", DeliveryState::QueuedForBoundary)),
+        );
+        add(&mut db, chat, piece("and the end.", false, 28));
+        // A reply that never finished stays out of the handover.
+        add(
+            &mut db,
+            chat,
+            item(
+                Some(run),
+                TimelineBody::AgentMessage {
+                    message_key: Some("cut off".into()),
+                    text_offset: Some(0),
+                    text: "unfinished".into(),
+                    partial: true,
+                },
+            ),
+        );
+        db.read(|r| {
+            let passed = handover(r, chat, None, r.head()?)?;
+            assert!(
+                passed.contains(
+                    "The person: asked\n\nThe agent: The first half, the middle, and the end."
+                ),
+                "{passed}"
+            );
+            assert!(!passed.contains("unfinished"), "{passed}");
+            assert_eq!(
+                snapshot(r, chat)?,
+                "The person: asked\n\nThe person: meanwhile\n\n\
+                 The agent: The first half, the middle, and the end.\n\n\
+                 The agent (partial reply): unfinished"
+            );
             Ok(())
         })
         .unwrap();

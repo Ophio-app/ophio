@@ -336,6 +336,51 @@ async fn oversized_chunks_wrong_transfer_ids_and_cancel() {
 }
 
 #[tokio::test]
+async fn speech_can_finish_without_pcm_or_waiting_for_ready() {
+    let fixture = Fixture::new().await;
+    let (tx, rx) = mpsc::channel(8);
+    let control = Arc::new(SpeechMock {
+        bytes: Mutex::new(vec![]),
+        finished: AtomicBool::new(false),
+        cancelled: AtomicBool::new(false),
+        output: tx.clone(),
+    });
+    *fixture.hub.speech.lock().unwrap() = Some(SpeechStream {
+        output: rx,
+        input: control.clone(),
+    });
+    tx.send(SpeechOut::Ready {
+        engine: "test".into(),
+    })
+    .await
+    .unwrap();
+    let mut client = fixture.authenticated(ConnectionKind::Speech).await;
+    let session_id = SpeechSessionId::new();
+    client
+        .send(&SpeechClientFrame::Start {
+            session_id,
+            language: None,
+            keep_audio: false,
+        })
+        .await;
+    client.send(&SpeechClientFrame::Finish).await;
+    assert!(
+        matches!(client.receive::<SpeechServerFrame>().await, SpeechServerFrame::Ready { session_id: id, .. } if id == session_id)
+    );
+    assert_eq!(
+        client.receive::<SpeechServerFrame>().await,
+        SpeechServerFrame::Finished {
+            session_id,
+            audio_artifact: None
+        }
+    );
+    assert!(control.bytes.lock().unwrap().is_empty());
+    assert!(control.finished.load(Ordering::SeqCst));
+    assert!(!control.cancelled.load(Ordering::SeqCst));
+    fixture.stop().await;
+}
+
+#[tokio::test]
 async fn speech_pcm16_finish_and_invalid_sample_cleanup() {
     let fixture = Fixture::new().await;
     for valid in [true, false] {

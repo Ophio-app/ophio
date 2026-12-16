@@ -228,14 +228,19 @@ request held for you.
   so a task finishing alerts nothing of its own unless its bell is on. Once
   nothing started from that chat's cards is still working or waiting in Next
   up to start by itself, one alert says how it went: "“Show upload progress”
-  finished", or "Work from “Upload limits” is done: 1 failed, 2 finished",
+  finished", or "Work from “Upload limits”: 1 failed, 2 finished",
   listing each task. Removing or archiving the last waiting task releases
   any summary held for it. A summary of one task follows **Finished tasks**,
   not **Chat replies**; a summary of several follows **Run all results**.
   A failure or anything that needs you alerts at once, as usual; work you
-  stopped raises nothing. The chat itself gets one plain line for each task
-  as it ends, which never alerts. Its agent gets those reports with your next
-  message. They stay waiting until the agent confirms delivery, so a failed
+  stopped raises nothing. Routine rounds of an automatic GitHub review
+  don't each get a finished alert. With **Report back in Chat when work
+  finishes** on (Settings → Agent apps), pictures, videos and playable
+  previews appear in Chat as the task shares them. The chat's agent
+  summarizes the work there with the task's actions. Neither the shared
+  results nor the reply raise extra alerts. With the setting off, Chat
+  keeps the short status lines and its agent gets the news with your next
+  message. The news stays queued until the agent confirms delivery, so a failed
   launch does not lose them.
 - **The line of pull requests in Through merge**: a batch merged together
   alerts once, as the last merges: "PRs #7 and #8 merged". If the line ends
@@ -322,13 +327,49 @@ only the Android steps still needed, each explained first:
 1. Android's notification permission.
 2. Battery use set to Unrestricted. Android lets Ophio keep waiting for alerts
    once the app leaves the screen only with it; without it, alerts arrive only
-   while the app is open.
+   while the app is open, unless
+   [Alerts when away](#alerts-when-away) is on.
 
 Closing the question without choosing asks again the next time the app opens.
-Off means notifications arrive only while the app is running.
+With this switch off, direct notifications arrive only while the app is running.
 
 Ophio keeps nothing in the status bar or the shade while it waits: only the
-alerts themselves show.
+alerts themselves show, and one quiet note when a computer is out of reach.
+
+### When alerts are paused
+
+While **Notify me when Øphio is closed** is on, a computer the watcher can't
+reach for about a minute gets one quiet note, so you know its alerts are
+waiting rather than missing. A computer that sends alerts through
+[Alerts when away](#alerts-when-away) gets no note, because its alerts still
+arrive:
+
+> **Alerts are paused**
+> Øphio can’t reach Studio Mac. Turn on Tailscale or join your home Wi-Fi.
+
+- It names the computer, or up to three of them ("A, B or C"; more read "A, B
+  or 4 other computers"). Tailscale is suggested only for a computer Ophio
+  reaches over Tailscale, and home Wi-Fi only for one with a home-network
+  address. When the phone knows Tailscale is off, the note says "Turn on
+  Tailscale"; when it can't tell, it says "Check that Tailscale is on."
+  If another paired computer that's still connected replied over Tailscale
+  since the outage began, the note leaves out that guess. When Tailscale
+  isn't suspected, it suggests checking that the unreachable computer is on
+  and online, or joining its home Wi-Fi if it has a home-network address.
+  A reply over home Wi-Fi alone doesn't prove Tailscale is on.
+- A drop shorter than a minute shows nothing. The note drops each computer
+  that comes back and goes once all are back. It also goes while Ophio is on
+  screen, where each computer's own status shows instead.
+- It is silent and low priority, on its own Android channel, **Alerts
+  paused**, which you can turn off in Android's settings. It takes no room
+  from the 24 alerts. Without the notification permission nothing shows.
+- Swiped away or tapped, it stays away until every computer is back.
+- Tapping it opens Settings, Notifications, where **Say when alerts are
+  paused** (under the delivery settings, on by default) turns it off. Turning
+  it off clears a note that shows at once. When **Alerts when away** is off,
+  the note suggests setting it up. If push delivery stops working for a
+  computer, including when the push app is removed or drops its address,
+  that computer can appear in the note again.
 
 ### How it works
 
@@ -416,9 +457,37 @@ Settings › Notifications shows, for each paired computer:
 | *computer* no longer accepts this phone | Pair again. |
 | Android stopped alerts | The service isn't running; **Start again**. |
 
-When battery use isn't Unrestricted it warns that alerts stop when the app
-closes, with **Allow** to change it. It also opens Android's settings for each
-type's category.
+When battery use isn't Unrestricted, Settings warns that Øphio can't keep
+its direct alert connection open after the app closes. Tap **Allow** to
+change the battery setting. The Notifications screen also links to Android's
+settings for each category.
+
+## Alerts when away
+
+On Android, **Alerts when away** can deliver notifications through a push
+server you choose when the phone can't reach your computer directly. No
+Øphio server is involved. It is an optional step in alert setup, or you can
+turn it on in Settings › Notifications. The switch is off by default and
+greyed out while alerts are off. A computer with push turned off is shown as
+off; a computer that doesn't support it yet is shown as needing an update.
+This feature is not supported on iPhone yet.
+
+If the phone hasn't confirmed a new alert directly after about five seconds,
+the computer sends it through the push server. While the phone is not
+connected, the computer also sends requests to clear alerts answered or
+handled elsewhere. That includes alerts the phone received directly as well
+as ones it received through the push server. The same notification rules
+apply, and an alert that arrives both ways shows only once.
+
+The computer encrypts each message for that phone and signs it with its own
+push signing key, saved in its `push.json` file. The server can't read the
+message or make up one the phone will accept. It can tell whether the message
+is a new alert or a request to clear one because new alerts are sent with
+higher delivery urgency.
+
+See [Alerts when away](alerts-when-away.md) for setup with ntfy, including
+how to run your own server, what the push service can see and what each
+computer's status means.
 
 ## Checks
 

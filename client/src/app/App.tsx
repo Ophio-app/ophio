@@ -29,6 +29,7 @@ import { Computers } from "./computers";
 import { dropTakenName, renameWay, takeName } from "./computerName";
 import { describeError } from "./context";
 import { toast } from "../design/Toast";
+import { LocalNetworkOffer } from "../platform/LocalNetworkAccess";
 import { PlatformEvents } from "../platform/PlatformEvents";
 import { PlatformNotices } from "../platform/errors";
 import { keepLaunchDefaults } from "./launchDefaults";
@@ -171,7 +172,7 @@ function PlatformApp({ platform, profiles: initialProfiles }: Boot) {
     if (!layout.geometry.eligible || workspace.open || !profile) return;
     const origin = uiFor(profile.profileId, activeSide), target = uiFor(profile.profileId, otherSide(activeSide));
     const state = origin.get(), nextTab = state.tab === "talk" ? "work" : "talk";
-    target.set(s => ({ ...s, projectId: state.projectId, taskByProject: { ...state.taskByProject }, taskList: state.taskList, conversing: state.conversing, talkAll: state.talkAll, todoAll: state.todoAll, targetId: state.targetId }));
+    target.set(s => ({ ...s, projectId: state.projectId, taskByProject: { ...state.taskByProject }, taskList: state.taskList, conversing: state.conversing, goalProjectId: state.goalProjectId, talkAll: state.talkAll, todoAll: state.todoAll, targetId: state.targetId }));
     target.selectTab(nextTab); target.reset(nextTab);
     split.open();
   };
@@ -247,27 +248,32 @@ function PlatformApp({ platform, profiles: initialProfiles }: Boot) {
       // computer's alert switches through the usual leave-control check.
       setNavigation({ profile: computer, route: route.kind === "agent_updates" ? { screen: "settings", section: "settings-agents" }
         : route.kind === "app_update" || route.kind === "new_version" ? { screen: "settings", section: "settings-versions" }
+        : route.kind === "alerts_paused" ? { screen: "settings", section: "settings-notifications" }
         : route.kind === "report" ? { screen: "settings", section: "settings-reports", reportId: route.reportId }
         : route.kind === "needs_you" ? { screen: "needs_you", projectId: route.projectId }
-        : route.kind === "sign_in" ? { screen: "sign_in", accountId: route.accountId } : { screen: "attention", attentionId: route.attentionId } });
+        : route.kind === "sign_in" ? { screen: "sign_in", accountId: route.accountId }
+        : route.kind === "schedule_digest" ? { screen: "schedule_digest", attentionId: route.attentionId }
+        : { screen: "attention", attentionId: route.attentionId } });
       if (pairing) choose(computer);
     }} />
     {lock && <LockScreen controller={controller} />}
+    {platform.localNetworkNeeded && <LocalNetworkOffer platform={platform} visible={!lock && !pairing && !!profile} />}
     {!lock && pairing && <UrgentSlot.Provider value={PairingSafety}><div className="connected-frame">
       {extras()}
       <HandoffBanner handoffs={handoffs} current="" onReturn={returnTo} />
       <Suspense fallback={null}><ReportsOverlay /></Suspense>
-      <Welcome platform={platform} link={pairingLink} onCancel={profile ? () => { setPairing(false); setPairingLink(null); } : undefined} onPaired={async (next) => {
+      <Welcome platform={platform} link={pairingLink} onCancel={profile ? () => { setPairing(false); setPairingLink(null); } : undefined} onContinue={choose} onPaired={async (next) => {
         const replaced = profiles.filter((p) => p.hostId === next.hostId && p.profileId !== next.profileId);
         for (const old of replaced) {
           handoffs.dismiss(old.profileId); computers.forget(old.profileId); forgetCache(old.profileId); forgetUi(old.profileId);
         }
         await carryOver(next, replaced.map(p => p.profileId));
-        const paired = withPairing(profiles, next);
         setProfiles((all) => withPairing(all, next));
         const replacedIds = new Set(replaced.map(p => p.profileId));
         for (const side of SIDES) if (replacedIds.has(split.get().sides[side].profileId ?? "")) split.choose(side, next.profileId);
-        choose(next); split.reconcile(paired);
+        // With no computer open yet, Back from a later link can return to this one.
+        const side = split.get().active;
+        if (!split.get().sides[side].profileId) split.choose(side, next.profileId);
       }} />
     </div></UrgentSlot.Provider>}
     {[...uis.entries()].filter(([id]) => profiles.some(p => p.profileId === id)).map(([id, ui]) => <ComputerWork key={id} platform={platform} profile={profiles.find(p => p.profileId === id)!} ui={ui} computers={computers} />)}

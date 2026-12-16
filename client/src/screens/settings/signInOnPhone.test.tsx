@@ -373,3 +373,25 @@ it("a sign-in stage this app doesn't know waits plainly, with Cancel, and never 
   await advance(1000);
   expect(bodies().some((b) => b.command === "account" && b.action.action === "cancel_sign_in")).toBe(true);
 });
+
+
+it("uses the existing paste-code flow to restore Antigravity’s catalog", async () => {
+  window.__sim!.signedOut("antigravity");
+  render(<Accounts route={{ screen: "accounts" }} />, { wrapper });
+  await advance(1000);
+  fireEvent.click(row("Antigravity"));
+  await advance(100);
+  fireEvent.click(sheet().getByRole("button", { name: "Sign in" }));
+  await advance(1500);
+  expect(bodies()).toContainEqual(expect.objectContaining({ command: "account", action: expect.objectContaining({ action: "sign_in", account_id: "antigravity", on_phone: true }) }));
+  fireEvent.change(sheet().getByLabelText("Paste the code from the sign-in page"), { target: { value: "fake-antigravity-code" } });
+  fireEvent.click(sheet().getByRole("button", { name: "Sign in" }));
+  await advance(2500);
+  expect(sheet().getByText(/Antigravity is signed in/)).toBeTruthy();
+  expect(app.session.state.get().harnesses.find(h => h.kind === "antigravity")).toMatchObject({
+    account: { state: "signed_in", plan: "Antigravity Starter Quota" },
+    capabilities: { start_run: { state: "available" } },
+    catalog: { default_model: "gemini-3.8-flash" },
+  });
+  expect(everywhere()).not.toContain("fake-antigravity-code");
+});

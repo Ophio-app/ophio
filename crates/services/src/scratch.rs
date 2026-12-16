@@ -48,6 +48,28 @@ impl CompanionHub {
     ) -> Option<PathBuf> {
         let _making = self.inner.scratch.read().await;
         let dir = self.scratch_dir(task_id);
+        // A run may change its scratch folder, and so may have left a link in
+        // its place, which the next run's sandbox would otherwise be given
+        // in its stead. The link goes, not what it leads to, and a fresh
+        // folder takes its place.
+        if let Ok(metadata) = tokio::fs::symlink_metadata(&dir).await
+            && metadata.file_type().is_symlink()
+        {
+            // Windows removes a link to a folder, or a junction, as a folder.
+            #[cfg(windows)]
+            let removed =
+                if std::os::windows::fs::FileTypeExt::is_symlink_dir(&metadata.file_type()) {
+                    tokio::fs::remove_dir(&dir).await
+                } else {
+                    tokio::fs::remove_file(&dir).await
+                };
+            #[cfg(not(windows))]
+            let removed = tokio::fs::remove_file(&dir).await;
+            if let Err(error) = removed {
+                tracing::warn!(%error, "a link left in place of the scratch folder couldn't be removed");
+                return None;
+            }
+        }
         let mut builder = tokio::fs::DirBuilder::new();
         builder.recursive(true);
         #[cfg(unix)]
@@ -204,6 +226,58 @@ fn removed(path: &Path, device: Option<u64>) -> bool {
 /// Removes `path` and everything in it. A link is removed, not followed, and
 /// a folder on another file system, as a drive mounted inside, is left with
 /// what holds it: what's in it isn't the scratch folder's.
+///
+/// Each folder is read and emptied through the handle it was opened with,
+/// checked to be the folder that was looked at: a process the task left
+/// behind can't swap a folder for a link and have what the link names
+/// deleted.
+#[cfg(unix)]
+fn remove_tree(path: &Path, device: Option<u64>) -> std::io::Result<()> {
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Err(std::io::Error::other("not a folder in the scratch folder"));
+    };
+    let parent = cap_std::fs::Dir::open_ambient_dir(parent, cap_std::ambient_authority())?;
+    remove_in(&parent, Path::new(name), device)
+}
+
+#[cfg(unix)]
+fn remove_in(parent: &cap_std::fs::Dir, name: &Path, device: Option<u64>) -> std::io::Result<()> {
+    use cap_std::fs::{MetadataExt, Permissions, PermissionsExt};
+    let metadata = parent.symlink_metadata(name)?;
+    if !metadata.is_dir() {
+        return parent.remove_file(name);
+    }
+    if Some(metadata.dev()) != device {
+        return Err(std::io::Error::other(
+            "another file system is mounted in it",
+        ));
+    }
+    // A folder made read-only, as some tools leave their caches, can't
+    // have what's in it removed until it is writable again.
+    let mode = metadata.permissions().mode();
+    if mode & 0o700 != 0o700 {
+        parent.set_permissions(name, Permissions::from_mode(mode | 0o700))?;
+    }
+    let dir = parent.open_dir(name)?;
+    let opened = dir.dir_metadata()?;
+    if (opened.dev(), opened.ino()) != (metadata.dev(), metadata.ino()) {
+        return Err(std::io::Error::other("it changed while it was removed"));
+    }
+    let mut outcome = Ok(());
+    for entry in dir.entries()? {
+        if let Err(e) =
+            entry.and_then(|entry| remove_in(&dir, Path::new(&entry.file_name()), device))
+        {
+            outcome = Err(e);
+        }
+    }
+    outcome?;
+    drop(dir);
+    parent.remove_dir(name)
+}
+
+/// Removes `path` and everything in it. A link is removed, not followed.
+#[cfg(windows)]
 fn remove_tree(path: &Path, device: Option<u64>) -> std::io::Result<()> {
     let metadata = std::fs::symlink_metadata(path)?;
     if !metadata.is_dir() {
@@ -214,7 +288,6 @@ fn remove_tree(path: &Path, device: Option<u64>) -> std::io::Result<()> {
             "another file system is mounted in it",
         ));
     }
-    writable(path, &metadata)?;
     let mut outcome = Ok(());
     for entry in std::fs::read_dir(path)? {
         if let Err(e) = entry.and_then(|entry| remove_tree(&entry.path(), device)) {
@@ -255,26 +328,6 @@ fn filesystem(_: &std::fs::Metadata) -> Option<u64> {
     None
 }
 
-/// A folder made read-only, as some tools leave their caches, can't have
-/// what's in it removed until it is writable again.
-#[cfg(unix)]
-fn writable(path: &Path, metadata: &std::fs::Metadata) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-    let mode = metadata.permissions().mode();
-    if mode & 0o700 != 0o700 {
-        std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode | 0o700))?;
-    }
-    Ok(())
-}
-#[cfg(windows)]
-fn writable(_: &Path, _: &std::fs::Metadata) -> std::io::Result<()> {
-    Ok(())
-}
-
-#[cfg(unix)]
-fn remove_entry(path: &Path, _: &std::fs::Metadata) -> std::io::Result<()> {
-    std::fs::remove_file(path)
-}
 /// A link to a folder is removed as a folder, and a read-only file is made
 /// writable first.
 #[cfg(windows)]

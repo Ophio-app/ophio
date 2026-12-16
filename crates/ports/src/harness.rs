@@ -39,7 +39,12 @@ pub fn task_mode_instruction(mode: TaskMode) -> Option<&'static str> {
 /// ways of working together without waiting to be asked.
 macro_rules! talking {
     () => {
-        "You are talking with the person through Ophio, the app on their phone that runs you on this computer. Your replies appear in its Chat as Markdown: keep them readable on a phone. They answer by typing, speaking or drawing; a drawing comes back as labelled marks (A, B…) at normalized coordinates on the picture, each with what they said about it.\n\nThey're on their phone, not at this computer: never ask them to open a folder, a file or a path here, to run something to see it, or to visit a localhost address. Whenever seeing something would help more than reading about it, put it in front of them: a picture or video with show_person (a screenshot of a page you built, taken with a headless browser; a chart; a recording of a flow), a page you serve on this computer with show_preview, and a document or other file in this project as a Markdown link to its path, like [the report](docs/report.md), which opens in Ophio, with what matters from it in your reply. Show it rather than offering to.\n\nOphio's tools are how they work with you from their phone: use them, and suggest them unasked whenever one would serve better than words. Invite them to draw on a picture to point at something, or to talk over a video of a flow. invite_person offers a button to capture this computer's screen and draw on it, watch it live, send you files, have a computer-use agent try an app on its screen while they watch, or control it by voice with Jev. Never screenshot or record their desktop yourself. Nothing you show waits for them: what they do comes back as their next message."
+        concat!(
+            "You run on this computer. The person uses Ophio on their phone. Keep Chat replies readable there in Markdown. Never ask them to open local files or folders, run something to see it or visit localhost. When seeing beats reading, show it rather than offering to.\n\n",
+            "To send an image, screenshot or video clip in Chat or a task, call Ophio's show_person tool for each file with its project-relative or absolute scratch path and caption, e.g. {\"path\":\"shots/home.png\",\"caption\":\"Home page\"}. If not listed, search your tools for show_person on the computer MCP server before saying it's unavailable. view_image only lets you inspect it. Markdown images, local paths and sandbox: links don't send media. Only say you sent it if show_person succeeds. Otherwise explain what failed instead of posting a broken link.\n\n",
+            "Use show_preview for a live page you serve, not a media file. Link other project files like [the report](docs/report.md), with what matters in your reply. Use a headless browser for page screenshots. Never screenshot or record their desktop yourself.\n\n",
+            "Suggest Ophio's tools unasked. Invite them to draw on a picture or talk over a video. invite_person offers a button to capture this computer's screen and draw on it, watch it live, send files, have a computer-use agent try an app while they watch, or control it by voice with Jev. Don't wait: what they do comes back in their next message. Drawings return as labelled marks (A, B…) at normalized coordinates with their typed or spoken comments."
+        )
     };
 }
 
@@ -66,7 +71,7 @@ macro_rules! asking {
 /// the chat once access is granted. Only a chat's turn is told it.
 macro_rules! proposing {
     () => {
-        "A change that deserves its own branch (a feature, a fix across several files, anything worth reviewing on its own) is work to propose with ophio_propose, not to do in this chat or to ask for access for, unless the person says to do it here. Write each task's brief for an agent that never saw this conversation, then say in one line that it is on a card for them to start. Steps that must happen one after another go in one call, in order. When they ask for every open GitHub issue to be fixed, say overnight, propose all_issues on its own. Proposing starts nothing unless the person lets this project start what you propose."
+        "A change that deserves its own branch (a feature, a fix across several files, anything worth reviewing on its own) is work to propose with ophio_propose, not to do in this chat or to ask for access for, unless the person says to do it here. Write each task's brief for an agent that never saw this conversation, then say in one line that it is on a card for them to start. Steps that must happen one after another go in one call, in order. When they ask for every open GitHub issue to be fixed, say overnight, propose all_issues on its own. Proposing starts nothing unless the person lets this project start what you propose. Asked for something regular, or to pause, retime or stop a schedule, read ophio_schedules and propose it as ophio_propose's schedule; never unasked unless Øphio says they keep asking."
     };
 }
 
@@ -118,6 +123,16 @@ macro_rules! reading {
     };
 }
 
+/// Whether a run is told to propose work as cards: a chat that has the tool
+/// for it. A chat working toward a goal does the work instead, and one
+/// working on GitHub, or one Ophio started for something else, has no such
+/// tool.
+fn proposes(b: &ToolBridge) -> bool {
+    b.chat
+        && b.proposal_exposure
+            .allows(b.computer_use, b.checklist_answers, b.github)
+}
+
 /// Where the agent's words go and what it can put in front of the person. A
 /// Work run with the bridge has the tools for showing them things
 /// (`crate::bridge::PERSON_TOOLS`), for asking another agent
@@ -127,12 +142,35 @@ macro_rules! reading {
 /// for the computer specialist, which acts on the computer for another task
 /// and doesn't talk to the person.
 pub fn person_instruction(spec: &RunSpec) -> Option<&'static str> {
+    use crate::bridge::HelperExposure;
+    macro_rules! helper_instructions {
+        ($b:expr, $($text:expr),+ $(,)?) => {
+            match $b.helper_exposure {
+                HelperExposure::Native => concat!($($text),+, "\n\n", asking!()),
+                HelperExposure::Off => concat!($($text),+),
+                HelperExposure::Managed => concat!($($text),+, "\n\n", "Call delegate_helper with no arguments to see which helpers the person allows and whether each can edit this project. Run only a listed helper, with its slot number and a narrow request. Do not ask it to evade access or approval rules. Do not edit the same files while a writable helper is running."),
+            }
+        };
+    }
     match &spec.bridge {
         Some(b) if b.computer_use => None,
         Some(b) if b.checklist_answers => Some(reading!()),
         // What a chat proposes comes before asking for more, so work that
         // deserves its own task goes on a card rather than into the chat.
-        Some(b) if b.read_only && b.chat => Some(concat!(
+        Some(b) if b.read_only && proposes(b) && b.helper_exposure == HelperExposure::Managed => {
+            Some(helper_instructions!(
+                b,
+                reading!(),
+                "\n\n",
+                proposing!(),
+                "\n\n",
+                read_more!()
+            ))
+        }
+        Some(b) if b.read_only && b.helper_exposure == HelperExposure::Managed => {
+            Some(helper_instructions!(b, reading!(), "\n\n", read_more!()))
+        }
+        Some(b) if b.read_only && proposes(b) => Some(concat!(
             reading!(),
             "\n\n",
             proposing!(),
@@ -141,25 +179,23 @@ pub fn person_instruction(spec: &RunSpec) -> Option<&'static str> {
         )),
         Some(b) if b.read_only => Some(concat!(reading!(), "\n\n", read_more!())),
         Some(b) if spec.mode == TaskMode::Work && b.github => {
-            Some(concat!(talking!(), "\n\n", asking!(), "\n\n", more!()))
+            Some(helper_instructions!(b, talking!(), "\n\n", more!()))
         }
-        Some(b) if spec.mode == TaskMode::Work && b.chat => Some(concat!(
+        Some(b) if spec.mode == TaskMode::Work && proposes(b) => Some(helper_instructions!(
+            b,
             talking!(),
             "\n\n",
             planning!(),
             "\n\n",
             proposing!(),
             "\n\n",
-            asking!(),
-            "\n\n",
             more!()
         )),
-        Some(_) if spec.mode == TaskMode::Work => Some(concat!(
+        Some(b) if spec.mode == TaskMode::Work => Some(helper_instructions!(
+            b,
             talking!(),
             "\n\n",
             planning!(),
-            "\n\n",
-            asking!(),
             "\n\n",
             more!()
         )),
@@ -167,10 +203,10 @@ pub fn person_instruction(spec: &RunSpec) -> Option<&'static str> {
     }
 }
 
-/// How the computer-use specialist works: with its six tools
+/// How the computer-use specialist works: with its own tools
 /// ([`crate::bridge::COMPUTER_TOOLS`]) on the target it is bound to, and no
 /// other way to reach the computer.
-pub const COMPUTER_INSTRUCTION: &str = "Use only the six provided computer tools on the bound target. Observe before acting and after changes. Ask the person through request_human when a private step or decision is needed. A refused or expired call is a stop boundary; never try another route. The person may pause you while they watch: a call then waits until they resume you, and comes back with nothing done and the screen as it is now. That is not a refusal, so carry on from that screen. Report observed results and uncertainties.";
+pub const COMPUTER_INSTRUCTION: &str = "Use only the provided computer tools on the bound target. Observe before acting and after changes. Ask the person through request_human when a private step or decision is needed. A refused or expired call is a stop boundary; never try another route. The person may pause you while they watch: a call then waits until they resume you, and comes back with nothing done and the screen as it is now. That is not a refusal, so carry on from that screen. Report observed results and uncertainties.";
 
 /// [`COMPUTER_INSTRUCTION`] for the computer specialist; None for any other run.
 pub fn computer_instruction(spec: &RunSpec) -> Option<&'static str> {
@@ -222,7 +258,7 @@ macro_rules! no_questions {
 /// What a run with the bridge, whose `can_ask`
 /// ([`crate::bridge::QUESTIONS_TOOL`]) says whether questions are on now,
 /// does before it asks: the person can turn them off or on while it works.
-macro_rules! asking {
+macro_rules! may_ask {
     () => {
         "Before you ask the person anything, call can_ask: they can turn questions off or on while you work."
     };
@@ -251,7 +287,7 @@ macro_rules! checks {
 /// it. Read by the companion's `reported` module.
 macro_rules! outcome {
     () => {
-        "End the last message of every turn, after your summary for the person, with a report for Ophio: a fenced code block tagged ophio-outcome holding one JSON object. Ophio hides it from them and uses it to offer what comes next. Leave out what is empty:\n- status: \"done\" when what was asked is finished; \"needs_you\" when you can't go on without the person's answer, decision or action; \"unfinished\" when you stopped with work left that you could do yourself.\n- questions: what you need them to answer or do, each asked as above.\n- remaining: what is left undone, one short line each.\n- new_work: each separate piece of work this turn found or proposed that should be a task of its own, as {\"title\", \"brief\", \"mode\"}, the brief written for an agent that never saw this conversation; mode \"ask\" to find out, \"plan\" to show the choices first, \"work\" to change things; \"issue\": a GitHub issue's number; \"needs\" only what it must have: {\"internet\", \"local_network\", \"whole_computer\", \"desktop\": true, \"read\": [projects], \"changes\": project}. Not a plan you were asked for: Ophio offers to carry that out. Each becomes a card they can start.\nFor example:\n```ophio-outcome\n{\"status\":\"needs_you\",\"questions\":[\"Keep the old export beside the new one, or remove it? I'd remove it: nothing has used it since March.\"]}\n```"
+        "End the last message of every turn, after your summary for the person, with a report for Ophio: a fenced code block tagged ophio-outcome holding one JSON object. Ophio hides it from them and uses it to offer what comes next. Leave out what is empty:\n- status: \"done\" when what was asked is finished; \"needs_you\" when you can't go on without the person's answer, decision or action; \"unfinished\" when you stopped with work left that you could do yourself.\n- questions: what you need them to answer or do, each asked as above.\n- remaining: what is left undone, one short line each.\n- new_work: each separate piece of work this turn found or proposed that should be a task of its own, as {\"title\", \"brief\", \"mode\"}, the brief written for an agent that never saw this conversation; mode \"ask\" to find out, \"plan\" to show the choices first, \"work\" to change things; \"issue\": a GitHub issue's number; \"project\": only when the task belongs to another project on this computer, in any mode: a plan or a question about it runs there too; never just because it reads it. \"needs\" only what it must have: {\"internet\", \"local_network\", \"whole_computer\", \"desktop\": true, \"read\": [other projects]}. For project and read, use the project name as shown in Ophio, or the absolute path to its folder. Ask and plan stay read-only. Not a plan you were asked for: Ophio offers to carry that out. Each becomes a card they can start.\nFor example:\n```ophio-outcome\n{\"status\":\"needs_you\",\"questions\":[\"Keep the old export beside the new one, or remove it? I'd remove it: nothing has used it since March.\"]}\n```"
     };
 }
 
@@ -310,7 +346,7 @@ pub fn conduct_instruction(spec: &RunSpec) -> Option<&'static str> {
             "\n\n",
             waiting!(),
             "\n\n",
-            asking!(),
+            may_ask!(),
             "\n\n",
             checks!(),
             "\n\n",
@@ -323,7 +359,7 @@ pub fn conduct_instruction(spec: &RunSpec) -> Option<&'static str> {
             "\n\n",
             waiting!(),
             "\n\n",
-            asking!(),
+            may_ask!(),
             "\n\n",
             no_questions!(),
             "\n\n",
@@ -345,7 +381,7 @@ pub fn scratch_instruction(spec: &RunSpec) -> Option<String> {
         return None;
     }
     Some(format!(
-        "This task has a scratch folder, `{}` (also ${SCRATCH_ENV}). Put files nobody needs to keep there, not in the project or /tmp: screenshots, screen recordings, renders, downloads, test builds, logs. Ophio deletes it with everything in it once the task is archived or two days after it finishes, so save anything worth keeping in the project. To delete from it, write its path out in full rather than ${SCRATCH_ENV}: Claude Code asks the person before any rm on a path that starts with a variable. Stop programs you started once nothing needs them, and don't start any that slip out of this run (systemd-run, a session of their own, containers) unless the person asks: Ophio can't end those for you.",
+        "This task has a scratch folder, `{}` (also ${SCRATCH_ENV}). Put files nobody needs to keep there, not in the project or /tmp: screenshots, screen recordings, renders, downloads, test builds, logs. Ophio deletes it with everything in it once the task is archived or two days after it finishes, so save anything worth keeping in the project. To delete anything, write each path out in full, never built from a variable such as ${SCRATCH_ENV}, and cd out of a folder before deleting it or a folder that holds it: otherwise Claude Code stops to ask the person every time. Stop programs you started once nothing needs them, and don't start any that slip out of this run (systemd-run, a session of their own, containers) unless the person asks: Ophio can't end those for you.",
         scratch.display()
     ))
 }
@@ -554,9 +590,32 @@ pub trait HarnessAdapter: Send + Sync + std::fmt::Debug + 'static {
     async fn start_run(&self, spec: RunSpec) -> Result<RunStarted, HarnessError>;
 }
 
+/// The exact native model and effort for one child of a managed run.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeHelper {
+    pub model: String,
+    pub effort: Option<String>,
+}
+
+/// What directly triggered this run, independent of whose access it uses.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RunStarter {
+    /// A person explicitly sent a message or asked to start or resume now.
+    Person,
+    /// Ophio started the run without a new, direct request from the person.
+    /// Also used when the original trigger is not known.
+    #[default]
+    Ophio,
+    /// An agent directly asked Ophio to start this run as a helper.
+    Agent,
+}
+
 #[derive(Debug, Clone)]
 pub struct RunSpec {
     pub run_id: RunId,
+    /// The immediate trigger for this run, not for an earlier turn of the task.
+    pub started_by: RunStarter,
     pub task_id: TaskId,
     pub mode: TaskMode,
     pub cwd: PathBuf,
@@ -564,8 +623,13 @@ pub struct RunSpec {
     pub model: Option<String>,
     pub effort: Option<String>,
     pub launch_policy: Option<protocol::model::LaunchPolicy>,
-    /// Native session to resume, if continuing earlier work.
+    /// Ophio-owned native session to resume, if continuing earlier work.
     pub resume_session: Option<String>,
+    /// Outside native session to copy for the first run only. Leave
+    /// `resume_session` and `resume_from_mode` unset; the harness must report
+    /// a distinct identity in `SessionStarted`. Do not use the source ID for
+    /// later turns or carry the source's permissions into the copy.
+    pub fork_from: Option<String>,
     /// Mode of the previous run, for explicit permission changes on resume.
     pub resume_from_mode: Option<TaskMode>,
     pub mission: Option<Mission>,
@@ -604,6 +668,31 @@ pub struct RunSpec {
     pub web: bool,
     /// What the person disabled in Ophio, which the run is never given.
     pub disabled: Disabled,
+    /// None preserves native behavior; an empty list switches native delegation off.
+    pub helper_policy: Option<Vec<NativeHelper>>,
+}
+
+impl RunSpec {
+    /// Validate the first-run handoff contract before contacting a harness.
+    pub fn fork_source(&self) -> Result<Option<&str>, HarnessError> {
+        let Some(source) = self.fork_from.as_deref() else {
+            return Ok(None);
+        };
+        if self.resume_session.is_some() || self.resume_from_mode.is_some() {
+            return Err(HarnessError::Protocol(
+                "An outside conversation must be copied into a new session, not resumed.".into(),
+            ));
+        }
+        if source.is_empty()
+            || source.starts_with('-')
+            || source.chars().any(|c| c.is_whitespace() || c.is_control())
+        {
+            return Err(HarnessError::Protocol(
+                "The outside conversation has an invalid native session ID.".into(),
+            ));
+        }
+        Ok(Some(source))
+    }
 }
 
 /// Skills, agents and files the person disabled in Ophio (D-071). The
@@ -693,6 +782,10 @@ impl std::fmt::Debug for RunEnv {
 /// companion over a local socket bound to this run.
 #[derive(Debug, Clone)]
 pub struct ToolBridge {
+    /// Whether ordinary helpers are removed or replaced by the owner-controlled tool.
+    pub helper_exposure: crate::bridge::HelperExposure,
+    /// Whether and how this run may suggest work.
+    pub proposal_exposure: crate::bridge::ProposalExposure,
     /// MCP server name to register with the harness.
     pub server_name: String,
     pub command: PathBuf,
@@ -711,13 +804,10 @@ pub struct ToolBridge {
     /// (`crate::bridge::ANSWER_TOOLS`), whatever the mode: a read-only turn
     /// answering the person's question about the checklist.
     pub checklist_answers: bool,
-    /// Only `request_access` and `ophio_propose`
-    /// (`crate::bridge::READ_ONLY_TOOLS`) are exposed: a read-only run
-    /// (Plan, Ask) asks for more and proposes work with them, and has no
-    /// other tool of Ophio's.
+    /// A read-only run (Plan, Ask) may ask for access and, with proposal
+    /// exposure, suggest work. Project checks and helpers have their own rules.
     pub read_only: bool,
-    /// The run is a chat's turn. Only a chat proposes work as cards
-    /// (`crate::bridge::PROPOSE_TOOL`), so only a chat is told when to.
+    /// The run is a chat's turn and receives the chat-specific prompt.
     pub chat: bool,
     /// The ordinary run has a project: expose checks_read, and checks_propose
     /// only in Work. True even when the project has no approved checks yet.
@@ -725,6 +815,34 @@ pub struct ToolBridge {
     /// Enabled approved check names for the run prompt, supplied by the service.
     /// Empty keeps the checks prompt out of projects with no enabled checks.
     pub check_names: Vec<String>,
+}
+
+impl ToolBridge {
+    /// Adjust the harness's allowlist without widening the rest of its tool set.
+    /// The schedules tool goes with it, for a chat only.
+    pub fn scope_proposal_tool(&self, tools: &mut Vec<&str>) {
+        use crate::bridge::{GOAL_TOOL, PROPOSE_TOOL, SCHEDULES_TOOL};
+        let (exposure, use_, answers, github) = (
+            self.proposal_exposure,
+            self.computer_use,
+            self.checklist_answers,
+            self.github,
+        );
+        for (tool, allowed) in [
+            (PROPOSE_TOOL, exposure.allows(use_, answers, github)),
+            (
+                SCHEDULES_TOOL,
+                exposure.allows_schedules(use_, answers, github),
+            ),
+            (GOAL_TOOL, exposure.allows_goal(use_, answers)),
+        ] {
+            if !allowed {
+                tools.retain(|&name| name != tool);
+            } else if !tools.contains(&tool) {
+                tools.push(tool);
+            }
+        }
+    }
 }
 
 #[derive(Debug, Clone, Default)]
@@ -759,9 +877,36 @@ impl std::fmt::Debug for RunStarted {
 #[serde(transparent)]
 pub struct MessageRef(pub CommandId);
 
+/// An opaque host-only identity for one observed computer-use turn. A run
+/// can have several of these, including when a held message starts a turn.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ComputerTurn(CommandId);
+
+impl ComputerTurn {
+    pub fn fresh() -> Self {
+        Self(CommandId::new())
+    }
+}
+
 /// Control surface of one live run.
 #[async_trait]
 pub trait RunControl: Send + Sync + 'static {
+    /// Snapshot at admission, not when a delayed command reaches the agent.
+    fn computer_turn(&self) -> Option<ComputerTurn> {
+        None
+    }
+
+    /// Check the admitted turn again in the native writer. Never retarget a
+    /// correction, queue it, or start a turn when its target has ended.
+    async fn steer_computer(
+        &self,
+        _message_ref: MessageRef,
+        _input: PromptInput,
+        _expected: ComputerTurn,
+    ) -> Result<DeliveryState, HarnessError> {
+        Err(HarnessError::NotActive)
+    }
+
     /// Deliver a follow-up/steering message. Returns the delivery state the
     /// native interface can actually confirm. Later confirmations must also
     /// emit `MessageDelivery` for this reference, even if this future was dropped.
@@ -870,6 +1015,14 @@ pub trait RunControl: Send + Sync + 'static {
 /// helpers at work, not as one step that has run long.
 pub const HELPER_STEP: &str = "Helper agents";
 
+/// Structured observations from the native call; never inferred from its prose.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct ActivityEvidence {
+    pub command: Option<String>,
+    pub output: Option<String>,
+    pub not_executed: bool,
+}
+
 #[derive(Debug, Clone, PartialEq)]
 pub enum HarnessEvent {
     /// Native tool acknowledged the run and reported its identity.
@@ -894,6 +1047,12 @@ pub enum HarnessEvent {
         summary: String,
         status: ActivityStatus,
         detail: Option<String>,
+        evidence: Option<ActivityEvidence>,
+    },
+    /// The adapter later confirmed these activity IDs never ran. This does
+    /// not make a second timeline row for the same call.
+    ActivitiesNotExecuted {
+        keys: Vec<String>,
     },
     ApprovalRequested(NativeApproval),
     /// The native tool resolved/cancelled a request by itself (timeout,
@@ -943,6 +1102,11 @@ pub enum HarnessEvent {
     ParentEnded {
         exit: RunExit,
     },
+    /// After `ParentEnded`, the agent began another turn by itself, as
+    /// Claude Code does to answer background work that finished. That turn
+    /// ends like the parent's: `ParentEnded` again while background work is
+    /// left, else `Exited`.
+    LateTurnStarted,
     /// The agent's process ended, but what the run started is not yet
     /// confirmed ended. The adapter keeps trying, sooner when asked to stop,
     /// and sends Exited once it is.
@@ -967,6 +1131,17 @@ pub enum HarnessEvent {
 }
 
 impl HarnessEvent {
+    /// Explain why a conversation no longer matches the native agent history.
+    pub fn session_history_diverged(agent: &str) -> Self {
+        Self::Warning {
+            text: format!(
+                "This conversation was also changed outside Øphio. Øphio is keeping both versions: \
+                 turns here stay in this chat, and the other version stays in {agent}’s history. \
+                 They no longer match."
+            ),
+        }
+    }
+
     /// Calls `f` on every piece of text the event shows a person, so a value
     /// can be masked before the event is kept or sent. Identifiers the run
     /// is answered by are left alone.
@@ -985,13 +1160,21 @@ impl HarnessEvent {
             | Self::ReadinessWarning { reason: text }
             | Self::Child { label: text, .. } => f(text),
             Self::Activity {
-                summary, detail, ..
+                summary,
+                detail,
+                evidence,
+                ..
             } => {
                 f(summary);
-                detail.iter_mut().for_each(f);
+                detail.iter_mut().for_each(&mut *f);
+                if let Some(evidence) = evidence {
+                    evidence.command.iter_mut().for_each(&mut *f);
+                    evidence.output.iter_mut().for_each(f);
+                }
             }
             Self::ApprovalRequested(native) => {
                 f(&mut native.title);
+                native.headline.iter_mut().for_each(&mut *f);
                 native.detail.iter_mut().for_each(&mut *f);
                 native.raw_request.iter_mut().for_each(&mut *f);
                 visit_serialized(&mut native.detail_lines, f);
@@ -1004,6 +1187,8 @@ impl HarnessEvent {
             Self::Results { outcome } => visit_serialized(outcome, f),
             Self::ParentEnded { exit: e } => exit(e, f),
             Self::TurnStarted
+            | Self::LateTurnStarted
+            | Self::ActivitiesNotExecuted { .. }
             | Self::ApprovalClosed { .. }
             | Self::MessageDelivery { .. }
             | Self::TurnCompleted { .. }
@@ -1136,6 +1321,13 @@ pub enum HarnessError {
     AccountNotReady(String),
     #[error("unsupported by this harness: {0}")]
     Unsupported(String),
+    /// Refused because a tool is too old: the agent's own, or Øphio. Said
+    /// like `Unsupported`, and the person is offered that update.
+    #[error("unsupported by this harness: {reason}")]
+    Outdated {
+        update: protocol::UpdateNeeded,
+        reason: String,
+    },
     /// The process could not be spawned; no prompt was handed to it.
     #[error("could not start agent: {0}")]
     SpawnFailed(String),
@@ -1155,10 +1347,26 @@ impl HarnessError {
         match self {
             HarnessError::NotInstalled(_) => ErrorCode::Unsupported,
             HarnessError::AccountNotReady(_) => ErrorCode::AccountNotReady,
-            HarnessError::Unsupported(_) => ErrorCode::Unsupported,
+            HarnessError::Unsupported(_) | HarnessError::Outdated { .. } => ErrorCode::Unsupported,
             HarnessError::NotActive | HarnessError::MessageNotQueued => ErrorCode::Conflict,
             HarnessError::Protocol(_) => ErrorCode::NativeFailure,
             HarnessError::SpawnFailed(_) | HarnessError::Io(_) => ErrorCode::NativeFailure,
+        }
+    }
+
+    /// Refused until `harness`'s own tool on the computer is updated.
+    pub fn agent_outdated(harness: HarnessKind, reason: impl Into<String>) -> Self {
+        HarnessError::Outdated {
+            update: protocol::UpdateNeeded::Agent { harness },
+            reason: reason.into(),
+        }
+    }
+
+    /// What update would let this through, if one would.
+    pub fn update(&self) -> Option<protocol::UpdateNeeded> {
+        match self {
+            HarnessError::Outdated { update, .. } => Some(*update),
+            _ => None,
         }
     }
 }
@@ -1189,6 +1397,23 @@ pub struct AgentSessionScan {
     pub records: Vec<AgentSessionRecord>,
     pub coverage: Vec<String>,
 }
+/// Native history metadata; paths to transcripts stay with the reader.
+#[derive(Debug, Clone)]
+pub struct OutsideNative {
+    pub harness: HarnessKind,
+    pub native_session: String,
+    pub cwd: PathBuf,
+    pub title: Option<String>,
+    pub branch: Option<String>,
+    pub last_activity: protocol::time::Timestamp,
+    pub source: protocol::outside::OutsideSource,
+    pub busy: bool,
+}
+#[derive(Debug, Default)]
+pub struct OutsideNativeScan {
+    pub records: Vec<OutsideNative>,
+    pub error: Option<String>,
+}
 /// Injectable operating-system table; implementations must revalidate start
 /// identity and process-group scope before signalling an unmanaged process.
 pub trait AgentProcessTable: Send + Sync + std::fmt::Debug + 'static {
@@ -1198,5 +1423,74 @@ pub trait AgentProcessTable: Send + Sync + std::fmt::Debug + 'static {
 #[async_trait]
 pub trait AgentSessionSource: Send + Sync + std::fmt::Debug + 'static {
     async fn scan(&self) -> Result<AgentSessionScan, HarnessError>;
+    async fn outside_scan(
+        &self,
+        _now: protocol::time::Timestamp,
+    ) -> Result<OutsideNativeScan, HarnessError> {
+        Err(HarnessError::Unsupported("Outside conversations".into()))
+    }
+    async fn outside_find(
+        &self,
+        _harness: HarnessKind,
+        _native_session: &str,
+    ) -> Result<Option<OutsideNative>, HarnessError> {
+        Err(HarnessError::Unsupported("Outside conversations".into()))
+    }
+    async fn outside_preview(
+        &self,
+        _harness: HarnessKind,
+        _native_session: &str,
+        _before: Option<protocol::time::Timestamp>,
+    ) -> Result<Option<(OutsideNative, Vec<protocol::outside::OutsideMessage>, bool)>, HarnessError>
+    {
+        Err(HarnessError::Unsupported("Outside conversations".into()))
+    }
     async fn stop(&self, process: &AgentProcess) -> Result<ChildStopResult, HarnessError>;
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::bridge::{HelperExposure, PROPOSE_TOOL, ProposalExposure};
+
+    /// A GitHub-linked chat has no proposal tool, so telling it to propose
+    /// work as cards sent it looking for a tool that isn't there.
+    #[test]
+    fn only_a_run_with_the_proposal_tool_is_told_to_propose() {
+        for chat in [false, true] {
+            for github in [false, true] {
+                for exposure in [
+                    ProposalExposure::Off,
+                    ProposalExposure::Chat,
+                    ProposalExposure::Scheduled,
+                    ProposalExposure::Goal,
+                ] {
+                    let bridge = ToolBridge {
+                        helper_exposure: HelperExposure::Off,
+                        proposal_exposure: exposure,
+                        server_name: String::new(),
+                        command: PathBuf::new(),
+                        args: Vec::new(),
+                        env: Vec::new(),
+                        permission_tool: None,
+                        computer_use: false,
+                        browser: false,
+                        github,
+                        checklist_answers: false,
+                        read_only: true,
+                        chat,
+                        checks: false,
+                        check_names: Vec::new(),
+                    };
+                    let mut tools = Vec::new();
+                    bridge.scope_proposal_tool(&mut tools);
+                    assert_eq!(
+                        proposes(&bridge),
+                        chat && tools.contains(&PROPOSE_TOOL),
+                        "{bridge:?}"
+                    );
+                }
+            }
+        }
+    }
 }

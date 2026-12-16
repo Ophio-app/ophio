@@ -30,6 +30,13 @@ title: string,
  */
 headline?: string, 
 /**
+ * Who is really asking, and why, when it is not what the person set:
+ * Claude Code asks about a few requests itself even with permission
+ * prompts off. Written by the computer in plain words, shown above
+ * `facts`.
+ */
+why_asked?: string, 
+/**
  * What the request would do, worked out from the exact request.
  */
 facts?: Array<ApprovalFact>, detail: string | null, 

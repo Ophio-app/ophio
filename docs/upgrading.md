@@ -1,10 +1,13 @@
 # Updating and restoring an earlier version
 
-Øphio doesn't download new versions of itself: you obtain each new package
-from the same trusted source as the installed one. It tells you when one is
-out ([below](#finding-out-about-new-versions)), installs them for you, and
+**Moving from 0.3.0 to 0.4.0?** [Back up the computer before you update](#updating-to-040).
+This update doesn't make an automatic backup.
+
+Download the computer package from the same trusted source as the installed
+one. Øphio tells you when a new version is out
+([below](#finding-out-about-new-versions)), installs the package you give it, and
 keeps the agents it runs up to date
-([below](#keeping-claude-code-and-codex-up-to-date)). Settings → Versions shows
+([below](#keeping-the-agents-up-to-date)). Settings → Versions shows
 the app version, installer when Android reports a recognized store, the
 version of Øphio on the computer, a newer version when there is one, and the
 negotiated protocol.
@@ -114,11 +117,11 @@ effects. Startup diagnostics are written to the service log as well as printed
 by `ophio run`. Release compatibility fixtures and their refresh procedure
 are in `crates/store/tests/compatibility.rs`.
 
-`ophio update --rollback` puts the earlier programs back and restarts Øphio,
-which is all going back needs when the newer version didn't change the
-database. When it did, the earlier version refuses the database: the rollback
-says it didn't come back working and leaves the newer version running. Then go
-back by hand:
+`ophio update --rollback` puts the earlier programs back and restarts Øphio.
+It does not restore your data. An older version can refuse the database if
+its schema changed **or** if it contains records the older version can't read.
+For 0.4.0, see [Going back to 0.3.0](#going-back-to-030). If a schema migration
+prevents an older version from starting, use its migration backup:
 
 1. Stop Øphio and confirm it is no longer running. Preserve the current
    database, its `-wal` and `-shm` files, configuration and the migration backups in
@@ -140,6 +143,149 @@ Android app, phone drafts, downloads or native agent accounts. Pairing and
 revocation records also return to their backup state: review device/channel
 access before reconnecting. Never assume a restored record proves an external
 action was undone.
+
+## Updating to 0.4.0
+
+**Make a private backup before updating.** Wait for running work to finish,
+then [copy the computer's data and settings](#going-back-to-030). The update
+keeps the database format and makes no automatic backup. Keeping the previous
+programs isn't enough: 0.3.0 can't open some new records, such as a project
+that uses Antigravity. Restoring the backup is the reliable way back.
+
+The [final Linux download](qualification/linux.md#040-checks) passed an
+upgrade from 0.3.0, rollback and a second upgrade on Ubuntu with a sample
+project. On an Android 15 emulator, we updated from inside the 0.3.0 app.
+The updated app kept its pairing and reconnected after both the computer
+rollback and the second upgrade. We did not test rollback after using Antigravity,
+updates on [Windows or Mac](qualification/windows-macos.md#040-checks)
+or an update on a physical phone.
+
+Update the computer first, with `ophio update
+ophio-0.4.0-x86_64-linux.tar.gz` (the Mac archive updates the same way; for
+Windows, see [above](#updating-and-restoring-an-earlier-version)).
+
+Then reconnect the existing Android app and open **Settings → Versions →
+Update now**. You don't need to wait for a notification. If the update is
+missing, check that the phone is online and that the computer's package
+includes the new phone app. If the button is disabled, check the phone's
+**File transfers** permission on the computer.
+
+If Android opens **Install unknown apps**, check that the screen names
+Øphio, turn on **Allow from this source** and go back to Øphio. Confirm
+**Update** if Android asks. Once installation finishes, reopen Øphio.
+
+For a direct download, you can also install `ophio-0.4.0-arm64.apk` from the
+release **over the existing app**. The matching release signature lets Android
+keep your pairings and settings. If Android says the signature doesn't match,
+stop: never uninstall the app to get past it. Until you update the phone,
+you won't receive background alerts for Antigravity.
+
+What to expect after updating:
+
+- **Android 17 asks about the local network.** On Android 17 and later,
+  Android asks whether Øphio may reach devices on your local network. Allow it
+  if your phone reaches the computer over Wi‑Fi. If it reaches the computer
+  through Tailscale, **Continue without access** is fine. If you refused and
+  the phone then can't reach the computer on Wi‑Fi, the app says **Local
+  network access is off** and offers **Open Android Settings**. Earlier
+  Android versions don't ask.
+- **Agent logins asks again.** If you had turned on
+  [Agent logins](agent-logins.md), 0.4.0 shows its revised notice and keeps
+  Agent logins off until you accept it again, in the app or with `ophio
+  agent-logins enable` on the computer. Until then agents can't use any
+  saved login through Øphio. The notice explains that when secure storage
+  is unavailable, passwords and setup keys can be kept in an unencrypted
+  file. Your saved logins are kept, not deleted.
+- **Everything else carries over.** Projects, tasks, chats, paired phones,
+  settings and permissions stay as they were. New features, such as schedules
+  and Antigravity, stay off until you set them up;
+  [What's new in 0.4.0](whats-new.md) describes them.
+
+### While one end still runs 0.3.0
+
+The protocol version hasn't changed. Update both ends before using new
+features. An older version may not understand newer records or notifications,
+even if the phone can still connect.
+
+**A 0.3.0 phone with a 0.4.0 computer:**
+
+- Schedules you have already made keep running on the computer, and their
+  runs show as ordinary tasks. The phone has no **Scheduled** screen, so it
+  can't make or change a schedule. A chat that suggests one says to update
+  the phone.
+- The 0.3.0 app doesn't know Antigravity. Update the phone before using it.
+- Goals, conversations from outside Øphio, **Show me**, helper rules, Alerts
+  when away and a receipt's line about failed steps all need the new app.
+
+**A 0.4.0 phone with a 0.3.0 computer:**
+
+- The phone hides what the computer can't do: schedules and their templates,
+  goals, conversations from outside Øphio, Antigravity, **Show me**, helper
+  rules, Clean-up, chat reports and ordered tasks across projects.
+- When something needs a newer computer, the app says **An update is needed**,
+  and **Check updates** opens Settings → Versions for that computer.
+
+## Going back to 0.3.0
+
+`ophio update --rollback` switches the programs, not the data. It doesn't
+undo work in your projects or downgrade the Android app. For a reliable way
+back, use the backup below. Without a backup, keep a separate copy of the
+current folders before trying to go back. If the old program can't start,
+return to 0.4.0 with those folders rather than editing the database.
+
+- **Antigravity work or settings:** 0.3.0 can't read tasks or project defaults
+  that name Antigravity and can refuse to start. Deleting tasks is not a fix:
+  runs and settings can still refer to that agent.
+- **Schedules and other new features:** 0.3.0 doesn't run schedules. It may
+  not be able to replay new events to a reconnecting phone, or it may drop
+  details such as a chat's goal when it saves a change. If you return to
+  0.4.0 with the newer data, a schedule may run once for its latest missed
+  time. Pause schedules before going back if that would be a problem.
+
+1. **Before updating to 0.4.0,** let running tasks finish. Stopping Øphio
+   interrupts them. Stop Øphio and copy its data and settings
+   folders into a new folder only you can read. On Linux, with Øphio running
+   as a service:
+
+   ```sh
+   backup="$HOME/ophio-before-0.4.0"
+   mkdir -m 700 "$backup" &&
+     systemctl --user stop ophio &&
+     cp -a ~/.local/share/ophio "$backup/data" &&
+     cp -a ~/.config/ophio "$backup/config" &&
+     systemctl --user start ophio
+   ```
+
+   Check that both copies succeeded before updating. If a copy fails, the
+   service stays stopped. Fix the problem or restart it without updating.
+   On Linux, restore `data` to `~/.local/share/ophio` and `config` to
+   `~/.config/ophio`, not one on top of the other.
+
+   If you start Øphio another way, stop it that way instead. On a Mac, data
+   and settings share one folder, `~/Library/Application Support/ophio`. On
+   Windows they are `%LOCALAPPDATA%\ophio` and `%APPDATA%\ophio`. The copy
+   includes Øphio's own copies of the agents, up to about 2 GB.
+
+   **Keep both the backup and any folders you set aside private.** They can
+   contain unencrypted passwords and setup keys, including on a Mac or on
+   Linux without an unlocked keyring. Restoring these folders doesn't restore
+   a separate system keyring. You may need to sign in again.
+2. **To go back,** stop Øphio, move the current data and settings folders
+   somewhere safe together, and put the copies from step 1 in their place.
+3. **Put the 0.3.0 programs back** with `ophio update --rollback`, then start
+   Øphio again. If you already tried a rollback while Øphio was running and
+   the older program failed its startup check, Linux and Mac can put 0.4.0
+   back without retaining the older copy. Check `ophio update`. If 0.3.0
+   isn't kept, use its original download instead: on Linux, run
+   `ophio update ophio-0.3.0-x86_64-linux.tar.gz`. On Mac use the Mac archive;
+   on Windows use the [extracted folder](#updating-and-restoring-an-earlier-version).
+4. **Then check** that the phone is still paired and that tasks show what you
+   expect.
+
+Restoring that copy loses everything the computer recorded after you made
+it, and returns pairings and permissions to how they were then, as
+[above](#updating-and-restoring-an-earlier-version) describes. Keep the
+newer folders you moved aside until you are sure you don't need them.
 
 ## Updating to 0.3.0
 
@@ -346,8 +492,8 @@ Other things 0.1.1 doesn't know about:
 ## Finding out about new versions
 
 Once a day, Øphio on the computer asks GitHub whether a newer Øphio has been
-released. When one has, your paired phones get one notification, "Øphio
-0.3.0 is available", and **Settings → Versions** shows the new version, a
+released. When one has, your paired phones get one notification, such as
+"Øphio 0.4.0 is available", and **Settings → Versions** shows the new version, a
 **What's new** button that opens its release page in the phone's browser, and
 how to update that computer. On the computer, `ophio update` with nothing
 after it says the same, and `ophio update --json` includes it under
@@ -408,30 +554,33 @@ a phone app that predates it isn't sent the notice.
 A fork that publishes its own releases points the check at its repository
 with the `REPOSITORY` constant in `crates/companion/src/release_check.rs`.
 
-## Keeping Claude Code and Codex up to date
+## Keeping the agents up to date
 
-Øphio can keep its own copies of Claude Code and Codex at their makers' newest
-releases, so new models show up without anyone updating the computer. One
-setting, in `ophio setup`'s Agents step and in **Settings › Agent apps** in the
-app, offers three choices: **Update automatically**, **Tell me when there's an
-update** (the default) and **Don't check**. Changing it from the app needs the
-Manage access permission. [Agent updates](agent-updates.md) describes each
-choice, the **Update now** button and the notices about new models.
+Øphio can keep its own copies of Claude Code, Codex and Antigravity at their
+makers' newest releases, so new models show up without anyone updating the
+computer. One setting, in `ophio setup`'s Agents step and in **Settings ›
+Agent apps** in the app, offers three choices: **Update automatically**,
+**Tell me when there's an update** (the default) and **Don't check**. Changing
+it from the app needs the Manage access permission. [Agent updates](agent-updates.md)
+describes each choice, the **Update now** button and the notices about new
+models.
 
 An update downloads the newest release's program for this computer's system
-from the npm registry, where Anthropic and OpenAI publish them; checks it
-against the checksum the registry publishes; and starts it once with
-`--version`. Only a copy that passes all three is used, from the next task on.
-If an update fails, the copy already in use stays. Tasks already running keep
-the version they started with. The settings card shows each copy's version,
-when it was last checked, and why a check or download didn't finish.
+from where its maker publishes it: the npm registry for Anthropic's and
+OpenAI's agents, and Google's own release manifest for Antigravity. Øphio
+checks the download against the checksum published with it, and starts it
+once with `--version`. Only a copy that passes all three is used, from the
+next task on. If an update fails, the copy already in use stays. Tasks already
+running keep the version they started with. The settings card shows each
+copy's version, when it was last checked, and why a check or download didn't
+finish.
 
-Tasks and terminals Øphio starts then use its copies. The Claude Code and Codex
-installed on the computer stay as they are, with the same sign-in, settings
-and history; Øphio's copy of Claude Code starts with its own updater off so it
-never installs over the computer's. The copies live in `agents/` in Øphio's
-data directory and take up to about 1.5 GB. None of the three choices removes
-them.
+Tasks and terminals Øphio starts then use its copies. The agents installed on
+the computer stay as they are, with the same sign-in, settings and history;
+Øphio's copies of Claude Code and Antigravity start with their own updaters
+off so they never install over the computer's. The copies live in `agents/` in
+Øphio's data directory and take up to about 2 GB. None of the three choices
+removes them.
 
 ## Upgrading from the earlier companion program
 

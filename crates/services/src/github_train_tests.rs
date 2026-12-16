@@ -855,3 +855,21 @@ async fn a_pull_request_left_for_the_person_leaves_the_line_and_the_rest_go_on()
     assert!(r.calls_to("PUT ").is_empty());
     r.f.close().await;
 }
+
+#[tokio::test]
+async fn a_default_branch_with_url_characters_is_read_by_its_own_name() {
+    let gh = FakeGithub::default();
+    let path = "/repos/octo/app";
+    gh.answer(
+        "GET /repos/octo/app/git/ref/heads/release%23two",
+        json!({ "object": { "sha": "abc" } }),
+    );
+    gh.answer(
+        "GET /repos/octo/app/compare/release%23two...def",
+        json!({ "behind_by": 0 }),
+    );
+    let head = crate::github_train::head_of(&gh, path, "release#two").await;
+    assert_eq!(head.unwrap(), "abc");
+    let behind = crate::github_train::behind_by(&gh, path, "release#two", "def").await;
+    assert_eq!(behind.unwrap(), Some(0));
+}

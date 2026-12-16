@@ -3,7 +3,8 @@ import type { AgentUpdateNoticeKind } from "./AgentUpdateNoticeKind";
 import type { HarnessKind } from "./HarnessKind";
 
 /**
- * Structured news about one agent. Kept outside the legacy alert enum so
- * older companions can still read the attention record after a rollback.
+ * Structured news about one agent, kept outside the legacy alert enum.
+ * Øphio 0.3 still reads it, and refuses an agent it does not know, so the
+ * store saves news of such an agent outside the field 0.3 reads.
  */
 export type AgentUpdateNotice = { harness: HarnessKind, kind: AgentUpdateNoticeKind, version: string | null, models: Array<string>, };

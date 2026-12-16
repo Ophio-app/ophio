@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
-use crate::runs::queue_completion::AgentChoice;
-use crate::{CompanionHub, api::Caller, error, unsupported};
+use crate::runs::{RunTrigger, queue_completion::AgentChoice};
+use crate::{
+    CompanionHub, api::Caller, error, health_facts::actions::ensure_location_idle, unsupported,
+};
+use ports::RunStarter;
 use protocol::{auth::*, capability::HarnessKind, command::*, model::*, queue::*, *};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 
 #[derive(Clone, Copy)]
 pub(crate) struct CheckingContinuation {
@@ -45,12 +48,18 @@ impl Drop for CheckingContinuationGuard {
 
 #[derive(Default)]
 struct Prepared {
+    /// A correction must follow neither a replacement run nor a new native
+    /// turn within this run while its command waits to be dispatched.
+    computer_turn: Option<(RunId, ports::harness::ComputerTurn)>,
     /// A continuation stopped its own checks before admission. Only that
     /// unchanged task revision may bypass the revision that Stop advanced.
     checking_resume: Option<(RunId, u64)>,
     /// A checks request reuses ordinary task admission, with the original command id.
     checks_task: Option<(Command, Box<Prepared>)>,
     checks_request: Option<String>,
+    /// A separate Chat prepared with the normal task checks and the original command id.
+    scheduled_reply_task: Option<(Command, Box<Prepared>)>,
+    outside: Option<(String, crate::outside::PendingOutside)>,
     project_path: Option<PathBuf>,
     vcs: Option<VcsInfo>,
     download: Option<crate::transfers::DownloadPrepared>,
@@ -70,6 +79,16 @@ struct Prepared {
     review_rules: Option<crate::review_rules::LoadedRules>,
     /// The task looking into a report, made or found already.
     report_task: Option<TaskId>,
+}
+
+/// Trusted host context, separate from the command sent over the wire.
+#[derive(Default)]
+pub(crate) struct AdmissionContext<'a> {
+    pub(crate) started_by: RunStarter,
+    pub(crate) followup: Option<&'a crate::followups::Followup>,
+    pub(crate) issue_run: Option<crate::github_run::Admission>,
+    pub(crate) scheduled: Option<ScheduleId>,
+    pub(crate) ask_helper_for: Option<crate::asking::AskLink>,
 }
 
 impl CompanionHub {
@@ -94,7 +113,7 @@ impl CompanionHub {
             return Err(unsupported("Launch flags for this task and agent").into());
         }
         let catalog: Vec<protocol::capability::HarnessInfo> =
-            r.get("meta", "harnesses")?.unwrap_or_default();
+            r.get("meta", crate::CATALOG)?.unwrap_or_default();
         let info = catalog
             .iter()
             .find(|h| h.kind == choice.harness)
@@ -174,22 +193,29 @@ impl CompanionHub {
     }
 
     pub(crate) async fn admit(&self, caller: &Caller, envelope: CommandEnvelope) -> CommandReceipt {
-        self.admit_received(caller, envelope, self.inner.clock.now(), None)
-            .await
+        self.admit_as(caller, envelope, RunStarter::Ophio).await
     }
 
-    pub(crate) async fn admit_received(
+    pub(crate) async fn admit_as(
         &self,
         caller: &Caller,
         envelope: CommandEnvelope,
-        received: protocol::time::Timestamp,
-        refusal: Option<ProtocolError>,
+        started_by: RunStarter,
     ) -> CommandReceipt {
-        self.admit_with_followup(caller, envelope, received, refusal, None)
-            .await
+        self.admit_with_context(
+            caller,
+            envelope,
+            self.inner.clock.now(),
+            None,
+            AdmissionContext {
+                started_by,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
-    /// Recheck a queued delivery in the same transaction that admits its turn.
+    /// Recheck a queued delivery as part of admitting its automatic turn.
     pub(crate) async fn admit_with_followup(
         &self,
         caller: &Caller,
@@ -198,20 +224,39 @@ impl CompanionHub {
         refusal: Option<ProtocolError>,
         followup: Option<&crate::followups::Followup>,
     ) -> CommandReceipt {
-        self.admit_with_context(caller, envelope, received, refusal, followup, None)
-            .await
+        self.admit_with_context(
+            caller,
+            envelope,
+            received,
+            refusal,
+            AdmissionContext {
+                followup,
+                ..Default::default()
+            },
+        )
+        .await
     }
 
-    /// Run all keeps membership in the same write that admits each task.
+    /// Recheck a queued delivery or keep Run all membership in the same
+    /// transaction that admits its turn.
     pub(crate) async fn admit_with_context(
         &self,
         caller: &Caller,
         envelope: CommandEnvelope,
         received: protocol::time::Timestamp,
         refusal: Option<ProtocolError>,
-        followup: Option<&crate::followups::Followup>,
-        issue_run: Option<crate::github_run::Admission>,
+        context: AdmissionContext<'_>,
     ) -> CommandReceipt {
+        let AdmissionContext {
+            mut started_by,
+            followup,
+            issue_run,
+            scheduled,
+            ask_helper_for,
+        } = context;
+        if caller.principal == Principal::System && started_by == RunStarter::Person {
+            started_by = RunStarter::Ophio;
+        }
         // Every device is shown the names the computer made of the files,
         // never what the sending phone called them.
         let mut envelope = envelope;
@@ -257,6 +302,57 @@ impl CompanionHub {
             Ok(c) => c,
             Err(e) => return reject(e),
         };
+        // Transport backpressure can also record a rejection without
+        // attempting admission. Leave that path and its dedupe unchanged.
+        if refusal.is_none()
+            && matches!(envelope.body, Command::ReplyToScheduledRun { .. })
+            && (started_by != RunStarter::Person
+                || !matches!(
+                    caller.principal,
+                    Principal::Device { .. } | Principal::LocalOwner
+                ))
+        {
+            return reject(error(
+                ErrorCode::PermissionDenied,
+                "Only a person using Ophio can reply to a scheduled run.",
+            ));
+        }
+        if refusal.is_none()
+            && matches!(envelope.body, Command::ApproveCleanup { .. })
+            && (started_by != RunStarter::Person
+                || !matches!(
+                    caller.principal,
+                    Principal::Device { .. } | Principal::LocalOwner
+                ))
+        {
+            return reject(error(
+                ErrorCode::PermissionDenied,
+                "Only a person using Ophio can approve Clean-up removals.",
+            ));
+        }
+        if refusal.is_none()
+            && matches!(envelope.body, Command::AnswerStarPrompt { .. })
+            && (started_by != RunStarter::Person || !crate::star_prompt::person(caller.principal))
+        {
+            return reject(error(
+                ErrorCode::PermissionDenied,
+                "Only a person using Ophio can answer the star prompt.",
+            ));
+        }
+        if refusal.is_none()
+            && matches!(
+                envelope.body,
+                Command::Github {
+                    action: protocol::github::GithubAction::StarOphio,
+                }
+            )
+            && (started_by != RunStarter::Person || !crate::star_prompt::person(caller.principal))
+        {
+            return reject(error(
+                ErrorCode::PermissionDenied,
+                "Only a person using Ophio can star Ophio on GitHub.",
+            ));
+        }
         match self.duplicate(&caller, &envelope) {
             Ok(Some(r)) => return r,
             Err(e) => return reject(e),
@@ -272,7 +368,7 @@ impl CompanionHub {
                 error(ErrorCode::Expired, "Command expired before admission"),
             );
         }
-        let mut prepared = match self.prepare(&caller, &envelope).await {
+        let mut prepared = match self.prepare(&caller, &envelope, started_by).await {
             Ok(p) => p,
             Err(e) => {
                 let resume = matches!(envelope.body, Command::ResumeTask { .. });
@@ -287,13 +383,18 @@ impl CompanionHub {
         // Continuing a checking task means stopping its checks first, never
         // starting another writer while the old check processes still exist.
         if let Command::ResumeTask { task_id, .. } = &envelope.body {
+            // A retry of the request still stopping the checks is not
+            // another request: recording it as refused would take its
+            // command id before the request it repeats is admitted.
+            let mut retried = false;
             let checking = self.read(|r| {
                 let task: Task = r.require("task", task_id)?;
                 if task.checking.is_some() {
                     domain::revision(envelope.expected_revision, task.revision)?;
                     let run_id = task.current_run.ok_or_else(|| error(ErrorCode::Conflict, "This checking task has no run to continue."))?;
                     let mut claims = self.inner.checking_continuations.lock().map_err(crate::internal)?;
-                    if claims.contains_key(&task.project_id) {
+                    if let Some(claim) = claims.get(&task.project_id) {
+                        retried = claim.command_id == id;
                         return Err(error(ErrorCode::Conflict, "This checking task is already being continued. Wait for that request to finish.").into());
                     }
                     claims.insert(task.project_id, CheckingContinuation { run_id, command_id: id });
@@ -316,6 +417,7 @@ impl CompanionHub {
                     }
                 }
                 Ok(None) => {}
+                Err(e) if retried => return reject(e),
                 Err(e) => return self.record_rejection(&caller, envelope, e),
             }
         }
@@ -360,13 +462,27 @@ impl CompanionHub {
             if deadline.is_some_and(|expires| now >= expires) {
                 return Err(error(ErrorCode::Expired, "Command expired before admission").into());
             }
+            if let Some(schedule) = scheduled {
+                crate::schedules::require_firing(
+                    &tx.read(),
+                    schedule,
+                    id,
+                    &caller,
+                    self.inner.clock.now(),
+                    self.schedule_zone(),
+                )?;
+            }
             if let Some(f) = followup {
                 f.require_current(&tx.read())?;
-                if f.kind == crate::followups::FollowupKind::Wake
-                    && matches!(envelope.body, Command::ResumeTask { .. })
-                {
+                if f.kind.waits() && matches!(envelope.body, Command::ResumeTask { .. }) {
                     let task: Task = tx.read().require("task", f.task_id)?;
-                    if crate::followups::waiting_for_turn(&tx.read(), &task, true)? {
+                    let goal = f.kind == crate::followups::FollowupKind::Goal;
+                    if goal && !crate::goal::active(&task) {
+                        return Err(error(ErrorCode::Expired, "The goal has ended").into());
+                    }
+                    if crate::followups::waiting_for(&tx.read(), &task, f)?
+                        || (goal && crate::goal::check_waits(&tx.read(), &task)?)
+                    {
                         // A writer or queued turn may have arrived after the
                         // guard's read. Even a read-only wake waits its turn.
                         return Err(error(
@@ -377,12 +493,21 @@ impl CompanionHub {
                     }
                 }
             }
-            let (immediate, pending) = self.apply(tx, &caller, &envelope, prepared)?;
+            let (immediate, pending) = self.apply(tx, &caller, &envelope, prepared, started_by)?;
             if let Some(admission) = &issue_run {
                 let Some(CommandResult::TaskCreated { task_id, .. }) = immediate.as_ref() else {
                     return Err(error(ErrorCode::Internal, "Run all did not create a task").into());
                 };
                 admission.keep(tx, *task_id)?;
+            }
+            if let Some(link) = &ask_helper_for {
+                let Some(CommandResult::TaskCreated { task_id, .. }) = immediate.as_ref() else {
+                    return Err(error(ErrorCode::Internal, "Ask did not create a task").into());
+                };
+                // The helper may launch as soon as this transaction commits,
+                // so who asked it is saved in the same transaction.
+                crate::asking::inherit_schedule_hold(tx, link.caller, *task_id)?;
+                link.keep(tx, *task_id, self.inner.clock.now())?;
             }
             kept = true;
             let seq = tx.emit(Event::CommandProgress {
@@ -493,6 +618,15 @@ impl CompanionHub {
                 // looked at, once the person has said how its run ended.
                 if kept && let Command::ReconcileTask { task_id, .. } = &envelope.body {
                     self.reconciled_locally(*task_id);
+                    // A goal goes on from the person's word on how its turn
+                    // ended: a check, or on hold if it didn't finish.
+                    let run = self
+                        .read(|r| Ok(r.get::<Task>("task", task_id)?.and_then(|t| t.current_run)));
+                    if let Ok(Some(run)) = run
+                        && let Err(e) = self.goal_turn_reconciled(run)
+                    {
+                        tracing::warn!(code = ?e.code, "acting on a checked goal turn's end failed");
+                    }
                 }
                 if kept
                     && let Command::ChecksStopJob {
@@ -512,6 +646,8 @@ impl CompanionHub {
                             | Command::QueueRemove { .. }
                             | Command::QueueMove { .. }
                             | Command::QueueSetDependencies { .. }
+                            | Command::RemoveProject { .. }
+                            | Command::DeleteOneOff { .. }
                     )
                 {
                     self.progress_queues();
@@ -527,6 +663,12 @@ impl CompanionHub {
                 receipt
             }
             Err(e) => {
+                // A scheduled firing can retry this exact command after the
+                // cleanup claim ends, without persisting a rejection that
+                // would replace its eventual admission on replay.
+                if scheduled.is_some() && crate::health_facts::actions::location_busy(&e) {
+                    return reject(e);
+                }
                 // An Allow whose card no longer says what it would do: the
                 // card is withdrawn rather than left there unusable.
                 if e.message == crate::more_access::ACCESS_CHANGED
@@ -588,6 +730,7 @@ impl CompanionHub {
         &self,
         caller: &Caller,
         envelope: &CommandEnvelope,
+        started_by: RunStarter,
     ) -> Result<Prepared, ProtocolError> {
         let mut result = Prepared::default();
         if matches!(
@@ -597,7 +740,8 @@ impl CompanionHub {
             return Err(error(
                 ErrorCode::IncompatibleVersion,
                 "Update the app before changing device permissions; this request is missing the current permissions",
-            ));
+            )
+            .with_update(Some(protocol::UpdateNeeded::App)));
         }
         // Counted, never copied: a command can carry a password.
         let mut size = Counted(0);
@@ -605,7 +749,85 @@ impl CompanionHub {
         if size.0 > 4 * 1024 * 1024 {
             return Err(error(ErrorCode::LimitExceeded, "Command is too large"));
         }
+        if let Command::CreateTask {
+            project_id,
+            harness,
+            kind,
+            conversation,
+            continue_outside: Some(outside),
+            origin,
+            from_chat,
+            place,
+            start,
+            branch,
+            github,
+            mission,
+            target_id,
+            review,
+            ..
+        } = &envelope.body
+        {
+            // A handoff is a new, ordinary chat: no alternate working folder,
+            // start template, suggested work, or inherited task settings.
+            crate::outside::validate_session(outside.harness, &outside.native_session)?;
+            if !matches!(harness, HarnessKind::ClaudeCode | HarnessKind::Codex) {
+                return Err(error(
+                    ErrorCode::Unsupported,
+                    "Only Claude Code and Codex can continue an outside conversation. Antigravity and other agents aren’t supported.",
+                ));
+            }
+            if *harness != outside.harness {
+                return Err(error(
+                    ErrorCode::InvalidRequest,
+                    "Continue this conversation with the same agent that started it.",
+                ));
+            }
+            if *conversation != Some(true) || *kind != TaskKind::Coding {
+                return Err(error(
+                    ErrorCode::InvalidRequest,
+                    "An outside conversation can only be continued as a new chat.",
+                ));
+            }
+            if origin.is_some()
+                || from_chat.is_some()
+                || place.is_some()
+                || start.is_some()
+                || branch.is_some()
+                || github.is_some()
+                || mission.is_some()
+                || target_id.is_some()
+                || review.is_some()
+            {
+                return Err(error(
+                    ErrorCode::InvalidRequest,
+                    "Continue this conversation as a plain chat in its original folder, without a separate task or branch.",
+                ));
+            }
+            let project: Project = self.read(|r| r.require("project", *project_id))?;
+            let continued = self.prepare_outside(&project, outside).await?;
+            result.outside = Some((project.host_path, continued));
+        }
         match &envelope.body {
+            Command::ReplyToScheduledRun {
+                task_id,
+                run_id,
+                text,
+            } => {
+                let text = crate::scheduled_reply::validate_text(text)?;
+                let (task, run) =
+                    self.read(|r| crate::scheduled_reply::source(r, *task_id, *run_id))?;
+                let sandboxes = self
+                    .inner
+                    .sandboxes
+                    .as_ref()
+                    .ok_or_else(|| unsupported("Read-only access for this chat"))?;
+                domain::availability(&sandboxes.availability())?;
+                let command = crate::scheduled_reply::chat(&task, &run, text);
+                let mut expanded = envelope.clone();
+                expanded.body = command.clone();
+                let prepared = Box::pin(self.prepare(caller, &expanded, started_by)).await?;
+                result.scheduled_reply_task = Some((command, Box::new(prepared)));
+            }
             Command::ChecksAsk {
                 project_id,
                 check_id,
@@ -639,7 +861,7 @@ impl CompanionHub {
                     .await?;
                 let mut expanded = envelope.clone();
                 expanded.body = command.clone();
-                let prepared = Box::pin(self.prepare(caller, &expanded)).await?;
+                let prepared = Box::pin(self.prepare(caller, &expanded, started_by)).await?;
                 result.checks_task = Some((command, Box::new(prepared)));
             }
             Command::AddProject { host_path, .. } => {
@@ -673,7 +895,7 @@ impl CompanionHub {
                 project_id,
             } => {
                 result.report_task = Some(
-                    self.prepare_report_task(caller, *report_id, *project_id)
+                    self.prepare_report_task(caller, *report_id, *project_id, started_by)
                         .await?,
                 );
             }
@@ -697,8 +919,30 @@ impl CompanionHub {
                 conversation,
                 access,
                 github,
+                goal,
+                prompt,
+                placement,
                 ..
             } => {
+                if *goal {
+                    if *conversation != Some(true) || github.is_some() || *kind != TaskKind::Coding
+                    {
+                        return Err(error(
+                            ErrorCode::InvalidRequest,
+                            "Only a new conversation can work toward a goal",
+                        ));
+                    }
+                    if prompt.trim().is_empty() {
+                        return Err(error(ErrorCode::InvalidRequest, "A goal needs words"));
+                    }
+                    if !matches!(placement, protocol::command::TaskPlacement::StartNow) {
+                        return Err(error(ErrorCode::InvalidRequest, "A goal starts at once"));
+                    }
+                    // The agent says it is done through Ophio's tools.
+                    if self.inner.bridge.is_none() {
+                        return Err(unsupported("Goals"));
+                    }
+                }
                 // An agent a conversation asks only reads, and is held to
                 // what the conversation reaches. A source review may inherit
                 // the same read-only grant while keeping its GitHub Plan mode.
@@ -731,7 +975,7 @@ impl CompanionHub {
                     return Err(unsupported("Selected harness"));
                 }
                 let catalog: Vec<protocol::capability::HarnessInfo> =
-                    self.read(|r| Ok(r.get("meta", "harnesses")?.unwrap_or_default()))?;
+                    self.read(|r| Ok(r.get("meta", crate::CATALOG)?.unwrap_or_default()))?;
                 let info = catalog
                     .iter()
                     .find(|info| info.kind == *harness)
@@ -787,11 +1031,24 @@ impl CompanionHub {
                         "A message requires text or an annotation",
                     ));
                 }
-                self.read(|r| {
+                let task = self.read(|r| {
                     let task: Task = r.require("task", task_id)?;
                     self.message_choice(r, &task, *delivery, *harness, model, effort)?;
-                    Ok(())
+                    Ok(task)
                 })?;
+                if task.kind == TaskKind::ComputerUse
+                    && *delivery == MessageDelivery::Steer
+                    && let Some(run) = task.current_run
+                {
+                    result.computer_turn = self
+                        .inner
+                        .runs
+                        .lock()
+                        .await
+                        .get(&run)
+                        .and_then(|control| control.computer_turn())
+                        .map(|turn| (run, turn));
+                }
                 if let Some(bundle) = bundle {
                     self.validate_bundle_for(caller, bundle)?;
                 }
@@ -822,7 +1079,7 @@ impl CompanionHub {
                     self.read(|r| self.validate_agent_choice(r, &task, &choice))?;
                 }
                 let catalog: Vec<protocol::capability::HarnessInfo> =
-                    self.read(|r| Ok(r.get("meta", "harnesses")?.unwrap_or_default()))?;
+                    self.read(|r| Ok(r.get("meta", crate::CATALOG)?.unwrap_or_default()))?;
                 let info = catalog
                     .iter()
                     .find(|info| info.kind == harness.unwrap_or(task.harness))
@@ -929,7 +1186,7 @@ impl CompanionHub {
                 ));
             }
             let catalog: Vec<protocol::capability::HarnessInfo> =
-                self.read(|r| Ok(r.get("meta", "harnesses")?.unwrap_or_default()))?;
+                self.read(|r| Ok(r.get("meta", crate::CATALOG)?.unwrap_or_default()))?;
             let info = catalog.iter().find(|info| info.kind == *harness);
             if matches!(
                 link.as_ref(),
@@ -1007,10 +1264,20 @@ impl CompanionHub {
                 ) => self.pr_scope(*project_id, *number).await,
                 _ => None,
             };
-            let (base, changed) = scope.unzip();
-            let changed = changed.unwrap_or_default();
+            let (base, changed, whole) = match scope {
+                Some((base, changed, whole)) => (Some(base), changed, whole),
+                None => (None, Vec::new(), true),
+            };
             if let Some(folder) = folder {
-                let rules = crate::review_rules::load(&folder, base.as_deref(), &changed).await;
+                // When GitHub listed only some of the files, the rules of
+                // the folders it left out would be missed: every folder's
+                // apply instead, as for a review of the whole project.
+                let applying: &[String] = if whole { &changed } else { &[] };
+                let mut rules = crate::review_rules::load(&folder, base.as_deref(), applying).await;
+                if !whole {
+                    rules.used.ignored_changes |=
+                        changed.iter().any(|p| crate::review_rules::is_rule_file(p));
+                }
                 result.review_rules = Some(rules);
             }
         }
@@ -1022,8 +1289,10 @@ impl CompanionHub {
         caller: &Caller,
         envelope: &CommandEnvelope,
         prepared: Prepared,
+        started_by: RunStarter,
     ) -> store::Result<(Option<CommandResult>, bool)> {
         use Command::*;
+        let trigger = RunTrigger::new(envelope.command_id, started_by);
         let now = self.inner.clock.now();
         let expected = envelope.expected_revision;
         let mut result = None;
@@ -1031,6 +1300,45 @@ impl CompanionHub {
         // A rename to a longer title makes a task heavier in every first load.
         let mut heavier = false;
         match &envelope.body {
+            ApproveCleanup {
+                run_id,
+                candidate_ids,
+            } => {
+                crate::health_facts::actions::reserve(
+                    tx,
+                    *run_id,
+                    candidate_ids,
+                    envelope.command_id,
+                )?;
+                pending = true;
+            }
+            ReplyToScheduledRun {
+                task_id, run_id, ..
+            } => {
+                let read = tx.read();
+                let (task, run) = crate::scheduled_reply::source(&read, *task_id, *run_id)?;
+                let context = crate::scheduled_reply::context(&read, &task, &run, |text| {
+                    self.redacted_after(text)
+                })?;
+                let (command, task_prepared) = prepared.scheduled_reply_task.ok_or_else(|| {
+                    error(
+                        ErrorCode::Internal,
+                        "The scheduled run's chat was not prepared.",
+                    )
+                })?;
+                let mut expanded = envelope.clone();
+                expanded.body = command;
+                let result = self.apply(tx, caller, &expanded, *task_prepared, started_by)?;
+                let Some(CommandResult::TaskCreated { task_id: chat, .. }) = &result.0 else {
+                    return Err(error(
+                        ErrorCode::Internal,
+                        "The scheduled run's chat was not created.",
+                    )
+                    .into());
+                };
+                tx.put(crate::scheduled_reply::CONTEXT, chat, &context)?;
+                return Ok(result);
+            }
             ChecksAsk { .. } => {
                 let contextual_request = prepared.checks_request;
                 let (command, task_prepared) = prepared.checks_task.ok_or_else(|| {
@@ -1038,7 +1346,7 @@ impl CompanionHub {
                 })?;
                 let mut expanded = envelope.clone();
                 expanded.body = command;
-                let result = self.apply(tx, caller, &expanded, *task_prepared)?;
+                let result = self.apply(tx, caller, &expanded, *task_prepared, started_by)?;
                 if let Some(CommandResult::TaskCreated { task_id, .. }) = &result.0
                     && let Some(request) = contextual_request
                 {
@@ -1087,10 +1395,14 @@ impl CompanionHub {
             CheckAgentUpdates {} => self.validate_agent_request(tx, None)?,
             UpdateAgent { harness } => self.validate_agent_request(tx, Some(*harness))?,
             SetReleaseCheck { enabled } => self.set_release_check(tx, *enabled, expected)?,
+            SetModelToolRule { rule } => Self::set_model_tool_rule(tx, rule)?,
             SetAgentPreferences { questions } => {
                 self.set_agent_preferences(tx, *questions, expected)?
             }
+            AnswerStarPrompt { answer } => crate::star_prompt::answer(tx, *answer, now)?,
             SetLaunchDefaults { defaults } => self.set_launch_defaults(tx, defaults, expected)?,
+            SetRepeatOffers { on } => self.set_repeat_offers(tx, *on, expected)?,
+            SetChatReports { on } => self.set_chat_reports(tx, *on, expected)?,
             SetDisabledInOphio {
                 host_path,
                 disabled,
@@ -1132,13 +1444,55 @@ impl CompanionHub {
                 projects,
                 types,
             } => self.set_notification_settings(tx, off, *bundle, projects, *types, expected)?,
-            SubmitReport { bundle } => self.submit_report(tx, bundle)?,
+            SetScheduleDigestSettings { settings } => {
+                if !matches!(
+                    caller.principal,
+                    Principal::Device { .. } | Principal::LocalOwner
+                ) {
+                    return Err(error(
+                        ErrorCode::PermissionDenied,
+                        "Only the person can change the morning digest",
+                    )
+                    .into());
+                }
+                if !settings.valid() {
+                    return Err(error(
+                        ErrorCode::InvalidRequest,
+                        "Choose two different times for the morning digest",
+                    )
+                    .into());
+                }
+                crate::schedule_digest::set_settings(tx, *settings, now, self.schedule_zone())?;
+                self.inner.schedules.notify_one();
+                tx.emit(Event::NotificationSettingsChanged {})?;
+            }
+            MarkScheduleRunOpened { task_id, run_id } => {
+                if !matches!(
+                    caller.principal,
+                    Principal::Device { .. } | Principal::LocalOwner
+                ) {
+                    return Err(error(
+                        ErrorCode::PermissionDenied,
+                        "Only the person can mark a scheduled run as read",
+                    )
+                    .into());
+                }
+                if !tx
+                    .read()
+                    .history_run(*run_id)?
+                    .is_some_and(|run| run.task_id == *task_id)
+                {
+                    return Err(error(ErrorCode::NotFound, "Scheduled run not found").into());
+                }
+                crate::schedule_digest::mark_opened(tx, *task_id, *run_id, now)?;
+            }
+            SubmitReport { bundle } => self.submit_report(tx, caller, bundle)?,
             AnswerReportQuestion {
                 report_id,
                 question_id,
                 answer,
-            } => self.answer_report(tx, *report_id, *question_id, answer)?,
-            WithdrawReport { report_id } => self.withdraw_report(tx, *report_id)?,
+            } => self.answer_report(tx, caller, *report_id, *question_id, answer)?,
+            WithdrawReport { report_id } => self.withdraw_report(tx, caller, *report_id)?,
             SetReportVerdict { report_id, verdict } => {
                 self.set_report_verdict(tx, caller, *report_id, verdict)?
             }
@@ -1255,14 +1609,14 @@ impl CompanionHub {
                 if p.home {
                     return Err(error(ErrorCode::Conflict, "Home is always there").into());
                 }
-                Self::forget_project(tx, *project_id, "remove the project")?
+                self.forget_project(tx, *project_id, "remove the project")?
             }
             DeleteOneOff { project_id } => {
                 let p: Project = tx.read().require("project", project_id)?;
                 if !p.one_off {
                     return Err(error(ErrorCode::Conflict, "This project isn’t a one-off").into());
                 }
-                Self::forget_project(tx, *project_id, "delete the one-off")?;
+                self.forget_project(tx, *project_id, "delete the one-off")?;
                 // Its history goes with it, out of every list but Archived.
                 for mut task in tx
                     .read()
@@ -1308,10 +1662,12 @@ impl CompanionHub {
                 place,
                 browser,
                 conversation,
+                continue_outside,
                 access,
                 agent_chosen,
                 github: _,
                 review,
+                goal,
             } => {
                 if from_chat.is_some() && origin.is_some() {
                     return Err(error(
@@ -1363,32 +1719,59 @@ impl CompanionHub {
                     let chat: Task = tx.read().require("task", origin.chat).map_err(|_| {
                         error(ErrorCode::InvalidRequest, "This chat does not exist.")
                     })?;
-                    // Started from Review, it may go to another project, as
-                    // the card's own Start may not.
-                    if !chat.conversation || (!origin.reviewed && chat.project_id != *project_id) {
+                    let scheduled =
+                        crate::schedules::prompt::is_launch(&tx.read(), chat.task_id, origin.run)?;
+                    if !chat.conversation && !scheduled {
                         return Err(error(
                             ErrorCode::InvalidRequest,
-                            "This work must come from a chat in the same project.",
+                            "This work must come from a chat or a scheduled run.",
                         )
                         .into());
                     }
                     if chat.state == TaskState::Archived {
                         return Err(error(
                             ErrorCode::InvalidRequest,
-                            "This chat is archived. Bring it back first, or start the work from Tasks.",
+                            if scheduled {
+                                "The scheduled task is archived. Bring it back first, or start the work from Tasks."
+                            } else {
+                                "This chat is archived. Bring it back first, or start the work from Tasks."
+                            },
                         )
                         .into());
                     }
-                    let run: protocol::model::Run =
-                        tx.read().require("run", origin.run).map_err(|_| {
-                            error(ErrorCode::InvalidRequest, "This chat turn does not exist.")
-                        })?;
+                    let run: Run = tx.read().require("run", origin.run).map_err(|_| {
+                        error(ErrorCode::InvalidRequest, "This chat turn does not exist.")
+                    })?;
                     if run.task_id != origin.chat {
                         return Err(error(
                             ErrorCode::InvalidRequest,
                             "This turn does not belong to that chat.",
                         )
                         .into());
+                    }
+                    // The initial scheduled run still needs a separate tap
+                    // per card after its task turns into a Chat.
+                    if scheduled {
+                        if origin.auto
+                            || started_by != RunStarter::Person
+                            || !matches!(
+                                caller.principal,
+                                Principal::Device { .. } | Principal::LocalOwner
+                            )
+                        {
+                            return Err(error(
+                                ErrorCode::PermissionDenied,
+                                crate::work_card_binding::SCHEDULED_TAP,
+                            )
+                            .into());
+                        }
+                        if !run.state.is_terminal() {
+                            return Err(error(
+                                ErrorCode::Conflict,
+                                "This scheduled run has not finished yet.",
+                            )
+                            .into());
+                        }
                     }
                     // What starts is what the card showed, worked out again
                     // from the suggestion kept here.
@@ -1398,11 +1781,34 @@ impl CompanionHub {
                         .ok_or_else(|| {
                             error(ErrorCode::InvalidRequest, crate::work_card_binding::DIFFERS)
                         })?;
+                    if scheduled && (suggestion.after.is_some() || suggestion.all_issues) {
+                        return Err(error(
+                            ErrorCode::InvalidRequest,
+                            crate::work_card_binding::SCHEDULED_BATCH,
+                        )
+                        .into());
+                    }
+                    // A schedule is set up in Schedules, never started as a task.
+                    if suggestion.schedule.is_some() {
+                        return Err(error(
+                            ErrorCode::InvalidRequest,
+                            crate::chat_schedules::UPDATE_PHONE,
+                        )
+                        .into());
+                    }
                     // Fixing every issue starts from Run all, never as a task.
                     if suggestion.all_issues {
                         return Err(error(
                             ErrorCode::InvalidRequest,
                             crate::work_card_binding::DIFFERS,
+                        )
+                        .into());
+                    }
+                    // The project's standing go-ahead never crosses projects.
+                    if origin.auto && chat.project_id != *project_id {
+                        return Err(error(
+                            ErrorCode::PermissionDenied,
+                            "Only you can start a suggestion in another project.",
                         )
                         .into());
                     }
@@ -1412,7 +1818,7 @@ impl CompanionHub {
                         let projects = tx.read().list::<Project>("project")?;
                         let settings: protocol::github::GithubSettings = tx
                             .read()
-                            .get(crate::github::SETTINGS, chat.project_id)?
+                            .get(crate::github::SETTINGS, project_id)?
                             .unwrap_or_default();
                         crate::work_card_binding::check(
                             suggestion,
@@ -1422,6 +1828,21 @@ impl CompanionHub {
                             &envelope.body,
                         )
                         .map_err(|why| error(ErrorCode::InvalidRequest, why))?;
+                        if !origin.auto
+                            && settings.mode == protocol::github::GithubMode::ThroughMerge
+                            && prepared.github.as_ref().is_some_and(|link| {
+                                !link.plan
+                                    && (!settings.warning_answered
+                                        || settings.warned_repo.is_none()
+                                        || settings.warned_repo != link.github.repo)
+                            })
+                        {
+                            return Err(error(
+                                ErrorCode::Conflict,
+                                "This project merges by itself. Confirm that in Review first.",
+                            )
+                            .into());
+                        }
                     }
                     // A card's go-ahead, including Review, never resumes a
                     // paused Next up. Check inside admission's transaction:
@@ -1475,12 +1896,12 @@ impl CompanionHub {
                                 error(ErrorCode::InvalidRequest, crate::work_card_binding::DIFFERS)
                             })?;
                         let follows = crate::proposals::follows(
-                            &tx.read(),
+                            tx,
                             origin,
                             after,
                             &before.title,
-                            *project_id,
                             placement,
+                            now,
                         )?;
                         depends_on.extend(follows);
                     }
@@ -1518,13 +1939,42 @@ impl CompanionHub {
                         return Err(error(ErrorCode::Internal, "Missing one-off folder").into());
                     }
                 };
+                let outside = if let Some(outside) = continue_outside {
+                    let (folder, continued) = prepared.outside.ok_or_else(|| {
+                        error(
+                            ErrorCode::Conflict,
+                            "Refresh the outside conversation and try again.",
+                        )
+                    })?;
+                    if folder != p.host_path
+                        || tx
+                            .read()
+                            .has_native_session(outside.harness, &outside.native_session)?
+                    {
+                        return Err(error(ErrorCode::Conflict, "The folder or owner of this conversation changed. Refresh the list and try again.").into());
+                    }
+                    Some(continued)
+                } else {
+                    None
+                };
                 let mut link = prepared.github;
+                let scheduled =
+                    crate::schedules::is_scheduled_command(&tx.read(), envelope.command_id)?;
                 // Started without asking, it stops at its pull request for
                 // the person, even in a project that merges by itself.
-                if origin.as_ref().is_some_and(|o| o.auto)
+                // A scheduled run's is the person's to review, too.
+                if (origin.as_ref().is_some_and(|o| o.auto) || scheduled)
                     && let Some(l) = link.as_mut()
                 {
                     l.github.when_green = Some(protocol::github::WhenGreen::Leave);
+                }
+                // And it works only on the new branch Ophio named for it.
+                if scheduled && link.is_some() && !branch.as_ref().is_some_and(|b| b.new) {
+                    return Err(error(
+                        ErrorCode::InvalidRequest,
+                        "A scheduled run's pull request needs a new branch of its own",
+                    )
+                    .into());
                 }
                 // A pull request taken over is worked on where it is.
                 let pr_branch = (link.as_ref())
@@ -1591,7 +2041,19 @@ impl CompanionHub {
                 // The project's own model and effort fill in only for its usual
                 // agent, and only when the person didn't choose for themselves.
                 let fill = p.default_harness == Some(*harness) && *agent_chosen != Some(true);
+                // Typed or sent by the person themselves: not admitted by
+                // Ophio or an agent, and not taken from a Chat card, a chat,
+                // a GitHub issue or finding, a mission or a review.
+                let instructions_from_person = self.is_from_person(envelope.command_id)
+                    && caller.principal != Principal::System
+                    && origin.is_none()
+                    && from_chat.is_none()
+                    && link.is_none()
+                    && mission.is_none()
+                    && review.is_none();
                 let mut task = Task {
+                    goal: (*goal && *conversation == Some(true))
+                        .then(|| Box::new(crate::goal::started(prompt, now))),
                     checking: None,
                     github: link.map(|l| Box::new(l.github)),
                     task_id: TaskId::new(),
@@ -1599,6 +2061,7 @@ impl CompanionHub {
                     kind: *kind,
                     origin: origin.clone(),
                     from_chat: *from_chat,
+                    instructions_from_person,
                     mode,
                     title,
                     state: TaskState::Accepted,
@@ -1622,10 +2085,12 @@ impl CompanionHub {
                     start: None,
                     browser: *kind == TaskKind::Coding && browser.unwrap_or(true),
                     conversation: conversation.unwrap_or(false),
+                    continued_from: None,
                     access: (access.clone()).map(protocol::access::ConversationAccess::normalized),
                     access_blocked: None,
                     review: None,
                     notify_done: false,
+                    repeat_offer: None,
                 };
                 // Its part in a review, with the rules it is given. Only the
                 // first prompt of each new session carries them.
@@ -1670,7 +2135,7 @@ impl CompanionHub {
                     task.start = Some(start.shown);
                 }
                 let catalog: Vec<protocol::capability::HarnessInfo> =
-                    tx.read().get("meta", "harnesses")?.unwrap_or_default();
+                    tx.read().get("meta", crate::CATALOG)?.unwrap_or_default();
                 if let Some(h) = catalog.iter().find(|h| h.kind == task.harness) {
                     domain::model_choice(h, task.model.as_deref(), task.effort.as_deref())?;
                 }
@@ -1680,10 +2145,13 @@ impl CompanionHub {
                 crate::github_watch::asked_to_check(tx, &task, None, now)?;
                 crate::github::tried_again(tx, &task, now)?;
                 tx.put("prompt", task.task_id, &(prompt.clone(), bundle.clone()))?;
+                if let Some(outside) = &outside {
+                    tx.put(crate::outside::PENDING, task.task_id, outside)?;
+                }
                 let mut queue_item_id = None;
                 match placement {
                     TaskPlacement::StartNow => {
-                        self.new_run(tx, &mut task, envelope.command_id, None, None, false)?;
+                        self.new_run(tx, &mut task, trigger, None, None, false)?;
                         pending = true;
                         // A finder started now whose fixes start by themselves
                         // resumes a paused Next up, where they would otherwise
@@ -1712,12 +2180,19 @@ impl CompanionHub {
                         position,
                         authorization,
                     } => {
+                        let position = crate::schedules::queue_position(
+                            &tx.read(),
+                            envelope.command_id,
+                            *project_id,
+                            caller,
+                            *position,
+                        )?;
                         pending = *authorization == QueueAuthorization::AutoStart;
                         queue_item_id = Some(self.enqueue_after(
                             tx,
                             caller,
                             &task,
-                            (*position, *authorization),
+                            (position, *authorization),
                             QueuedRequest {
                                 prompt: prompt.clone(),
                                 bundle: bundle.clone(),
@@ -1733,6 +2208,9 @@ impl CompanionHub {
                 if let Some(history) = chat_history {
                     tx.put(crate::turned_from_chat::SNAPSHOT, task.task_id, &history)?;
                 }
+                // A task the person keeps asking for offers, on its
+                // Receipt, to repeat it on a schedule.
+                task.repeat_offer = self.task_repeat_offer(tx, &task, prompt)?.map(Box::new);
                 tx.put("task", task.task_id, &task)?;
                 // A chat the person starts with their own message is theirs,
                 // now or when it starts from Next up.
@@ -1751,6 +2229,7 @@ impl CompanionHub {
                 }
                 tx.emit(Event::TaskUpserted { task: task.clone() })?;
                 crate::checklist::made(tx, envelope.command_id, task.task_id)?;
+                crate::schedules::made(tx, envelope.command_id, &task)?;
                 let message_seq = tx.emit(Event::TimelineAppended {
                     task_id: task.task_id,
                     item: TimelineItem {
@@ -1802,14 +2281,7 @@ impl CompanionHub {
                 approval_id,
                 text,
             } => {
-                self.admit_switch(
-                    tx,
-                    caller,
-                    envelope.command_id,
-                    *task_id,
-                    *approval_id,
-                    text.clone(),
-                )?;
+                self.admit_switch(tx, caller, trigger, *task_id, *approval_id, text.clone())?;
                 pending = true;
             }
             RenameTask { task_id, .. } | ArchiveTask { task_id } => {
@@ -2103,6 +2575,9 @@ impl CompanionHub {
                         t.access = Some(access.normalized());
                         t.access_blocked = None;
                     }
+                    if t.conversation {
+                        crate::goal::turned_into_task(tx, &mut t, now)?;
+                    }
                     t.conversation = false;
                 }
                 // Continuing a pull request the watcher stopped on starts its
@@ -2178,7 +2653,7 @@ impl CompanionHub {
                 let run_id = self.new_run(
                     tx,
                     &mut t,
-                    envelope.command_id,
+                    trigger,
                     text.clone(),
                     bundle.clone(),
                     *read_only,
@@ -2186,13 +2661,40 @@ impl CompanionHub {
                 if self.is_from_person(envelope.command_id) {
                     crate::proposals::person_turn(tx, run_id)?;
                 }
+                // A goal check is Ophio's, shown as such: never the person's
+                // message, though the agent reads it as one.
+                let goal_check = crate::goal::is_check(&tx.read(), run_id)?;
+                // So is a chat's report on the work it started.
+                let report = *read_only
+                    && crate::chat_report::turn_started(tx, &t, run_id, envelope.command_id)?;
+                if goal_check || report {
+                    let text = match report {
+                        true => crate::chat_report::NOTE,
+                        false => crate::goal::CHECK_NOTE,
+                    };
+                    tx.emit(Event::TimelineAppended {
+                        task_id: *task_id,
+                        item: TimelineItem {
+                            seq: 0,
+                            at: now,
+                            run_id: Some(run_id),
+                            item: TimelineBody::Note {
+                                text: text.into(),
+                                update: None,
+                            },
+                        },
+                    })?;
+                }
                 if carries_on {
                     tx.put(crate::cut_off::CUT_OFF_TURN, run_id, &true)?;
-                    if let Some(context) = recovery_context {
+                    if let Some(mut context) = recovery_context {
+                        if !self.is_from_person(envelope.command_id) {
+                            context = crate::cut_off::from_ophio(&context);
+                        }
                         tx.put(crate::cut_off::CONTEXT, run_id, &context)?;
                     }
                 }
-                if text.is_some() || bundle.is_some() {
+                if !goal_check && !report && (text.is_some() || bundle.is_some()) {
                     // Persist with admission, before dispatch, so dedupe and recovery
                     // cannot append this message a second time or lose its markup.
                     let message_seq = tx.emit(Event::TimelineAppended {
@@ -2315,6 +2817,21 @@ impl CompanionHub {
                 crate::review_loop::reviewed_locally(tx, &task, id, (state, mode), (epoch, now))?;
                 self.unfinished_locally(tx, &task, (state, mode), now)?;
                 crate::review_loop::local_verifier_ended(tx, &task, id, state, epoch)?;
+                // A GitHub verifier's end is acted on as if it had ended
+                // this way by itself, as a restart would act on it.
+                if self.inner.github.is_some()
+                    && crate::review_loop::verifies(&task)
+                    && crate::github_after::acts_after(tx, &task, state)?
+                    && (tx.read())
+                        .get::<crate::github_after::After>(crate::github_after::AFTER, id)?
+                        .is_none()
+                {
+                    let pending = crate::github_after::After {
+                        run_id: id,
+                        claimed: None,
+                    };
+                    tx.put(crate::github_after::AFTER, id, &pending)?;
+                }
                 if held_writer {
                     self.release_writer(tx, task.project_id, id)?;
                 } else {
@@ -2340,7 +2857,7 @@ impl CompanionHub {
                 {
                     domain::revision(Some(expected), task.revision)?;
                 }
-                let checking = task.checking.expect("checking task");
+                let checking = task.checking.clone().expect("checking task");
                 let mut job: protocol::checks::CheckJob =
                     tx.read().require(store::checks::JOBS, checking.job_id)?;
                 if !matches!(
@@ -2353,7 +2870,14 @@ impl CompanionHub {
                     tx.put_check_job(&job)?;
                 }
                 tx.put("stop_check_job", envelope.command_id, &checking.job_id)?;
-                tx.put("stopped", run_id, &true)?;
+                crate::run_struggle::mark_stopped(tx, run_id)?;
+                let mut task = task;
+                if crate::goal::stop(tx, &mut task, now)? {
+                    task.revision += 1;
+                    task.updated_at = now;
+                    tx.put("task", task_id, &task)?;
+                    tx.emit(Event::TaskUpserted { task })?;
+                }
                 pending = true;
             }
             // Between turns, a task that is watching stops watching.
@@ -2381,9 +2905,31 @@ impl CompanionHub {
                         seq: 0,
                         at: now,
                         run_id: None,
-                        item: TimelineBody::Note { text: text.into() },
+                        item: TimelineBody::Note {
+                            text: text.into(),
+                            update: None,
+                        },
                     },
                 })?;
+                let mut task: Task = tx.read().require("task", task_id)?;
+                if crate::goal::stop(tx, &mut task, now)? {
+                    task.revision += 1;
+                    task.updated_at = now;
+                    tx.put("task", task_id, &task)?;
+                    tx.emit(Event::TaskUpserted { task })?;
+                }
+            }
+            // Between turns, a goal waiting for its next check, or for the
+            // person, ends.
+            StopTask { task_id, .. }
+                if crate::goal::stoppable_between_turns(&tx.read(), *task_id)? =>
+            {
+                let mut task: Task = tx.read().require("task", task_id)?;
+                crate::goal::stop(tx, &mut task, now)?;
+                task.revision += 1;
+                task.updated_at = now;
+                tx.put("task", task_id, &task)?;
+                tx.emit(Event::TaskUpserted { task })?;
             }
             StopTask { task_id, force } => {
                 let mut task: Task = tx.read().require("task", task_id)?;
@@ -2394,6 +2940,8 @@ impl CompanionHub {
                     .read()
                     .get::<bool>(crate::watchdog::GUARD_STOP, envelope.command_id)?
                     .is_some();
+                // Read once, here: kept, one would be left for every stop.
+                tx.delete(crate::watchdog::GUARD_STOP, envelope.command_id)?;
                 let run_id = task
                     .current_run
                     .ok_or_else(|| error(ErrorCode::Conflict, "Task has no active run"))?;
@@ -2421,8 +2969,16 @@ impl CompanionHub {
                 if *force {
                     tx.put("force_stopped", run_id, &true)?;
                 }
-                tx.put("stopped", run_id, &true)?;
-                self.cancel_chat_turns(tx, *task_id, true)?;
+                crate::run_struggle::mark_stopped(tx, run_id)?;
+                // Ophio's report back only read: stopping it leaves what the
+                // person sent for after it, and Next up, as they were.
+                let report = crate::chat_report::is_turn(&tx.read(), run_id)?;
+                if !report {
+                    self.cancel_chat_turns(tx, *task_id, true)?;
+                }
+                if !by_guard {
+                    crate::chat_report::person_stopped(tx, &task, run_id)?;
+                }
                 // Stop acts on the run the person stopped, even if another
                 // turn of the task has started by the time it runs.
                 tx.put("stop_run", envelope.command_id, &run_id)?;
@@ -2460,12 +3016,14 @@ impl CompanionHub {
                     // What the person allowed late goes no further once
                     // they stop the task.
                     crate::switch_work::let_go(tx, *task_id)?;
+                    // Their Stop ends a goal; Ophio's own leaves it for them.
+                    crate::goal::stop(tx, &mut task, now)?;
                 }
                 task.revision += 1;
                 task.updated_at = now;
                 tx.put("task", task_id, &task)?;
                 tx.emit(Event::TaskUpserted { task: task.clone() })?;
-                if !by_guard {
+                if !by_guard && !report {
                     crate::checklist::let_go(tx, *task_id, now)?;
                     let mut q: QueueView = tx.read().require("queue", task.project_id)?;
                     q.paused = true;
@@ -2502,7 +3060,25 @@ impl CompanionHub {
                 if let Some(expected) = expected {
                     domain::revision(Some(expected), task.revision)?;
                 }
-                if !matches!(task.state, TaskState::Working | TaskState::AwaitingDecision) {
+                // Ophio's report back only reads and has no tools: a message
+                // steered into it couldn't be acted on, so it is the next turn.
+                let into_report = task.conversation
+                    && matches!(task.state, TaskState::Working | TaskState::AwaitingDecision)
+                    && match task.current_run {
+                        Some(run) => crate::chat_report::is_turn(&tx.read(), run)?,
+                        None => false,
+                    };
+                let next_chat_turn =
+                    (*delivery == MessageDelivery::NextTurn || into_report) && task.conversation;
+                // A chat's reply has ended (chat_reply_held_v1). Its next
+                // message is kept as one sent during the reply is: held while
+                // helpers the reply started still run, and started at once
+                // when they have ended, as they may have a moment before
+                // this message arrived.
+                let after_reply = next_chat_turn && task.state == TaskState::Completed;
+                if !after_reply
+                    && !matches!(task.state, TaskState::Working | TaskState::AwaitingDecision)
+                {
                     return Err(error(ErrorCode::Conflict, "Task has no running turn").into());
                 }
                 let run_id = task
@@ -2511,25 +3087,37 @@ impl CompanionHub {
                 // The message goes to the turn it was accepted for. A turn
                 // started after that one ended never receives it.
                 tx.put("message_run", envelope.command_id, &run_id)?;
-                // Their Steer makes the turn the person's too.
-                if self.is_from_person(envelope.command_id) {
-                    crate::proposals::person_turn(tx, run_id)?;
+                // A live desktop correction is not a new turn or a change
+                // of mind about permissions, even if delivery is confirmed.
+                let correction =
+                    task.kind == TaskKind::ComputerUse && *delivery == MessageDelivery::Steer;
+                if correction {
+                    let (_, turn) = prepared
+                        .computer_turn
+                        .filter(|(run, _)| *run == run_id)
+                        .ok_or_else(|| {
+                            error(ErrorCode::Conflict, "No active computer turn to correct")
+                        })?;
+                    tx.put("message_turn", envelope.command_id, &turn)?;
                 }
-                // The person may have changed their mind: what they declined
-                // in this turn may be asked for again.
-                tx.delete(crate::more_access::DECLINED, run_id)?;
-                if *delivery == MessageDelivery::NextTurn && task.conversation {
+                if !next_chat_turn && !correction && started_by == RunStarter::Person {
+                    // For ordinary messages the person may have changed
+                    // their mind about what they declined here.
+                    crate::proposals::person_turn(tx, run_id)?;
+                    tx.delete(crate::more_access::DECLINED, run_id)?;
+                }
+                if next_chat_turn {
                     self.admit_chat_turn(
                         tx,
                         caller,
-                        envelope.command_id,
+                        trigger,
                         &task,
                         text,
                         bundle.as_deref(),
                         choice,
                     )?;
                 } else {
-                    self.admit_followup(tx, envelope.command_id, &task, text, bundle.as_deref())?;
+                    self.admit_followup(tx, trigger, &task, text, bundle.as_deref())?;
                 }
                 pending = true;
             }
@@ -2648,18 +3236,23 @@ impl CompanionHub {
                 tx.put("approval_claim", approval_id, &envelope.command_id)?;
                 pending = true;
                 if switched {
-                    self.admit_switch(
-                        tx,
-                        caller,
-                        envelope.command_id,
-                        a.task_id,
-                        Some(*approval_id),
-                        None,
-                    )?;
+                    self.admit_switch(tx, caller, trigger, a.task_id, Some(*approval_id), None)?;
                 }
             }
             AcknowledgeAttention { attention_id } => {
                 let mut a: AttentionItem = tx.read().require("attention", attention_id)?;
+                if a.schedule_digest
+                    && !matches!(
+                        caller.principal,
+                        Principal::Device { .. } | Principal::LocalOwner
+                    )
+                {
+                    return Err(error(
+                        ErrorCode::PermissionDenied,
+                        "Only the person can clear the digest alert",
+                    )
+                    .into());
+                }
                 if a.report_id.is_some()
                     && (a.task_id.is_some() || crate::report_inbox::is_inbox(&a))
                     && !matches!(
@@ -2673,13 +3266,23 @@ impl CompanionHub {
                     )
                     .into());
                 }
-                a.resolved_at = Some(now);
-                tx.put("attention", attention_id, &a)?;
-                tx.emit(Event::AttentionResolved {
-                    attention_id: *attention_id,
-                })?;
-                if let Some(task_id) = a.task_id {
-                    crate::runs::recount_attention(tx, task_id)?;
+                if a.schedule_digest {
+                    // Foreground phones clear the alert without losing the
+                    // summary from Scheduled, just as the background watcher does.
+                    if a.alert_handled_at.is_none() && a.resolved_at.is_none() {
+                        a.alert_handled_at = Some(now);
+                        tx.put("attention", attention_id, &a)?;
+                        tx.emit(Event::AttentionUpserted { item: a })?;
+                    }
+                } else {
+                    a.resolved_at = Some(now);
+                    tx.put("attention", attention_id, &a)?;
+                    tx.emit(Event::AttentionResolved {
+                        attention_id: *attention_id,
+                    })?;
+                    if let Some(task_id) = a.task_id {
+                        crate::runs::recount_attention(tx, task_id)?;
+                    }
                 }
             }
             QueueMove { item_id, .. }
@@ -2706,6 +3309,8 @@ impl CompanionHub {
                     .into());
                 }
                 let removed_task_id = q.items[index].task_id;
+                let mut foreign_affected = None;
+                let mut remove_from_run_all = true;
                 match &envelope.body {
                     QueueMove { position, .. } => {
                         if *position as usize >= q.items.len() {
@@ -2716,7 +3321,23 @@ impl CompanionHub {
                         let item = q.items.remove(index);
                         q.items.insert(*position as usize, item);
                         domain::queue::validate_order(&q)?;
+                        let queues = crate::queue_commands::with_current_queue(
+                            tx.read().list::<QueueView>("queue")?,
+                            &q,
+                        );
+                        crate::queue_commands::validate_queue_graph(&queues)?;
                         domain::queue::invalidate(&mut q);
+                        // Reordering invalidates ordinary permits, but Run all's
+                        // standing go-ahead survives this queue edit.
+                        remove_from_run_all = false;
+                        let changed: Vec<_> = q
+                            .items
+                            .iter()
+                            .filter(|item| item.is_pending())
+                            .map(|item| item.item_id)
+                            .collect();
+                        foreign_affected =
+                            Some(crate::queue_commands::affected_items(&queues, &changed));
                     }
                     QueueRemove { .. } => {
                         let item = q.items.remove(index);
@@ -2774,19 +3395,49 @@ impl CompanionHub {
                             tx.emit(Event::TaskUpserted { task })?;
                             tx.delete("queue_permit", item.item_id)?;
                         }
-                        // Only what waited for it asks again.
-                        for item_id in domain::queue::withdraw(&mut q, &[item.item_id]) {
+                        // Dependents may be in other projects; revoke their permissions too.
+                        let queues = crate::queue_commands::with_current_queue(
+                            tx.read().list::<QueueView>("queue")?,
+                            &q,
+                        );
+                        let affected =
+                            crate::queue_commands::affected_items(&queues, &[item.item_id]);
+                        let affected_ids: Vec<_> = affected.iter().copied().collect();
+                        for item_id in domain::queue::withdraw(&mut q, &affected_ids) {
                             tx.delete("queue_permit", item_id)?;
                         }
+                        for item in q
+                            .items
+                            .iter()
+                            .filter(|item| item.is_pending() && affected.contains(&item.item_id))
+                        {
+                            crate::github_run::let_go(tx, q.project_id, item.task_id)?;
+                        }
+                        foreign_affected = Some(affected);
                         crate::runs::bump_queue_revision(tx, &mut q)?;
                     }
                     QueueSetDependencies { depends_on, .. } => {
-                        domain::queue::validate_dependencies(&q, *item_id, depends_on)?;
+                        let queues = tx.read().list::<QueueView>("queue")?;
+                        crate::queue_commands::validate_dependencies(
+                            &queues, *item_id, depends_on,
+                        )?;
                         q.items[index].depends_on = depends_on.clone();
-                        // It, and what waits on it, ask again.
-                        for item_id in domain::queue::withdraw(&mut q, &[*item_id]) {
+                        // Revoke this item's permission and every follower's,
+                        // including followers reached through other projects.
+                        let queues = crate::queue_commands::with_current_queue(queues, &q);
+                        let affected = crate::queue_commands::affected_items(&queues, &[*item_id]);
+                        let affected_ids: Vec<_> = affected.iter().copied().collect();
+                        for item_id in domain::queue::withdraw(&mut q, &affected_ids) {
                             tx.delete("queue_permit", item_id)?;
                         }
+                        for item in q
+                            .items
+                            .iter()
+                            .filter(|item| item.is_pending() && affected.contains(&item.item_id))
+                        {
+                            crate::github_run::let_go(tx, q.project_id, item.task_id)?;
+                        }
+                        foreign_affected = Some(affected);
                         crate::runs::bump_queue_revision(tx, &mut q)?;
                     }
                     QueueSetAuthorization { authorization, .. } => {
@@ -2824,6 +3475,19 @@ impl CompanionHub {
                 crate::runs::forget_finished(tx, &mut q)?;
                 self.refresh_queue(tx, &mut q)?;
                 tx.put("queue", q.project_id, &q)?;
+                if let Some(affected) = foreign_affected {
+                    self.withdraw_foreign_followers(
+                        tx,
+                        q.project_id,
+                        &affected,
+                        now,
+                        remove_from_run_all,
+                    )?;
+                    // Refresh once more after foreign queues have had their
+                    // permissions and dependency states updated.
+                    self.refresh_queue(tx, &mut q)?;
+                    tx.put("queue", q.project_id, &q)?;
+                }
                 if matches!(
                     envelope.body,
                     QueueRemove { .. } | QueueSetAuthorization { .. }
@@ -2886,7 +3550,7 @@ impl CompanionHub {
                 item_id,
                 task_revision,
             } => {
-                self.start_queue_item(tx, caller, envelope, *item_id, *task_revision)?;
+                self.start_queue_item(tx, caller, envelope, *item_id, *task_revision, started_by)?;
                 pending = true;
             }
             QueueContinuation {
@@ -3002,6 +3666,7 @@ impl CompanionHub {
                     checked_at: None,
                     automatic: false,
                     start: None,
+                    start_sandboxed: None,
                 };
                 tx.put("preview", p.preview_id, &p)?;
                 emit_previews(tx, *project_id)?;
@@ -3192,9 +3857,12 @@ impl CompanionHub {
             | OpenTerminal { .. }
             | CloseTerminal { .. }
             | RunReadinessCheck => pending = true,
-            WindowAction { .. } | Account { .. } | AgentLogin { .. } | Github { .. } => {
-                pending = true
-            }
+            WindowAction { .. }
+            | Account { .. }
+            | AgentLogin { .. }
+            | Github { .. }
+            | Schedule { .. }
+            | ScheduleTemplate { .. } => pending = true,
             StopObservedSession {
                 force,
                 observed_id,
@@ -3268,24 +3936,36 @@ impl CompanionHub {
         let outcome = self
             .execute_effect(&caller, &envelope, deadline, &receipt)
             .await;
+        // The run a start admitted settles its command: as the agent
+        // acknowledges it and again as it ends. Settling here as well would
+        // move the command back a stage when the agent acknowledges it. A
+        // task put in Next up admitted no run, so its command settles here.
+        let admitted = matches!(
+            envelope.body,
+            Command::CreateTask { .. }
+                | Command::ChecksAsk { .. }
+                | Command::ResumeTask { .. }
+                | Command::ReplyToScheduledRun { .. }
+                | Command::QueueStart { .. }
+        )
+        .then(|| {
+            self.read(|r| r.get::<RunId>("start_run", id))
+                .ok()
+                .flatten()
+        })
+        .flatten();
+        // Starting a waiting item is done once its run is admitted: the
+        // person waits on that, not on the agent.
         if outcome.is_ok()
-            && matches!(
-                envelope.body,
-                Command::CreateTask { .. } | Command::ResumeTask { .. }
-            )
+            && admitted.is_some()
+            && !matches!(envelope.body, Command::QueueStart { .. })
         {
             return;
         }
         // Only the run this command admitted. Another device may have
         // started the task again since, and that run is not this failure's.
         if outcome.is_err()
-            && matches!(
-                envelope.body,
-                Command::CreateTask { .. }
-                    | Command::ResumeTask { .. }
-                    | Command::QueueStart { .. }
-            )
-            && let Ok(Some(run_id)) = self.read(|r| r.get::<RunId>("start_run", id))
+            && let Some(run_id) = admitted
         {
             let _ = self.finish_run(run_id, RunState::ReconciliationRequired, None);
             let _ = self.revoke_run(run_id).await;
@@ -3327,6 +4007,21 @@ impl CompanionHub {
         let detail = failure.as_ref().map(|e| e.message.clone());
         let _ = self.write(|tx| {
             if let Some(mut work) = tx.read().command(id)? {
+                // A late native answer can win the race between releasing the
+                // send lock and recording its timeout. Keep the definite answer.
+                if stage == CommandStage::ReconciliationRequired
+                    && matches!(
+                        envelope.body,
+                        Command::SendMessage {
+                            delivery: MessageDelivery::Steer,
+                            ..
+                        }
+                    )
+                    && !work.pending
+                    && matches!(work.stage, CommandStage::Observed | CommandStage::Failed)
+                {
+                    return Ok(());
+                }
                 // Settle accepted words that never reached the adapter.
                 if matches!(envelope.body, Command::SendMessage { .. }) {
                     if failure.is_some() {
@@ -3384,6 +4079,13 @@ impl CompanionHub {
                 .await
                 .map(Some);
         }
+        // A reserved Clean-up request still publishes skip results if its grant
+        // or deadline changed; it checks both before any filesystem effect.
+        if let ApproveCleanup { run_id, .. } = &envelope.body {
+            self.execute_cleanup(caller, *run_id, envelope.command_id, deadline)
+                .await?;
+            return Ok(None);
+        }
         // Once admitted, cleanup must still finish if the caller revokes its
         // own credential. New effects always recheck current authority.
         if !matches!(
@@ -3418,6 +4120,12 @@ impl CompanionHub {
             Github { action } => {
                 return self.github_action(caller, action).await;
             }
+            Schedule { action } => {
+                return self.schedule_action(caller, envelope, action).await;
+            }
+            ScheduleTemplate { action } => {
+                return self.template_action(caller, action).await;
+            }
             AgentLogin { action } => {
                 return self
                     .agent_login_action(caller, envelope.command_id, action)
@@ -3427,7 +4135,7 @@ impl CompanionHub {
                 self.apply_conversation_access(*task_id, envelope.command_id)
                     .await?;
             }
-            CreateTask { .. } | ChecksAsk { .. } => {
+            CreateTask { .. } | ChecksAsk { .. } | ReplyToScheduledRun { .. } => {
                 if let Some(CommandResult::TaskCreated {
                     task_id,
                     queue_item_id: None,
@@ -3510,7 +4218,15 @@ impl CompanionHub {
                 }
             }
             SwitchToWork { .. } => self.switch_effect(envelope.command_id).await?,
-            QueueResume { .. } | QueueSetAuthorization { .. } | QueueContinuation { .. } => {
+            // Resume took effect. A waiting item its agent then refused to
+            // start has ended with the reason on its own task, and doesn't
+            // undo the Resume.
+            QueueResume { .. } => {
+                if let Err(e) = self.advance_queues_apart().await? {
+                    tracing::warn!(code = ?e.code, error = %e.message, "a Next up item didn't start after Resume");
+                }
+            }
+            QueueSetAuthorization { .. } | QueueContinuation { .. } => {
                 self.advance_queues().await?
             }
             CancelMessage {
@@ -3551,7 +4267,9 @@ impl CompanionHub {
                     _ = shutdown.changed() => return Err(error(ErrorCode::Expired, "Øphio is shutting down on the computer")),
                 }
             }
-            CheckPreview { preview_id, start } => {
+            CheckPreview {
+                preview_id, start, ..
+            } => {
                 let p: PreviewEndpoint = self.read(|r| r.require("preview", preview_id))?;
                 let checker = self
                     .inner
@@ -3652,6 +4370,7 @@ impl CompanionHub {
     /// Forget a project once nothing of its tasks is still running, so that
     /// the person can `what`.
     fn forget_project(
+        &self,
         tx: &mut store::Write<'_>,
         project_id: ProjectId,
         what: &str,
@@ -3694,8 +4413,8 @@ impl CompanionHub {
                 .into());
             }
         }
+        self.forget_project_queue(tx, project_id)?;
         tx.delete("project", project_id)?;
-        tx.delete("queue", project_id)?;
         tx.delete("project_settings", project_id)?;
         crate::checklist::put_away(tx, project_id)?;
         Self::forget_github(tx, project_id)?;
@@ -3840,7 +4559,11 @@ fn chat_harness_change(
 /// reads and answers, as when the person asks what happened. Its last run
 /// must have ended with a session to continue. Desktop tasks run only in
 /// Work, and every run of a task linked to GitHub decides or posts there.
-fn read_only_turn(r: &store::Read<'_>, task: &Task, changes_mode: bool) -> store::Result<()> {
+pub(crate) fn read_only_turn(
+    r: &store::Read<'_>,
+    task: &Task,
+    changes_mode: bool,
+) -> store::Result<()> {
     if changes_mode {
         return Err(error(
             ErrorCode::InvalidRequest,
@@ -3930,6 +4653,7 @@ fn add_project(
     project: Project,
     now: protocol::time::Timestamp,
 ) -> store::Result<()> {
+    ensure_location_idle(&tx.read(), Path::new(&project.host_path))?;
     let project_id = project.project_id;
     tx.put("project", project_id, &project)?;
     tx.emit(Event::ProjectUpserted { project })?;
@@ -3966,6 +4690,7 @@ pub(crate) fn settle_home(
     {
         Some(p) if p.host_path == path => Ok(()),
         Some(mut project) => {
+            ensure_location_idle(&tx.read(), Path::new(path))?;
             project.host_path = path.into();
             tx.put("project", project.project_id, &project)?;
             tx.emit(Event::ProjectUpserted { project })?;

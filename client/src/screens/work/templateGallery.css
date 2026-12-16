@@ -1,0 +1,141 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.template-gallery {
+  display: grid;
+  gap: var(--s2);
+}
+.template-gallery > .section__title,
+.template-gallery__ai {
+  margin: 0;
+  padding-inline: var(--s1);
+}
+.template-gallery__cards {
+  display: grid;
+  gap: var(--s3);
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 18rem), 1fr));
+}
+
+/* A card carries the filament along its leading edge; it lights up, by
+ * opacity alone, while its card is the one being set up. */
+.template-card {
+  position: relative;
+  display: grid;
+  align-content: start;
+  gap: var(--s2);
+  padding: var(--s3) var(--s4) var(--s4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-raised);
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.template-card::before,
+.template-card::after {
+  content: "";
+  position: absolute;
+  inset-block: 0;
+  inset-inline-start: 0;
+  width: 3px;
+  pointer-events: none;
+}
+.template-card::before {
+  background: var(--filament);
+  opacity: 0.55;
+}
+.template-card::after {
+  background: var(--accent);
+  opacity: 0;
+  transition: opacity var(--dur-2) var(--ease);
+}
+.template-card:has(.btn:active:not(:disabled))::after,
+.template-card.is-saving::after {
+  opacity: 1;
+}
+.template-card > * {
+  margin: 0;
+}
+.template-card__head {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s2);
+}
+.template-card__head h3 {
+  margin: 0;
+  font-size: var(--text-lg);
+  line-height: var(--leading-tight);
+}
+.template-card__line {
+  color: var(--ink-2);
+}
+.template-card__footer {
+  display: flex;
+  justify-content: space-between;
+  align-items: flex-end;
+  gap: var(--s2);
+}
+.template-card__footer > .btn {
+  flex: none;
+}
+.template-card__footer > .template-card__meta {
+  min-width: 0;
+  margin: 0;
+}
+.template-card__meta {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s1) var(--s2);
+  font-size: var(--text-sm);
+  color: var(--ink-2);
+}
+.template-card__where {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s1);
+}
+.template-card__when {
+  text-wrap: balance;
+}
+.template-card__where svg {
+  flex: none;
+  color: var(--bloom);
+}
+.template-card__blocker {
+  font-size: var(--text-sm);
+  color: var(--warn-text);
+}
+@media (prefers-reduced-motion: reduce) {
+  .template-card::after {
+    transition: none;
+  }
+}
+
+/* Library's Templates: rows, with the sheet behind each one. */
+.templates-part {
+  display: grid;
+  gap: var(--s4);
+}
+/* The part's own gap already parts its sections. */
+.templates-part > .section + .section {
+  margin-top: var(--s2);
+}
+.template-sheet {
+  display: grid;
+  gap: var(--s3);
+}
+.template-sheet > * {
+  margin: 0;
+}
+.template-sheet__prompt {
+  max-height: 14rem;
+  overflow: auto;
+  padding: var(--s3);
+  border-radius: var(--r-sm);
+  background: var(--surface-sunken);
+  font-size: var(--text-sm);
+  white-space: pre-wrap;
+}
+.template-sheet__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+}

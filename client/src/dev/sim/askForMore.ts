@@ -125,6 +125,7 @@ export function agentName(harness: Task["harness"]): string {
   switch (harness) {
     case "claude_code": return "Claude Code";
     case "codex": return "Codex";
+    case "antigravity": return "Antigravity";
     case "hermes": return "Hermes";
     case "open_claw": return "OpenClaw";
     case "pi": return "Pi";

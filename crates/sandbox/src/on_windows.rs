@@ -40,11 +40,11 @@ mod tests {
     use protocol::capability::HarnessKind;
     use std::path::PathBuf;
 
-    fn spec(reach: Reach) -> SandboxSpec {
+    fn spec(harness: HarnessKind, reach: Reach) -> SandboxSpec {
         SandboxSpec {
             offline: false,
             reach,
-            harness: HarnessKind::ClaudeCode,
+            harness,
             cwd: PathBuf::from("project"),
             state: PathBuf::from("state"),
             always: Vec::new(),
@@ -88,11 +88,26 @@ mod tests {
             internet: false,
             ..everything.clone()
         };
-        for reach in [project, offline_everything, everything] {
-            let refused = NoWindowsSandbox.create(spec(reach.clone()));
+        // Antigravity, like Codex and Claude Code, must not run if Windows
+        // cannot enforce the requested limits.
+        for harness in [
+            HarnessKind::ClaudeCode,
+            HarnessKind::Codex,
+            HarnessKind::Antigravity,
+        ] {
+            for reach in [&project, &offline_everything] {
+                let refused = NoWindowsSandbox.create(spec(harness, reach.clone()));
+                assert!(
+                    matches!(refused, Err(HarnessError::SpawnFailed(message))
+                        if message.contains("limited chats aren’t available on Windows")),
+                    "{harness:?} with {reach:?} did not report unavailable limits"
+                );
+            }
+            let refused = NoWindowsSandbox.create(spec(harness, everything.clone()));
             assert!(
-                matches!(refused, Err(HarnessError::SpawnFailed(_))),
-                "{reach:?} was not refused"
+                matches!(refused, Err(HarnessError::SpawnFailed(message))
+                    if message.contains("unrestricted runs must not create a sandbox")),
+                "{harness:?} attempted to create a sandbox for unrestricted reach"
             );
         }
     }

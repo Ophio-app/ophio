@@ -192,6 +192,52 @@ pub struct TaskWake {
     pub answer: bool,
 }
 
+/// A chat's goal, and how far it has got.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[ts(export)]
+pub struct ChatGoal {
+    /// The goal, as the person wrote it.
+    pub text: String,
+    pub state: GoalState,
+    /// Done: the agent's short summary for the person. Unable or stopped:
+    /// why, in plain words.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub note: Option<String>,
+    /// How many times Ophio has asked the agent whether the goal is done
+    /// since the goal started or the person last wrote.
+    #[serde(default)]
+    pub checks: u32,
+    pub started_at: Timestamp,
+}
+
+impl ChatGoal {
+    /// Still being worked on: Ophio carries it on when a turn ends.
+    pub fn active(&self) -> bool {
+        matches!(self.state, GoalState::Working | GoalState::Checking)
+    }
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS,
+)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum GoalState {
+    /// The agent is working on it.
+    Working,
+    /// A turn ended without the agent saying it was done: Ophio has asked
+    /// it whether the goal is done.
+    Checking,
+    /// The agent said the goal is done.
+    Done,
+    /// The agent can't go on without the person, or Ophio stopped asking.
+    /// The person's next message carries the goal on.
+    Unable,
+    /// The person stopped it.
+    Stopped,
+}
+
 /// The Git branch a task's work is for. The agent is told it; Ophio never
 /// creates or checks out a branch itself.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
@@ -318,6 +364,13 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub from_chat: Option<TaskId>,
+    /// The person wrote this task's first instructions: typed or sent them
+    /// themselves, not Ophio, an agent, a Chat card or a GitHub issue.
+    /// "Repeat this…" fills the instructions in only then. Absent from
+    /// older companions and on tasks they made.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub instructions_from_person: bool,
     /// Kept by resumed runs. Carrying out a finished Plan is the one change,
     /// to Work; each run records its own in `Run::mode`.
     #[serde(default)]
@@ -355,6 +408,10 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub conversation: bool,
+    /// The outside conversation this chat carried on as a copy.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub continued_from: Option<crate::outside::ContinuedFrom>,
     /// What a conversation's agent may read, change and reach, as the person
     /// last chose it. None is what a conversation starts with, or, for a
     /// task, no limit beyond its mode. A task carried on from a
@@ -382,6 +439,13 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub wake: Option<TaskWake>,
+    /// What a chat works toward on its own, once started as a goal: it
+    /// keeps going, without questions or suggestions for the person, until
+    /// its agent says it is done or can't go on. Advertised as
+    /// `chat_goal_v1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub goal: Option<Box<ChatGoal>>,
     /// The task whose agent asked this one, read-only, for its help: its
     /// answer goes back there.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -411,6 +475,14 @@ pub struct Task {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub notify_done: bool,
+    /// The person keeps asking for this kind of thing in a regular rhythm,
+    /// as the computer noticed when they started this task; its Receipt
+    /// offers to repeat it on a schedule. Only on a task whose instructions
+    /// they wrote, and only while they let Øphio offer
+    /// (`repeat_offers_v1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub repeat_offer: Option<Box<crate::schedules::RepeatOffer>>,
 }
 
 /// The problem report a task looks into.
@@ -573,6 +645,32 @@ pub struct Run {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub follow_up: Option<FollowUp>,
+    /// Work started from this chat that this turn of it was told of: each
+    /// task's run that ended since the chat's agent last heard. The chat
+    /// shows what each came to, its pictures and what it waits on, with
+    /// this turn's reply. Recorded as the turn starts, on a computer that
+    /// advertises `chat_reports_v1`, while reports are on.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<ReportedRun>>", optional)]
+    pub reported: Vec<ReportedRun>,
+    /// Øphio started this turn, read-only, for the chat's agent to report
+    /// back on the work in `reported`: no message of the person's.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub chat_report: bool,
+}
+
+/// A task's run that ended, as a chat's turn was told of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[ts(export)]
+pub struct ReportedRun {
+    pub task_id: TaskId,
+    pub run_id: RunId,
+    /// The person had already looked at it in Tasks (opened its result or
+    /// its own conversation) when the turn started, so it is told briefly.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub followed: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
@@ -681,6 +779,33 @@ pub struct RunOutcome {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub verification: Option<RunVerification>,
+    /// Notable failed tool calls, not a judgment about the run's result.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(inline, optional)]
+    pub struggle: Option<RunStruggle>,
+}
+
+/// The companion can summarize observed tool failures in a finished run.
+pub const RUN_STRUGGLE_FEATURE: &str = "run_struggle_v1";
+
+/// An exact total with a bounded list of failure groups. Unlisted groups
+/// still contribute to `failed_calls`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+pub struct RunStruggle {
+    pub failed_calls: u32,
+    #[ts(inline)]
+    pub failures: Vec<RunFailure>,
+}
+
+/// Separate failed calls grouped by their command or tool, with at most one
+/// short excerpt from the recorded failure text.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+pub struct RunFailure {
+    pub label: String,
+    pub count: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub excerpt: Option<String>,
 }
 
 /// What an agent says its turn came to, from the `ophio-outcome` block it
@@ -700,6 +825,26 @@ pub struct RunReport {
     /// its own.
     #[serde(default)]
     pub new_work: Vec<NewWork>,
+    /// The structured summary of a scheduled run, when the agent provided one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub scheduled: Option<ScheduledRunSummary>,
+}
+
+/// SPDX-License-Identifier: Apache-2.0
+///
+/// What a scheduled run found and did, as reported by its agent.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[ts(export)]
+pub struct ScheduledRunSummary {
+    pub headline: String,
+    pub findings: Vec<String>,
+    pub actions: Vec<String>,
+    /// Only set for a successful report with nothing new or actionable.
+    pub nothing_new: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub cleanup: Option<crate::health_facts::CleanupRunReview>,
 }
 
 #[derive(
@@ -747,6 +892,12 @@ pub struct NewWork {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub all_issues: bool,
+    /// A schedule, or a change to one, rather than a task. Never started as
+    /// a task: `refused` says so to a phone that doesn't know schedule
+    /// suggestions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub schedule: Option<crate::schedules::ScheduleSuggestion>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
@@ -1037,6 +1188,13 @@ pub struct Approval {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub headline: Option<String>,
+    /// Who is really asking, and why, when it is not what the person set:
+    /// Claude Code asks about a few requests itself even with permission
+    /// prompts off. Written by the computer in plain words, shown above
+    /// `facts`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub why_asked: Option<String>,
     /// What the request would do, worked out from the exact request.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<ApprovalFact>>", optional)]
@@ -1269,11 +1427,20 @@ pub struct AttentionItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub new_version: Option<String>,
-    /// News about an agent release or its observed models. Older companions
-    /// ignore this marker and can still read the record after a rollback.
+    /// News about an agent release or its observed models. Øphio 0.3 reads
+    /// it and refuses an agent it does not know; for such an agent the store
+    /// saves it outside this field, so 0.3 sees a plain notice.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub agent_update: Option<crate::agent_updates::AgentUpdateNotice>,
+    /// Opens a morning digest instead of a task.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub schedule_digest: bool,
+    /// The scheduled completion is grouped for phones with `schedule_digest_v1`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub schedule_digest_deferred: bool,
 }
 
 impl AttentionItem {
@@ -1358,6 +1525,7 @@ pub enum TimelineBody {
     Activity {
         tool: String,
         summary: String,
+        #[serde(default)]
         status: ActivityStatus,
         detail: Option<String>,
         /// The native tool call this reports on; later reports with the same
@@ -1370,6 +1538,10 @@ pub enum TimelineBody {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         #[ts(optional)]
         not_run: Option<NotRun>,
+        /// What the adapter could identify without interpreting the tool's prose.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(inline, optional)]
+        call: Option<ActivityCall>,
     },
     Approval {
         approval_id: ApprovalId,
@@ -1380,16 +1552,30 @@ pub enum TimelineBody {
     RunEnded {
         run_id: RunId,
         state: RunState,
+        /// Embedded for Chat, which has the timeline but may not hold this run.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(inline, optional)]
+        struggle: Option<RunStruggle>,
     },
     Receipt {
         receipt: Box<InterventionReceipt>,
     },
     Note {
         text: String,
+        /// The note says something was refused until this is updated, so
+        /// Chat offers a way to that update.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        update: Option<crate::error::UpdateNeeded>,
     },
     /// Something the agent put in front of the person through Ophio.
     Shown {
         shown: Shown,
+        // Present on a copy in the chat that started this task. The original
+        // stays with the task's run; the chat copy starts no turn of its own.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        from_task: Option<TaskId>,
     },
 }
 
@@ -1474,7 +1660,16 @@ pub enum PersonAction {
 }
 
 #[derive(
-    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS,
+    Debug,
+    Clone,
+    Copy,
+    Default,
+    PartialEq,
+    Eq,
+    Serialize,
+    Deserialize,
+    schemars::JsonSchema,
+    ts_rs::TS,
 )]
 #[serde(rename_all = "snake_case")]
 #[ts(export)]
@@ -1482,7 +1677,26 @@ pub enum ActivityStatus {
     Running,
     Succeeded,
     Failed,
+    #[default]
     Unknown,
+}
+
+/// Only the normalized and scrubbed details needed to summarize failure.
+#[derive(
+    Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS,
+)]
+pub struct ActivityCall {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub command_id: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub command_label: Option<String>,
+    pub check: bool,
+    pub not_executed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub excerpt: Option<String>,
 }
 
 /// Why a tool call reported as failed never ran.
@@ -1588,6 +1802,15 @@ pub struct PreviewEndpoint {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub start: Option<String>,
+    /// Whether the agent that last showed the page while it had a start
+    /// command was held in a sandbox, as in a limited chat. Ophio starts the
+    /// command outside the sandbox, with the person's own access, so a phone
+    /// says so before it does. `None` when the computer didn't record it, as
+    /// for a preview shown before it did or from an older computer: a phone
+    /// treats that as possibly held, since it can't tell.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub start_sandboxed: Option<bool>,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]

@@ -91,6 +91,21 @@ something an agent showed. The computer checks every hour. Unarchiving within th
 phone chose but never sent is removed from the phone when it is taken off the
 message or sent.
 
+## Pictures the agent sees
+
+The agent is given a copy of each picture sized for its model, not the
+full-size original, because every current model shrinks a large picture
+anyway and a few full-size phone photos no longer fit in one message to an
+agent. A JPEG or PNG longer than 2,000 pixels on its long side is shrunk to
+2,000, and a sideways phone photo is turned upright, so marks drawn on it
+land in the same place. Photos become JPEGs at quality 85. A PNG stays a PNG
+unless it is still over 1 MB after shrinking, which means it is a photo
+rather than a screenshot, and then it becomes a JPEG at quality 90. Smaller
+pictures, GIFs, WebP pictures and anything that can't be read are sent as
+they are. The computer makes each copy once, keeps it beside the original
+and removes it with the original. The phone and the conversation always show
+the original.
+
 ## Older computers
 
 A computer that doesn't yet take files on chat messages doesn't offer Files.

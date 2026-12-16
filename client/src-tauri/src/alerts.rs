@@ -32,12 +32,16 @@ use protocol::{
     ApprovalId, AttentionId, ClientFrame, Command, CommandEnvelope, CommandId, ErrorCode,
     ProjectId, Query, QueryData, QueryEnvelope, QueryId, ReceiptStatus, ServerFrame,
     agent_updates::{AgentUpdateNoticeKind, FEATURE as AGENT_UPDATE_FEATURE},
-    alerts::{Alert, AlertClientFrame, AlertServerFrame, MAX_OPEN_ALERTS, MAX_SHOWING},
+    alerts::{
+        Alert, AlertClientFrame, AlertServerFrame, MAX_OPEN_ALERTS, MAX_SHOWING, PUSH_FEATURE,
+        PushStop, RECEIPTS_FEATURE,
+    },
     auth::ConnectionKind,
     capability::{AppOffer, HarnessKind},
     command::{ApprovalDecision, QuestionAnswer},
     model::AttentionKind,
     notifications::{AlertTopic, AlertType, Tier},
+    schedules::DIGEST_FEATURE,
     time::Timestamp,
 };
 use serde::{Deserialize, Serialize};
@@ -56,7 +60,9 @@ use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
 #[cfg(target_os = "android")]
-mod android;
+pub(crate) mod android;
+mod paused;
+pub mod push;
 
 /// The computer pings every four minutes, so this much silence means the
 /// connection is gone without having said so.
@@ -129,6 +135,8 @@ pub enum Status {
     /// Øphio on the computer predates background alerts.
     UpdateNeeded,
     Unreachable,
+    /// Android has not let Øphio use the local network.
+    LocalNetworkPermission,
     /// The computer no longer accepts this phone.
     NotAllowed,
 }
@@ -140,6 +148,9 @@ pub enum Category {
     Finished,
     /// Øphio's own word about its notifications, which never sounds.
     Notice,
+    /// The note that alerts are paused, as a computer can't be reached. It
+    /// has a category of its own, so the person can turn it off there too.
+    Paused,
 }
 
 /// One notification as Android shows it.
@@ -282,6 +293,20 @@ struct Book {
     /// computer says is open is learned of at it.
     #[serde(skip)]
     clears: i64,
+    /// Whether the shade says when alerts are paused, as a computer can't be
+    /// reached. On unless the person turned it off.
+    #[serde(default = "on", skip_serializing_if = "is_on")]
+    paused_notice: bool,
+    /// Alerts through the person's push app while a computer can't be
+    /// reached, and what the phone keeps for each computer that pushes.
+    #[serde(default, skip_serializing_if = "push::Pushes::is_empty")]
+    push: push::Pushes,
+}
+fn on() -> bool {
+    true
+}
+fn is_on(on: &bool) -> bool {
+    *on
 }
 impl Default for Book {
     fn default() -> Self {
@@ -297,6 +322,8 @@ impl Default for Book {
             sounded: BTreeMap::new(),
             quiet: Vec::new(),
             clears: 0,
+            paused_notice: true,
+            push: push::Pushes::default(),
         }
     }
 }
@@ -376,6 +403,9 @@ impl Book {
                 .filter(|(project_id, f)| f.folded && showing(&folded_tag(profile_id, project_id)))
                 .flat_map(|(_, f)| f.members.keys().copied())
                 .collect();
+            // One no longer raised is never put back, so it must not keep
+            // `next_missing` waking the watcher.
+            seen.missing.retain(|id, _| seen.raised.contains(id));
             let raised: Vec<AttentionId> = seen.raised.iter().copied().collect();
             for id in raised {
                 if counted.contains(&id) || showing(&tag(profile_id, &id)) {
@@ -385,7 +415,10 @@ impl Book {
                 let Some(alert) = seen.alerts.get(&id) else {
                     continue;
                 };
-                let from = *seen.missing.entry(id).or_insert(now);
+                // A clock set back since would hold it off by as much.
+                let from = seen.missing.entry(id).or_insert(now);
+                *from = (*from).min(now);
+                let from = *from;
                 if now - from >= MISSING_MS {
                     seen.missing.remove(&id);
                     back.push(Raise {
@@ -640,15 +673,13 @@ impl Book {
     /// note counts them, and they wait in the app. They never rise later as
     /// the person clears the shade, which would bring older ones back as
     /// fast as they are swiped away.
-    fn fit(
-        &mut self,
-        raises: Vec<Raise>,
-        shown: &[String],
-        _in_app: &BTreeSet<String>,
-    ) -> (Vec<Raise>, Vec<Raise>) {
+    fn fit(&mut self, raises: Vec<Raise>, shown: &[String]) -> (Vec<Raise>, Vec<Raise>) {
         let showing = |tag: &str| shown.iter().any(|t| t == tag);
-        let mut room =
-            MAX_SHOWN.saturating_sub(shown.iter().filter(|t| *t != MORE && *t != CALM).count());
+        let mut room = MAX_SHOWN.saturating_sub(
+            (shown.iter())
+                .filter(|t| *t != MORE && *t != CALM && *t != paused::PAUSED)
+                .count(),
+        );
         let mut post = Vec::new();
         let mut refused = Vec::new();
         let mut projects = BTreeSet::new();
@@ -657,7 +688,7 @@ impl Book {
             let project = raise.alert.project_id;
             // Folding replaces the project's visible members, not another
             // place. Include a project already admitted in this same batch.
-            let reuses_project = raise.alert.bundle
+            let reuses_project = raise.bundles()
                 && (projects.contains(&(profile.clone(), project))
                     || self.computers.get(profile).is_some_and(|s| {
                         s.folds.get(&project).is_some_and(|f| {
@@ -672,7 +703,7 @@ impl Book {
                 if !showing(&raise.tag()) && !reuses_project {
                     room -= 1;
                 }
-                if raise.alert.bundle {
+                if raise.bundles() {
                     projects.insert((profile.clone(), project));
                 }
                 post.push(raise);
@@ -884,6 +915,7 @@ impl Seen {
         self.restore.remove(id);
         self.alerts.remove(id);
         self.missing.remove(id);
+        self.posted.remove(id);
         self.shown_last.remove(id);
         self.waiting.remove(id);
         self.held.retain(|r| r.alert.attention_id != *id);
@@ -906,6 +938,8 @@ impl Seen {
             self.restore.retain(|id| open.contains(id));
             self.waiting.retain(|id, _| open.contains(id));
             self.held.retain(|r| open.contains(&r.alert.attention_id));
+            self.alerts.retain(|id, _| open.contains(id));
+            self.posted.retain(|id, _| open.contains(id));
         }
         let mut missed: Vec<&Alert> = alerts
             .iter()
@@ -949,18 +983,25 @@ impl Seen {
         in_app: bool,
         since: i64,
     ) -> Option<Raise> {
-        // Turned off: counted as raised, so turning it on raises nothing.
         if in_app && !alert.quiet {
             self.waiting
                 .insert(alert.attention_id, (alert.clone(), since));
             return None;
         }
         self.waiting.remove(&alert.attention_id);
+        // Held for the morning digest: not counted, so it rises if the
+        // computer lets it go, which sends it again under the same id.
+        if alert.quiet && alert.schedule_digest_held {
+            return None;
+        }
         self.notified.insert(alert.attention_id);
+        // Turned off: counted as raised, so turning it on raises nothing.
         if alert.quiet {
             return None;
         }
-        heading(alert.kind)?;
+        if alert.schedule_digest.is_none() {
+            heading(alert.kind)?;
+        }
         self.raised.insert(alert.attention_id);
         self.alerts.insert(alert.attention_id, alert.clone());
         Some(Raise {
@@ -1011,7 +1052,7 @@ impl Calm {
 /// Whether an alert's notification needs the person or is to look at;
 /// none for one that raises no notification.
 fn category(alert: &Alert) -> Option<Category> {
-    if alert.agent_update.is_some() {
+    if alert.schedule_digest.is_some() || alert.agent_update.is_some() {
         return Some(Category::Finished);
     }
     if alert.new_version.is_some() {
@@ -1128,6 +1169,9 @@ struct Raise {
     silent: bool,
 }
 impl Raise {
+    fn bundles(&self) -> bool {
+        self.alert.bundle && self.alert.schedule_digest.is_none()
+    }
     fn tag(&self) -> String {
         tag(&self.computer.profile_id, &self.alert.attention_id)
     }
@@ -1158,6 +1202,7 @@ fn future_types(book: &mut Book, computer: &Computer, frame: AlertServerFrame) -
             && alert.new_version.is_none()
             && alert.agent_update.is_none()
             && alert.report.is_none()
+            && alert.schedule_digest.is_none()
         {
             alert.project_tier = alert.project_tier.or(Some(Tier::Silent));
         }
@@ -1168,6 +1213,8 @@ fn future_types(book: &mut Book, computer: &Computer, frame: AlertServerFrame) -
             now,
             gone,
             handled,
+            features,
+            push_key,
         } => {
             if handled {
                 alerts.iter_mut().for_each(future);
@@ -1177,6 +1224,8 @@ fn future_types(book: &mut Book, computer: &Computer, frame: AlertServerFrame) -
                 now,
                 gone,
                 handled,
+                features,
+                push_key,
             }
         }
         AlertServerFrame::Raised { mut alert } => {
@@ -1210,7 +1259,14 @@ fn receive(
             now,
             gone,
             handled,
+            features: _,
+            push_key: _,
         } => {
+            // A push sent before this list says nothing it doesn't, and one
+            // raising an alert it says went is stale.
+            book.push.listed(id, now);
+            let went: Vec<AttentionId> = gone.iter().take(MAX_SHOWING).copied().collect();
+            book.push.cleared(id, &went);
             let seen = (book.computers.entry(id.clone())).or_insert_with(|| Seen::began(at));
             // The first list since the update to version 2: what is open
             // now was raised before it, or was the app's to show.
@@ -1315,15 +1371,22 @@ fn receive(
             if let Some(seen) = book.computers.get_mut(id) {
                 seen.forget(&attention_id);
             }
+            book.push.cleared(id, &[attention_id]);
             changes.cancel.push(tag(id, &attention_id));
         }
         // Handled on another of the person's devices, or this one's word
         // coming back.
         AlertServerFrame::Handled { attention_id } => {
+            book.push.cleared(id, &[attention_id]);
             changes
                 .cancel
                 .extend(book.handle(id, &[attention_id], true));
         }
+        // The computer took this phone's push address.
+        AlertServerFrame::Push { signer } => book.push.accepted(id, &signer),
+        // It can't push to this phone: its alerts are no longer counted on
+        // while it can't be reached.
+        AlertServerFrame::PushStopped { reason } => book.push.stopped(id, reason),
     }
     changes
 }
@@ -1377,6 +1440,26 @@ fn heading(kind: AttentionKind) -> Option<(Category, &'static str)> {
 }
 
 fn note(computer: &Computer, alert: &Alert, detail: Detail) -> Option<Note> {
+    if let Some(digest) = &alert.schedule_digest {
+        return Some(Note {
+            tag: tag(&computer.profile_id, &alert.attention_id),
+            category: Category::Finished,
+            title: digest.title().into(),
+            body: digest.summary_line(),
+            group: None,
+            group_title: None,
+            route: serde_json::json!({
+                "kind": "schedule_digest",
+                "profileId": computer.profile_id,
+                "attentionId": alert.attention_id,
+            }),
+            question: None,
+            silent: false,
+            alert_type: Some(AlertType::ScheduleDigest),
+            want: None,
+            handles: Vec::new(),
+        });
+    }
     // An agent that isn't signed in: tapping it starts signing in again, on
     // this computer, in the phone's own browser.
     if let Some(sign_in) = &alert.sign_in {
@@ -1589,6 +1672,9 @@ fn model_count_label(count: usize) -> String {
 /// What an alert is about: as the computer labels it, or, from an older
 /// computer, as its kind and topic say.
 fn alert_type(alert: &Alert) -> AlertType {
+    if alert.schedule_digest.is_some() {
+        return AlertType::ScheduleDigest;
+    }
     if let Some(t) = alert.alert_type {
         return t;
     }
@@ -1628,6 +1714,8 @@ fn alert_type(alert: &Alert) -> AlertType {
         alert_handled_at: None,
         new_version: None,
         agent_update: None,
+        schedule_digest: false,
+        schedule_digest_deferred: false,
     };
     AlertType::of(&item, false).unwrap_or(AlertType::Decision)
 }
@@ -1635,6 +1723,10 @@ fn alert_type(alert: &Alert) -> AlertType {
 /// A choice over the phone's own for this alert's type: the task the
 /// person asked to hear about alerts; otherwise the project's own choice.
 fn want(alert: &Alert, alert_type: AlertType) -> Option<Tier> {
+    // The digest has no project or task; only the phone's own digest choice applies.
+    if alert.schedule_digest.is_some() {
+        return None;
+    }
     if alert.follow && alert_type.follows_task() {
         return Some(Tier::Alert);
     }
@@ -1645,6 +1737,7 @@ fn agent(harness: HarnessKind) -> &'static str {
     match harness {
         HarnessKind::ClaudeCode => "Claude Code",
         HarnessKind::Codex => "Codex",
+        HarnessKind::Antigravity => "Antigravity",
         HarnessKind::Hermes => "Hermes",
         HarnessKind::OpenClaw => "OpenClaw",
         HarnessKind::Pi => "Pi",
@@ -1797,11 +1890,28 @@ fn with_book<T>(f: impl FnOnce(&mut Book) -> T) -> Result<T> {
     ledger.save()?;
     Ok(out)
 }
-/// As [`with_book`], unless `watcher` was stopped, which changes nothing:
-/// a replacement may already watch. The check holds while `f` runs, so `f`
-/// clears from the shade too.
-fn with_watched_book<T>(watcher: u64, f: impl FnOnce(&mut Book) -> T) -> Result<Option<T>> {
-    with_book(|book| current(watcher).then(|| f(book)))
+/// As [`with_book`], for the watcher's own records, unless `watcher` was
+/// stopped, which changes nothing: a replacement may already watch. The
+/// check holds while `f` runs, so `f` clears from the shade too. A failed
+/// save, as on a full disk, is only logged: the change stays in memory and
+/// the next save tries again, so connections keep watching meanwhile.
+fn with_watched_book<T>(watcher: u64, f: impl FnOnce(&mut Book) -> T) -> Option<T> {
+    let mut guard = lock(&LEDGER);
+    let ledger = guard.as_mut()?;
+    if !current(watcher) {
+        return None;
+    }
+    let out = f(&mut ledger.book);
+    if let Err(error) = ledger.save() {
+        tracing::warn!(%error, "alerts: could not save the watcher's records");
+    }
+    Some(out)
+}
+
+/// The connection to a computer ended, unless the watcher that made it
+/// was stopped meanwhile: its replacement's may be live.
+fn connection_ended(profile_id: &str, watcher: u64) {
+    with_watched_book(watcher, |book| book.ended(profile_id));
 }
 impl Ledger {
     fn save(&mut self) -> Result<()> {
@@ -1826,7 +1936,77 @@ pub fn settings() -> Result<Option<Settings>> {
 /// closed, and how much they show. While the app runs, the watcher runs
 /// either way, so nothing it raised needs clearing.
 pub fn configure(settings: Settings) -> Result<()> {
-    with_book(|book| book.configure(settings))
+    let turned = with_book(|book| {
+        let was = book.settings.is_some_and(|s| s.enabled);
+        book.configure(settings);
+        was != settings.enabled
+    })?;
+    paused::poke();
+    // Pushed alerts are only for a phone that shows alerts: each computer
+    // is told again, at a new connection, whether to push.
+    if turned {
+        nudge();
+    }
+    Ok(())
+}
+
+/// Drops these computers' registrations from the phone's push app.
+fn forget_pushes(ids: Vec<String>) {
+    if ids.is_empty() {
+        return;
+    }
+    if let Some(vault) = push::vault() {
+        for id in &ids {
+            vault.forget(id);
+        }
+    }
+}
+
+/// Whether alerts come through the person's push app while a computer
+/// can't be reached, and how that is doing for each computer, by profile.
+/// It asks the push app, so not on an async task.
+pub fn push_state() -> Result<(bool, BTreeMap<String, push::PushStatus>)> {
+    let vault = push::vault();
+    let ready = |id: &str| vault.as_deref().and_then(|v| push::ready_now(v, id));
+    with_book(|book| (book.push.on, book.push.statuses(&ready)))
+}
+
+/// Turns alerts while away on or off. Off, every registration goes from
+/// the push app; either way each computer is told at its next connection,
+/// which starts at once.
+pub fn set_push(on: bool) -> Result<()> {
+    with_book(|book| book.push.turn(on))?;
+    if !on && let Some(vault) = push::vault() {
+        vault.off();
+    }
+    paused::poke();
+    nudge();
+    Ok(())
+}
+
+/// The person asked to try alerts while away again for one computer: the
+/// push app is asked for a new address, which the computer is offered once
+/// the push app answers.
+pub fn retry_push(profile_id: &str) -> Result<()> {
+    with_book(|book| book.push.again(profile_id))?;
+    forget_pushes(vec![profile_id.to_owned()]);
+    nudge();
+    Ok(())
+}
+
+/// Whether the shade says when alerts are paused, as a computer can't be
+/// reached for about a minute. On unless the person turned it off.
+pub fn paused_notice() -> Result<bool> {
+    with_book(|book| book.paused_notice)
+}
+
+/// Turns the note that alerts are paused on or off. Off, a note showing in
+/// `shade` goes at once; on, the watcher looks again whether to show it.
+pub fn set_paused_notice(on: bool, shade: Option<&dyn Shade>) -> Result<()> {
+    with_book(|book| {
+        book.paused_notice = on;
+        paused::turned(on, shade);
+    })
 }
 
 /// The app showed these alerts from a computer on its screen, so the watcher
@@ -2146,11 +2326,9 @@ pub fn heard() -> BTreeMap<String, i64> {
 /// Notes the computer was heard from now. A failed save is retried at the
 /// next, so it does not end the connection.
 fn note_heard(profile_id: &str, watcher: u64) {
-    if let Err(error) = with_watched_book(watcher, |book| {
-        book.heard_from(profile_id, Timestamp::now())
-    }) {
-        tracing::warn!(%error, "alerts: could not save when a computer was heard from");
-    }
+    with_watched_book(watcher, |book| {
+        book.heard_from(profile_id, Timestamp::now());
+    });
 }
 
 /// This phone's choices from before notifications had types, as Android's
@@ -2312,6 +2490,8 @@ pub fn start(
     with_book(|book| {
         book.restarted();
         shade.cancel(MORE);
+        // Nothing is out of reach yet: each computer's grace starts afresh.
+        paused::reset(shade.as_ref());
     })?;
     let unavailable = || Error::Native("The phone could not start watching for alerts.".into());
     let runtime = tokio::runtime::Builder::new_current_thread()
@@ -2331,7 +2511,15 @@ pub fn start(
     let data = data.to_owned();
     std::thread::Builder::new()
         .name("ophio-alerts".into())
-        .spawn(move || runtime.block_on(supervise(data, shade, vault, reloaded, wake)))
+        .spawn(move || {
+            runtime.block_on(supervise(data, shade.clone(), vault, reloaded, wake));
+            // Stopped: nothing watches, so nothing says alerts are paused,
+            // unless a new watcher already started and says so itself.
+            let running = lock(&RUNNING);
+            if running.is_none() {
+                paused::reset(shade.as_ref());
+            }
+        })
         .map_err(|_| unavailable())?;
     *running = Some(Running {
         stop,
@@ -2394,19 +2582,35 @@ async fn supervise(
     shade: Arc<dyn Shade>,
     vault: Arc<dyn KeyVault>,
     mut reload: watch::Receiver<u64>,
-    wake: Wake,
+    mut wake: Wake,
 ) {
     let stop = wake.stop.clone();
     loop {
         reload.borrow_and_update();
-        let records: Vec<Record> = Profiles::open(data.clone())
-            .map(|p| {
-                p.list()
-                    .iter()
-                    .filter_map(|h| p.get(&h.profile_id).ok())
-                    .collect()
-            })
-            .unwrap_or_default();
+        // Each round's connections start fresh, so a network change or app
+        // opening from before it has nothing left to cut short or hurry.
+        wake.nudge.borrow_and_update();
+        wake.retry.borrow_and_update();
+        // Unreadable pairings are not no pairings: forgetting every
+        // computer would clear its alerts and watch none until the app
+        // next changed a pairing. Keep everything and read them again.
+        let records: Vec<Record> = match Profiles::open(data.clone()) {
+            Ok(p) => (p.list().iter())
+                .filter_map(|h| p.get(&h.profile_id).ok())
+                .collect(),
+            Err(error) => {
+                tracing::warn!(%error, "alerts: could not read the paired computers");
+                let changed = tokio::select! {
+                    _ = stop.cancelled() => false,
+                    changed = reload.changed() => changed.is_ok(),
+                    () = tokio::time::sleep(RETRY[2]) => true,
+                };
+                if !changed || stop.is_cancelled() {
+                    return;
+                }
+                continue;
+            }
+        };
         let ids: BTreeSet<String> = records
             .iter()
             .map(|r| r.profile.profile_id.clone())
@@ -2441,7 +2645,7 @@ async fn supervise(
 
 /// Drops what the book and the shade hold for computers no longer paired.
 fn forget_others(ids: &BTreeSet<String>, shade: &dyn Shade, watcher: u64) {
-    let forgot = with_watched_book(watcher, |book| {
+    let unkeyed = with_watched_book(watcher, |book| {
         book.computers.retain(|id, _| ids.contains(id));
         book.heard.retain(|id, _| ids.contains(id));
         // A computer unpaired before it said what was open says nothing.
@@ -2458,16 +2662,17 @@ fn forget_others(ids: &BTreeSet<String>, shade: &dyn Shade, watcher: u64) {
                 shade.cancel(&tag);
             }
         }
+        book.push.keep(ids)
     });
-    if let Err(error) = forgot {
-        tracing::warn!(%error, "alerts: could not forget unpaired computers");
-    }
+    forget_pushes(unkeyed.unwrap_or_default());
+    paused::keep(ids);
+    paused::refresh(shade, watcher);
 }
 
 /// The computer no longer accepts this phone, so it cannot say when its
 /// alerts are answered: they go, and their task titles with them.
 fn refused(profile_id: &str, shade: &dyn Shade, watcher: u64) {
-    let forgot = with_watched_book(watcher, |book| {
+    with_watched_book(watcher, |book| {
         book.computers.remove(profile_id);
         if let Some(calm) = &mut book.calm {
             calm.pending.remove(profile_id);
@@ -2479,9 +2684,6 @@ fn refused(profile_id: &str, shade: &dyn Shade, watcher: u64) {
             }
         }
     });
-    if let Err(error) = forgot {
-        tracing::warn!(%error, "alerts: could not forget a computer that refused this phone");
-    }
 }
 
 enum Ended {
@@ -2502,12 +2704,9 @@ async fn watch_computer(
     };
     let stop = wake.stop.clone();
     set_status(&stop, &computer.profile_id, Status::Connecting);
-    let began = with_watched_book(wake.watcher, |book| {
+    with_watched_book(wake.watcher, |book| {
         book.begin(&computer.profile_id, Timestamp::now());
     });
-    if let Err(error) = began {
-        tracing::warn!(%error, "alerts: could not save when watching began");
-    }
     let mut failures = 0usize;
     loop {
         let ended = session(
@@ -2519,31 +2718,84 @@ async fn watch_computer(
             &mut failures,
         )
         .await;
-        if let Err(error) = connection_ended(&computer.profile_id, wake.watcher) {
-            tracing::warn!(%error, "alerts: could not note a connection ended");
-        }
+        let lost_tailscale = paused::disconnected(&computer.profile_id, wake.watcher);
+        connection_ended(&computer.profile_id, wake.watcher);
         if stop.is_cancelled() {
             return;
         }
         let Some((status, wait)) = after(&ended, &mut failures) else {
+            if lost_tailscale {
+                paused::refresh(shade.as_ref(), wake.watcher);
+            }
             continue;
         };
         if status == Status::NotAllowed {
             refused(&computer.profile_id, shade.as_ref(), wake.watcher);
         }
+        // Alerts pushed while away aren't paused: the shade says nothing of
+        // a computer that pushes to this phone, until it says it stopped.
+        let pushes = if status == Status::Unreachable {
+            let ready = push::ready(&computer.profile_id, push::vault()).await;
+            with_watched_book(wake.watcher, |book| {
+                book.settings.is_some_and(|s| s.enabled)
+                    && book.push.covers(&computer.profile_id, ready.as_deref())
+            })
+        } else {
+            None
+        };
+        match status {
+            Status::Unreachable if pushes == Some(true) => paused::reached(&computer.profile_id),
+            Status::Unreachable => paused::failed(
+                &computer.profile_id,
+                &computer.name,
+                paused::hint(
+                    network::reach(&record.profile.addresses),
+                    ended.as_ref().err(),
+                ),
+                tokio::time::Instant::now(),
+            ),
+            // Reached, or waiting on what the app's screen says: an update,
+            // a new pairing or Android's permission.
+            Status::UpdateNeeded | Status::NotAllowed | Status::LocalNetworkPermission => {
+                paused::reached(&computer.profile_id);
+            }
+            Status::Connecting | Status::Watching => {}
+        }
         set_status(&stop, &computer.profile_id, status);
-        tokio::select! {
-            _ = stop.cancelled() => return,
-            _ = wake.nudge.changed() => failures = 0,
-            _ = wake.retry.changed() => failures = 0,
-            _ = tokio::time::sleep(wait) => {}
+        let resume = wait.map(|wait| tokio::time::Instant::now() + wait);
+        loop {
+            let look = paused::refresh(shade.as_ref(), wake.watcher);
+            tokio::select! {
+                _ = stop.cancelled() => return,
+                _ = wake.nudge.changed() => {
+                    failures = 0;
+                    break;
+                }
+                _ = wake.retry.changed() => {
+                    // The app came to the front, which says it itself.
+                    paused::refresh(shade.as_ref(), wake.watcher);
+                    failures = 0;
+                    break;
+                }
+                _ = retry_at(resume) => break,
+                _ = retry_at(look.map(|look| tokio::time::Instant::now() + look)) => {}
+                _ = paused::poked() => {}
+            }
         }
     }
 }
 
+async fn retry_at(at: Option<tokio::time::Instant>) {
+    match at {
+        Some(at) => tokio::time::sleep_until(at).await,
+        None => std::future::pending().await,
+    }
+}
+
 /// What follows the end of a connection: the status to show and the wait
-/// before trying again, or none to connect again now.
-fn after(ended: &Result<Ended>, failures: &mut usize) -> Option<(Status, Duration)> {
+/// before trying again. No timer means waiting for a network change or the
+/// app to return to the foreground; no status means trying again now.
+fn after(ended: &Result<Ended>, failures: &mut usize) -> Option<(Status, Option<Duration>)> {
     Some(match ended {
         // A new network starts the waits again, whether the move ended a
         // connection or an attempt to sign in.
@@ -2551,22 +2803,38 @@ fn after(ended: &Result<Ended>, failures: &mut usize) -> Option<(Status, Duratio
             *failures = 0;
             return None;
         }
-        Err(Error::Incompatible) => (Status::UpdateNeeded, IDLE),
+        Err(Error::LocalNetworkPermission) => (Status::LocalNetworkPermission, None),
+        Err(Error::Incompatible) => (Status::UpdateNeeded, Some(IDLE)),
         Err(Error::Remote(e)) if e.code == ErrorCode::IncompatibleVersion => {
-            (Status::UpdateNeeded, IDLE)
+            (Status::UpdateNeeded, Some(IDLE))
         }
-        Err(Error::Unauthenticated) => (Status::NotAllowed, IDLE),
-        Err(Error::Remote(e)) if e.code == ErrorCode::Unauthenticated => (Status::NotAllowed, IDLE),
+        Err(Error::Unauthenticated) => (Status::NotAllowed, Some(IDLE)),
+        Err(Error::Remote(e)) if e.code == ErrorCode::Unauthenticated => {
+            (Status::NotAllowed, Some(IDLE))
+        }
         // The phone's grants changed: sign in again with the new ones.
         Err(Error::Remote(e)) if e.code == ErrorCode::PermissionDenied => {
-            (Status::Connecting, RETRY[0])
+            (Status::Connecting, Some(RETRY[0]))
         }
         Ok(Ended::Closed) | Err(_) => {
             let wait = RETRY[(*failures).min(RETRY.len() - 1)];
             *failures += 1;
-            (Status::Unreachable, wait)
+            (Status::Unreachable, Some(wait))
         }
     })
+}
+
+fn watch_features(offered: &[String]) -> Vec<String> {
+    offered
+        .iter()
+        .filter(|feature| {
+            matches!(
+                feature.as_str(),
+                DIGEST_FEATURE | protocol::alerts::ANTIGRAVITY_FEATURE
+            )
+        })
+        .cloned()
+        .collect()
 }
 
 fn supports_agent_updates(features: &[String]) -> bool {
@@ -2577,16 +2845,6 @@ fn supports_new_version(features: &[String]) -> bool {
     features
         .iter()
         .any(|f| f == protocol::releases::RELEASE_CHECK_FEATURE)
-}
-
-/// The connection to a computer ended, unless the watcher that made it
-/// was stopped meanwhile: its replacement's may be live.
-fn connection_ended(profile_id: &str, watcher: u64) -> Result<()> {
-    with_book(|book| {
-        if current(watcher) {
-            book.ended(profile_id);
-        }
-    })
 }
 
 /// One connection: watch until it ends. `failures` is cleared once the
@@ -2605,13 +2863,20 @@ async fn session(
         signed_in = network::authenticate(record, ConnectionKind::Alerts, vault, || {}) => signed_in?,
     };
     note_heard(&computer.profile_id, wake.watcher);
+    let tailscale = network::over_tailscale(&ws);
+    paused::connected(
+        &computer.profile_id,
+        wake.watcher,
+        tailscale,
+        tokio::time::Instant::now(),
+    );
+    paused::refresh(shade, wake.watcher);
     if let Some(offers) = &signed_in.capabilities.app_updates {
         shade.app_updates(&computer.profile_id, &computer.name, offers);
     }
-    let showing = with_watched_book(wake.watcher, |book| {
+    let Some(showing) = with_watched_book(wake.watcher, |book| {
         book.showing(&computer.profile_id, &shade.shown())
-    })?;
-    let Some(showing) = showing else {
+    }) else {
         return Ok(Ended::Closed);
     };
     // Alerts the person turned off still come, marked, so they count as
@@ -2639,7 +2904,7 @@ async fn session(
     // Rung from here on, so nothing handled meanwhile is missed.
     let mut rung = told().subscribe();
     // What was handled here while the computer couldn't be told.
-    let backlog = with_watched_book(wake.watcher, |book| untold(book, &computer.profile_id))?
+    let backlog = with_watched_book(wake.watcher, |book| untold(book, &computer.profile_id))
         .unwrap_or_default();
     let watch = AlertClientFrame::Watch {
         reports: reports_on,
@@ -2650,6 +2915,7 @@ async fn session(
         agent_updates: supports_agent_updates(&signed_in.capabilities.features),
         types: true,
         handled: backlog.clone(),
+        features: watch_features(&signed_in.capabilities.features),
     };
     network::send_json(&mut ws, &watch).await?;
     let heard = network::heard(&ws);
@@ -2657,6 +2923,11 @@ async fn session(
     // The first list answers this session's Watch, whose report setting was
     // just read; a later one follows a settings change.
     let mut listed = false;
+    // What the computer's latest list says it takes.
+    let mut takes: Vec<String> = Vec::new();
+    // The computer's VAPID key, as its latest list gave it: none while
+    // pushing is off there.
+    let mut vapid: Option<String> = None;
     loop {
         let quiet = SILENCE.saturating_sub(heard.silent_for());
         if quiet.is_zero() {
@@ -2683,6 +2954,17 @@ async fn session(
             },
         };
         note_heard(&computer.profile_id, wake.watcher);
+        // Pings count as proof of reach, even on a quiet alerts connection.
+        if tailscale
+            && !matches!(message, Message::Close(_))
+            && paused::heard_over_tailscale(
+                &computer.profile_id,
+                wake.watcher,
+                tokio::time::Instant::now(),
+            )
+        {
+            paused::refresh(shade, wake.watcher);
+        }
         // Pings are answered by the socket itself on its next read.
         let text = match message {
             Message::Text(text) => text,
@@ -2690,8 +2972,31 @@ async fn session(
             _ => continue,
         };
         let Some(frame) = parse(&text)? else { continue };
+        let stop = match &frame {
+            AlertServerFrame::PushStopped { reason } => Some(*reason),
+            _ => None,
+        };
         let opened = matches!(frame, AlertServerFrame::Open { .. });
         let first = opened && !std::mem::replace(&mut listed, true);
+        // The alerts that reached this phone, confirmed to a computer that
+        // otherwise pushes them to the phone's push app in case this connection
+        // died without either end noticing yet.
+        let reached: Vec<AttentionId> = match &frame {
+            AlertServerFrame::Open {
+                alerts,
+                features,
+                push_key,
+                ..
+            } => {
+                takes.clone_from(features);
+                vapid.clone_from(push_key);
+                (alerts.iter().take(MAX_SHOWING))
+                    .map(|a| a.attention_id)
+                    .collect()
+            }
+            AlertServerFrame::Raised { alert } => vec![alert.attention_id],
+            _ => Vec::new(),
+        };
         if opened
             && !first
             && !types
@@ -2714,8 +3019,42 @@ async fn session(
                         seen.unsent.remove(id);
                     }
                 }
-            })?;
+            });
             tell_computer(&mut ws, &computer.profile_id, wake.watcher).await?;
+        }
+        if !reached.is_empty() && takes.iter().any(|f| f == RECEIPTS_FEATURE) {
+            let received = AlertClientFrame::Received {
+                attention_ids: reached,
+            };
+            network::send_json(&mut ws, &received).await?;
+        }
+        // Each connection says again whether this phone takes pushed
+        // alerts, so a change of the person's choice, or of the push app's
+        // address, reaches the computer at the next.
+        let offered = || {
+            if !takes.iter().any(|f| f == PUSH_FEATURE) {
+                push::Offered::TooOld
+            } else if let Some(key) = &vapid {
+                push::Offered::Key(key.clone())
+            } else {
+                push::Offered::Off
+            }
+        };
+        let offer = if first {
+            push::offer(&computer.profile_id, offered(), wake.watcher, push::vault()).await
+        } else if let Some(reason) = stop {
+            // The address went: the push app is asked for a new one.
+            push::stopped(&computer.profile_id, reason, push::vault()).await;
+            if reason == PushStop::Gone {
+                push::offer(&computer.profile_id, offered(), wake.watcher, push::vault()).await
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if let Some(offer) = offer {
+            network::send_json(&mut ws, &offer).await?;
         }
     }
 }
@@ -2738,8 +3077,7 @@ async fn tell_computer(ws: &mut network::Socket, profile_id: &str, watcher: u64)
                 .get(profile_id)
                 .is_some_and(|s| s.takes_handled);
             (untold(book, profile_id), takes)
-        })?
-        else {
+        }) else {
             return Ok(());
         };
         if ids.is_empty() || !takes {
@@ -2755,7 +3093,7 @@ async fn tell_computer(ws: &mut network::Socket, profile_id: &str, watcher: u64)
                     seen.unsent.remove(id);
                 }
             }
-        })?;
+        });
     }
 }
 
@@ -2855,10 +3193,7 @@ async fn deliver(
     let at = Timestamp::now();
     let changes =
         |book: &mut Book, shown: &[String]| receive(book, computer, frame, here, shown, at);
-    update(watcher, shade, &in_app, changes, |book| {
-        look_again(book, computer)
-    })
-    .flatten()
+    update(watcher, shade, changes, |book| look_again(book, computer)).flatten()
 }
 
 /// Raises what waits once the app's screen no longer shows the computer,
@@ -2872,10 +3207,7 @@ async fn look(computer: &Computer, shade: &dyn Shade, watcher: u64) -> Option<Du
             unwatched(book, computer)
         }
     };
-    update(watcher, shade, &in_app, changes, |book| {
-        look_again(book, computer)
-    })
-    .flatten()
+    update(watcher, shade, changes, |book| look_again(book, computer)).flatten()
 }
 
 fn look_again(book: &Book, computer: &Computer) -> Option<Duration> {
@@ -2894,13 +3226,12 @@ fn look_again(book: &Book, computer: &Computer) -> Option<Duration> {
 /// it again, as is one whose saving the app's end cut short, or one the app
 /// cleared, as answered, since the computer last said it was open; one it
 /// had no room for after all waits for room. Each is written out now, with
-/// the detail chosen now. `in_app` are the computers the app's screen shows.
+/// the detail chosen now.
 /// Returns what `then` reads from the book after, or None if `watcher` was
 /// stopped, which changes nothing.
 fn update<T>(
     watcher: u64,
     shade: &dyn Shade,
-    in_app: &BTreeSet<String>,
     f: impl FnOnce(&mut Book, &[String]) -> Changes,
     then: impl FnOnce(&Book) -> T,
 ) -> Option<T> {
@@ -2909,6 +3240,29 @@ fn update<T>(
     if !current(watcher) {
         return None;
     }
+    Some(apply(ledger, shade, f, then))
+}
+
+/// As [`update`], whether or not a watcher runs: for an alert pushed
+/// through the person's push app, which may start the app's process just to
+/// show it.
+/// None if the book isn't read yet.
+fn settle<T>(
+    shade: &dyn Shade,
+    f: impl FnOnce(&mut Book, &[String]) -> Changes,
+    then: impl FnOnce(&Book) -> T,
+) -> Option<T> {
+    let mut guard = lock(&LEDGER);
+    let ledger = guard.as_mut()?;
+    Some(apply(ledger, shade, f, then))
+}
+
+fn apply<T>(
+    ledger: &mut Ledger,
+    shade: &dyn Shade,
+    f: impl FnOnce(&mut Book, &[String]) -> Changes,
+    then: impl FnOnce(&Book) -> T,
+) -> T {
     // The app clears alerts on its own, as answered: one it cleared after
     // the computer last said it was open is not raised.
     ledger.book.clears = shade.clears();
@@ -2935,7 +3289,7 @@ fn update<T>(
         replaceable.retain(|t| shown.contains(t));
         // Admit and post one item at a time. A later eviction may remove a
         // project summary, so its place cannot be promised to a pending item.
-        let (mut post, mut refused) = ledger.book.fit(vec![raise], &shown, in_app);
+        let (mut post, mut refused) = ledger.book.fit(vec![raise], &shown);
         let raise = if let Some(raise) = post.pop() {
             raise
         } else {
@@ -2965,7 +3319,7 @@ fn update<T>(
             .get(&raise.computer.profile_id)
             .and_then(|s| s.folds.get(&raise.alert.project_id))
             .filter(|f| {
-                raise.alert.bundle
+                raise.bundles()
                     && f.members.keys().any(|id| {
                         let member = tag(&raise.computer.profile_id, id);
                         replaceable.contains(&member) && ledger.book.quiet.contains(&member)
@@ -3048,7 +3402,7 @@ fn update<T>(
     if let Err(error) = ledger.save() {
         tracing::warn!(%error, "alerts: could not save which alerts were shown");
     }
-    Some(then(&ledger.book))
+    then(&ledger.book)
 }
 
 enum Folding {
@@ -3074,7 +3428,7 @@ fn fold(
     shown: &mut Vec<String>,
     hush: bool,
 ) -> Folding {
-    if !raise.alert.bundle {
+    if !raise.bundles() {
         return Folding::Alone(raise);
     }
     let profile_id = raise.computer.profile_id.clone();
@@ -3255,13 +3609,13 @@ mod tests {
     use super::*;
     use protocol::{ProjectId, TaskId};
 
-    fn computer() -> Computer {
+    pub(super) fn computer() -> Computer {
         Computer {
             profile_id: "p1".into(),
             name: "Studio".into(),
         }
     }
-    fn alert(kind: AttentionKind, at: i64) -> Alert {
+    pub(super) fn alert(kind: AttentionKind, at: i64) -> Alert {
         Alert {
             report: None,
             attention_id: AttentionId::new(),
@@ -3280,8 +3634,10 @@ mod tests {
             sign_in: None,
             new_version: None,
             agent_update: None,
+            schedule_digest: None,
             alert_type: typed(kind),
             project_tier: None,
+            schedule_digest_held: false,
             follow: false,
         }
     }
@@ -3298,13 +3654,8 @@ mod tests {
     }
     /// Fits `raises` in the shade, counting those without room as the
     /// watcher does.
-    fn fit_hold(
-        book: &mut Book,
-        raises: Vec<Raise>,
-        shown: &[String],
-        in_app: &BTreeSet<String>,
-    ) -> Vec<Raise> {
-        let (post, refused) = book.fit(raises, shown, in_app);
+    fn fit_hold(book: &mut Book, raises: Vec<Raise>, shown: &[String]) -> Vec<Raise> {
+        let (post, refused) = book.fit(raises, shown);
         book.hold(refused);
         post
     }
@@ -3318,6 +3669,8 @@ mod tests {
             now: Timestamp(now),
             gone,
             handled: true,
+            features: Vec::new(),
+            push_key: None,
         }
     }
     fn tags(changes: &Changes) -> Vec<String> {
@@ -3327,28 +3680,29 @@ mod tests {
     fn rx(book: &mut Book, frame: AlertServerFrame, in_app: bool, shown: &[String]) -> Changes {
         receive(book, &computer(), frame, in_app, shown, Timestamp(0))
     }
-    fn current_watcher() -> u64 {
+    pub(super) fn current_watcher() -> u64 {
         WATCHER.load(Ordering::SeqCst)
     }
     /// Held by each test that uses the shared ledger.
-    static ONE_LEDGER: Mutex<()> = Mutex::new(());
-    fn ledger(dir: &Path) -> MutexGuard<'static, ()> {
+    pub(super) static ONE_LEDGER: Mutex<()> = Mutex::new(());
+    pub(super) fn ledger(dir: &Path) -> MutexGuard<'static, ()> {
         let one = lock(&ONE_LEDGER);
         *lock(&LEDGER) = Some(Ledger {
             path: dir.join(FILE),
             book: Book::default(),
             saved: Vec::new(),
         });
+        paused::forget();
         one
     }
-    const ON: Settings = Settings {
+    pub(super) const ON: Settings = Settings {
         enabled: true,
         detail: Detail::Minimal,
     };
     /// Android's shade, refusing alerts while `refuse` is set and without
     /// room for more while `full` is, as when the app raised its own.
     #[derive(Default)]
-    struct FakeShade {
+    pub(super) struct FakeShade {
         shown: Mutex<Vec<String>>,
         posted: Mutex<Vec<Note>>,
         refuse: std::sync::atomic::AtomicBool,
@@ -3398,11 +3752,12 @@ mod tests {
             }
             let mut shown = lock(&self.shown);
             if note.tag != MORE
+                && note.tag != paused::PAUSED
                 && !shown.contains(&note.tag)
                 && (self.full.load(Ordering::SeqCst)
                     || shown
                         .iter()
-                        .filter(|t| *t != MORE && !replacements.contains(t))
+                        .filter(|t| *t != MORE && *t != paused::PAUSED && !replacements.contains(t))
                         .count()
                         >= MAX_SHOWN)
             {
@@ -3429,7 +3784,7 @@ mod tests {
         fn tier(&self, alert_type: AlertType, tier: Tier) {
             lock(&self.tiers).insert(alert_type, tier);
         }
-        fn sounded(&self) -> usize {
+        pub(super) fn sounded(&self) -> usize {
             self.sounds.load(std::sync::atomic::Ordering::SeqCst)
         }
         /// The person swipes it away: it goes, with no clear of the app's.
@@ -3447,8 +3802,11 @@ mod tests {
             let device =
                 |t: AlertType, unset: Tier| lock(&self.tiers).get(&t).copied().unwrap_or(unset);
             match (note.alert_type, note.category) {
+                (Some(t @ AlertType::ScheduleDigest), _) => {
+                    (note.want.unwrap_or(device(t, t.default_tier())), true)
+                }
                 (Some(t), _) => (note.want.unwrap_or(device(t, Tier::Alert)), true),
-                (None, Category::Notice) => (Tier::Silent, false),
+                (None, Category::Notice | Category::Paused) => (Tier::Silent, false),
                 (None, Category::Finished) => (
                     device(AlertType::Finished, AlertType::Finished.default_tier()),
                     true,
@@ -3539,8 +3897,152 @@ mod tests {
             false
         }
     }
-    fn saved(dir: &Path) -> Book {
+    pub(super) fn saved(dir: &Path) -> Book {
         serde_json::from_slice(&fs::read(dir.join(FILE)).unwrap()).unwrap()
+    }
+
+    #[test]
+    fn the_paused_note_is_on_by_default_and_a_choice_to_turn_it_off_is_kept() {
+        let book = Book::default();
+        assert!(book.paused_notice);
+        // A book from before the choice existed, or one left on, says nothing
+        // of it and reads as on.
+        let json = serde_json::to_value(&book).unwrap();
+        assert!(json.get("paused_notice").is_none());
+        let read: Book = serde_json::from_value(json).unwrap();
+        assert!(read.paused_notice);
+        let off = Book {
+            paused_notice: false,
+            ..Book::default()
+        };
+        let json = serde_json::to_value(&off).unwrap();
+        assert_eq!(json["paused_notice"], false);
+        assert!(!serde_json::from_value::<Book>(json).unwrap().paused_notice);
+    }
+
+    /// A computer out of reach since `ago`.
+    fn out_of_reach(profile_id: &str, name: &str, ago: Duration) {
+        paused::failed(
+            profile_id,
+            name,
+            paused::hint(
+                network::Reach {
+                    tailscale: true,
+                    home: true,
+                },
+                Some(&Error::NoTailscale),
+            ),
+            tokio::time::Instant::now() - ago,
+        );
+    }
+
+    #[test]
+    fn a_computer_out_of_reach_past_the_grace_shows_the_quiet_paused_note() {
+        let dir = tempfile::tempdir().unwrap();
+        let _one = ledger(dir.path());
+        configure(ON).unwrap();
+        let shade = FakeShade::default();
+        out_of_reach("p1", "Studio", Duration::from_secs(5));
+        let next = paused::refresh(&shade, current_watcher());
+        assert!(shade.shown().is_empty());
+        assert!(next.is_some_and(|n| n <= paused::GRACE && n > Duration::from_secs(50)));
+        // The grace runs from the first failure in a row: a later one keeps it.
+        out_of_reach("p1", "Studio", paused::GRACE);
+        paused::refresh(&shade, current_watcher());
+        assert!(shade.shown().is_empty());
+        paused::forget();
+        out_of_reach("p1", "Studio", paused::GRACE);
+        paused::refresh(&shade, current_watcher());
+        assert_eq!(shade.shown(), [paused::PAUSED]);
+        let note = lock(&shade.posted).last().cloned().unwrap();
+        assert_eq!(note.category, Category::Paused);
+        assert!(note.silent);
+        // Alerts when away are off, so the note says how to get them.
+        assert_eq!(
+            note.body,
+            "Øphio can’t reach Studio. Turn on Tailscale or join your home Wi-Fi. To get \
+             alerts while you’re away, turn on Alerts when away in Settings."
+        );
+        assert_eq!(shade.effective(&note), Tier::Silent);
+        // Reached again, it goes.
+        paused::reached("p1");
+        paused::refresh(&shade, current_watcher());
+        assert!(shade.shown().is_empty());
+        // A stopped watcher's refresh touches nothing.
+        out_of_reach("p1", "Studio", paused::GRACE);
+        paused::refresh(&shade, current_watcher().wrapping_add(1));
+        assert!(shade.shown().is_empty());
+        paused::forget();
+    }
+
+    #[test]
+    fn turning_the_paused_note_off_clears_it_at_once_and_keeps_it_away() {
+        let dir = tempfile::tempdir().unwrap();
+        let _one = ledger(dir.path());
+        configure(ON).unwrap();
+        assert!(paused_notice().unwrap());
+        let shade = FakeShade::default();
+        out_of_reach("p1", "Studio", paused::GRACE);
+        paused::refresh(&shade, current_watcher());
+        assert_eq!(shade.shown(), [paused::PAUSED]);
+
+        set_paused_notice(false, Some(&shade)).unwrap();
+        assert!(shade.shown().is_empty());
+        assert!(!paused_notice().unwrap());
+        assert!(!saved(dir.path()).paused_notice);
+        // The next failed attempt says nothing either.
+        out_of_reach("p1", "Studio", paused::GRACE);
+        paused::refresh(&shade, current_watcher());
+        assert!(shade.shown().is_empty());
+
+        // On again, it shows at the next look.
+        set_paused_notice(true, Some(&shade)).unwrap();
+        assert!(paused_notice().unwrap());
+        paused::refresh(&shade, current_watcher());
+        assert_eq!(shade.shown(), [paused::PAUSED]);
+        paused::forget();
+    }
+
+    #[test]
+    fn with_alerts_off_or_unanswered_no_paused_note_shows() {
+        let dir = tempfile::tempdir().unwrap();
+        let _one = ledger(dir.path());
+        let shade = FakeShade::default();
+        out_of_reach("p1", "Studio", paused::GRACE);
+        paused::refresh(&shade, current_watcher());
+        assert!(shade.shown().is_empty());
+        configure(Settings {
+            enabled: false,
+            ..ON
+        })
+        .unwrap();
+        paused::refresh(&shade, current_watcher());
+        assert!(shade.shown().is_empty());
+        paused::forget();
+    }
+
+    #[test]
+    fn the_paused_note_takes_no_room_from_alerts() {
+        let dir = tempfile::tempdir().unwrap();
+        let _one = ledger(dir.path());
+        configure(ON).unwrap();
+        let shade = FakeShade::default();
+        *lock(&shade.shown) = (0..MAX_SHOWN).map(|n| format!("p2/{n}")).collect();
+        out_of_reach("p1", "Studio", paused::GRACE);
+        paused::refresh(&shade, current_watcher());
+        assert!(shade.shown().contains(&paused::PAUSED.to_owned()));
+        let mut shown = vec![paused::PAUSED.to_owned()];
+        shown.extend((1..MAX_SHOWN).map(|n| format!("p2/{n}")));
+        let mut book = Book::default();
+        let raise = |kind| Raise {
+            computer: computer(),
+            alert: alert(kind, 1_000),
+            since: 0,
+            silent: false,
+        };
+        let post = fit_hold(&mut book, vec![raise(AttentionKind::Question)], &shown);
+        assert_eq!(post.len(), 1);
+        paused::forget();
     }
 
     #[test]
@@ -3634,6 +4136,147 @@ mod tests {
         assert!(note.question.is_none());
         assert!(note.handles.is_empty());
         assert!(!note.silent);
+    }
+
+    /// A result held for the morning digest comes quiet and isn't counted:
+    /// once grouping is turned off it comes again under its own id and
+    /// rises, once. One the app cleared meanwhile stays cleared.
+    #[test]
+    fn a_result_held_for_the_digest_rises_once_when_let_go_unless_cleared() {
+        let dir = tempfile::tempdir().unwrap();
+        let _one = ledger(dir.path());
+        configure(ON).unwrap();
+        let shade = FakeShade::default();
+        let frame = |frame: AlertServerFrame| {
+            update(
+                current_watcher(),
+                &shade,
+                |book, shown| rx(book, frame, false, shown),
+                |_| (),
+            )
+            .unwrap();
+        };
+        let held = |at| Alert {
+            quiet: true,
+            schedule_digest_held: true,
+            alert_type: Some(AlertType::Finished),
+            ..alert(AttentionKind::Completed, at)
+        };
+        let let_go = |alert: &Alert| Alert {
+            quiet: false,
+            schedule_digest_held: false,
+            ..alert.clone()
+        };
+        frame(open(&[], 1));
+        // One learned of live, one from the list after a reconnect.
+        let (kept, cleared) = (held(2), held(3));
+        frame(AlertServerFrame::Raised {
+            alert: Box::new(cleared.clone()),
+        });
+        frame(open(&[kept.clone(), cleared.clone()], 4));
+        assert!(lock(&shade.posted).is_empty());
+        cleared_by_app(&[tag("p1", &cleared.attention_id)]).unwrap();
+        for alert in [&kept, &cleared] {
+            frame(AlertServerFrame::Raised {
+                alert: Box::new(let_go(alert)),
+            });
+        }
+        let posted: Vec<String> = lock(&shade.posted).iter().map(|n| n.tag.clone()).collect();
+        assert_eq!(posted, vec![tag("p1", &kept.attention_id)]);
+        // The next list names both, and neither rises again.
+        frame(open(&[let_go(&kept), let_go(&cleared)], 5));
+        assert_eq!(lock(&shade.posted).len(), 1);
+    }
+
+    #[test]
+    fn schedule_digest_posts_silently_by_default_and_stays_separate_from_project_alerts() {
+        let dir = tempfile::tempdir().unwrap();
+        let _one = ledger(dir.path());
+        configure(ON).unwrap();
+        let shade = FakeShade::default();
+        // The normal Finished task preference must not affect the digest.
+        shade.tier(AlertType::Finished, Tier::Off);
+        let frame = |frame: AlertServerFrame| {
+            update(
+                current_watcher(),
+                &shade,
+                |book, shown| rx(book, frame, false, shown),
+                |_| (),
+            )
+            .unwrap();
+        };
+        frame(open(&[], 1));
+        let urgent = Alert {
+            bundle: true,
+            ..alert(AttentionKind::Question, 2)
+        };
+        frame(AlertServerFrame::Raised {
+            alert: Box::new(urgent.clone()),
+        });
+        let digest = Alert {
+            bundle: true,
+            project_id: urgent.project_id,
+            alert_type: None,
+            schedule_digest: Some(Box::new(protocol::alerts::ScheduleDigestAlert {
+                runs: 3,
+                needs_you: 1,
+                daytime: false,
+            })),
+            ..alert(AttentionKind::Completed, 3)
+        };
+        // An already announced question in the digest is still the same alert
+        // on reconnect; the watcher only posts the new digest.
+        frame(open(&[urgent.clone(), digest.clone()], 4));
+        let posted = lock(&shade.posted);
+        assert_eq!(posted.len(), 2);
+        assert_eq!(posted[0].tag, tag("p1", &urgent.attention_id));
+        let note = &posted[1];
+        assert_eq!(note.tag, tag("p1", &digest.attention_id));
+        assert_eq!(note.title, "Morning schedule digest");
+        assert_eq!(note.body, "3 ran overnight, 1 needs you");
+        assert_eq!(note.category, Category::Finished);
+        assert_eq!(note.alert_type, Some(AlertType::ScheduleDigest));
+        assert_eq!(shade.tier_of(note).0, Tier::Silent);
+        assert_eq!(note.want, None);
+        assert_eq!(
+            note.route,
+            serde_json::json!({
+                "kind": "schedule_digest", "profileId": "p1", "attentionId": digest.attention_id,
+            })
+        );
+        assert!(note.group.is_none());
+        assert!(note.group_title.is_none());
+        assert!(note.question.is_none());
+        assert!(note.handles.is_empty());
+        drop(posted);
+        shade.tier(AlertType::ScheduleDigest, Tier::Off);
+        let muted = Alert {
+            attention_id: AttentionId::new(),
+            ..digest.clone()
+        };
+        frame(AlertServerFrame::Raised {
+            alert: Box::new(muted),
+        });
+        assert_eq!(lock(&shade.posted).len(), 2);
+        assert_eq!(shade.shown().len(), 2);
+        lock(&LEDGER).take();
+    }
+
+    #[test]
+    fn watch_only_echoes_supported_alert_features_offered_by_the_computer() {
+        use protocol::alerts::ANTIGRAVITY_FEATURE;
+        assert!(watch_features(&[AGENT_UPDATE_FEATURE.into()]).is_empty());
+        for feature in [ANTIGRAVITY_FEATURE, DIGEST_FEATURE] {
+            assert_eq!(watch_features(&[feature.into()]), [feature]);
+        }
+        assert_eq!(
+            watch_features(&[
+                DIGEST_FEATURE.into(),
+                "unknown_feature".into(),
+                ANTIGRAVITY_FEATURE.into(),
+            ]),
+            [DIGEST_FEATURE, ANTIGRAVITY_FEATURE]
+        );
     }
 
     #[test]
@@ -3751,6 +4394,57 @@ mod tests {
     }
 
     #[test]
+    fn alerts_that_close_leave_nothing_behind_to_keep_the_watcher_looking() {
+        let mut book = Book::default();
+        book.begin("p1", Timestamp(0));
+        let a = alert(AttentionKind::Question, 1);
+        let b = alert(AttentionKind::Question, 1);
+        let first = rx(&mut book, open(&[a.clone(), b.clone()], 1), false, &[]);
+        assert_eq!(first.post.len(), 2);
+        let seen = book.computers.get_mut("p1").unwrap();
+        for id in [a.attention_id, b.attention_id] {
+            seen.posted.insert(id, 0);
+        }
+        // Android removed both, as a force stop does.
+        assert!(book.missing(&[], 1_000, 0).is_empty());
+        assert!(book.next_missing(1_000).is_some());
+        // One is answered on the computer; the other closes while the
+        // phone is away, so only the next open list leaves it out.
+        rx(
+            &mut book,
+            AlertServerFrame::Resolved {
+                attention_id: a.attention_id,
+            },
+            false,
+            &[],
+        );
+        rx(&mut book, open(&[], 3), false, &[]);
+        assert!(book.missing(&[], 2_000, 0).is_empty());
+        assert_eq!(book.next_missing(2_000), None);
+        let seen = &book.computers["p1"];
+        assert!(seen.posted.is_empty());
+        assert!(seen.alerts.is_empty());
+        assert!(seen.missing.is_empty());
+    }
+
+    #[test]
+    fn a_clock_set_back_does_not_hold_off_putting_an_alert_back() {
+        let mut book = Book::default();
+        book.begin("p1", Timestamp(0));
+        let a = alert(AttentionKind::Question, 1);
+        rx(&mut book, open(std::slice::from_ref(&a), 1), false, &[]);
+        let hour = 3_600_000;
+        assert!(book.missing(&[], hour, 0).is_empty());
+        // The phone's clock goes back an hour.
+        assert!(book.missing(&[], 0, 0).is_empty());
+        assert_eq!(
+            book.next_missing(0),
+            Some(Duration::from_millis(MISSING_MS as u64 + 100))
+        );
+        assert_eq!(book.missing(&[], MISSING_MS, 0).len(), 1);
+    }
+
+    #[test]
     fn agent_update_version_is_bounded_for_native_notifications() {
         let mut alert = agent_update(AgentUpdateNoticeKind::Behind);
         alert.agent_update.as_mut().unwrap().version =
@@ -3793,11 +4487,9 @@ mod tests {
         configure(ON).unwrap();
         let shade = FakeShade::default();
         let frame = |frame: AlertServerFrame| {
-            let none = BTreeSet::new();
             update(
                 current_watcher(),
                 &shade,
-                &none,
                 |book, shown| rx(book, frame, false, shown),
                 |_| (),
             )
@@ -3859,7 +4551,6 @@ mod tests {
             update(
                 current_watcher(),
                 &shade,
-                &BTreeSet::new(),
                 |book, shown| rx(book, frame, in_app, shown),
                 |_| (),
             )
@@ -3926,7 +4617,6 @@ mod tests {
             update(
                 current_watcher(),
                 &shade,
-                &BTreeSet::new(),
                 |book, shown| rx(book, frame, false, shown),
                 |_| (),
             )
@@ -4027,7 +4717,6 @@ mod tests {
             update(
                 watcher,
                 &shade,
-                &BTreeSet::new(),
                 |book, shown| rx(book, frame, false, shown),
                 |_| (),
             )
@@ -4039,7 +4728,7 @@ mod tests {
         assert!(frame(new, open(&[], 1)).is_some());
         let live = || lock(&LEDGER).as_ref().unwrap().book.computers["p1"].live;
         assert!(live());
-        connection_ended("p1", old).unwrap();
+        connection_ended("p1", old);
         assert!(live());
         // Nor does what the old one still reads raise anything.
         let late = alert(AttentionKind::Question, 2);
@@ -4053,8 +4742,29 @@ mod tests {
             .is_none()
         );
         assert!(shade.shown().is_empty());
-        connection_ended("p1", new).unwrap();
+        connection_ended("p1", new);
         assert!(!live());
+        lock(&LEDGER).take();
+    }
+
+    #[test]
+    fn a_full_disk_keeps_the_watcher_watching() {
+        let dir = tempfile::tempdir().unwrap();
+        let _one = ledger(dir.path());
+        // The book's folder can't be made: every save fails, as on a full
+        // disk. The watcher's connections used to end at each sign-in.
+        let blocked = dir.path().join("blocked");
+        std::fs::write(&blocked, b"").unwrap();
+        lock(&LEDGER).as_mut().unwrap().path = blocked.join(FILE);
+        assert!(with_book(|_| ()).is_err());
+        let watcher = next_watcher();
+        note_heard("p1", watcher);
+        assert!(heard().contains_key("p1"));
+        assert_eq!(with_watched_book(watcher, |_| 7), Some(7));
+        // A stopped watcher still changes nothing.
+        let stale = watcher;
+        next_watcher();
+        assert_eq!(with_watched_book(stale, |_| 7), None);
         lock(&LEDGER).take();
     }
 
@@ -4068,7 +4778,6 @@ mod tests {
             update(
                 current_watcher(),
                 &shade,
-                &BTreeSet::new(),
                 |book, shown| rx(book, frame, false, shown),
                 |b| b.holding(),
             )
@@ -4122,7 +4831,6 @@ mod tests {
             update(
                 current_watcher(),
                 &shade,
-                &BTreeSet::new(),
                 |book, shown| rx(book, frame, false, shown),
                 |_| (),
             )
@@ -4158,7 +4866,7 @@ mod tests {
                 alert: Box::new(a.clone()),
             };
             let changes = rx(&mut book, frame, false, &full);
-            posted.extend(fit_hold(&mut book, changes.post, &full, &BTreeSet::new()));
+            posted.extend(fit_hold(&mut book, changes.post, &full));
         }
         assert!(posted.is_empty());
         let Some(Ok(note)) = book.more(&full) else {
@@ -4180,7 +4888,7 @@ mod tests {
             false,
             &full,
         );
-        assert!(fit_hold(&mut book, changes.post, &full, &BTreeSet::new()).is_empty());
+        assert!(fit_hold(&mut book, changes.post, &full).is_empty());
         let Some(Ok(note)) = book.more(&full) else {
             panic!("a new count")
         };
@@ -4216,16 +4924,15 @@ mod tests {
                 false,
                 &full,
             );
-            assert!(fit_hold(&mut book, changes.post, &full, &BTreeSet::new()).is_empty());
+            assert!(fit_hold(&mut book, changes.post, &full).is_empty());
         }
-        // Room frees while the app shows the computer: nothing rises.
-        let in_app = BTreeSet::from(["p1".to_owned()]);
-        assert!(fit_hold(&mut book, Vec::new(), &[], &in_app).is_empty());
+        // Room frees: nothing rises.
+        assert!(fit_hold(&mut book, Vec::new(), &[]).is_empty());
         // The app shows the question, and the count drops it; once the app
         // leaves, nothing rises either: both count as raised.
         book.seen_in_app("p1", &[question.attention_id]);
         assert_eq!(book.computers["p1"].held.len(), 1);
-        assert!(fit_hold(&mut book, Vec::new(), &[], &BTreeSet::new()).is_empty());
+        assert!(fit_hold(&mut book, Vec::new(), &[]).is_empty());
         assert!(book.computers["p1"].knows(&done.attention_id));
     }
 
@@ -4252,7 +4959,7 @@ mod tests {
             false,
             &full,
         );
-        fit_hold(&mut book, changes.post, &full, &BTreeSet::new());
+        fit_hold(&mut book, changes.post, &full);
         let by_app = AttentionId::new();
         let shown = vec![
             tag("p1", &by_app),
@@ -4283,18 +4990,17 @@ mod tests {
     fn what_had_no_room_leaves_once_the_computer_says_it_was_answered_while_away() {
         let mut book = Book::default();
         rx(&mut book, open(&[], 1), false, &[]);
-        let none = BTreeSet::new();
         let full: Vec<String> = (0..MAX_SHOWN).map(|i| format!("p9/{i}")).collect();
         let approval = alert(AttentionKind::Approval, 2);
         let frame = AlertServerFrame::Raised {
             alert: Box::new(approval.clone()),
         };
         let changes = rx(&mut book, frame, false, &full);
-        assert!(fit_hold(&mut book, changes.post, &full, &none).is_empty());
+        assert!(fit_hold(&mut book, changes.post, &full).is_empty());
         book.ended("p1");
         // Room frees, as another computer's alerts are answered, while this
         // one is away: nothing rises.
-        assert!(fit_hold(&mut book, Vec::new(), &[], &none).is_empty());
+        assert!(fit_hold(&mut book, Vec::new(), &[]).is_empty());
         assert!(!book.holding());
         assert_eq!(book.showing("p1", &[]), vec![approval.attention_id]);
         // Back, behind a full list, the computer says it was answered: it
@@ -4305,7 +5011,7 @@ mod tests {
         let frame = open_gone(&others, 400, vec![approval.attention_id]);
         let changes = rx(&mut book, frame, false, &[]);
         assert_eq!(changes.cancel, vec![tag("p1", &approval.attention_id)]);
-        let posted = fit_hold(&mut book, changes.post, &[], &none);
+        let posted = fit_hold(&mut book, changes.post, &[]);
         assert_eq!(posted.len(), MAX_SHOWN);
         assert!(
             !posted
@@ -4379,12 +5085,10 @@ mod tests {
         let _one = ledger(dir.path());
         configure(ON).unwrap();
         let shade = FakeShade::default();
-        let none = BTreeSet::new();
         let frame = |frame: AlertServerFrame| {
             update(
                 current_watcher(),
                 &shade,
-                &none,
                 |book, shown| rx(book, frame, false, shown),
                 |b| b.holding(),
             )
@@ -4401,14 +5105,7 @@ mod tests {
         assert!(saved(dir.path()).computers["p1"].knows(&question.attention_id));
         // Room frees: it doesn't rise, here or from the next list.
         shade.full.store(false, std::sync::atomic::Ordering::SeqCst);
-        update(
-            current_watcher(),
-            &shade,
-            &none,
-            |_, _| Changes::default(),
-            |_| (),
-        )
-        .unwrap();
+        update(current_watcher(), &shade, |_, _| Changes::default(), |_| ()).unwrap();
         frame(open(std::slice::from_ref(&question), 3));
         assert_eq!(shade.shown(), vec![MORE.to_owned()]);
         lock(&LEDGER).take();
@@ -4420,12 +5117,10 @@ mod tests {
         let _one = ledger(dir.path());
         configure(ON).unwrap();
         let shade = FakeShade::default();
-        let none = BTreeSet::new();
         let frame = |frame: AlertServerFrame| {
             update(
                 current_watcher(),
                 &shade,
-                &none,
                 |book, shown| rx(book, frame, false, shown),
                 |b| b.holding(),
             )
@@ -4453,12 +5148,10 @@ mod tests {
         let _one = ledger(dir.path());
         configure(ON).unwrap();
         let shade = FakeShade::default();
-        let none = BTreeSet::new();
         let frame = |frame: AlertServerFrame| {
             update(
                 current_watcher(),
                 &shade,
-                &none,
                 |book, shown| rx(book, frame, false, shown),
                 |b| b.holding(),
             )
@@ -4476,7 +5169,6 @@ mod tests {
         let room = update(
             current_watcher(),
             &shade,
-            &none,
             |book, _| unwatched(book, &computer()),
             |b| b.holding(),
         );
@@ -4493,12 +5185,10 @@ mod tests {
         let _one = ledger(dir.path());
         configure(ON).unwrap();
         let shade = FakeShade::default();
-        let none = BTreeSet::new();
         let frame = |frame: AlertServerFrame, in_app: bool| {
             update(
                 current_watcher(),
                 &shade,
-                &none,
                 |book, shown| rx(book, frame, in_app, shown),
                 |_| (),
             )
@@ -4517,7 +5207,6 @@ mod tests {
         update(
             current_watcher(),
             &shade,
-            &none,
             |book, _| unwatched(book, &computer()),
             |_| (),
         );
@@ -4531,12 +5220,10 @@ mod tests {
         let _one = ledger(dir.path());
         configure(ON).unwrap();
         let shade = FakeShade::default();
-        let none = BTreeSet::new();
         let frame = |frame: AlertServerFrame| {
             update(
                 current_watcher(),
                 &shade,
-                &none,
                 |book, shown| rx(book, frame, false, shown),
                 |_| (),
             )
@@ -4567,7 +5254,6 @@ mod tests {
         let _one = ledger(dir.path());
         configure(ON).unwrap();
         let shade = FakeShade::default();
-        let none = BTreeSet::new();
         let laptop = Computer {
             profile_id: "p2".into(),
             name: "Laptop".into(),
@@ -4576,7 +5262,6 @@ mod tests {
             update(
                 current_watcher(),
                 &shade,
-                &none,
                 |book, shown| receive(book, computer, frame, false, shown, Timestamp(0)),
                 |b| b.holding(),
             )
@@ -4627,13 +5312,7 @@ mod tests {
                 alert: Box::new(question.clone()),
             },
         ] {
-            update(
-                new,
-                &shade,
-                &BTreeSet::new(),
-                |book, shown| rx(book, f, false, shown),
-                |_| (),
-            );
+            update(new, &shade, |book, shown| rx(book, f, false, shown), |_| ());
         }
         let shown = vec![tag("p1", &question.attention_id)];
         assert_eq!(shade.shown(), shown);
@@ -4837,7 +5516,6 @@ mod tests {
             update(
                 current_watcher(),
                 &shade,
-                &BTreeSet::new(),
                 |book, shown| rx(book, frame, false, shown),
                 |_| (),
             )
@@ -4941,7 +5619,6 @@ mod tests {
             update(
                 current_watcher(),
                 &shade,
-                &BTreeSet::new(),
                 |book, shown| rx(book, frame, false, shown),
                 |_| (),
             )
@@ -5002,7 +5679,6 @@ mod tests {
                 update(
                     current_watcher(),
                     &shade,
-                    &BTreeSet::new(),
                     |book, shown| rx(book, frame, false, shown),
                     |_| (),
                 )
@@ -5098,7 +5774,6 @@ mod tests {
             update(
                 current_watcher(),
                 &shade,
-                &BTreeSet::new(),
                 |book, shown| rx(book, frame, false, shown),
                 |_| (),
             )
@@ -5169,6 +5844,8 @@ mod tests {
             now: Timestamp(1),
             gone: vec![],
             handled: false,
+            features: vec![],
+            push_key: None,
         };
         rx(&mut older, frame, false, &[]);
         let changes = rx(
@@ -5241,7 +5918,6 @@ mod tests {
                 update(
                     current_watcher(),
                     &shade,
-                    &BTreeSet::new(),
                     |book, shown| receive(book, computer, frame, false, shown, Timestamp(0)),
                     |_| (),
                 )
@@ -5297,7 +5973,6 @@ mod tests {
             update(
                 current_watcher(),
                 &shade,
-                &BTreeSet::new(),
                 |book, shown| rx(book, frame, false, shown),
                 |_| (),
             )
@@ -5355,7 +6030,6 @@ mod tests {
             update(
                 current_watcher(),
                 &shade,
-                &BTreeSet::new(),
                 |book, shown| rx(book, frame, false, shown),
                 |_| (),
             )
@@ -5417,7 +6091,6 @@ mod tests {
             update(
                 current_watcher(),
                 &shade,
-                &BTreeSet::new(),
                 |book, shown| rx(book, frame, false, shown),
                 |_| (),
             )
@@ -5447,7 +6120,6 @@ mod tests {
             update(
                 current_watcher(),
                 &shade,
-                &BTreeSet::new(),
                 |book, shown| rx(book, frame, false, shown),
                 |b| look_again(b, &computer()),
             )
@@ -5468,7 +6140,6 @@ mod tests {
         let again = update(
             current_watcher(),
             &shade,
-            &BTreeSet::new(),
             |book, _| unwatched(book, &computer()),
             |b| look_again(b, &computer()),
         )
@@ -5526,7 +6197,6 @@ mod tests {
             update(
                 current_watcher(),
                 &shade,
-                &BTreeSet::new(),
                 |book, shown| rx(book, frame, false, shown),
                 |_| (),
             )
@@ -5713,7 +6383,6 @@ mod tests {
         update(
             current_watcher(),
             &shade,
-            &BTreeSet::new(),
             |book, _| unwatched(book, &computer()),
             |_| (),
         )
@@ -5760,7 +6429,6 @@ mod tests {
                 update(
                     current_watcher(),
                     &shade,
-                    &BTreeSet::new(),
                     |book, shown| rx(book, frame, false, shown),
                     |_| (),
                 )
@@ -5897,7 +6565,6 @@ mod tests {
         update(
             current_watcher(),
             &shade,
-            &BTreeSet::new(),
             |book, shown| rx(book, open(&all, 30), false, shown),
             |_| (),
         )
@@ -6023,7 +6690,6 @@ mod tests {
         update(
             current_watcher(),
             &shade,
-            &BTreeSet::new(),
             |book, shown| {
                 let mut changes = rx(
                     book,
@@ -6092,7 +6758,6 @@ mod tests {
                 update(
                     current_watcher(),
                     &shade,
-                    &BTreeSet::new(),
                     |book, shown| {
                         rx(
                             book,
@@ -6146,7 +6811,6 @@ mod tests {
         update(
             current_watcher(),
             &shade,
-            &BTreeSet::new(),
             |book, shown| {
                 rx(
                     book,
@@ -6188,7 +6852,6 @@ mod tests {
         update(
             current_watcher(),
             &shade,
-            &BTreeSet::new(),
             |book, shown| {
                 rx(
                     book,
@@ -6239,7 +6902,6 @@ mod tests {
         update(
             current_watcher(),
             &shade,
-            &BTreeSet::new(),
             |book, shown| {
                 rx(
                     book,
@@ -6304,7 +6966,6 @@ mod tests {
         update(
             current_watcher(),
             &shade,
-            &BTreeSet::new(),
             |book, shown| rx(book, open(&all, 101), false, shown),
             |_| (),
         )
@@ -6375,7 +7036,6 @@ mod tests {
                         update(
                             current_watcher(),
                             &shade,
-                            &BTreeSet::new(),
                             |book, shown| {
                                 rx(
                                     book,
@@ -6551,7 +7211,6 @@ mod tests {
                 update(
                     current_watcher(),
                     &shade,
-                    &BTreeSet::new(),
                     |b, shown| {
                         rx(
                             b,
@@ -6613,7 +7272,6 @@ mod tests {
         update(
             current_watcher(),
             &shade,
-            &BTreeSet::new(),
             |b, shown| rx(b, open(&batch, 300), false, shown),
             |_| (),
         )
@@ -6634,7 +7292,6 @@ mod tests {
         update(
             current_watcher(),
             &shade,
-            &BTreeSet::new(),
             |b, shown| {
                 rx(
                     b,
@@ -6722,7 +7379,6 @@ mod tests {
             update(
                 current_watcher(),
                 &shade,
-                &BTreeSet::new(),
                 |book, shown| rx(book, open(&alerts, 4), false, shown),
                 |_| (),
             )
@@ -6767,7 +7423,6 @@ mod tests {
         update(
             current_watcher(),
             &shade,
-            &BTreeSet::new(),
             |book, shown| rx(book, open(&replies, 100), false, shown),
             |_| (),
         )
@@ -6776,7 +7431,6 @@ mod tests {
         update(
             current_watcher(),
             &shade,
-            &BTreeSet::new(),
             |book, shown| {
                 rx(
                     book,
@@ -6858,7 +7512,6 @@ mod tests {
         update(
             current_watcher(),
             &shade,
-            &BTreeSet::new(),
             |book, shown| {
                 rx(
                     book,
@@ -6953,7 +7606,6 @@ mod tests {
             update(
                 current_watcher(),
                 &shade,
-                &BTreeSet::new(),
                 |book, shown| {
                     rx(
                         book,
@@ -7091,7 +7743,6 @@ mod tests {
         update(
             current_watcher(),
             &shade,
-            &BTreeSet::new(),
             |book, shown| {
                 rx(
                     book,
@@ -7445,7 +8096,6 @@ mod tests {
             update(
                 current_watcher(),
                 &shade,
-                &BTreeSet::new(),
                 |book, shown| rx(book, frame, false, shown),
                 |_| (),
             )
@@ -7468,7 +8118,6 @@ mod tests {
             update(
                 current_watcher(),
                 &shade,
-                &BTreeSet::new(),
                 |book, shown| receive(book, &laptop, frame, false, shown, Timestamp(0)),
                 |_| (),
             )
@@ -7641,7 +8290,6 @@ mod tests {
             update(
                 current_watcher(),
                 &shade,
-                &BTreeSet::new(),
                 |book, shown| rx(book, frame, false, shown),
                 |_| (),
             )
@@ -7925,19 +8573,29 @@ mod tests {
         for wait in RETRY.into_iter().chain([RETRY[4]]) {
             assert_eq!(
                 after(&Err(Error::Unreachable), &mut failures),
-                Some((Status::Unreachable, wait))
+                Some((Status::Unreachable, Some(wait)))
             );
         }
         // As when the network changes while the watcher is signing in.
         assert_eq!(after(&Ok(Ended::Moved), &mut failures), None);
         assert_eq!(
             after(&Ok(Ended::Closed), &mut failures),
-            Some((Status::Unreachable, RETRY[0]))
+            Some((Status::Unreachable, Some(RETRY[0])))
         );
         assert_eq!(
             after(&Err(Error::Unauthenticated), &mut failures),
-            Some((Status::NotAllowed, IDLE))
+            Some((Status::NotAllowed, Some(IDLE)))
         );
+    }
+
+    #[test]
+    fn missing_local_network_permission_parks_the_alert_connection() {
+        let mut failures = 2;
+        assert_eq!(
+            after(&Err(Error::LocalNetworkPermission), &mut failures),
+            Some((Status::LocalNetworkPermission, None))
+        );
+        assert_eq!(failures, 2);
     }
 
     #[test]

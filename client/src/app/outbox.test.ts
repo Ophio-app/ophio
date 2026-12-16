@@ -255,6 +255,15 @@ describe("send outbox", () => {
     expect(disk.files.size).toBe(change === "same boot" ? 0 : 1);
   });
 
+  it("removes a record it cannot restore", async () => {
+    const disk = new Disk();
+    const profileId = `outbox-${++serial}`;
+    disk.files.set(`${profileId}/damaged`, JSON.stringify({ projectId: 7, attempt: { commandId: "damaged" } }));
+    setup(disk, profileId);
+    await settled();
+    expect([...disk.files.keys()]).toEqual([]);
+  });
+
   it("does not repeat if the computer restarts while the outbox write is pending", async () => {
     const disk = new Disk();
     const { app, link } = setup(disk);

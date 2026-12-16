@@ -2,6 +2,7 @@
 //! Root-confined plain-text Library with recoverable mutations.
 //!
 //! See `SAFETY.md` for native filesystem concurrency and durability boundaries.
+pub mod antigravity;
 mod instructions;
 mod path;
 mod recovery;
@@ -15,6 +16,10 @@ pub use recovery::{RecoveryEntry, RecoverySnapshot};
 use async_trait::async_trait;
 use cap_std::fs::Dir;
 use path::{Directory, Root, denied, io_error, new_file, open_file, read_file, sync_dir};
+use ports::library::protected::{
+    Entry, fold, hooks_folders, repository_folder, repository_mark, repository_markers,
+    runs_commands, within,
+};
 use ports::{
     clock::Clock,
     library::{LibraryChange, LibraryError, LibraryFs, RootSpec, SaveRequest, TrashEntry},
@@ -93,17 +98,14 @@ const INTERNAL_PREFIX: &str = ".ophio-";
 /// in people's folders after an upgrade, so they stay internal and recoverable.
 const EARLIER_INTERNAL_PREFIX: &str = ".companion-";
 
-/// Letter case is ignored, as Windows and case-insensitive folders elsewhere
-/// ignore it: `.OPHIO-save-…` opens the same file there. Only ASCII letters
-/// fold to the prefixes' ASCII letters in Windows' comparison.
+/// Names are compared as the file systems that ignore letter case compare
+/// them (see [`fold`]): `.OPHIO-save-…`, or one spelled with a dotless i,
+/// opens the same file there.
 fn internal_name(name: &str) -> bool {
+    let name = fold(name);
     [INTERNAL_PREFIX, EARLIER_INTERNAL_PREFIX]
         .iter()
-        .any(|prefix| {
-            name.as_bytes()
-                .get(..prefix.len())
-                .is_some_and(|start| start.eq_ignore_ascii_case(prefix.as_bytes()))
-        })
+        .any(|prefix| name.starts_with(prefix))
 }
 
 /// A save's replacement (`new`) or displaced original (`old`), beside the file.
@@ -199,6 +201,7 @@ fn file_content(
         encoding: TextEncoding::Utf8,
         newline,
         has_bom,
+        read_only: None,
         modified_at: timestamp(meta),
         size: bytes.len() as u64,
     })
@@ -373,6 +376,14 @@ impl Core {
         Ok(root)
     }
     fn read(&self, root: &Root, path: &str) -> Result<FileContent, LibraryError> {
+        let mut file = self.content(root, path)?;
+        file.read_only = self.is_protected(root, path).then_some(true);
+        Ok(file)
+    }
+    /// A file's content and revision without working out whether it is
+    /// protected, which reads Git settings up the tree. For callers that use
+    /// only the content or revision, or have just checked it.
+    fn content(&self, root: &Root, path: &str) -> Result<FileContent, LibraryError> {
         let (dir, name) = root.parent(path)?;
         let (bytes, metadata) = read_file(&dir, &name, self.config.max_file_bytes)?;
         root.verify_parent(path, &dir)?;
@@ -491,9 +502,11 @@ impl LibraryFs for FsLibrary {
 
     async fn list(&self, root: LibraryRootId, dir: &str) -> Result<DirListing, LibraryError> {
         let dir = normalize(dir)?;
-        self.run(move |_, state| {
+        self.run(move |core, state| {
             let root = Core::root(state, root, false)?;
             let handle = root.directory(&dir)?;
+            let read_only = core.is_protected(&root, &dir);
+            let hooks = core.hooks_folders(&root, &dir);
             let mut entries = Vec::new();
             for entry in handle.entries()? {
                 let entry = entry?;
@@ -547,9 +560,14 @@ impl LibraryFs for FsLibrary {
                 }
                 #[cfg(not(windows))]
                 let _ = &mut hidden;
+                let entry_read_only = read_only
+                    || core.is_named_protected(&root, &path)
+                    || within(&root.canonical.join(&path), &hooks)
+                    || (kind == EntryKind::Directory && git_directory(&handle, &name));
                 entries.push(DirEntry {
                     name,
                     hidden,
+                    read_only: entry_read_only.then_some(true),
                     path,
                     kind,
                     size: metadata.len(),
@@ -579,6 +597,7 @@ impl LibraryFs for FsLibrary {
             Ok(DirListing {
                 root_id: root.spec.root_id,
                 dir,
+                read_only: read_only.then_some(true),
                 entries,
             })
         })
@@ -628,6 +647,7 @@ impl LibraryFs for FsLibrary {
         self.run(move |core, state| {
             core.check_bytes(&bytes)?;
             let root = Core::root(state, root, true)?;
+            core.check_editable(&root, &path)?;
             let (dir, name) = root.parent(&path)?;
             let temp = format!("{INTERNAL_PREFIX}create-{}", Uuid::new_v4());
             new_file(&dir, &temp, &bytes, None)?;
@@ -657,6 +677,8 @@ impl LibraryFs for FsLibrary {
         let base = base_revision.to_owned();
         self.run(move |core, state| {
             let root = Core::root(state, root, true)?;
+            core.check_editable(&root, &from)?;
+            core.check_editable(&root, &to)?;
             let (source, name) = root.parent(&from)?;
             let (dest, dest_name) = root.parent(&to)?;
             let (bytes, _) = read_file(&source, &name, core.config.max_file_bytes)?;
@@ -694,6 +716,7 @@ impl LibraryFs for FsLibrary {
         let base = base_revision.to_owned();
         self.run(move |core, state| {
             let root = Core::root(state, root, true)?;
+            core.check_editable(&root, &path)?;
             let (parent, name) = root.parent(&path)?;
             let (bytes, _) = read_file(&parent, &name, core.config.max_file_bytes)?;
             if revision(&bytes) != base {
@@ -825,6 +848,59 @@ impl LibraryFs for FsLibrary {
     fn changes(&self) -> broadcast::Receiver<LibraryChange> {
         self.core.events.subscribe()
     }
+
+    fn rescans(&self) -> Option<tokio::sync::watch::Receiver<u64>> {
+        Some(self.core.rescan_required.subscribe())
+    }
+}
+
+/// How many of a Git repository folder's marks the folder `relative` in
+/// `dir` holds, by the rule in [`ports::library::protected::repository_markers`].
+/// Read through `dir`, without following links.
+fn repository_marks(dir: &Dir, relative: &str) -> usize {
+    repository_markers(|name| {
+        let at = if relative.is_empty() {
+            name.to_owned()
+        } else {
+            format!("{relative}/{name}")
+        };
+        let metadata = dir.symlink_metadata(at).ok()?;
+        Some(if metadata.file_type().is_symlink() {
+            Entry::Link
+        } else if metadata.is_dir() {
+            Entry::Folder
+        } else {
+            Entry::File
+        })
+    })
+}
+
+/// Whether `relative` in `dir` is a Git repository's own folder by what is
+/// in it: a bare repository such as `project.git`, whose `config` and
+/// `hooks/` run commands as a `.git` folder's do.
+fn git_directory(dir: &Dir, relative: &str) -> bool {
+    repository_marks(dir, relative) >= 2
+}
+
+/// Whether `path`, or a folder on the way to it from the root, or a folder
+/// around the root, is a repository's own folder. A folder that can't be
+/// read isn't one.
+fn in_git_directory(root: &Root, path: &str) -> bool {
+    if root.canonical.ancestors().skip(1).any(repository_folder) {
+        return true;
+    }
+    let Ok(top) = root.directory("") else {
+        return false;
+    };
+    let mut prefix = String::new();
+    git_directory(&top, "")
+        || path.split('/').filter(|p| !p.is_empty()).any(|part| {
+            if !prefix.is_empty() {
+                prefix.push('/');
+            }
+            prefix.push_str(part);
+            git_directory(&top, &prefix)
+        })
 }
 
 fn move_noreplace(source: &Dir, name: &str, dest: &Dir, target: &str) -> Result<(), LibraryError> {
@@ -853,6 +929,87 @@ fn move_noreplace(source: &Dir, name: &str, dest: &Dir, target: &str) -> Result<
 }
 
 impl Core {
+    fn is_native_setting(&self, root: &Root, path: &str) -> bool {
+        let home = self.config.instructions.antigravity_home();
+        antigravity::is_setting(&root.canonical.join(path), &home)
+            || (root.spec.path != root.canonical
+                && antigravity::is_setting(&root.spec.path.join(path), &home))
+    }
+
+    /// Antigravity's native settings, and every file or folder whose name
+    /// makes Git, an agent or an editor run commands by itself (see
+    /// [`ports::library::protected`]), in the form the root was added by and
+    /// the one it leads to.
+    fn is_named_protected(&self, root: &Root, path: &str) -> bool {
+        self.is_native_setting(root, path)
+            || runs_commands(&root.canonical, path)
+            || (root.spec.path != root.canonical && runs_commands(&root.spec.path, path))
+    }
+
+    /// Whether `path` may never be changed through Library: a protected
+    /// name, or anything in a repository's own folder kept under another
+    /// name. Sharing a folder does not grant permission to change which
+    /// commands run on the computer.
+    fn is_protected(&self, root: &Root, path: &str) -> bool {
+        self.is_named_protected(root, path)
+            || in_git_directory(root, path)
+            || self.in_hooks_folder(root, path)
+    }
+
+    /// The folders a repository around or beside `dir` in `root` runs its
+    /// hooks from by its `core.hooksPath`, and the settings files it
+    /// includes (see [`hooks_folders`]), in the form the root was added by
+    /// and the one it leads to.
+    fn hooks_folders(&self, root: &Root, dir: &str) -> Vec<std::path::PathBuf> {
+        let home = Some(self.config.instructions.home.as_path());
+        let mut folders = hooks_folders(&root.canonical.join(dir), &root.canonical, home);
+        if root.spec.path != root.canonical {
+            folders.extend(hooks_folders(
+                &root.spec.path.join(dir),
+                &root.spec.path,
+                home,
+            ));
+        }
+        folders
+    }
+
+    /// Whether `path` is in a folder a repository runs hooks from because
+    /// its `core.hooksPath` names it, such as `scripts/git-hooks`: an
+    /// executable `pre-commit` there runs on the next `git commit`; or is a
+    /// settings file a repository includes, which can name such a folder or
+    /// any other command for Git to run.
+    ///
+    /// The path is also compared as the file system spells it: macOS finds a
+    /// name whatever its Unicode composition, so a request may spell a
+    /// folder's accented letters differently from the folder itself.
+    fn in_hooks_folder(&self, root: &Root, path: &str) -> bool {
+        let folders = self.hooks_folders(root, path);
+        let requested = root.canonical.join(path);
+        within(&requested, &folders)
+            || (root.spec.path != root.canonical && within(&root.spec.path.join(path), &folders))
+            || ports::library::resolved(&requested).is_ok_and(|real| within(&real, &folders))
+    }
+
+    /// Every Library change (save, create, both ends of a rename, delete,
+    /// restore) passes here first, whoever asked for it.
+    fn check_editable(&self, root: &Root, path: &str) -> Result<(), LibraryError> {
+        if self.is_protected(root, path) {
+            return Err(LibraryError::ReadOnly);
+        }
+        // A folder with one of a repository folder's marks gets no other, so
+        // a repository can't be put together a file at a time around a
+        // `config` written while it was still an ordinary folder.
+        let (parent, name) = path.rsplit_once('/').unwrap_or(("", path));
+        if repository_mark(name)
+            && root
+                .directory("")
+                .is_ok_and(|top| repository_marks(&top, parent) > 0)
+        {
+            return Err(LibraryError::ReadOnly);
+        }
+        Ok(())
+    }
+
     fn save(
         &self,
         root: &Root,
@@ -861,6 +1018,7 @@ impl Core {
         before_commit: impl FnOnce() -> Result<(), LibraryError>,
         at_replace: impl FnOnce() -> Result<(), LibraryError>,
     ) -> Result<SaveOutcome, LibraryError> {
+        self.check_editable(root, path)?;
         let current = match self.read(root, path) {
             Ok(file) => file,
             Err(LibraryError::NotFound) => return Ok(SaveOutcome::Missing),
@@ -897,7 +1055,7 @@ impl Core {
         new_file(&parent, &temp, &bytes, Some(&metadata))?;
         let preflight = (|| {
             before_commit()?;
-            let current = self.read(root, path)?;
+            let current = self.content(root, path)?;
             root.verify_parent(path, &parent)?;
             Ok::<_, LibraryError>(current)
         })();
@@ -1055,7 +1213,10 @@ impl Core {
                     let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
                         continue;
                     };
-                    if matches!(name.as_str(), ".git" | "node_modules" | "target")
+                    // Git's own folder in any spelling a disk that ignores
+                    // letter case opens as it, as the protected check reads it.
+                    if matches!(name.as_str(), "node_modules" | "target")
+                        || fold(&name) == ".git"
                         || internal_name(&name)
                     {
                         continue;
@@ -1102,7 +1263,7 @@ impl Core {
                     {
                         continue;
                     }
-                    let Ok(file) = self.read(root, &path) else {
+                    let Ok(file) = self.content(root, &path) else {
                         continue;
                     };
                     // A file is found by its name, empty or not, before

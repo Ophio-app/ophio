@@ -2,6 +2,18 @@
 use super::*;
 use sha2::{Digest, Sha256};
 
+// Keep the command expectations independent of the production constants.
+const EXPECTED_PACKAGE: &str = if cfg!(ophio_personal_signing) {
+    "app.ophio.dev"
+} else {
+    "app.ophio"
+};
+const EXPECTED_ACTIVITY: &str = if cfg!(ophio_personal_signing) {
+    "app.ophio.dev/app.ophio.MainActivity"
+} else {
+    "app.ophio/.MainActivity"
+};
+
 /// `adb` as a script: each call gets the first answer written for its
 /// arguments, and the last one for them stays to answer again.
 #[derive(Default)]
@@ -327,7 +339,9 @@ fn trusts_the_public_certificate_unless_built_for_personal_phones() {
     assert_ne!(PUBLIC_CERT_SHA256, PERSONAL_CERT_SHA256);
     if cfg!(ophio_personal_signing) {
         assert_eq!(RELEASE_CERT_SHA256, PERSONAL_CERT_SHA256);
+        assert_eq!(RELEASE_CERT_SHA256.len(), 64);
     } else {
+        assert!(PERSONAL_CERT_SHA256.is_empty());
         assert_eq!(
             RELEASE_CERT_SHA256,
             "2df838f528a3edf7e6450eeac2b584e86820640876448cb5e2844c1cdd4b9516"
@@ -379,7 +393,9 @@ async fn installs_only_the_release_signed_app() {
             Some(Installed::Done),
         ),
         (
-            "adb: failed to install: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package app.ophio signatures do not match newer version; ignoring!]",
+            &format!(
+                "adb: failed to install: Failure [INSTALL_FAILED_UPDATE_INCOMPATIBLE: Existing package {EXPECTED_PACKAGE} signatures do not match newer version; ignoring!]"
+            ),
             false,
             Some(Installed::OtherKey),
         ),
@@ -500,7 +516,8 @@ fn shell(command: &str) -> [&str; 4] {
 #[tokio::test]
 async fn opens_the_app_or_tailscale() {
     let phone = device("emulator-5570");
-    let start = shell("am start -W -n app.ophio/.MainActivity");
+    let start_command = format!("am start -W -n {EXPECTED_ACTIVITY}");
+    let start = shell(&start_command);
     let list = shell("pm list packages com.tailscale.ipn");
     let launch = shell("monkey -p com.tailscale.ipn -c android.intent.category.LAUNCHER 1");
     let store =
@@ -511,7 +528,9 @@ async fn opens_the_app_or_tailscale() {
 
     let mut phones = self::phones(Script::default().on(
         &start,
-        "Error type 3\nError: Activity class {app.ophio/app.ophio.MainActivity} does not exist.\n",
+        &format!(
+            "Error type 3\nError: Activity class {{{EXPECTED_PACKAGE}/app.ophio.MainActivity}} does not exist.\n"
+        ),
     ));
     let error = phones.open(&phone, Open::App).await.unwrap_err();
     assert!(error.to_string().contains("phone install"), "{error}");
@@ -547,12 +566,10 @@ async fn sends_the_pairing_link_on_standard_input() {
     phones.link(&phone, link).await.unwrap();
     let (args, input) = &phones.adb.calls[0];
     assert!(!args.concat().contains("ABCDEF"));
-    assert_eq!(
-        input.as_deref(),
-        Some(
-            "am start -W -a android.intent.action.VIEW -d 'ophio://pair?c=ABCDEF234567&alerts=on' -n app.ophio/.MainActivity\nexit\n"
-        )
+    let expected_input = format!(
+        "am start -W -a android.intent.action.VIEW -d '{link}' -n {EXPECTED_ACTIVITY}\nexit\n"
     );
+    assert_eq!(input.as_deref(), Some(expected_input.as_str()));
     for unsafe_link in [
         "https://example.com/pair?c=A",
         "ophio://pair?c=A'; reboot; '",
@@ -571,14 +588,17 @@ async fn sends_the_pairing_link_on_standard_input() {
 async fn lets_alerts_through() {
     let phone = device("emulator-5570");
     let user = shell("am get-current-user");
-    let grant = shell("pm grant --user 0 app.ophio android.permission.POST_NOTIFICATIONS");
-    let exempt = shell("dumpsys deviceidle whitelist +app.ophio");
+    let grant_command =
+        format!("pm grant --user 0 {EXPECTED_PACKAGE} android.permission.POST_NOTIFICATIONS");
+    let exempt_command = format!("dumpsys deviceidle whitelist +{EXPECTED_PACKAGE}");
+    let grant = shell(&grant_command);
+    let exempt = shell(&exempt_command);
 
     let mut phones = phones(
         Script::default()
             .on(&user, "0\n")
             .on(&grant, "")
-            .on(&exempt, "Added: app.ophio\n"),
+            .on(&exempt, &format!("Added: {EXPECTED_PACKAGE}\n")),
     );
     let allowed = phones.alerts(&phone).await.unwrap();
     assert_eq!(
@@ -608,7 +628,7 @@ async fn lets_alerts_through() {
     let mut phones = self::phones(
         Script::default()
             .on(&user, "0\n")
-            .failing(&grant, "Exception occurred while executing 'grant':\njava.lang.IllegalArgumentException: Unknown package: app.ophio"),
+            .failing(&grant, &format!("Exception occurred while executing 'grant':\njava.lang.IllegalArgumentException: Unknown package: {EXPECTED_PACKAGE}")),
     );
     let error = phones.alerts(&phone).await.unwrap_err();
     assert!(error.to_string().contains("isn't installed"), "{error}");

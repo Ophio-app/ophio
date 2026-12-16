@@ -20,17 +20,19 @@ use std::{
 };
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 
+/// The built network helper: in Cargo's profile folder, above this test in
+/// `deps` or in `build/<package>/<hash>/out`, depending on Cargo's layout.
 fn shim() -> PathBuf {
     std::env::var_os("OPHIO_TEST_SANDBOX_SHIM")
         .map(PathBuf::from)
         .unwrap_or_else(|| {
-            std::env::current_exe()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .parent()
-                .unwrap()
-                .join("ophio-sandbox-shim")
+            let test = std::env::current_exe().unwrap();
+            test.ancestors()
+                .skip(2)
+                .take(4)
+                .map(|folder| folder.join("ophio-sandbox-shim"))
+                .find(|shim| shim.exists())
+                .expect("build ophio-sandbox-shim first, or set OPHIO_TEST_SANDBOX_SHIM")
         })
 }
 #[tokio::test]

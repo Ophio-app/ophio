@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { AppProvider, type App } from "../../app/context";
+import { AppProvider, useHost, type App } from "../../app/context";
 import { UiStore } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
@@ -69,6 +69,35 @@ it("pins what the task is watching, and Stop watching drops the wake without sta
   pins.unmount();
   view();
   expect(screen.queryByRole("group", { name: "Watching" })).toBeNull();
+});
+
+/** The pins as Talk shows them: the task as the phone holds it now. */
+function LivePins({ id }: { id: string }) {
+  const task = useHost((s) => s.tasks[id]);
+  return <TalkPins task={task} />;
+}
+
+it("takes the pin away at the tap, sends one Stop for a double tap, and puts it back if the computer refuses", async () => {
+  const id = watching();
+  await tick();
+  const command = vi.spyOn(app.session, "command");
+  render(<AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: 1, active: true, route: { screen: "talk" } }}>
+    <LivePins id={id} />
+  </RouteProvider></AppProvider>);
+  const button = screen.getByRole("button", { name: "Stop watching" });
+  act(() => { fireEvent.click(button); fireEvent.click(button); });
+  expect(screen.queryByRole("group", { name: "Watching" })).toBeNull();
+  await tick(1500);
+  expect(command.mock.calls.filter(([body]) => body.command === "stop_task")).toHaveLength(1);
+  expect(screen.queryByRole("group", { name: "Watching" })).toBeNull();
+
+  // Watching again, and this time the computer refuses: the pin comes back.
+  watching();
+  await tick();
+  command.mockRejectedValueOnce(new Error("refused"));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Stop watching" })));
+  await tick();
+  expect(screen.getByRole("group", { name: "Watching" })).toBeTruthy();
 });
 
 it("pins the agent's plain sentence for the person, never its own reminder", async () => {

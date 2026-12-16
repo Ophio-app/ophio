@@ -7,10 +7,10 @@
 
 import { useEffect, useRef } from "react";
 import { Notice } from "../../design/Notice";
-import { outgoingSources, type AnnotationDraft, type AnnotationStore, type SourceDraft, type WatchAnchor } from "../../state/annotations";
+import { MAX_SOURCES, outgoingSources, type AnnotationDraft, type AnnotationStore, type SourceDraft, type WatchAnchor } from "../../state/annotations";
 import { stillAt } from "./sources";
 import { useSourceUrl } from "./useSourceUrl";
-import { attachMoment, existingStill, leaveMomentless, MAX_SOURCES, SAME_FRAME_MS, unplacedMoments, videoAt } from "./watch";
+import { attachMoment, existingStill, leaveMomentless, SAME_FRAME_MS, unplacedMoments, videoAt } from "./watch";
 
 /** Enough anchors for a long watch with a lot of seeking. */
 const KEPT = 200;

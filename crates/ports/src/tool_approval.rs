@@ -618,6 +618,32 @@ pub fn permission_reply(tool: &str, input: Value, decision: ApprovalDecision) ->
     }
 }
 
+/// Why Claude Code asks the person about `tool` although Øphio started it
+/// with its own permission prompts off. It still checks a few requests itself,
+/// mostly deletions with `rm`, and no setting of Øphio's turns that off. Its
+/// own reason never reaches Øphio's permission tool (checked against Claude
+/// Code 2.1.332: the tool gets only the tool's name, input and call id), so
+/// this is worked out from the request, in words read once on a phone.
+pub fn why_claude_asks(tool: &str, input: &Value) -> String {
+    use crate::request_facts::{Removal, removal};
+    let deletes = (tool == "Bash")
+        .then(|| input.get("command")?.as_str())
+        .flatten()
+        .and_then(removal);
+    match deletes {
+        Some(Removal::Written) => {
+            "Claude Code itself asks before some deletions, such as deleting the folder it is working in, even when Øphio tells it not to ask. Øphio's access settings can't change that."
+        }
+        Some(Removal::Built) => {
+            "Claude Code itself asks before deleting a path built from a variable, in case the variable is empty, even when Øphio tells it not to ask. Øphio's access settings can't change that."
+        }
+        None => {
+            "Claude Code itself is asking, not Øphio: it checks a few requests even when Øphio tells it not to ask, and Øphio's access settings can't change that."
+        }
+    }
+    .into()
+}
+
 pub fn tool_approval(tool: &str, input: &Value) -> ToolApproval {
     let field = |keys: &[&str]| -> Option<&str> {
         keys.iter()
@@ -848,6 +874,35 @@ pub fn tool_approval(tool: &str, input: &Value) -> ToolApproval {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    // What a card says first when Claude Code asks with its prompts off: who
+    // is really asking, in one read, worked out from the request alone.
+    #[test]
+    fn why_claude_asks_names_the_check_it_can_work_out() {
+        let bash = |command: &str| why_claude_asks("Bash", &json!({ "command": command }));
+        assert_eq!(
+            bash("cd game && ../tools/run.sh; rm -rf /home/sam/scratch/headgame"),
+            "Claude Code itself asks before some deletions, such as deleting the folder it is working in, even when Øphio tells it not to ask. Øphio's access settings can't change that."
+        );
+        assert_eq!(
+            bash("rm -f $OPHIO_SCRATCH/*.orig"),
+            "Claude Code itself asks before deleting a path built from a variable, in case the variable is empty, even when Øphio tells it not to ask. Øphio's access settings can't change that."
+        );
+        let other = "Claude Code itself is asking, not Øphio: it checks a few requests even when Øphio tells it not to ask, and Øphio's access settings can't change that.";
+        assert_eq!(bash("git commit -q -F - <<'EOF'\nMerge\nEOF"), other);
+        // A command that can't be read, or another tool, is said generally.
+        assert_eq!(bash("echo 'unclosed"), other);
+        assert_eq!(why_claude_asks("Bash", &json!({})), other);
+        assert_eq!(
+            why_claude_asks("Write", &json!({"file_path":".git/hooks/pre-commit"})),
+            other
+        );
+        // Only Claude Code's command is read, never one in another tool's input.
+        assert_eq!(
+            why_claude_asks("Edit", &json!({"command":"rm -rf /x"})),
+            other
+        );
+    }
 
     // Found by fuzzing. Serde_json's default float parsing is only nearly
     // right, so the text written for a float read back one unit in the last

@@ -12,7 +12,8 @@ scrubbed message and source locations from Ophio's own code.
 The trail never includes chats, prompts, code, file contents, paths, task or
 project names, screenshots of the desktop, or credentials. A task transcript
 and real names are extras, off by default. Each extra is shown before you
-send it. Older transcript entries are left out when needed to fit.
+send it. Older transcript entries are left out when needed to fit. Adding
+either one needs the Tasks permission, since it reads the task.
 
 Reports go to a private intake, never to public issues. The computer signs
 requests with its own reporter key. If the intake cannot be reached, reports
@@ -64,6 +65,12 @@ own reports, newest first. Open one for its status history, questions and
 See what was sent. Withdraw asks first, then removes the report from the
 intake when it can be reached. Your reports also has Send reports and Hear
 about fixes early. Intake connection problems appear there in a short line.
+
+Every paired phone sees the list of reports. A report's task transcript,
+real names, screenshot and the words its sender wrote are shown only on the
+phone that sent it or one with the Tasks permission. Only the phone that sent a report, or one with Manage access,
+can answer its questions or withdraw it. Reports kept before an update that
+started recording the sender need Manage access for both.
 
 Questions offer buttons in Your reports and Needs you. Allowing a request
 for more information opens a follow-up report to review before it is sent.

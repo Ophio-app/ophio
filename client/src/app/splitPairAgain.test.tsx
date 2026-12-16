@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 // Real App, Shell and split controls. Welcome alone replaces its native
-// pairing ceremony with the same onPaired callback the actual screen uses.
+// pairing ceremony with the same callbacks the actual screen uses.
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { App } from "./App";
@@ -18,8 +18,8 @@ let links: Map<string, FakeLink[]>;
 let run = 0;
 const contexts = new Map<string, AppContext>();
 vi.mock("../host", () => ({ loadPlatform: async () => fake.value }));
-vi.mock("../screens/welcome/Welcome", () => ({ Welcome: ({ onPaired }: { onPaired(p: HostProfile): void }) =>
-  <button onClick={() => onPaired(again)}>Complete replacement pairing</button> }));
+vi.mock("../screens/welcome/Welcome", () => ({ Welcome: ({ onPaired, onContinue }: { onPaired(p: HostProfile): Promise<void>; onContinue(p: HostProfile): void }) =>
+  <button onClick={() => void onPaired(again).then(() => onContinue(again))}>Complete replacement pairing</button> }));
 vi.mock("../shell/Shell", async original => {
   const actual = await original<typeof import("../shell/Shell")>();
   return { ...actual, Shell: function ObservedShell() {

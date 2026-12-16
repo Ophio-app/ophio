@@ -3,9 +3,14 @@ import type { AlertChannel, AlertSettings, AlertsState, BackgroundAlerts, Platfo
 import type { AlertType, Tier } from "../protocol/types";
 import { Store } from "../state/store";
 
+export const ALERTS_WHEN_AWAY_SECTION = "settings-alerts-when-away";
+type PushChange = { on: boolean } | { distributor: string } | { retry: string };
+
 export interface AlertsView {
   state: AlertsState | null;
   pending: boolean;
+  /** The choice or retry in progress, kept even if a status read arrives. */
+  pushPending?: PushChange;
   error: string | null;
 }
 
@@ -90,6 +95,58 @@ export class Alerts extends Store<AlertsView> {
     this.#read++;
     this.set((s) => ({ ...s, state }));
     return state;
+  }
+
+  /** Turns the quiet note that alerts are paused on or off. The switch
+   * flips at once; it flips back, with the reason, if the phone refuses. */
+  async pausedNotice(on: boolean): Promise<boolean> {
+    if (!this.native.pausedNotice) return false;
+    const read = ++this.#read;
+    const before = this.get().state;
+    this.set((s) => ({ ...s, error: null, state: s.state && { ...s.state, pausedNotice: on } }));
+    try {
+      const state = await this.native.pausedNotice(on);
+      if (read === this.#read) this.set((s) => ({ ...s, state }));
+      return true;
+    } catch (e) {
+      if (read === this.#read) this.set((s) => ({ ...s, state: before }));
+      // The phone's own answer next, then the reason, which a read would clear.
+      await this.refresh();
+      this.set((s) => ({ ...s, error: e instanceof Error && e.message ? e.message : "Your choice couldn’t be saved." }));
+      return false;
+    }
+  }
+
+  async push(on: boolean): Promise<boolean> {
+    if (!this.native.push) return false;
+    return this.#changePush({ on }, () => this.native.push!(on), "Your choice couldn’t be saved.");
+  }
+
+  async pushDistributor(id: string): Promise<boolean> {
+    if (!this.native.pushDistributor) return false;
+    return this.#changePush({ distributor: id }, () => this.native.pushDistributor!(id), "The push app couldn’t be changed.");
+  }
+
+  async pushRetry(profileId: string): Promise<boolean> {
+    if (!this.native.pushRetry) return false;
+    return this.#changePush({ retry: profileId }, () => this.native.pushRetry!(profileId), "Away alerts couldn’t be set up again.");
+  }
+
+  async #changePush(change: PushChange, save: () => Promise<AlertsState>, failure: string): Promise<boolean> {
+    const { state, pushPending } = this.get();
+    if (!state?.push?.available || pushPending) return false;
+    this.set((s) => ({ ...s, pushPending: change, error: null }));
+    try {
+      const saved = await save();
+      // A status read begun before the save may have the old choice.
+      this.#read++;
+      this.set((s) => ({ ...s, state: saved, pushPending: undefined, error: null }));
+      return true;
+    } catch (e) {
+      this.#read++;
+      this.set((s) => ({ ...s, pushPending: undefined, error: e instanceof Error && e.message ? e.message : failure }));
+      return false;
+    }
   }
 
   /** The person saw these items on screen: their notifications go, here

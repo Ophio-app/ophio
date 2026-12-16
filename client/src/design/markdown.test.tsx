@@ -3,9 +3,27 @@
 // changes.
 import { cleanup, render } from "@testing-library/react";
 import { afterEach, expect, it, vi } from "vitest";
+import { crashes, CrashRegistry, DiagnosticsBoundary } from "../diagnostics/crashes";
 import { Markdown } from "./Markdown";
+import { MAX_MARKDOWN_NESTING, markdownNesting } from "./markdownNesting";
 
 afterEach(cleanup);
+
+it("renders links as plain text in a passive preview", () => {
+  const { getByText, queryByRole } = render(<Markdown text="[Evidence](https://example.invalid/evidence)" />);
+  expect(getByText("Evidence").closest("a")).toBeNull();
+  expect(queryByRole("link")).toBeNull();
+});
+
+it("leaves Markdown images as text without loading or opening them", () => {
+  const onLink = vi.fn();
+  const url = "https://example.com/picture.png";
+  const { getByText, queryByRole, container } = render(<Markdown text={`![Picture](${url})`} onLink={onLink} />);
+  getByText(`[Picture: ${url}]`).click();
+  expect(container.querySelector("img")).toBeNull();
+  expect(queryByRole("button")).toBeNull();
+  expect(onLink).not.toHaveBeenCalled();
+});
 
 it("keeps ordered markers outside wrapped text with a digit-sized, text-scaled gutter", async () => {
   // jsdom cannot measure layout. Pin the shared CSS contract here; actual
@@ -115,7 +133,7 @@ it.each([
 it("keeps Markdown escapes in labels and Windows paths in code unchanged", () => {
   const literal = String.raw`[report](C:\Users\sam\site\docs\.config.md)`;
   const text = String.raw`[\[report\]](C:\Users\sam\site\docs\.config.md)` + `\n\n\`${literal}\`\n\n\`\`\`\n${literal}\n\`\`\``;
-  const { getByRole, container } = render(<Markdown text={text} />);
+  const { getByRole, container } = render(<Markdown text={text} onLink={vi.fn()} />);
   expect(getByRole("link", { name: "[report]" })).toBeTruthy();
   expect([...container.querySelectorAll("code")].map((node) => node.textContent?.trimEnd())).toEqual([literal, literal]);
 });
@@ -125,4 +143,73 @@ it.each(["javascript:alert(1)", "data:text/html,hello", "vbscript:msgbox(1)", "c
   const { getByText } = render(<Markdown text={`[report](${href})`} onLink={onLink} />);
   getByText("report").click();
   expect(onLink).not.toHaveBeenCalled();
+});
+
+it.each([
+  ["nested list markers", "- ".repeat(1100) + "a"],
+  ["nested quote marks", ">".repeat(2500)],
+  ["nested emphasis", "*".repeat(4400) + "a" + "*".repeat(4400)],
+  ["nested links", "[".repeat(3000) + "a" + "](b)".repeat(3000)],
+  ["nested footnote definitions", "[^a]: ".repeat(4000) + "a"],
+  ["indented lists", Array.from({ length: 200 }, (_, i) => `${" ".repeat(2 * i)}- item ${i}`).join("\n")],
+])("shows text with %s as written, without taking the app down", (_, text) => {
+  // A couple of kilobytes of these once ran the page out of stack, and the
+  // app showed only "Something went wrong", again after every reload. They
+  // are shown as written before rendering, so no crash is reported either.
+  const capture = vi.spyOn(crashes, "capture").mockImplementation(() => {});
+  const { container, queryByText } = render(
+    <DiagnosticsBoundary registry={new CrashRegistry(null)}><p>Stop</p><Markdown text={text} className="reply" /></DiagnosticsBoundary>,
+  );
+  expect(queryByText("Something went wrong")).toBeNull();
+  expect(queryByText("Stop")).not.toBeNull();
+  const shown = container.querySelector(".md.reply > pre")!;
+  expect(shown.textContent).toBe(text);
+  expect(container.querySelector("ul, blockquote, em, a")).toBeNull();
+  expect(capture).not.toHaveBeenCalled();
+  capture.mockRestore();
+});
+
+it("still renders ordinary nesting as Markdown", () => {
+  const text = [
+    "> Quoted, with **bold *and italic* text** and a [link](https://example.com).",
+    "",
+    ...Array.from({ length: 10 }, (_, i) => `${"  ".repeat(i)}- level ${i + 1} with \`*args\` and snake_case`),
+    "",
+    "```",
+    ...Array.from({ length: 200 }, () => "char **argv = *p; [[[ > > > - - -"),
+    "```",
+  ].join("\n");
+  const { container } = render(<Markdown text={text} />);
+  expect(container.querySelector("blockquote strong em")?.textContent).toBe("and italic");
+  expect(container.querySelectorAll("ul")).toHaveLength(10);
+  expect(container.querySelector("pre code")?.textContent).toContain("char **argv");
+});
+
+it.each([
+  ["plain prose", "Just a sentence, with *some* emphasis and a [link](x).", 1],
+  ["a list", "- a\n- b\n  - c\n    - d", 3],
+  ["a quote in a list", "1. > - quoted list", 3],
+  ["unclosed emphasis in separate items", Array.from({ length: 100 }, () => "- `*name` the name").join("\n"), 2],
+  ["unclosed emphasis in separate paragraphs", Array.from({ length: 100 }, () => "*a").join("\n\n"), 1],
+  ["code in a fence", "```\n" + "> ".repeat(500) + "\n" + "*".repeat(500) + "a\n```\nafter", 0],
+  ["list markers", "- ".repeat(1100) + "a", 1100],
+  ["quote marks", ">".repeat(2500), 2500],
+  ["an emphasis run", "*".repeat(100) + "a" + "*".repeat(100), 100],
+  ["emphasis opened word by word", "*a ".repeat(100) + "b" + " c*".repeat(100), 100],
+  ["emphasis across a paragraph's lines", Array.from({ length: 100 }, () => "*a").join("\n"), 100],
+  ["brackets", "[".repeat(100) + "a", 100],
+  ["footnote definitions", "[^a]: ".repeat(100) + "a", 100],
+  ["footnote definitions after list and quote markers", "- > [^note]: [^2]: a", 4],
+  ["a footnote reference", "A claim.[^1] Another.[^long-name]\n\n[^1]: The source.", 1],
+  ["indentation", Array.from({ length: 100 }, (_, i) => `${" ".repeat(2 * i)}- a`).join("\n"), 100],
+])("estimates the nesting of %s", (_, text, depth) => {
+  expect(markdownNesting(text)).toBe(depth);
+});
+
+it("estimates nesting in time that grows with the text, as it runs on every streamed piece", () => {
+  const text = "- *a [b](c) > `d` **e**\n".repeat(40_000);
+  markdownNesting(text);
+  const started = performance.now();
+  expect(markdownNesting(text)).toBeLessThanOrEqual(MAX_MARKDOWN_NESTING);
+  expect(performance.now() - started).toBeLessThan(500);
 });

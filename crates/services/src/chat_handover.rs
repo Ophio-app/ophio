@@ -19,9 +19,6 @@ pub(super) struct Prepared {
 }
 
 pub(super) fn prepare(read: &store::Read<'_>, task: &Task) -> store::Result<Option<Prepared>> {
-    if !task.conversation {
-        return Ok(None);
-    }
     let Some(current_id) = task.current_run else {
         return Ok(None);
     };
@@ -29,6 +26,8 @@ pub(super) fn prepare(read: &store::Read<'_>, task: &Task) -> store::Result<Opti
     if current.harness == task.harness {
         // A launch that failed before opening a native session keeps the exact
         // handover. An opened session may have read it without acknowledging it.
+        // That holds too once the chat has been turned into a task: its
+        // agent still hasn't had what was said before.
         if current.state == RunState::Failed
             && current.native_session.is_none()
             && let Some(boundary) = current.chat_handover.clone()
@@ -42,6 +41,9 @@ pub(super) fn prepare(read: &store::Read<'_>, task: &Task) -> store::Result<Opti
                 boundary,
                 text,
             }));
+        }
+        if !task.conversation {
+            return Ok(None);
         }
         // An uncertain launch may have consumed the handover without an
         // acknowledgement. Never append it twice to that native session:
@@ -63,10 +65,13 @@ pub(super) fn prepare(read: &store::Read<'_>, task: &Task) -> store::Result<Opti
         }
         return Ok(None);
     }
+    if !task.conversation {
+        return Ok(None);
+    }
 
     let through_seq = read.head()?;
     let catalog: Vec<protocol::capability::HarnessInfo> =
-        read.get("meta", "harnesses")?.unwrap_or_default();
+        read.get("meta", crate::CATALOG)?.unwrap_or_default();
     let can_resume = catalog
         .iter()
         .find(|info| info.kind == task.harness)

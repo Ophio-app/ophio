@@ -15,7 +15,7 @@ export const finishedPlan = (task: Task, run?: Run | null) => task.mode === "pla
 export interface CarryPlan { text: string; runId: string; number: number; latest: boolean }
 
 /** The order that gives a run its number within its task. */
-export const byAdmission = (a: Run, b: Run): number => a.admitted_at - b.admitted_at || a.run_id.localeCompare(b.run_id);
+const byAdmission = (a: Run, b: Run): number => a.admitted_at - b.admitted_at || a.run_id.localeCompare(b.run_id);
 
 /** Offering and loading share this lookup. Never choose from an incomplete page. */
 export function findCarryPlan(task: Task, state: Pick<HostState, "runs" | "timelines">): CarryPlan | null {
@@ -37,7 +37,7 @@ export function findCarryPlan(task: Task, state: Pick<HostState, "runs" | "timel
 }
 
 /** What a run proposed: its last plan, else its replies, else its outcome. */
-export function runPlan(run: Run, timeline: TimelineItem[]): string | undefined {
+function runPlan(run: Run, timeline: TimelineItem[]): string | undefined {
   const items = timeline.filter(i => i.run_id === run.run_id);
   const proposal = rows(items, [run]).flatMap(row => row.kind === "steps" ? row.steps : [])
     .filter(step => step.item.tool === "ExitPlanMode")
@@ -132,7 +132,7 @@ export function sentPlan(text: string, recorded: string | null | undefined, runs
 
 /** For a message sent before the computer recorded carries: the quoted text
  * is run N's plan only if it is exactly what run N proposed. */
-export function earlierCarry(text: string, planOf: (number: number) => string | undefined): string | undefined {
+function earlierCarry(text: string, planOf: (number: number) => string | undefined): string | undefined {
   const at = text.lastIndexOf("\n\n--- Plan from run ");
   const quoted = at < 0 ? null : /^\n\n--- Plan from run (\d+), proposed by the agent ---\n([\s\S]*)\n--- End of plan ---$/.exec(text.slice(at));
   return quoted && planOf(Number(quoted[1])) === quoted[2] ? quoted[2] : undefined;

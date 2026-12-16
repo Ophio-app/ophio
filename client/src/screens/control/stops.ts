@@ -5,10 +5,10 @@ import type { CommandReceipt, InterventionReceipt, ProtocolError, Task } from ".
 import { isTaskRunning, refreshFromSnapshot, type HostState } from "../../state/projection";
 import { Store } from "../../state/store";
 
-export const STOP_UNKNOWN = "Stop not confirmed. It will be retried when the computer is connected; it may already have stopped.";
+const STOP_UNKNOWN = "Stop not confirmed. It will be retried when the computer is connected; it may already have stopped.";
 /** Admission is not proof of interruption. Never gate a working run forever. */
 export const STOP_WAIT_MS = 20_000;
-export const STOP_AGAIN = "Still reported running. Stop again asks the agent to interrupt again; it does not force quit.";
+const STOP_AGAIN = "Still reported running. Stop again asks the agent to interrupt again; it does not force quit.";
 export interface StopIntent {
   taskId: string;
   runId: string | null;
@@ -87,7 +87,12 @@ export class StopStore extends Store<Record<string, StopIntent>> {
   request(task: Task, force = false) {
     const previous = this.get()[task.task_id];
     if (!force && previous && previous.runId === task.current_run && !["still_running", "refused", "not_running"].includes(previous.phase)) {
-      if (["waiting", "unknown"].includes(previous.phase)) void this.send(previous);
+      // A Stop waiting to see a newer revision goes once this phone has it;
+      // sent now, at the revision already refused, it would only be refused.
+      if (["waiting", "unknown"].includes(previous.phase)) {
+        if (previous.awaitRevision === undefined) void this.send(previous);
+        else this.reconcile();
+      }
       return;
     }
     const intent: StopIntent = { taskId: task.task_id, runId: task.current_run, revision: task.revision,

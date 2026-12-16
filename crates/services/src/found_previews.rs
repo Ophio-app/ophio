@@ -501,6 +501,7 @@ impl CompanionHub {
                             checked_at: Some(now),
                             automatic: true,
                             start: None,
+                            start_sandboxed: None,
                         };
                         named_from(p.preview_id, title);
                         tx.put("preview", p.preview_id, &p)?;

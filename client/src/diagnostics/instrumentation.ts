@@ -49,7 +49,6 @@ export function connectionRecorder(): (link: LinkState) => void {
     trail.record({ type: "error", error: { code, ...(message ? { message } : {}) } });
   };
 }
-export function recordConnection(link: LinkState): void { connectionRecorder()(link); }
 export function recordCommand(command: PendingCommand, outcome: CommandOutcome, now = Date.now(), code = command.error?.code): void {
   trail.record({ type: "command", command: command.body.command, outcome, ...(code ? { code } : {}), ms: Math.min(0xffffffff, Math.max(0, Math.round(now - command.issuedAt))) });
 }
@@ -86,6 +85,8 @@ export function instrumentSession(session: HostSession, now: () => number): void
       const command = session.commands.get()[id];
       if (command && (stage.stage === "failed" || stage.stage === "observed")) note(command, stage.stage === "failed" ? "failed" : "accepted", stage.error?.code);
     }
+    // Stages the session no longer holds (see boundCommandStages).
+    if (state.commandStages !== lastStages) for (const id of stages.keys()) if (!state.commandStages[id]) stages.delete(id);
     if (state.attention !== lastAttention) for (const item of Object.values(state.attention)) if (!alerts.has(item.attention_id)) {
       alerts.add(item.attention_id);
       if (item.resolved_at === null) trail.record({ type: "alert_received", ...(item.topic ? { topic: item.topic } : {}), quiet: item.quiet ?? false });

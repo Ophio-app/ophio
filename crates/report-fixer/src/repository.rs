@@ -239,15 +239,8 @@ pub fn import(
         Ok(out.stdout)
     };
     run(&["read-tree", base], None)?;
-    for (path, old) in &before {
-        if !after.contains_key(path) {
-            run(&["update-index", "--force-remove", "--", path], None)?;
-        } else if after
-            .get(path)
-            .is_some_and(|new| new.mode == old.mode && new.bytes == old.bytes)
-        {
-            continue;
-        }
+    for path in before.keys().filter(|path| !after.contains_key(*path)) {
+        run(&["update-index", "--force-remove", "--", path], None)?;
     }
     for (path, blob) in after {
         if before

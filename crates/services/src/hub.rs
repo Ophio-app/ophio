@@ -108,6 +108,10 @@ pub(crate) struct LoginAsk {
     /// The code the owner typed, and who typed it.
     pub code: Option<(zeroize::Zeroizing<String>, String)>,
 }
+/// A test's check on a write's uncommitted changes.
+#[cfg(test)]
+pub(crate) type WriteFault = Box<dyn Fn(&store::Read<'_>) -> bool + Send>;
+
 pub(crate) struct Inner {
     pub checks: crate::check_execution::Runtime,
     pub reports: crate::reports::Runtime,
@@ -132,11 +136,18 @@ pub(crate) struct Inner {
     pub private: Vec<PathBuf>,
     pub home: Option<PathBuf>,
     pub folder_browsers: Arc<tokio::sync::Semaphore>,
+    pub health_facts: crate::health_facts::ReportCache,
+    /// A sweep cannot inspect unrecorded stages during an item removal.
+    #[cfg(target_os = "linux")]
+    pub cleanup_staging: std::sync::RwLock<()>,
+    #[cfg(all(test, target_os = "linux"))]
+    pub cleanup_pause: Mutex<Option<crate::health_facts::actions::CleanupPause>>,
     pub inbox: Mutex<Option<PathBuf>>,
     pub harnesses: Vec<Arc<dyn ports::HarnessAdapter>>,
     catalog_refresh: AsyncMutex<()>,
     pub sandboxes: Option<Arc<dyn ports::sandbox::Sandboxes>>,
     pub sandbox_runs: Mutex<HashMap<RunId, Arc<dyn ports::sandbox::Sandbox>>>,
+    pub model_helpers: Mutex<HashMap<RunId, Arc<crate::model_helpers::ParentHelpers>>>,
     /// The sandboxed run that last showed each preview: its server is on
     /// that sandbox's loopback while the run lasts.
     pub preview_runs: Mutex<HashMap<PreviewId, RunId>>,
@@ -157,6 +168,12 @@ pub(crate) struct Inner {
     pub guarding: AsyncMutex<()>,
     /// One step of Merge together at a time.
     pub together: AsyncMutex<()>,
+    /// Wakes the scheduler when a schedule is saved, changed or settles.
+    pub schedules: Arc<tokio::sync::Notify>,
+    /// One look by the scheduler at a time, so an occurrence fires once.
+    pub scheduling: AsyncMutex<()>,
+    /// The time zone schedules are read in: the computer's own.
+    pub schedule_zone: Mutex<crate::schedule_timing::Zone>,
     /// What each running turn was last seen doing, for the guard.
     pub liveness: Mutex<HashMap<RunId, crate::watchdog::Liveness>>,
     pub protection: AsyncMutex<crate::runtime::ProtectionSlot>,
@@ -191,7 +208,7 @@ pub(crate) struct Inner {
     pub blobs: Arc<tokio::sync::RwLock<()>>,
     /// Held for reading while a run's scratch folder is made, for writing
     /// while scratch folders are collected.
-    pub scratch: tokio::sync::RwLock<()>,
+    pub scratch: Arc<tokio::sync::RwLock<()>>,
     pub renewal: Duration,
     pub max_upload: u64,
     /// Bytes each volume has promised to publications still copying.
@@ -251,14 +268,22 @@ pub(crate) struct Inner {
     pub(crate) agent_files: Mutex<crate::agent_files::Found>,
     #[cfg(test)]
     pub(crate) completed_writes: AtomicU64,
+    /// Fails the next write whose changes this matches, once its own steps
+    /// are done and before it commits: how tests reach a write's late
+    /// failures.
+    #[cfg(test)]
+    pub(crate) fail_write_if: Mutex<Option<WriteFault>>,
     /// Unsaved reply tails; checkpoint writes consume them only after commit.
     pub(crate) partial_replies: Mutex<crate::partial_reply::Runtime>,
     /// The keys and tokens each running task was given, masked in what it says.
     pub(crate) run_secrets: Mutex<HashMap<RunId, crate::accounts::RunSecrets>>,
     pub preview_forwards: crate::preview_forward::PreviewForwards,
     /// The terminal each preview's server was last started in by Ophio,
-    /// held while one is started so an Open tapped twice starts it once.
-    pub preview_servers: AsyncMutex<HashMap<PreviewId, TerminalId>>,
+    /// held while one is started so an Open tapped twice starts it once. The
+    /// map is locked only to find a preview's slot, so one preview's start
+    /// doesn't wait for another's; slots whose terminal is gone are dropped
+    /// the next time a server is started.
+    pub preview_servers: AsyncMutex<HashMap<PreviewId, Arc<AsyncMutex<Option<TerminalId>>>>>,
     /// The terminal each project's app was last started in for a review
     /// that uses it, and the command it was started with, held while one is
     /// started so two reviews start it once.
@@ -548,6 +573,17 @@ impl HubBuilder {
                 "Another Øphio process is using this data directory",
             )
         })?;
+        // No run of this data folder's is going now, so what a run left in
+        // its sandbox that mustn't outlast it goes.
+        if let Some(sandboxes) = &self.sandboxes {
+            sandboxes.sweep(&data.join("sandboxes"));
+        }
+        crate::model_helpers::sweep_helper_state(&data, |state| match &self.sandboxes {
+            Some(sandboxes) => sandboxes.settle(state),
+            None => Ok(()),
+        });
+        check_runner::sweep_leftovers(&data.join("checks"));
+        crate::scheduled_git::sweep_copies(&data);
         let mut db =
             store::Store::open(data.join("companion.sqlite"), self.retention).map_err(stored)?;
         let stored_id: Option<HostId> = db.read(|r| r.get("meta", "host_id")).map_err(stored)?;
@@ -563,6 +599,8 @@ impl HubBuilder {
         let epoch = BootEpoch::new();
         let started = self.clock.now();
         let boot = crate::cut_off::boot_id();
+        #[cfg(target_os = "linux")]
+        crate::health_facts::actions::recover(&mut db, started).map_err(stored)?;
         let mut abandoned_check_ends = Vec::new();
         let commit = db.write(started, |tx| {
             crate::contribution::recover(tx)?;
@@ -611,6 +649,7 @@ impl HubBuilder {
                         tx.emit(Event::QueueChanged { queue })?;
                     }
                 }
+                crate::children::settle_at_start(tx, &mut run, boot.as_deref(), started)?;
                 let unconfirmed = crate::runs::still_finishing(&run);
                 crate::runs::cleanup_unconfirmed(tx, &mut run, &mut task, started)?;
                 let recovered = domain::recover_run(run.state);
@@ -631,6 +670,7 @@ impl HubBuilder {
                             task_id: task.task_id,
                             item: TimelineItem { seq: 0, at: started, run_id: Some(run.run_id), item: TimelineBody::Note {
                                 text: "Not checked: Ophio restarted before the background helpers could be confirmed finished.".into(),
+                                update: None,
                             } },
                         })?;
                         tx.delete(crate::check_lifecycle::HELPERS_END, run.run_id)?;
@@ -688,13 +728,6 @@ impl HubBuilder {
             // Backfill existing front-of-queue decisions on upgrade without admitting work.
             for queue in tx.read().list::<protocol::queue::QueueView>("queue")? {
                 crate::runs::sync_queue_attention(tx, &queue, started)?;
-            }
-            for mut view in tx.read().list::<TargetControlView>("control")? {
-                view.input_state = InputState::Unknown;
-                if let Some(lease) = &mut view.lease { lease.state = LeaseState::Unknown; }
-                if let Some(observation) = &mut view.model_observation { observation.state = ObservationState::Withdrawn; }
-                if let Some(private) = &mut view.private_step { private.ready = false; private.input_stopped = CoverageFact::Unknown; }
-                tx.put("control", view.target_id, &view)?; tx.emit(Event::ControlChanged { view })?;
             }
             for mut transfer in tx.read().list::<protocol::transfer::TransferRecord>("transfer")? {
                 use protocol::transfer::{TransferState, TransferDestination, TransferPublication};
@@ -783,6 +816,8 @@ impl HubBuilder {
                 agent_files: Mutex::default(),
                 #[cfg(test)]
                 completed_writes: AtomicU64::new(0),
+                #[cfg(test)]
+                fail_write_if: Mutex::default(),
                 partial_replies: Mutex::default(),
                 run_secrets: Mutex::default(),
                 head: AtomicU64::new(commit.head),
@@ -796,11 +831,17 @@ impl HubBuilder {
                 private,
                 home,
                 folder_browsers: crate::project_folders::slots(),
+                health_facts: crate::health_facts::ReportCache::default(),
+                #[cfg(target_os = "linux")]
+                cleanup_staging: Default::default(),
+                #[cfg(all(test, target_os = "linux"))]
+                cleanup_pause: Mutex::default(),
                 inbox: Mutex::new(inbox),
                 harnesses: self.harnesses,
                 catalog_refresh: AsyncMutex::new(()),
                 sandboxes: self.sandboxes,
                 sandbox_runs: Mutex::default(),
+                model_helpers: Mutex::default(),
                 preview_runs: Mutex::default(),
                 access_changes: Mutex::default(),
                 checking_continuations: Mutex::default(),
@@ -814,6 +855,9 @@ impl HubBuilder {
                 followups: AsyncMutex::new(()),
                 guarding: AsyncMutex::new(()),
                 together: AsyncMutex::new(()),
+                schedules: Arc::default(),
+                scheduling: AsyncMutex::new(()),
+                schedule_zone: Mutex::new(crate::schedule_timing::Zone::Local),
                 liveness: Mutex::new(HashMap::new()),
                 protection: AsyncMutex::new(crate::runtime::ProtectionSlot::default()),
                 local_stops: std::sync::atomic::AtomicUsize::new(0),
@@ -861,6 +905,8 @@ impl HubBuilder {
         hub.start_reports().await?;
         hub.recover_check_jobs().await?;
         hub.finish_recovered_checks()?;
+        // A goal whose turn ended while Ophio was away carries on.
+        hub.resume_goals()?;
         hub.start_background();
         hub.wake_checks();
         hub.start_reply_checkpoints();
@@ -920,6 +966,14 @@ impl CompanionHub {
             .write(now, |tx| {
                 let value = f(tx)?;
                 crate::waiting::settle(tx, now)?;
+                #[cfg(test)]
+                {
+                    let mut fault = self.inner.fail_write_if.lock().map_err(internal)?;
+                    if fault.as_ref().is_some_and(|matches| matches(&tx.read())) {
+                        *fault = None;
+                        return Err(error(ErrorCode::Internal, "A test failed this write.").into());
+                    }
+                }
                 // All writer mutations pass this transaction boundary. A
                 // Continue stopping checks must not lose its next turn to
                 // any other admission path before it can reserve its run.
@@ -954,9 +1008,14 @@ impl CompanionHub {
         #[cfg(test)]
         self.inner.completed_writes.fetch_add(1, Ordering::Relaxed);
         self.inner.head.store(commit.head, Ordering::Release);
-        if commit.changed(crate::partial_reply::WATERMARK) {
-            db.read(|read| self.inner.partial_replies.lock().unwrap().committed(read))
-                .map_err(stored)?;
+        // Committed: what follows only passes it on, and a failure there
+        // must not report the write as failed to a caller who would then
+        // act as if it never happened.
+        if commit.changed(crate::partial_reply::WATERMARK)
+            && let Err(e) =
+                db.read(|read| self.inner.partial_replies.lock().unwrap().committed(read))
+        {
+            tracing::warn!(code = ?stored(e).code, "reading committed partial replies failed");
         }
         // Read where no transaction is open, as by pairing and the server.
         if let Some(name) = commit.events.iter().rev().find_map(|e| match &e.event {
@@ -984,26 +1043,41 @@ impl CompanionHub {
             self.wake_checks();
         }
         let credentials = self.inner.credentials.load(Ordering::Relaxed);
-        let mut subscribers = self.inner.subscribers.lock().map_err(internal)?;
+        let mut subscribers = self
+            .inner
+            .subscribers
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
         subscribers.retain(|s| s.sender.receiver_count() > 0);
         // Every subscriber shares one copy of each event and one read.
         let events: Vec<_> = commit.events.into_iter().map(Arc::new).collect();
         for event in &events {
             let _ = self.inner.reports.events.send(event.clone());
         }
-        db.read(|r| {
+        // One subscriber whose events can't be read is told nothing more of
+        // this write, which it sees as a gap; the others are still told.
+        let passed_on = db.read(|r| {
             for subscriber in subscribers.iter_mut() {
                 if let Some(current) = subscriber.current(r, credentials) {
                     for event in &events {
-                        if let Some(event) = Self::shown(r, &current, event, subscriber.agent)? {
-                            let _ = subscriber.sender.send(Outbound::Event(event));
+                        match Self::shown(r, &current, event, subscriber.agent) {
+                            Ok(Some(event)) => {
+                                let _ = subscriber.sender.send(Outbound::Event(event));
+                            }
+                            Ok(None) => {}
+                            Err(e) => {
+                                tracing::warn!(code = ?stored(e).code, "reading an event for a subscriber failed");
+                                break;
+                            }
                         }
                     }
                 }
             }
             Ok(())
-        })
-        .map_err(stored)?;
+        });
+        if let Err(e) = passed_on {
+            tracing::warn!(code = ?stored(e).code, "passing committed events on failed");
+        }
         Ok(commit.value)
     }
     pub(crate) fn live(&self, event: LiveEvent) {
@@ -1089,8 +1163,16 @@ impl CompanionHub {
             Ok(current)
         })
     }
-    /// The event as this caller may see it: withheld, whole, or listing only
-    /// the terminals it opened.
+    /// A cleanup review is for the person on a managing device, not an
+    /// agent or other transport that may be carrying an owner's credentials.
+    pub(crate) fn sees_cleanup(caller: &Caller, agent: bool) -> bool {
+        !agent
+            && caller.grants.admin
+            && caller.grants.tasks
+            && matches!(caller.principal, Principal::Device { .. })
+    }
+    /// The event as this caller may see it: withheld, whole, or stripped of
+    /// details reserved for other callers.
     fn shown(
         r: &store::Read<'_>,
         caller: &Caller,
@@ -1098,7 +1180,7 @@ impl CompanionHub {
         agent: bool,
     ) -> store::Result<Option<Arc<EventEnvelope>>> {
         if agent
-            && matches!(&envelope.event, Event::AttentionUpserted { item } if crate::report_inbox::is_inbox(item))
+            && matches!(&envelope.event, Event::AttentionUpserted { item } if item.schedule_digest || crate::report_inbox::is_inbox(item))
         {
             return Ok(None);
         }
@@ -1112,6 +1194,15 @@ impl CompanionHub {
                 envelope.event = Event::TerminalsChanged { terminals: own };
                 return Ok(Some(Arc::new(envelope)));
             }
+        }
+        if !Self::sees_cleanup(caller, agent)
+            && matches!(&envelope.event, Event::RunUpserted { run } if crate::history::has_cleanup(run))
+        {
+            let mut envelope = (**envelope).clone();
+            if let Event::RunUpserted { run } = &mut envelope.event {
+                crate::history::strip_cleanup(run);
+            }
+            return Ok(Some(Arc::new(envelope)));
         }
         Ok(Some(envelope.clone()))
     }
@@ -1129,6 +1220,11 @@ impl CompanionHub {
                     && matches!(caller.principal, Principal::Channel { .. }) =>
             {
                 return Ok(false);
+            }
+            Event::AttentionUpserted { item } if item.schedule_digest => {
+                return Ok(
+                    caller.grants.tasks && !matches!(caller.principal, Principal::Channel { .. })
+                );
             }
             // An agent's sign-in is for those who may manage accounts.
             Event::AttentionUpserted { item }
@@ -1182,15 +1278,36 @@ impl CompanionHub {
                         mode: TaskMode::Work,
                         availability: unavailable.clone(),
                         enforcement: "Work needs the permission bridge.".into(),
+                        update: None,
                     });
                 }
                 info.capabilities.computer_use_delegation = unavailable;
             }
+            crate::model_tools::advertise_helper_support(
+                &mut info,
+                self.inner.bridge.is_some(),
+                self.inner.sandboxes.as_deref(),
+            );
             infos.push(info);
         }
         let now = self.inner.clock.now();
         let transition = self.write(|tx| {
-            let stored = tx.read().get::<Vec<HarnessInfo>>("meta", "harnesses")?;
+            crate::model_tools::project_identities(
+                &mut infos,
+                &crate::model_tools::rules(&tx.read())?,
+            );
+            // Only an older version writes this slot, including after a
+            // rollback. Carry its limits forward once, then replace the
+            // cache atomically. An older program will probe afresh rather
+            // than trying to decode an agent it does not know.
+            let legacy = tx.read().get::<Vec<HarnessInfo>>("meta", "harnesses")?;
+            let replacing_legacy = legacy.is_some();
+            let stored = if replacing_legacy {
+                tx.delete("meta", "harnesses")?;
+                legacy
+            } else {
+                tx.read().get::<Vec<HarnessInfo>>("meta", crate::CATALOG)?
+            };
             crate::usage_limits::carry(&mut infos, stored.as_deref().unwrap_or_default(), now);
             let previous = tx
                 .read()
@@ -1204,8 +1321,8 @@ impl CompanionHub {
             let computer = self.computer_name(&tx.read())?;
             crate::sign_in_watch::catalog_seen(tx, &infos, &computer, asked_at, now)?;
             crate::agent_updates::catalog_seen(tx, &infos, now)?;
-            if stored.as_ref() != Some(&infos) {
-                tx.put("meta", "harnesses", &infos)?;
+            if replacing_legacy || stored.as_ref() != Some(&infos) {
+                tx.put("meta", crate::CATALOG, &infos)?;
                 tx.emit(Event::HarnessesChanged { harnesses: infos })?;
             }
             Ok(transition)
@@ -1255,6 +1372,28 @@ impl CompanionHub {
                         _ = shutdown.changed() => break,
                         _ = guard.notified() => {}
                     }
+                }
+            }
+        });
+        // Scheduled tasks: wakes for the next time due, and rests while
+        // there are none (docs/scheduled-tasks.md).
+        let weak = Arc::downgrade(&self.inner);
+        let mut shutdown = self.inner.shutdown.subscribe();
+        let schedules = self.inner.schedules.clone();
+        self.spawn(async move {
+            loop {
+                let Some(inner) = weak.upgrade() else { break };
+                let wait = (Self { inner }).schedules_once().await;
+                match wait {
+                    Some(wait) => tokio::select! {
+                        _ = shutdown.changed() => break,
+                        _ = tokio::time::sleep(wait) => {}
+                        _ = schedules.notified() => {}
+                    },
+                    None => tokio::select! {
+                        _ = shutdown.changed() => break,
+                        _ = schedules.notified() => {}
+                    },
                 }
             }
         });
@@ -1394,14 +1533,73 @@ impl CompanionHub {
         }
         if let Some(library) = &self.inner.library {
             let mut changes = library.changes();
+            let mut rescans = library.rescans();
             let weak = Arc::downgrade(&self.inner);
             let mut shutdown = self.inner.shutdown.subscribe();
             self.spawn(async move {
                 loop {
-                    tokio::select! { _ = shutdown.changed() => break, change = changes.recv() => { let Some(inner) = weak.upgrade() else { break }; let hub = Self { inner }; match change { Ok(c) => { let _ = hub.library_changed(c.root_id, &c.path, c.revision); }, Err(broadcast::error::RecvError::Lagged(_)) => { if let Some(library) = &hub.inner.library { let roots = library.roots().await; let _ = hub.write(|tx| { tx.put("meta", "library_roots", &roots)?; tx.emit(Event::LibraryRootsChanged { roots })?; Ok(()) }); } }, Err(_) => break } } }
+                    tokio::select! {
+                        _ = shutdown.changed() => break,
+                        change = changes.recv() => {
+                            let Some(inner) = weak.upgrade() else { break };
+                            let hub = Self { inner };
+                            match change {
+                                Ok(c) => {
+                                    let _ = hub.library_changed(c.root_id, &c.path, c.revision);
+                                }
+                                Err(broadcast::error::RecvError::Lagged(_)) => {
+                                    hub.library_missed_changes().await;
+                                }
+                                Err(_) => break,
+                            }
+                        }
+                        // The watcher itself missed changes, so they never
+                        // reached the feed above.
+                        missed = async {
+                            match rescans.as_mut() {
+                                Some(rescans) => rescans.changed().await,
+                                None => std::future::pending().await,
+                            }
+                        } => {
+                            if missed.is_err() {
+                                rescans = None;
+                                continue;
+                            }
+                            let Some(inner) = weak.upgrade() else { break };
+                            Self { inner }.library_missed_changes().await;
+                            // Overflows come in bursts: once a second is enough,
+                            // and any during the pause bring one more.
+                            tokio::select! {
+                                _ = shutdown.changed() => break,
+                                _ = tokio::time::sleep(Duration::from_secs(1)) => {}
+                            }
+                        }
+                    }
                 }
             });
         }
+    }
+    /// The Library missed changes: phones get its folders again, and an
+    /// empty-path change for each folder has them list what they show again.
+    async fn library_missed_changes(&self) {
+        let Some(library) = &self.inner.library else {
+            return;
+        };
+        let roots = library.roots().await;
+        let _ = self.write(|tx| {
+            tx.put("meta", "library_roots", &roots)?;
+            for root in &roots {
+                tx.emit(Event::LibraryFileChanged {
+                    root_id: root.root_id,
+                    path: String::new(),
+                    revision: None,
+                })?;
+            }
+            tx.emit(Event::LibraryRootsChanged {
+                roots: roots.clone(),
+            })?;
+            Ok(())
+        });
     }
     /// Stop background work and revoke managed input before process shutdown.
     pub async fn shutdown(&self) -> Result<(), ProtocolError> {
@@ -1437,15 +1635,25 @@ impl CompanionHub {
                 let _ = terminal.close(info.terminal_id).await;
             }
         }
+        // All turns are stopped together within one 5-second allowance, and
+        // the background jobs share one 35-second allowance: waiting for each
+        // in turn let a few slow ones hold shutdown for minutes.
+        let mut stopping = tokio::task::JoinSet::new();
         for control in controls {
-            let _ = tokio::time::timeout(Duration::from_secs(5), control.shutdown()).await;
+            stopping.spawn(async move {
+                let _ = control.shutdown().await;
+            });
         }
+        let _ = tokio::time::timeout(Duration::from_secs(5), async {
+            while stopping.join_next().await.is_some() {}
+        })
+        .await;
+        stopping.abort_all();
+        while stopping.join_next().await.is_some() {}
         let jobs = std::mem::take(&mut *self.inner.jobs.lock().map_err(internal)?);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(35);
         for mut job in jobs {
-            if tokio::time::timeout(Duration::from_secs(35), &mut job)
-                .await
-                .is_err()
-            {
+            if tokio::time::timeout_at(deadline, &mut job).await.is_err() {
                 job.abort();
                 let _ = job.await;
             }
@@ -1616,6 +1824,12 @@ impl Hub for CompanionHub {
     async fn waiting_pairing(&self, c: &Caller) -> Result<Option<PairingPrompt>, ProtocolError> {
         self.pairing_prompt(c)
     }
+    async fn pairing_window(&self, c: &Caller) -> Result<Option<(Timestamp, bool)>, ProtocolError> {
+        self.open_window(c)
+    }
+    async fn agent_drives_screen(&self) -> bool {
+        self.agent_holds_input().await
+    }
     async fn answer_pairing(
         &self,
         c: &Caller,
@@ -1659,8 +1873,7 @@ impl Hub for CompanionHub {
         self.link_outcome(kind, code)
     }
     async fn submit(&self, c: &Caller, e: CommandEnvelope) -> CommandReceipt {
-        let _person = PersonsCommand::new(self, e.command_id);
-        self.admit(c, e).await
+        self.submit_received(c, e, self.inner.clock.now()).await
     }
     async fn submit_received(
         &self,
@@ -1669,7 +1882,17 @@ impl Hub for CompanionHub {
         received: Timestamp,
     ) -> CommandReceipt {
         let _person = PersonsCommand::new(self, e.command_id);
-        self.admit_received(c, e, received, None).await
+        self.admit_with_context(
+            c,
+            e,
+            received,
+            None,
+            crate::commands::AdmissionContext {
+                started_by: ports::RunStarter::Person,
+                ..Default::default()
+            },
+        )
+        .await
     }
     async fn reject_command(
         &self,
@@ -1677,8 +1900,14 @@ impl Hub for CompanionHub {
         e: CommandEnvelope,
         error: ProtocolError,
     ) -> CommandReceipt {
-        self.admit_received(c, e, self.inner.clock.now(), Some(error))
-            .await
+        self.admit_with_context(
+            c,
+            e,
+            self.inner.clock.now(),
+            Some(error),
+            Default::default(),
+        )
+        .await
     }
     async fn query(&self, c: &Caller, q: Query) -> Result<QueryData, ProtocolError> {
         self.query_impl(c, q).await
@@ -1688,6 +1917,9 @@ impl Hub for CompanionHub {
     }
     async fn agent_refusal(&self, command: &protocol::Command) -> Option<ProtocolError> {
         self.refusal_for_agent(command).await
+    }
+    async fn person_only_place(&self, command: &protocol::Command) -> Option<&'static str> {
+        self.templates_refusal(command).await
     }
     async fn subscribe(
         &self,
@@ -1749,6 +1981,23 @@ impl Hub for CompanionHub {
         types: bool,
     ) -> Result<Option<protocol::alerts::Alert>, ProtocolError> {
         self.alert_for(caller, attention_id, types)
+    }
+    async fn open_alerts_with_digest(
+        &self,
+        caller: &Caller,
+        types: bool,
+        schedule_digest: bool,
+    ) -> Result<(Vec<protocol::alerts::Alert>, u64), ProtocolError> {
+        self.alerts_open_for(caller, types, schedule_digest)
+    }
+    async fn alert_with_digest(
+        &self,
+        caller: &Caller,
+        attention_id: AttentionId,
+        types: bool,
+        schedule_digest: bool,
+    ) -> Result<Option<protocol::alerts::Alert>, ProtocolError> {
+        self.alert_for_watcher(caller, attention_id, types, schedule_digest)
     }
     async fn alerts_handled(
         &self,

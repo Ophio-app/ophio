@@ -20,13 +20,13 @@ import { refusalWord } from "../../design/approvalWords";
 import type { Approval, ApprovalAction, Command, HostCapabilities, Task } from "../../protocol/types";
 
 /** The feature a computer advertises once it takes `switch_to_work` and sends `Approval.actions`. */
-export const SWITCH_TO_WORK = "switch_to_work_v1";
+const SWITCH_TO_WORK = "switch_to_work_v1";
 
 export function switchesToWork(capabilities: HostCapabilities | null | undefined): boolean {
   return !!capabilities?.features.includes(SWITCH_TO_WORK);
 }
 
-export interface Way {
+interface Way {
   action: ApprovalAction;
   /** The button's words. */
   label: string;
@@ -34,7 +34,7 @@ export interface Way {
   primary: boolean;
 }
 
-export interface Ways {
+interface Ways {
   ways: Way[];
   /** One plain line under the buttons, when what a button does needs saying. */
   note: string | null;

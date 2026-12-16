@@ -85,10 +85,9 @@ function hunks(base: string, next: string): Hunk[] {
 export type MergePart =
   | { kind: "same"; lines: string[] }
   | { kind: "overlap"; mine: string[]; theirs: string[] };
-const OURS = "<<<<<<< Draft on this device",
-  SPLIT = "=======",
-  THEIRS = ">>>>>>> Now on the computer";
-const markerLine = new RegExp(`^(${OURS}|${SPLIT}|${THEIRS})\\r?$`, "gm");
+const computerMarkers = ["<<<<<<< Draft on this device", "=======", ">>>>>>> Now on the computer"] as const;
+const paneMarkers = ["<<<<<<< Edit from this pane", "======= Between pane edits", ">>>>>>> Draft shared by the panes"] as const;
+const markerLine = new RegExp(`^(${[...computerMarkers, ...paneMarkers].join("|")})\\r?$`, "gm");
 function markerCounts(text: string): Map<string, number> {
   const counts = new Map<string, number>();
   for (const [, line] of text.matchAll(markerLine))
@@ -102,8 +101,14 @@ function markerCounts(text: string): Map<string, number> {
 export function mergeMarkersLeft(text: string, base: string, marked: boolean): boolean {
   const had = markerCounts(base);
   for (const [line, n] of markerCounts(text))
-    if ((marked || line !== SPLIT) && n > (had.get(line) ?? 0)) return true;
+    if ((marked || line !== computerMarkers[1]) && n > (had.get(line) ?? 0)) return true;
   return false;
+}
+
+export function paneMarkersLeft(text: string, base: string): boolean {
+  if (!paneMarkers.some((line) => text.includes(line))) return false;
+  const found = markerCounts(text), had = markerCounts(base);
+  return paneMarkers.some((line) => (found.get(line) ?? 0) > (had.get(line) ?? 0));
 }
 /** What to keep of one overlap. `hand` keeps both sides between markers. */
 export type Keep = "mine" | "theirs" | "both" | "hand";
@@ -180,7 +185,9 @@ export function mergeParts(
 export function resolveMerge(
   parts: readonly MergePart[],
   keep: readonly (Keep | undefined)[],
+  source: "computer" | "panes" = "computer",
 ): string {
+  const markers = source === "computer" ? computerMarkers : paneMarkers;
   let n = 0;
   return parts
     .flatMap((part) => {
@@ -193,11 +200,11 @@ export function resolveMerge(
           : k === "both"
             ? [...part.mine, ...part.theirs]
             : [
-                "<<<<<<< Draft on this device",
+                markers[0],
                 ...part.mine,
-                "=======",
+                markers[1],
                 ...part.theirs,
-                ">>>>>>> Now on the computer",
+                markers[2],
               ];
     })
     .join("\n");

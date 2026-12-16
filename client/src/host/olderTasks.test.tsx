@@ -197,6 +197,19 @@ it("a computer from before task history is never asked for it", async () => {
   expect(link.queried("run")).toEqual([]);
 });
 
+it("a receipt stops saying it is reading a run once the phone goes offline mid-read", async () => {
+  app.session.state.set((s) => applyTaskRecords(s, records(one)));
+  const runId = "0192f7a1-0000-7000-8000-00000000e998";
+  view(<Receipt route={{ screen: "receipt", taskId: one.task.task_id, runId }} />, { screen: "receipt", taskId: one.task.task_id, runId });
+  await flush();
+  expect(screen.getByText("Reading this run…")).toBeTruthy();
+  act(() => app.session.link.set({ state: "idle" }));
+  await flush();
+  expect(screen.queryByText("Reading this run…")).toBeNull();
+  // Offline, the phone can't tell whether the computer has the run.
+  expect(screen.queryByText("This run isn’t in the computer’s available records.")).toBeNull();
+});
+
 const earlier = { ...one.run, run_id: "0192f7a1-0000-7000-8000-00000000e999", admitted_at: 1 };
 const note = (seq: number, run_id: string): TimelineItem => ({ seq, at: seq, run_id, item: { kind: "note", text: `Step ${seq}` } });
 

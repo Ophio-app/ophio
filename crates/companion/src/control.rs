@@ -4,6 +4,7 @@ use crate::{
     error::invalid,
     person_only,
     server::{ServerDeps, current_caller},
+    started::Origin,
     wire::{self, Wire},
 };
 use axum::extract::ws::Message;
@@ -194,6 +195,23 @@ pub(crate) async fn routed_query(
     }
 }
 
+/// Why a request that only the person may make, `what`, is refused from
+/// `origin`: always from an agent or a program Ophio started, and from the
+/// person's own terminal while an agent holds a display's input, since the
+/// agent could be the one typing there.
+async fn person_only_refusal(
+    deps: &ServerDeps,
+    origin: Origin,
+    what: Option<&'static str>,
+) -> Option<ProtocolError> {
+    let what = what?;
+    if origin.needs_person_only_guard() {
+        return Some(person_only::refusal(what, origin));
+    }
+    (origin == Origin::Owner && deps.hub.agent_drives_screen().await)
+        .then(|| person_only::screen_refusal(what))
+}
+
 /// The event pump never waits for the socket or the command receiver. A full
 /// queue closes with a typed resubscription cursor rather than losing events.
 /// Replies wait their turn instead: a phone that asks many things at once while
@@ -204,9 +222,12 @@ pub(crate) async fn run(
     deps: &ServerDeps,
     caller: Caller,
     shutdown: &CancellationToken,
-    local: bool,
-    started: bool,
+    origin: Origin,
 ) -> Result<()> {
+    let local = origin.is_local();
+    let started = origin.is_started();
+    let person_only_guard = origin.needs_person_only_guard();
+    let screen_guard = origin == Origin::Owner;
     let (priority, mut urgent) = mpsc::channel::<Message>(32);
     let (requests, mut pending) = mpsc::channel::<Request>(REQUEST_QUEUE);
     let commands = PendingCommands::default();
@@ -261,12 +282,29 @@ pub(crate) async fn run(
                     && let Message::Text(text) = &message
                     && let Ok(request) = serde_json::from_str::<crate::local::OwnerRequest>(text)
                 {
-                    if started && let Some(what) = person_only::owner_request(&request) {
-                        return Err(person_only::refusal(what).into());
+                    let what = person_only::owner_request(&request)
+                        // Quitting stays the person's way out.
+                        .filter(|_| {
+                            person_only_guard
+                                || !matches!(request, crate::local::OwnerRequest::Quit)
+                        });
+                    if let Some(refused) = person_only_refusal(deps, origin, what).await {
+                        return Err(refused.into());
                     }
                     let response = match request {
                         crate::local::OwnerRequest::OpenPairing => {
-                            crate::local::OwnerResponse::PairingOffer(deps.pairing_offer().await?)
+                            // Replacing a window may end the person's pairing.
+                            let what = "replace a pairing window that is already open";
+                            let agent = if person_only_guard {
+                                Some(person_only::refusal(what, origin))
+                            } else if screen_guard && deps.hub.agent_drives_screen().await {
+                                Some(person_only::screen_refusal(what))
+                            } else {
+                                None
+                            };
+                            crate::local::OwnerResponse::PairingOffer(
+                                deps.open_pairing(agent).await?,
+                            )
                         }
                         crate::local::OwnerRequest::WaitingPairing => {
                             crate::local::OwnerResponse::PairingWaiting(
@@ -326,28 +364,38 @@ pub(crate) async fn run(
                 }
                 let caller = current_caller(deps, &caller).await?;
                 let frame: ClientFrame = wire::parse(message)?;
+                // Some commands are the person's alone; others only where
+                // they write, such as their templates folder.
+                let person_only_command = match &frame {
+                    ClientFrame::Command(command) if person_only_guard || screen_guard => {
+                        let what = match person_only::command(&command.body) {
+                            Some(what) => Some(what),
+                            None => deps.hub.person_only_place(&command.body).await,
+                        };
+                        person_only_refusal(deps, origin, what).await
+                    }
+                    _ => None,
+                };
+                let person_only_query = match &frame {
+                    ClientFrame::Query(query) => {
+                        person_only_refusal(deps, origin, person_only::query(&query.query)).await
+                    }
+                    _ => None,
+                };
                 let response = match frame {
-                    ClientFrame::Command(command)
-                        if started && person_only::command(&command.body).is_some() =>
-                    {
+                    ClientFrame::Command(command) if person_only_command.is_some() => {
                         Some(ServerFrame::Receipt(CommandReceipt {
                             command_id: command.command_id,
                             status: ReceiptStatus::Rejected,
                             seq: None,
                             result: None,
-                            error: Some(person_only::refusal(
-                                person_only::command(&command.body).expect("checked command"),
-                            )),
+                            error: person_only_command,
                         }))
                     }
-                    ClientFrame::Query(query)
-                        if started && person_only::query(&query.query).is_some() =>
-                    {
+                    ClientFrame::Query(query) if person_only_query.is_some() => {
                         Some(ServerFrame::QueryResult(QueryResult {
                             query_id: query.query_id,
-                            result: Err(person_only::refusal(
-                                person_only::query(&query.query).expect("checked query"),
-                            )),
+                            result: Err(person_only_query.expect("checked query")),
                         }))
                     }
                     ClientFrame::Command(command)
@@ -390,7 +438,14 @@ pub(crate) async fn run(
                         lease_id,
                         generation,
                     } => {
-                        deps.hub.renew_lease(&caller, lease_id, generation).await?;
+                        match deps.hub.renew_lease(&caller, lease_id, generation).await {
+                            // Renewals have no reply. The lease is still refused and
+                            // input is checked separately, but a stale heartbeat
+                            // must not drop unrelated requests on this connection.
+                            Ok(()) => {}
+                            Err(error) if error.code == ErrorCode::Expired => {}
+                            Err(error) => return Err(error.into()),
+                        }
                         None
                     }
                     ClientFrame::Subscribe(request) => {
@@ -403,16 +458,8 @@ pub(crate) async fn run(
                         let events = events.clone();
                         let failure = failure.clone();
                         subscription = Some(AbortTask(tokio::spawn(async move {
-                            if let Err(error) = event_pump(
-                                &deps,
-                                &caller,
-                                request.after_seq,
-                                current,
-                                events,
-                                started,
-                                request.account_items,
-                            )
-                            .await
+                            if let Err(error) =
+                                event_pump(&deps, &caller, request, current, events, started).await
                             {
                                 failure.send_replace(Some((current, error.protocol())));
                             }
@@ -551,17 +598,21 @@ fn event_feed(started: bool) -> EventFeed {
 async fn event_pump(
     deps: &ServerDeps,
     caller: &Caller,
-    mut after: Option<u64>,
+    request: protocol::Subscribe,
     generation: u64,
     output: mpsc::Sender<EventFrame>,
     started: bool,
-    account_items: bool,
 ) -> Result<()> {
-    // An app that doesn't show an agent's sign-in notice would count it
-    // without showing it: it isn't sent.
-    let sent = |event: &protocol::EventEnvelope| {
-        account_items
-            || !matches!(&event.event, protocol::Event::AttentionUpserted { item } if item.account_id.is_some())
+    let mut after = request.after_seq;
+    // Older apps can't open these notices and shouldn't count them either.
+    let sent = |event: &protocol::EventEnvelope| match &event.event {
+        protocol::Event::AttentionUpserted { item } if item.schedule_digest => {
+            request.schedule_digest && !started
+        }
+        protocol::Event::AttentionUpserted { item } if item.account_id.is_some() => {
+            request.account_items
+        }
+        _ => true,
     };
     let emit = |frame| {
         output

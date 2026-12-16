@@ -95,23 +95,3 @@ export class TileModel {
     return rects;
   }
 }
-
-export function blitRgba(
-  buffer: Uint8ClampedArray,
-  width: number,
-  rect: TileRect,
-  pixels: Uint8ClampedArray,
-): void {
-  if (
-    pixels.length !== rect.width * rect.height * 4 ||
-    (rect.y + rect.height) * width * 4 > buffer.length ||
-    rect.x + rect.width > width
-  )
-    throw new FrameError("Invalid decoded tile size.");
-  for (let row = 0; row < rect.height; row++) {
-    buffer.set(
-      pixels.subarray(row * rect.width * 4, (row + 1) * rect.width * 4),
-      ((rect.y + row) * width + rect.x) * 4,
-    );
-  }
-}

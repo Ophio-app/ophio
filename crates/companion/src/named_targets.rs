@@ -95,6 +95,8 @@ impl HarnessAdapter for NamedTarget {
                 reason: "Sign-in is not checked for an unsupported agent".into(),
             },
             models: Vec::new(),
+            model_identities: Default::default(),
+            helper_support: None,
             efforts: Vec::new(),
             modes: Vec::new(),
             catalog: None,

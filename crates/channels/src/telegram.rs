@@ -1,7 +1,10 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::{
     BotToken, ChannelState, Endpoints, Error, Result,
-    core::{ChatIo, Core, Incoming, Message, Route, escape_html, person_name, split_message},
+    core::{
+        Button, ChatIo, Core, Incoming, Message, Route, escape_html, person_name, split_message,
+    },
+    delivery::{Deliveries, Part, PartTransport},
     http::{Http, Pace, backoff},
     recovery::{Failure, Scope, Status, skip_refused},
 };
@@ -18,10 +21,14 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) struct Telegram {
     http: Http,
+    deliveries: Deliveries,
 }
 impl Telegram {
     pub(crate) fn new(http: Http) -> Self {
-        Self { http }
+        Self {
+            http,
+            deliveries: Deliveries::default(),
+        }
     }
     /// Telegram limits a bot per chat, so a chat's calls wait only for that
     /// chat's limit. Calls about the bot itself have no chat.
@@ -42,33 +49,67 @@ impl Telegram {
     }
     async fn deliver(&self, chat: &str, id: Option<&str>, message: Message) -> Result<String> {
         let chunks = split_message(&message.text, 4096);
-        let mut first = None;
-        for (index, chunk) in chunks.iter().enumerate() {
-            let mut body = json!({"chat_id":chat,"text":escape_html(chunk),"parse_mode":"HTML","link_preview_options":{"is_disabled":true}});
-            if let Some(thread) = &message.thread {
+        let thread = message.thread.as_deref();
+        self.deliveries
+            .deliver(
+                chat,
+                id,
+                thread,
+                chunks,
+                &TelegramReply {
+                    telegram: self,
+                    chat,
+                    thread,
+                    buttons: &message.buttons,
+                },
+            )
+            .await
+    }
+}
+
+struct TelegramReply<'a> {
+    telegram: &'a Telegram,
+    chat: &'a str,
+    thread: Option<&'a str>,
+    buttons: &'a [Button],
+}
+impl PartTransport for TelegramReply<'_> {
+    async fn write(&self, part: Part<'_>) -> Result<Option<String>> {
+        let chat = self.chat;
+        let (id, first, text) = match part {
+            Part::Write { id, first, text } => (id, first, text),
+            Part::Delete(id) => {
+                self.telegram
+                    .call(
+                        "deleteMessage",
+                        Some(chat),
+                        Pace::Wait,
+                        json!({"chat_id":chat,"message_id":id}),
+                    )
+                    .await?;
+                return Ok(None);
+            }
+        };
+        let mut body = json!({"chat_id":chat,"text":escape_html(text),"parse_mode":"HTML","link_preview_options":{"is_disabled":true}});
+        // Controls belong on the first message, whose ID is persisted.
+        body["reply_markup"] = json!({"inline_keyboard": if first {vec![self.buttons.iter().map(|b|json!({"text":b.label,"callback_data":b.data})).collect::<Vec<_>>()]}else{Vec::new()}});
+        let pace = if first { Pace::Yield } else { Pace::Wait };
+        if let Some(id) = id {
+            body["message_id"] = json!(id);
+            self.telegram
+                .call("editMessageText", Some(chat), pace, body)
+                .await?;
+            Ok(None)
+        } else {
+            if let Some(thread) = self.thread {
                 body["message_thread_id"] = json!(thread);
             }
-            // Put controls on the first message, whose ID is persisted. Effects
-            // are not truncated and all chunks must send before state advances.
-            body["reply_markup"] = json!({"inline_keyboard": if index==0 {vec![message.buttons.iter().map(|b|json!({"text":b.label,"callback_data":b.data})).collect::<Vec<_>>()]}else{Vec::new()}});
-            // The rest of a message already partly posted follows it rather
-            // than give way, so a retry never posts its first part twice.
-            let pace = if index == 0 { Pace::Yield } else { Pace::Wait };
-            let result = if index == 0 && id.is_some() {
-                body["message_id"] = json!(id);
-                self.call("editMessageText", Some(chat), pace, body).await?
-            } else {
-                self.call("sendMessage", Some(chat), pace, body).await?
-            };
-            if index == 0 {
-                first = Some(
-                    id.map(str::to_owned)
-                        .or_else(|| result["message_id"].as_i64().map(|id| id.to_string()))
-                        .ok_or(Error::PlatformProtocol)?,
-                );
-            }
+            let result = self
+                .telegram
+                .call("sendMessage", Some(chat), pace, body)
+                .await?;
+            Ok(result["message_id"].as_i64().map(|id| id.to_string()))
         }
-        first.ok_or(Error::PlatformProtocol)
     }
 }
 #[async_trait]
@@ -324,8 +365,12 @@ pub(crate) fn decode(update: &Value, bot: &str, username: &str) -> Option<Incomi
         reply: message["reply_to_message"]["message_id"]
             .as_i64()
             .map(|id| id.to_string()),
+        // Telegram also gives a reply in a private chat or an ordinary group
+        // the id of its reply chain, and refuses a message sent to that id
+        // ("message thread not found"). Only a forum topic is a thread here.
         thread: message["message_thread_id"]
             .as_i64()
+            .filter(|_| message["is_topic_message"].as_bool() == Some(true))
             .map(|id| id.to_string()),
         action,
         explicit_answer: false,

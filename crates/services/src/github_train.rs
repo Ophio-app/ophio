@@ -643,9 +643,13 @@ pub(crate) async fn head_of(
     path: &str,
     branch: &str,
 ) -> Result<String, ProtocolError> {
-    let answer: Value = (gh.rest(Method::Get, &format!("{path}/git/ref/heads/{branch}"), None))
-        .await
-        .map_err(github_error)?;
+    let answer: Value = (gh.rest(
+        Method::Get,
+        &format!("{path}/git/ref/heads/{}", crate::github::segment(branch)),
+        None,
+    ))
+    .await
+    .map_err(github_error)?;
     answer["object"]["sha"]
         .as_str()
         .map(str::to_owned)
@@ -665,7 +669,7 @@ pub(crate) async fn behind_by(
 ) -> Result<Option<u64>, ProtocolError> {
     let answer: Value = (gh.rest(
         Method::Get,
-        &format!("{path}/compare/{branch}...{head}"),
+        &format!("{path}/compare/{}...{head}", crate::github::segment(branch)),
         None,
     ))
     .await

@@ -324,19 +324,45 @@ class RoutingTests(unittest.TestCase):
         cls.workflow = yaml.load((HERE.parents[1] / ".github/workflows/checks.yml").read_text(encoding="utf-8"),
                                  Loader=yaml.BaseLoader)
 
-    def evaluate(self, expression, *, ref="main", head="", override="", windows="off"):
+    # The private development repository's numeric id, as the workflow pins it.
+    REPOSITORY_ID = "1391009005"
+
+    def evaluate(self, expression, *, ref="main", head="", override="", windows="off", private=True,
+                 repository_id=REPOSITORY_ID, event="push", pull_from="owner/repository", stages="linux"):
         # Evaluate this workflow's boolean/string expressions from the YAML,
-        # including short-circuiting and JSON array results.
+        # including short-circuiting and JSON array results. The defaults
+        # describe a push to the private development repository.
         expression = expression.removeprefix("${{").removesuffix("}}").strip()
         expression = expression.replace("&&", " and ").replace("||", " or ")
         expression = re.sub(r"!(?!=)", " not ", expression).strip()
+        pull = SimpleNamespace(head=SimpleNamespace(repo=SimpleNamespace(full_name=pull_from)))
         return eval(expression, {"__builtins__": {}}, {
+            "true": True,
+            "false": False,
             "startsWith": lambda value, prefix: value.lower().startswith(prefix.lower()),
             "fromJSON": json.loads,
-            "github": SimpleNamespace(head_ref=head, ref_name=ref),
+            "github": SimpleNamespace(
+                head_ref=head, ref_name=ref, event_name=event, repository="owner/repository",
+                repository_id=repository_id,
+                event=SimpleNamespace(repository=SimpleNamespace(private=private), pull_request=pull),
+            ),
+            "needs": SimpleNamespace(plan=SimpleNamespace(outputs=SimpleNamespace(stages=stages))),
             "vars": SimpleNamespace(CI_LINUX_RUNS_ON=override, CI_WINDOWS_RUNS_ON=windows),
             "runner": SimpleNamespace(environment="self-hosted"),
         })
+
+    def test_jobs_run_only_for_the_private_repository_and_its_own_branches(self):
+        # Self-hosted runners must never pick up a public export's, another
+        # repository's or a fork's jobs.
+        for name, job in self.workflow["jobs"].items():
+            with self.subTest(job=name):
+                self.assertIn("if", job)
+                self.assertTrue(self.evaluate(job["if"], windows="windows-2025"))
+                self.assertTrue(self.evaluate(job["if"], windows="windows-2025", event="pull_request"))
+                for context in ({"private": False}, {"repository_id": "1"},
+                                {"event": "pull_request", "pull_from": "someone/fork"}):
+                    with self.subTest(**context):
+                        self.assertFalse(self.evaluate(job["if"], windows="windows-2025", **context))
 
     def test_push_filter_and_runner_selection(self):
         self.assertIn("report/**", self.workflow["on"]["push"]["branches"])

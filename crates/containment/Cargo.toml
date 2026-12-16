@@ -28,7 +28,7 @@ libc = "0.2"
 windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_System_IO", "Win32_System_SystemServices", "Win32_System_JobObjects", "Win32_System_Threading", "Win32_System_Diagnostics_ToolHelp", "Win32_System_Memory", "Win32_Security"] }
 
 [dev-dependencies]
+async-trait.workspace = true
 tokio = { version = "1.53", features = ["test-util"] }
 tempfile = "3.23.0"
-protocol.workspace = true
 test-support = { path = "../test-support" }

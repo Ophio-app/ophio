@@ -53,3 +53,25 @@ it("shows the connection fallback on To-Do before this phone has heard its compu
   expect(screen.queryByText("Uncached To-Do content")).toBeNull();
   ui.retire(); session.stop();
 });
+
+it("points a permission-blocked connection to Android Settings, without claiming to retry by itself", async () => {
+  localStorage.clear();
+  const platform = createSimPlatform();
+  const open = vi.fn(async () => {});
+  platform.openLocalNetworkSettings = open;
+  const profile = (await platform.profiles())[0]!;
+  const session = new HostSession(profile.profileId, platform.control(profile.profileId));
+  const ui = new UiStore(profile.profileId);
+  const app: App = { platform, profile, profiles: [profile], session, ui,
+    switchTo() {}, pairAnother() {}, async rename() {}, async forget() {} };
+  const route = { screen: "work" } as const;
+  session.link.set({ state: "failed", reason: "local_network_permission", detail: "Local network access was not granted." });
+  render(<AppProvider app={app}><RouteProvider value={{ tab: "work", depth: 0, active: true, route }}>
+    <ColdStartOffline route={route}><p>Uncached tasks</p></ColdStartOffline>
+  </RouteProvider></AppProvider>);
+  expect(screen.getByText(/In Android Settings, open Permissions/)).toBeTruthy();
+  expect(screen.queryByText(/keeps trying by itself/)).toBeNull();
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Open Android Settings" })); });
+  expect(open).toHaveBeenCalledOnce();
+  ui.retire(); session.stop();
+});

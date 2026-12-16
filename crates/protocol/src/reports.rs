@@ -51,6 +51,11 @@ pub const PHONE_TRAIL_MS: i64 = 10 * 60 * 1000;
 pub const COMPUTER_TRAIL_MS: i64 = 30 * 60 * 1000;
 /// Longest code, route, name or other identifier a report carries.
 pub const MAX_REPORT_CODE: usize = 160;
+/// [`scrub`] reads at most this many characters of a message. Its result is
+/// [`MAX_REPORT_CODE`] characters long at most, so the rest of a longer
+/// message, which another computer could make as long as it liked, only cost
+/// time.
+pub const MAX_SCRUB_INPUT: usize = 1024;
 /// The most stack frames an error carries.
 pub const MAX_FRAMES: usize = 40;
 /// This file's path as the compiler named it, after `--remap-path-prefix`.
@@ -1385,10 +1390,30 @@ pub enum ReleaseState {
 /// `<email>` and runs of five or more digits `<n>`. The phone does the same
 /// in `client/src/diagnostics/scrub.ts`; both are checked against the same
 /// cases.
+///
+/// Only the first [`MAX_SCRUB_INPUT`] characters are read, and a longer text
+/// always ends in `…`. What is read gives the same start as reading it all
+/// would, without the word the cut runs through, and a quote that closes
+/// after the cut hides everything from its start.
 pub fn scrub(text: &str) -> Option<String> {
+    let (read, rest) = match text.char_indices().nth(MAX_SCRUB_INPUT) {
+        Some((end, _)) => text.split_at(end),
+        None => (text, ""),
+    };
+    let cut = !rest.is_empty();
+    // The kinds of closing quote that come after the cut.
+    let past: Vec<char> = ['"', '\'', '`', '”', '’']
+        .into_iter()
+        .filter(|&q| rest.contains(q))
+        .collect();
+    let chars: Vec<char> = read.chars().collect();
+    // Where the next closing quote of each kind is, from the last search on.
+    // Searches only move forward, so the text is read once for each kind.
+    let mut closes: Vec<(char, Option<usize>)> = Vec::new();
     let mut out = String::new();
-    let mut chars = text.chars().peekable();
-    while let Some(c) = chars.next() {
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
         match c {
             '"' | '\'' | '`' | '“' | '‘' => {
                 let close = match c {
@@ -1396,34 +1421,60 @@ pub fn scrub(text: &str) -> Option<String> {
                     '‘' => '’',
                     other => other,
                 };
-                // A lone apostrophe, as in "can't", isn't a quote.
-                let rest: String = chars.clone().collect();
-                if let Some(end) = rest.find(close) {
-                    out.push_str("\"…\"");
-                    for _ in 0..rest[..end].chars().count() + 1 {
-                        chars.next();
+                let slot = closes.iter().position(|&(k, _)| k == close);
+                let end = match slot.map(|s| closes[s].1) {
+                    Some(known) if known.is_none_or(|at| at > i) => known,
+                    _ => {
+                        let at = chars[i + 1..]
+                            .iter()
+                            .position(|&n| n == close)
+                            .map(|p| p + i + 1);
+                        match slot {
+                            Some(s) => closes[s].1 = at,
+                            None => closes.push((close, at)),
+                        }
+                        at
                     }
+                };
+                if let Some(end) = end {
+                    out.push_str("\"…\"");
+                    i = end;
+                } else if past.contains(&close) {
+                    // It closes past the cut.
+                    out.push_str("\"…\"");
+                    break;
                 } else {
+                    // A lone apostrophe, as in "can't", isn't a quote.
                     out.push(c);
                 }
             }
             c if c.is_whitespace() => out.push(' '),
             _ => {
-                let mut word = String::from(c);
-                while let Some(&n) = chars.peek() {
-                    if n.is_whitespace() || matches!(n, '"' | '`' | '“' | '‘') {
-                        break;
-                    }
-                    word.push(n);
-                    chars.next();
+                let start = i;
+                while i + 1 < chars.len() && !ends_word(chars[i + 1]) {
+                    i += 1;
                 }
+                if i + 1 == chars.len() && rest.chars().next().is_some_and(|n| !ends_word(n)) {
+                    // Half a word may not show what the whole one is.
+                    break;
+                }
+                let word: String = chars[start..=i].iter().collect();
                 out.push_str(&scrub_word(&word));
             }
         }
+        i += 1;
     }
     let out = out.split_whitespace().collect::<Vec<_>>().join(" ");
+    if cut {
+        let kept = out.chars().take(MAX_REPORT_CODE).collect::<String>();
+        return Some(format!("{kept}…"));
+    }
     let out = crate::alerts::cut(&out, MAX_REPORT_CODE);
     (!out.is_empty()).then_some(out)
+}
+
+fn ends_word(c: char) -> bool {
+    c.is_whitespace() || matches!(c, '"' | '`' | '“' | '‘')
 }
 
 /// A build id as installed, such as a commit's short hash: kept whole when
@@ -1563,6 +1614,35 @@ mod tests {
         for (input, want) in cases {
             assert_eq!(scrub(&input), want, "{input}");
         }
+    }
+
+    #[test]
+    fn scrub_reads_only_the_start_of_a_long_message() {
+        // Another computer can send a message of any length. Each of these
+        // once took minutes.
+        let started = std::time::Instant::now();
+        for text in [
+            "“".repeat(300_000),
+            format!("{}a", ".".repeat(300_000)),
+            "\"".repeat(300_000),
+            format!("{}a", "x".repeat(300_000)),
+        ] {
+            let out = scrub(&text).unwrap();
+            assert!(out.chars().count() <= MAX_REPORT_CODE + 1, "{out}");
+            assert!(out.ends_with('…'), "{out}");
+        }
+        assert!(started.elapsed() < std::time::Duration::from_secs(2));
+        // An opening quote that never closes stays as it is.
+        assert_eq!(
+            scrub(&"“".repeat(300_000)),
+            Some(format!("{}…", "“".repeat(MAX_REPORT_CODE)))
+        );
+        // Up to the limit, nothing changes.
+        let words = "word ".repeat(MAX_SCRUB_INPUT / 5);
+        assert_eq!(
+            scrub(&words),
+            Some(crate::alerts::cut(words.trim_end(), MAX_REPORT_CODE))
+        );
     }
 
     #[test]

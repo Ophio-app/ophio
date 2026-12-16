@@ -54,12 +54,14 @@ impl Fixture {
             home: false,
         };
         let task = Task {
+            goal: None,
             checking: None,
             task_id,
             project_id,
             kind,
             origin: None,
             from_chat: None,
+            instructions_from_person: false,
             mode,
             title: "Improve the app".into(),
             state: TaskState::Dispatching,
@@ -72,6 +74,7 @@ impl Fixture {
             start: None,
             browser: false,
             conversation: false,
+            continued_from: None,
             access: None,
             access_blocked: None,
             github: None,
@@ -88,6 +91,7 @@ impl Fixture {
             attention_count: 0,
             status_line: None,
             notify_done: false,
+            repeat_offer: None,
         };
         let run = Run {
             chat_handover: None,
@@ -119,6 +123,8 @@ impl Fixture {
             mode: Some(mode),
             revisions: None,
             follow_up: None,
+            reported: Vec::new(),
+            chat_report: false,
         };
         self.hub
             .write(|tx| {

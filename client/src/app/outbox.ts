@@ -50,6 +50,17 @@ function parse(text: string): OutboxRecord | null {
   }
 }
 
+/** The command a record this version can't use was written for, if it names
+ * one, so the record can still be removed. */
+function damagedId(text: string): string | null {
+  try {
+    const id = (JSON.parse(text) as { attempt?: { commandId?: unknown } } | null)?.attempt?.commandId;
+    return typeof id === "string" ? id : null;
+  } catch {
+    return null;
+  }
+}
+
 /** Put back a send the drafts lost, unless the draft has since moved on. */
 function restore(ui: UiStore, computer: string, { projectId, draftTaskId, attempt }: OutboxRecord): void {
   const draft = ui.draft(projectId, draftTaskId);
@@ -85,7 +96,13 @@ export function keepOutbox(outbox: SendOutbox, profileId: string, computer: stri
       if (!live) return;
       for (const text of records) {
         const record = parse(text);
-        if (!record) continue;
+        if (!record) {
+          // Nothing can restore it, and it would hold one of the outbox's
+          // few places for good.
+          const id = damagedId(text);
+          if (id) void outbox.remove(profileId, id).catch(() => undefined);
+          continue;
+        }
         restore(ui, computer, record);
         ids(profileId).add(record.attempt.commandId as string);
       }

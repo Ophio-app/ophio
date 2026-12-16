@@ -21,6 +21,7 @@ fn var(name: &str) -> PathBuf {
 
 fn spec(project: PathBuf, disabled: Disabled, text: &str) -> RunSpec {
     RunSpec {
+        started_by: ports::RunStarter::Ophio,
         run_id: protocol::RunId::new(),
         task_id: protocol::TaskId::new(),
         mode: TaskMode::Work,
@@ -32,7 +33,9 @@ fn spec(project: PathBuf, disabled: Disabled, text: &str) -> RunSpec {
         model: Some(std::env::var("OPHIO_LIVE_MODEL").unwrap_or_else(|_| "gpt-5.6-luna".into())),
         effort: Some("low".into()),
         launch_policy: Some(LaunchPolicy::BypassPermissions),
+        helper_policy: None,
         resume_session: None,
+        fork_from: None,
         resume_from_mode: None,
         mission: None,
         branch: None,

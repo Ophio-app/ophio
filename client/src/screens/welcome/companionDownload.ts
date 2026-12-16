@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { PRODUCT_NAME, PROGRAM_NAME } from "../../brand";
+import { PRODUCT_NAME, PROGRAM_NAME, PUBLIC_REPOSITORY } from "../../brand";
 import type { Platform } from "../../host/link";
 
 function webUrl(value: unknown): string | null {
@@ -12,8 +12,8 @@ export function companionDownload() {
 }
 /** The one-line installers in the project's own source, offered by builds that link to its official download page. */
 export const ONE_LINE_INSTALL = {
-  unix: "curl -fsSL https://raw.githubusercontent.com/ophio-app/ophio/main/scripts/get-ophio.sh | sh",
-  windows: "irm https://raw.githubusercontent.com/ophio-app/ophio/main/scripts/get-ophio.ps1 | iex",
+  unix: `curl -fsSL https://raw.githubusercontent.com/${PUBLIC_REPOSITORY}/main/scripts/get-ophio.sh | sh`,
+  windows: `irm https://raw.githubusercontent.com/${PUBLIC_REPOSITORY}/main/scripts/get-ophio.ps1 | iex`,
 };
 export function oneLineInstall(config = companionDownload()) {
   return config.url && new URL(config.url).origin === "https://ophio.app" ? ONE_LINE_INSTALL : null;

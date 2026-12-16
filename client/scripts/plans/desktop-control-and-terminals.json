@@ -521,17 +521,37 @@
   {
     "name": "control-sessions",
     "steps": [
-      ["click", "Control"],
+      ["nav", "Control"],
       ["wait", 600],
       [
-        "eval",
-        "{ const e=document.querySelector('#control-terminals'); const b=e?.closest('.screen__body'); if(e && b) b.scrollTop += e.getBoundingClientRect().top-b.getBoundingClientRect().top; }"
+        "click",
+        "Terminals",
+        {
+          "role": "radio",
+          "starts": true
+        }
       ],
-      ["shot", "sessions"],
+      ["wait", 200],
       [
         "eval",
-        "{ const e=document.querySelector('#control-previews'); const b=e?.closest('.screen__body'); if(e && b) b.scrollTop += e.getBoundingClientRect().top-b.getBoundingClientRect().top; }"
-      ]
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      ["wait", 200],
+      ["shot", "sessions"],
+      [
+        "click",
+        "Previews",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      ["wait", 200],
+      [
+        "eval",
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      ["wait", 200]
     ]
   },
   {

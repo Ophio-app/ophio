@@ -1,21 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0
 //! One container per agent run. Stop, the end of a run and the companion's own
 //! shutdown end every process in it, including work the agent moved into the
-//! background, so a run leaves nothing running behind it.
+//! background, so a run that ends normally leaves nothing running behind it.
+//!
+//! If the companion itself dies instead, what survives depends on how it was
+//! started. On Windows the job ends with the companion's last handle to it. On
+//! Linux under the installed service, systemd ends everything left in the
+//! service's cgroup, run cgroups included; started any other way, a run's
+//! processes keep running in their cgroup, and the next companion only removes
+//! the groups that are empty by then. A process group alone, and a Mac, end
+//! nothing after such a crash.
 //!
 //! On Linux each run gets a cgroup of its own inside the companion's cgroup,
 //! ended with `cgroup.kill`. A process cannot leave it by starting a new
 //! session or process group, or by being orphaned. Where the companion cannot
 //! make one (no cgroup v2, a kernel older than 5.14, or a cgroup it does not
 //! own), the run keeps only its own process group, which `setsid` leaves, and
-//! [`Container::containment`] says why. On Windows the agent joins a job that
-//! allows no breakaway before any of its code runs.
+//! [`Container::containment`] says why. On a Mac a run held in the system's
+//! sandbox is also ended by that, which no process can leave (see
+//! [`Container::holding`]); one that isn't keeps only its process group. On
+//! Windows the agent joins a job that allows no breakaway before any of its
+//! code runs.
 use ports::{Containment, HarnessError};
 use std::sync::Arc;
 use tokio::process::{Child, Command};
 
-#[cfg(test)]
-mod accounting;
 #[cfg(target_os = "linux")]
 mod cgroup;
 #[cfg(unix)]
@@ -31,6 +40,8 @@ pub use job::NamedJob;
 mod job_limits;
 #[cfg(unix)]
 mod leader;
+#[cfg(target_os = "macos")]
+mod sandboxed;
 
 #[derive(Debug)]
 pub struct Container {
@@ -113,6 +124,22 @@ impl Container {
         return Ok(Self::of(Inner::Job(job::Job::new()?)));
     }
 
+    /// An empty container for one run held in `sandbox`. On a Mac, every
+    /// process the sandbox holds is the run's: its end kills them all, and
+    /// is confirmed only once none is left, wherever they moved, even into a
+    /// session of their own. Elsewhere the same as [`Container::new`].
+    pub fn holding(sandbox: Option<&dyn ports::sandbox::Sandbox>) -> Result<Self, HarnessError> {
+        let container = Self::new()?;
+        #[cfg(target_os = "macos")]
+        if let Some(marker) = sandbox.and_then(|sandbox| sandbox.process_marker()) {
+            let Inner::Group(group, _) = &container.inner;
+            group.hold_sandboxed(&marker)?;
+        }
+        #[cfg(not(target_os = "macos"))]
+        let _ = sandbox;
+        Ok(container)
+    }
+
     fn of(inner: Inner) -> Self {
         Self {
             inner,
@@ -136,6 +163,8 @@ impl Container {
         match &self.inner {
             #[cfg(target_os = "linux")]
             Inner::Cgroup(_) => Containment::Complete,
+            #[cfg(unix)]
+            Inner::Group(group, _) if group.holds_sandboxed() => Containment::Complete,
             #[cfg(unix)]
             Inner::Group(_, reason) => Containment::ProcessGroup {
                 reason: reason.clone(),
@@ -235,19 +264,6 @@ impl Container {
     pub fn adopt(&self, process: std::os::windows::io::RawHandle) -> Result<(), HarnessError> {
         match &self.inner {
             Inner::Job(job) => job.adopt(process),
-        }
-    }
-
-    /// Borrow the non-inheritable Job for `PROC_THREAD_ATTRIBUTE_JOB_LIST` in
-    /// trusted native process creation. Keep the borrow alive through creation,
-    /// verify child membership before resume, and terminate on every failure.
-    /// Never duplicate/inherit this handle into the child or use it to assign an
-    /// already-running process: that would bypass limited-memory accounting.
-    /// There is no fallback when native creation-time assignment is unsupported.
-    #[cfg(windows)]
-    pub fn creation_job(&self) -> std::os::windows::io::BorrowedHandle<'_> {
-        match &self.inner {
-            Inner::Job(job) => job.creation_handle(),
         }
     }
 

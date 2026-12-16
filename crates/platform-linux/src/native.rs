@@ -163,6 +163,9 @@ pub trait Driver: Send + Sync + std::fmt::Debug + 'static {
     fn input_availability(&self) -> Option<protocol::capability::Availability> {
         None
     }
+    fn paste_supported(&self) -> bool {
+        false
+    }
     /// Called only for a newly opened watch, never by a capture retry loop.
     async fn prepare_watch(&self) -> Result<(), PlatformError> {
         Ok(())

@@ -86,8 +86,6 @@ export function approvalSentence(need: ApprovalNeed): string {
   return `This change affects ${listWords(areas)}, so it needs your approval.${also}`;
 }
 
-export type VerdictLabel = { short: string; tone: "ok" | "warn" | "neutral" };
-
 /**
  * A finding's verdict as the Findings list and the result's details say it:
  * "Confirmed — shown by running it", "Set aside — <reason>", "Not checked yet".

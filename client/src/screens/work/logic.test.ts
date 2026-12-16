@@ -6,15 +6,14 @@ import {
   dependencyError,
   hostPathError,
   latestRun,
-  libraryLocation,
   markEvidence,
-  moveError,
   receiptHeadline,
   runDoubts,
   verificationLine,
   followUpLine,
 } from "./logic";
-import { projects, tasks, runs, queue } from "../../dev/sim/scenario";
+import { queueMoveError } from "./useQueue";
+import { tasks, runs, queue } from "../../dev/sim/scenario";
 import { emptyHostState } from "../../state/projection";
 import type {
   AnnotationBundle,
@@ -209,19 +208,14 @@ describe("queue edits", () => {
     expect(dependencyError(items, "a", ["missing"])).toContain("left");
     expect(dependencyError(items, "c", ["a"])).toBeNull();
   });
-  it("bounds moves and protects started positions", () => {
-    expect(moveError(items, "b", 0)).toBeNull();
-    expect(moveError(items, "b", -1)).not.toBeNull();
-    expect(
-      moveError(
-        [
-          { ...items[0]!, state: { state: "started", run_id: "run" } },
-          ...items.slice(1),
-        ],
-        "b",
-        0,
-      ),
-    ).toContain("started");
+  it("bounds moves, protects started positions and keeps dependencies in order", () => {
+    const view = { ...queue(now), items };
+    expect(queueMoveError({ ...view, items: items.map((i) => ({ ...i, depends_on: [] })) }, "c", 0)).toBeNull();
+    expect(queueMoveError(view, "b", -1)).not.toBeNull();
+    expect(queueMoveError(view, "b", 3)).not.toBeNull();
+    expect(queueMoveError(view, "b", 0)).toContain("after the tasks it waits for");
+    expect(queueMoveError({ ...view, items: [{ ...items[0]!, state: { state: "started", run_id: "run" } }, ...items.slice(1)] }, "c", 0))
+      .toBe("Choose a waiting position.");
   });
 });
 describe("host paths", () => {
@@ -248,26 +242,6 @@ describe("host paths", () => {
   );
   it("does not guess an unknown OS", () =>
     expect(hostPathError("/app", null)).not.toBeNull());
-  it("only opens changed files within an authorized root", () => {
-    const project = projects(now)[0]!;
-    const root = {
-      root_id: "root",
-      label: "Project",
-      host_path: project.host_path,
-      kind: "project" as const,
-      writable: true,
-      project_id: project.project_id,
-      harness: null,
-    };
-    expect(libraryLocation("README.md", project, [root])).toEqual({
-      rootId: "root",
-      path: "README.md",
-    });
-    expect(libraryLocation("../../secret", project, [root])).toBeNull();
-    expect(
-      libraryLocation(`${project.host_path}-other/file`, project, [root]),
-    ).toBeNull();
-  });
 });
 
 it("describes queued model requests without implying missing run reporting", () => {

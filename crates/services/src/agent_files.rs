@@ -2,8 +2,8 @@
 //! The Markdown files agents are given: their instructions, agents, skills,
 //! commands, rules and memory, kept in each agent's own folder and in each
 //! project. Each folder they are kept in joins Library reaching only them,
-//! never the settings, credentials or past sessions beside them, and they
-//! are listed by what they are and where they apply.
+//! never the credentials, settings or past sessions beside them. Settings
+//! appear separately in the instruction inspector without an edit link.
 use crate::{CompanionHub, LauncherDirs, internal};
 use ports::RootSpec;
 use protocol::{
@@ -27,12 +27,17 @@ const FRESH_FOR: Duration = Duration::from_secs(30);
 const PROJECT_DEPTH: usize = 6;
 const PROJECT_FOLDERS: usize = 1500;
 /// Instructions a folder deeper in a project has for the work in it.
-const NESTED: [&str; 4] = [
+const NESTED: [&str; 5] = [
     "CLAUDE.md",
     "CLAUDE.local.md",
     "AGENTS.md",
     "AGENTS.override.md",
+    "GEMINI.md",
 ];
+/// Antigravity's documented workspace customization folder names.
+pub(crate) const AGY_DIRS: [&str; 4] = [".agents", ".agent", "_agents", "_agent"];
+pub(crate) const AGY_BUILTIN_SKILLS: &str = "antigravity-cli/builtin/skills";
+const AGY_INSTRUCTIONS: [&str; 2] = ["GEMINI.md", "AGENTS.md"];
 /// Folders tools make or fetch into, which no one keeps instructions in.
 const SKIPPED: [&str; 10] = [
     "node_modules",
@@ -121,7 +126,7 @@ pub(crate) struct Found {
 /// in a root of their own.
 pub(crate) fn find(dirs: &LauncherDirs, projects: &[Project], home: Option<&Path>) -> AgentFolders {
     use AgentFileGroup::*;
-    use HarnessKind::{ClaudeCode, Codex, Hermes};
+    use HarnessKind::{Antigravity, ClaudeCode, Codex, Hermes};
     let real = |path: Option<&PathBuf>| path.and_then(|p| ports::library::canonical(p).ok());
     let home = home.and_then(|home| ports::library::canonical(home).ok());
     let mut finder = Finder {
@@ -199,6 +204,19 @@ pub(crate) fn find(dirs: &LauncherDirs, projects: &[Project], home: Option<&Path
             );
         }
     }
+    if let Some(agy) = real(crate::launchers::antigravity_home(home.as_deref()).as_ref()) {
+        let label = "Antigravity";
+        let kind = |group| everywhere(group, label, Some(Antigravity));
+        for name in AGY_INSTRUCTIONS {
+            finder.add(&agy, label, name, kind(Instructions));
+        }
+        let config = agy.join("config");
+        for name in AGY_INSTRUCTIONS {
+            finder.add(&config, label, name, kind(Instructions));
+        }
+        finder.agy_customizations(&config, label, kind);
+        finder.add(&agy, label, AGY_BUILTIN_SKILLS, kind(Skills));
+    }
     let others: Vec<&Path> = projects.iter().map(|(_, path)| path.as_path()).collect();
     // The other names Codex is set to read a folder's instructions from.
     let fallbacks = codex_fallbacks(dirs.codex_home.as_deref());
@@ -218,7 +236,7 @@ pub(crate) fn find(dirs: &LauncherDirs, projects: &[Project], home: Option<&Path
             ("AGENTS.override.md", Instructions, Some(Codex)),
             (".hermes.md", Instructions, Some(Hermes)),
             ("HERMES.md", Instructions, Some(Hermes)),
-            ("GEMINI.md", Instructions, None),
+            ("GEMINI.md", Instructions, Some(Antigravity)),
             (".claude/agents", Agents, Some(ClaudeCode)),
             (".claude/skills", Skills, Some(ClaudeCode)),
             (".claude/commands", Commands, Some(ClaudeCode)),
@@ -229,12 +247,53 @@ pub(crate) fn find(dirs: &LauncherDirs, projects: &[Project], home: Option<&Path
         ] {
             finder.add(path, &project.name, entry, kind(group, harness));
         }
+        for dir in AGY_DIRS {
+            finder.agy_customizations(&path.join(dir), &project.name, |group| {
+                kind(group, Some(Antigravity))
+            });
+        }
+        // A registered project can itself be a subfolder of a checkout.
+        // Antigravity still looks up to the checkout root.
+        if let Some(repo) = path.ancestors().find(|dir| dir.join(".git").exists()) {
+            for above in path
+                .ancestors()
+                .skip(1)
+                .take_while(|dir| dir.starts_with(repo))
+            {
+                let scope = finder.display(above);
+                let kind = |group| Kind {
+                    group,
+                    scope: scope.clone(),
+                    everywhere: false,
+                    project_id: None,
+                    harness: Some(Antigravity),
+                };
+                for name in AGY_INSTRUCTIONS {
+                    finder.add(above, &scope, name, kind(Instructions));
+                }
+                for dir in AGY_DIRS {
+                    finder.agy_customizations(&above.join(dir), &scope, kind);
+                }
+            }
+        }
         for name in &fallbacks {
             finder.add(path, &project.name, name, kind(Instructions, Some(Codex)));
         }
         // Deeper in, instructions for the work in one of its folders.
         for entry in nested(path, &others, &fallbacks) {
-            let harness = if entry.ends_with("CLAUDE.md") || entry.ends_with("CLAUDE.local.md") {
+            if entry
+                .rsplit('/')
+                .next()
+                .is_some_and(|name| AGY_DIRS.contains(&name))
+            {
+                finder.agy_customizations(&under(path, &entry), &project.name, |group| {
+                    kind(group, Some(Antigravity))
+                });
+                continue;
+            }
+            let harness = if entry.ends_with("GEMINI.md") {
+                Antigravity
+            } else if entry.ends_with("CLAUDE.md") || entry.ends_with("CLAUDE.local.md") {
                 ClaudeCode
             } else {
                 Codex
@@ -280,6 +339,23 @@ struct Finder<'a> {
 }
 
 impl Finder<'_> {
+    fn agy_customizations(
+        &mut self,
+        folder: &Path,
+        label: &str,
+        kind: impl Fn(AgentFileGroup) -> Kind,
+    ) {
+        use AgentFileGroup::*;
+        for (entry, group) in [
+            ("skills", Skills),
+            ("agents", Agents),
+            ("rules", Rules),
+            ("plugins", Rules),
+        ] {
+            self.add(folder, label, entry, kind(group));
+        }
+    }
+
     /// `entry` in `folder`, when it is there: a Markdown file, or a folder
     /// of them. A link is followed to where it leads, and so is each link in
     /// a folder, as skills are often kept elsewhere and linked.
@@ -292,14 +368,24 @@ impl Finder<'_> {
             return;
         };
         // A link on the way leads elsewhere, as one at the end does.
-        let linked_on_the_way = entry.rsplit_once('/').is_some_and(|(within, _)| {
-            let within = under(folder, within);
-            ports::library::canonical(&within).ok() != Some(within)
-        });
+        let linked_on_the_way = (kind.harness == Some(HarnessKind::Antigravity)
+            && ports::library::canonical(folder).ok().as_deref() != Some(folder))
+            || entry.rsplit_once('/').is_some_and(|(within, _)| {
+                let within = under(folder, within);
+                ports::library::canonical(&within).ok() != Some(within)
+            });
         if meta.file_type().is_symlink() || linked_on_the_way {
             self.link(&host, String::new(), entry.to_owned(), kind);
         } else if meta.is_dir() {
-            self.hold(folder, label, entry, &kind);
+            // Only the Markdown files in it are reached, as through a link:
+            // a skill's scripts, keys and settings beside them are not
+            // agent files, and a device that may edit Library never reaches
+            // them. The walk goes as far as the listing's, so every file
+            // listed is one held.
+            let mut budget = LISTED_FOLDERS;
+            for file in agent_text_in(&host, &mut budget, LISTED_FILES) {
+                self.hold(folder, label, &format!("{entry}/{file}"), &kind);
+            }
             let mut links: Vec<(PathBuf, String)> = std::fs::read_dir(&host)
                 .into_iter()
                 .flatten()
@@ -311,7 +397,9 @@ impl Finder<'_> {
                 .collect();
             links.sort();
             for (link, name) in links {
-                self.link(&link, name.clone(), name, kind.clone());
+                if kind.harness != Some(HarnessKind::Antigravity) || !name.ends_with(".json") {
+                    self.link(&link, name.clone(), name, kind.clone());
+                }
             }
             self.out.places.push(Place {
                 listed: host.clone(),
@@ -319,7 +407,7 @@ impl Finder<'_> {
                 shown: String::new(),
                 kind,
             });
-        } else if meta.is_file() && markdown(entry) {
+        } else if meta.is_file() && agent_text(&host) {
             self.hold(folder, label, entry, &kind);
             self.out.places.push(Place {
                 listed: host.clone(),
@@ -343,7 +431,7 @@ impl Finder<'_> {
         let name = |path: &Path| path.file_name().and_then(|n| n.to_str()).map(str::to_owned);
         if meta.is_dir() {
             let mut budget = LISTED_FOLDERS / 10;
-            let files = markdown_in(&target, &mut budget, LINKED_FILES);
+            let files = agent_text_in(&target, &mut budget, LINKED_FILES);
             if files.is_empty() {
                 return;
             }
@@ -589,6 +677,12 @@ fn markdown(name: &str) -> bool {
     name.ends_with(".md") || name.ends_with(".markdown")
 }
 
+fn agent_text(path: &Path) -> bool {
+    path.file_name()
+        .and_then(|part| part.to_str())
+        .is_some_and(markdown)
+}
+
 /// Whether Library can name `relative`: each part one a file can have on
 /// any computer.
 fn nameable(relative: &str) -> bool {
@@ -634,7 +728,15 @@ fn nested(project: &Path, others: &[&Path], fallbacks: &[String]) -> Vec<String>
             } else {
                 format!("{within}/{name}")
             };
-            if kind.is_dir() {
+            if !within.is_empty()
+                && (kind.is_dir() || kind.is_symlink())
+                && AGY_DIRS.contains(&name.as_str())
+            {
+                found.push(path);
+                if found.len() == LINKED_FILES {
+                    break;
+                }
+            } else if kind.is_dir() {
                 let host = entry.path();
                 if depth < PROJECT_DEPTH
                     && !name.starts_with('.')
@@ -643,11 +745,14 @@ fn nested(project: &Path, others: &[&Path], fallbacks: &[String]) -> Vec<String>
                 {
                     queue.push_back((host, path, depth + 1));
                 }
-            } else if kind.is_file()
+            } else if (kind.is_file() || kind.is_symlink())
                 && !within.is_empty()
                 && (NESTED.contains(&name.as_str()) || fallbacks.contains(&name))
             {
                 found.push(path);
+                if found.len() == LINKED_FILES {
+                    break;
+                }
             }
         }
     }
@@ -659,7 +764,7 @@ fn nested(project: &Path, others: &[&Path], fallbacks: &[String]) -> Vec<String>
 /// it: at most `files`, through no more folders than `budget` allows. Links
 /// aren't followed; hidden files and folders, and those tools make, are
 /// passed by.
-fn markdown_in(folder: &Path, budget: &mut usize, files: usize) -> Vec<String> {
+fn agent_text_in(folder: &Path, budget: &mut usize, files: usize) -> Vec<String> {
     let mut found = Vec::new();
     let mut queue = VecDeque::from([(folder.to_owned(), String::new(), 0)]);
     while let Some((folder, within, depth)) = queue.pop_front() {
@@ -774,7 +879,7 @@ fn list(
             )]
         } else if meta.is_dir() {
             let room = LISTED_FILES + 1 - files.len();
-            let within = markdown_in(&place.host, &mut budget, room);
+            let within = agent_text_in(&place.host, &mut budget, room);
             truncated |= budget == 0;
             within
                 .into_iter()

@@ -215,12 +215,16 @@ fn pause_and_bans_are_persistent_and_remote_failure_stops() {
     b.set_local_pause(false).unwrap();
     b.ban("fake-reporter", "Repeated gate tampering").unwrap();
     stopped(&mut b, Stage::Gates, ctx("a", 0), StopReason::Banned);
-    assert_eq!(
-        b.ban_reason("fake-reporter").unwrap().as_deref(),
-        Some("Repeated gate tampering")
-    );
-    b.unban("fake-reporter").unwrap();
-    let _ = allowed(&mut b, Stage::Gates, ctx("a", 0));
+    // The ban outlasts a restart and stops only the reporter it names.
+    drop(b);
+    let mut b = open(&p, BudgetConfig::default());
+    stopped(&mut b, Stage::Gates, ctx("a", 0), StopReason::Banned);
+    let other = Context {
+        run_id: "b",
+        reporter_key: "other-reporter",
+        now_ms: 0,
+    };
+    let _ = allowed(&mut b, Stage::Gates, other);
 }
 #[test]
 fn simultaneous_connections_cannot_double_reserve_and_overrun_pauses() {

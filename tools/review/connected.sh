@@ -2,15 +2,23 @@
 # SPDX-License-Identifier: Apache-2.0
 # The connected review environment: this checkout's companion, running the
 # review agent as `claude`, paired with the packaged app on a headless
-# emulator. Source the toolchain environment first. See README.md.
+# emulator. Set up the Android SDK and isolated ADB server first. To boot a
+# new emulator, set OPHIO_REVIEW_AVD to a disposable x86_64 AVD. See README.md.
 set -euo pipefail
 repo=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd)
 fixture="$repo/target/review-connected"
 companion="$repo/target/debug/ophio"
-serial=emulator-5562
+# These are interface defaults shared with the emulator helpers, phone-mcp.mjs
+# and mcp-servers.json, not the settings from a test run.
+adb_socket=tcp:5038
+emulator_port=5562
+serial="emulator-$emulator_port"
+companion_port=47112
+devtools_port=9226
+devtools="tcp:$devtools_port"
+devtools_url="http://127.0.0.1:$devtools_port"
 package=app.ophio
 apk="$repo/client/src-tauri/gen/android/app/build/outputs/apk/universal/debug/app-universal-debug.apk"
-devtools=tcp:9226
 # Only fixture state: no real home, config, keys or agents reach the companion.
 isolated=(env -i HOME="$fixture/home" XDG_CONFIG_HOME="$fixture/config"
   XDG_DATA_HOME="$fixture/data" XDG_STATE_HOME="$fixture/state"
@@ -23,8 +31,8 @@ usage() {
 }
 
 require_environment() {
-  if [[ ${ADB_SERVER_SOCKET:-} != tcp:5038 ]] || ! command -v emulator adb node npm >/dev/null; then
-    echo "Source the toolchain environment first; it selects the isolated ADB server." >&2
+  if [[ ${ADB_SERVER_SOCKET:-} != "$adb_socket" ]] || ! command -v emulator adb node npm >/dev/null; then
+    echo "Set up the Android SDK and dedicated ADB server ($adb_socket) before running this tool." >&2
     exit 1
   fi
 }
@@ -118,7 +126,7 @@ online() { adb_ get-state >/dev/null 2>&1; }
 booted() { [[ $(adb_ shell getprop sys.boot_completed 2>/dev/null | tr -d '\r') == 1 ]]; }
 app_pid() { adb_ shell pidof "$package" 2>/dev/null | tr -d '\r'; }
 forwarded() { adb forward --list 2>/dev/null | awk -v s="$serial" -v d="$devtools" '$1 == s && $2 == d {print $3}'; }
-webview_ready() { curl -sf http://127.0.0.1:9226/json/list | grep -q '"url": "http://tauri.localhost'; }
+webview_ready() { curl -sf "$devtools_url/json/list" | grep -q '"url": "http://tauri.localhost'; }
 
 # A fresh fixture: the review agent as `claude`, a git demo project and notes.
 # The record of an emulator this environment booted survives the reset.
@@ -136,8 +144,8 @@ make_fixture() {
   printf '#!/bin/sh\nexit 1\n' >"$fixture/bin/tailscale"
   chmod 700 "$fixture/bin/tailscale"
   # The emulator reaches this loopback address as 10.0.2.2.
-  cat >"$fixture/config/ophio/config.toml" <<'TOML'
-port = 47112
+  cat >"$fixture/config/ophio/config.toml" <<TOML
+port = $companion_port
 listen = ["127.0.0.1"]
 allow_lan = false
 desktop_enabled = false
@@ -172,14 +180,19 @@ start_emulator() {
   if online; then
     echo "Using $serial, which was already running; down will leave it running."
   else
+    if [[ -z ${OPHIO_REVIEW_AVD:-} ]]; then
+      echo 'Set OPHIO_REVIEW_AVD to a disposable x86_64 AVD (see emulator -list-avds).' >&2
+      exit 1
+    fi
     echo "Booting $serial headless…"
     # Boot cold: a saved quick-boot state can bring the phone up with its Wi-Fi
     # off and refusing to turn on, so it never reaches the companion. Read-only,
     # so it can run beside other checks' emulators of the same AVD; `up`
     # installs the app fresh each time, so nothing needs to persist.
-    spawn emulator "$fixture/emulator.log" "$fixture/emulator.log" "$(command -v emulator)" \
-      -avd buildphone -read-only -no-snapshot -no-window -no-audio -no-boot-anim \
-      -gpu swiftshader_indirect -port 5562
+    ANDROID_ADB_SERVER_PORT=${adb_socket#tcp:} spawn emulator \
+      "$fixture/emulator.log" "$fixture/emulator.log" "$(command -v emulator)" \
+      -avd "$OPHIO_REVIEW_AVD" -read-only -no-snapshot -no-window -no-audio -no-boot-anim \
+      -gpu swiftshader_indirect -port "$emulator_port" -no-metrics
   fi
   if ! wait_for "$serial to boot" 300 booted; then
     echo "See target/review-connected/emulator.log." >&2
@@ -233,7 +246,8 @@ pair() {
   spawn pair "$fixture/pair.txt" "$fixture/pair-status.txt" "${isolated[@]}" "$companion" pair
   wait_for "a pairing offer" 15 grep -q 'ophio://pair?d=' "$fixture/pair.txt"
   echo "Pairing through the app's Welcome screen…"
-  OPHIO_FIXTURE="$fixture" OPHIO_EVIDENCE="$fixture/evidence" \
+  ANDROID_SERIAL="$serial" OPHIO_PORT="$companion_port" OPHIO_DEVTOOLS_PORT="$devtools_port" \
+    OPHIO_FIXTURE="$fixture" OPHIO_EVIDENCE="$fixture/evidence" \
     node "$repo/client/src-tauri/tools/emulator/real-companion.mjs" pair >"$fixture/pair-ui.log" 2>&1 &
   ui=$!
   if ! wait_for "the phone to show its code" 30 test -s "$fixture/pair-code.txt"; then
@@ -257,7 +271,7 @@ status() {
   local pid app target state
   if pid=$(running companion); then
     [[ $(stat_field "$pid" 0) == T ]] && state=paused || state=running
-    echo "Øphio      $state, PID $pid, 127.0.0.1:47112"
+    echo "Øphio      $state, PID $pid, 127.0.0.1:$companion_port"
   else
     echo "Øphio      stopped"
   fi
@@ -274,7 +288,7 @@ status() {
     echo "App        not running"
   fi
   if target=$(forwarded) && [[ -n $target ]]; then
-    echo "DevTools   http://127.0.0.1:9226 → $target"
+    echo "DevTools   $devtools_url → $target"
   else
     echo "DevTools   not forwarded"
   fi
@@ -291,6 +305,10 @@ restore_device() {
 
 up() {
   local pid
+  if [[ -z ${OPHIO_REVIEW_AVD:-} ]] && ! online; then
+    echo 'Set OPHIO_REVIEW_AVD to a disposable x86_64 AVD (see emulator -list-avds).' >&2
+    exit 1
+  fi
   echo "Building the companion and its MCP server if they are stale…"
   (cd "$repo" && CARGO_TARGET_DIR="$repo/target" cargo build --quiet -p companion -p computer-mcp)
   if pid=$(running companion); then

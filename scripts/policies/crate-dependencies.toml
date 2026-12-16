@@ -9,17 +9,23 @@
 # - platform-linux, platform-macos and platform-windows depend on voice-control.
 # - terminal depends on platform-macos.
 # - browser depends on platform-windows.
+#
+# Reviewed additions:
+# - services depends on media to size a person's pictures for an agent (agent_image).
+# - browser depends on platform-macos to tell when a closed voice window's
+#   browser processes have all exited on a Mac (profile.rs).
 
 [allowed]
 accounts = ["containment", "platform-windows", "ports", "protocol"]
-browser = ["containment", "platform-windows", "ports", "protocol", "voice-control"]
+browser = ["containment", "platform-macos", "platform-windows", "ports", "protocol", "voice-control"]
 check-runner = ["containment", "sandbox"]
 channels = ["ports", "protocol", "services", "store"]
-companion = ["accounts", "browser", "channels", "computer-mcp", "containment", "harness-claude", "harness-codex", "jev", "library", "media", "platform-desktop", "platform-linux", "platform-macos", "platform-windows", "ports", "protocol", "sandbox", "services", "speech", "store", "terminal", "test-support", "voice-control"]
+companion = ["accounts", "browser", "channels", "computer-mcp", "containment", "harness-acp", "harness-claude", "harness-codex", "jev", "library", "media", "platform-desktop", "platform-linux", "platform-macos", "platform-windows", "ports", "protocol", "push", "sandbox", "services", "speech", "store", "terminal", "test-support", "voice-control"]
 computer-mcp = ["containment", "harness-claude", "ports", "protocol", "test-support"]
-containment = ["ports", "protocol", "test-support"]
+containment = ["ports", "test-support"]
 domain = ["protocol"]
 harness-claude = ["containment", "ports", "protocol", "test-support"]
+harness-acp = ["containment", "ports", "protocol", "test-support"]
 harness-codex = ["containment", "ports", "protocol", "test-support"]
 intake = ["protocol"]
 jev = ["protocol"]
@@ -31,12 +37,13 @@ platform-macos = ["containment", "platform-desktop", "ports", "protocol", "voice
 platform-windows = ["platform-desktop", "ports", "protocol", "voice-control"]
 ports = ["protocol"]
 protocol = []
+push = ["protocol"]
 report-fixer = ["containment", "intake", "ports", "protocol", "report-pipeline", "sandbox"]
 report-pipeline = ["protocol"]
 sandbox = ["containment", "harness-claude", "harness-codex", "ports", "protocol"]
-services = ["accounts", "check-runner", "containment", "domain", "harness-claude", "harness-codex", "intake", "jev", "library", "ports", "protocol", "report-fixer", "report-pipeline", "sandbox", "services", "store", "terminal", "test-support", "voice-control"]
+services = ["accounts", "check-runner", "containment", "domain", "harness-acp", "harness-claude", "harness-codex", "intake", "jev", "library", "media", "ports", "protocol", "report-fixer", "report-pipeline", "sandbox", "services", "store", "terminal", "test-support", "voice-control"]
 speech = ["ports", "protocol"]
-store = ["domain", "protocol"]
+store = ["protocol"]
 terminal = ["containment", "platform-macos", "ports", "protocol"]
 test-support = []
 voice-control = ["jev", "ports", "protocol"]

@@ -13,7 +13,7 @@ import type { WhenGreen } from "./WhenGreen";
 /**
  * The person's GitHub actions.
  */
-export type GithubAction = { "action": "set_settings", project_id: ProjectId, settings: GithubSettings, } | { "action": "answer_warning", project_id: ProjectId, 
+export type GithubAction = { "action": "star_ophio" } | { "action": "set_settings", project_id: ProjectId, settings: GithubSettings, } | { "action": "answer_warning", project_id: ProjectId, 
 /**
  * The repository the warning was shown for, as `owner/name`. Keep
  * Through merge is refused when `origin` names another one now.

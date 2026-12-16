@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useMemo, useState } from "react";
 import { describeError, useApp, useHost, useLink } from "../../app/context";
 import { commandResult } from "../../host/commandResult";
 import type { HostSession } from "../../host/session";
@@ -8,7 +8,7 @@ import type { AccountAction, AccountEvent, AccountKind, AccountState, AccountsVi
 import { useMay } from "../../shell/NotAllowed";
 
 /** The computer's word that it manages accounts. */
-export const ACCOUNTS_FEATURE = "accounts_v1";
+const ACCOUNTS_FEATURE = "accounts_v1";
 
 /** A sign-out can wait for a sign-in to stop, then for two of the tool's own
  * commands, before the computer says how it went. */
@@ -70,22 +70,24 @@ export function useAccounts(active = true) {
   const changed = useHost((s) => s.accountsRevision);
   const [view, setView] = useState<AccountsView | null>(cache.get(session) ?? null);
   const [error, setError] = useState<string | null>(null);
-  const [loading, setLoading] = useState(false);
   const [revision, refresh] = useState(0);
   const [followed, setFollowed] = useState(() => following.get(session) ?? null);
   const reload = useCallback(() => refresh((n) => n + 1), []);
+  // Cached sign-in names are fine for display, not for deciding whether a
+  // restricted launch is supported after a reconnect or account change.
+  const request = useMemo(() => ({ session, changed, revision, active, allowed, supported, link: link.state }),
+    [session, changed, revision, active, allowed, supported, link.state]);
+  const [checked, setChecked] = useState<typeof request>();
   useEffect(() => {
     let cancelled = false;
-    setView(cache.get(session) ?? null);
-    if (!active || !allowed || !supported || link.state !== "online") return;
-    setLoading(true);
-    void session.query({ kind: "accounts" }).then(({ view }) => {
+    setView(cache.get(request.session) ?? null);
+    if (!request.active || !request.allowed || !request.supported || request.link !== "online") return;
+    void request.session.query({ kind: "accounts" }).then(({ view }) => {
       if (cancelled) return;
-      cache.set(session, view); setView(view); setError(null);
-    }).catch((e: unknown) => { if (!cancelled) setError(describeError(e, profile.name)); })
-      .finally(() => { if (!cancelled) setLoading(false); });
+      cache.set(request.session, view); setView(view); setError(null); setChecked(request);
+    }).catch((e: unknown) => { if (!cancelled) setError(describeError(e, profile.name)); });
     return () => { cancelled = true; };
-  }, [session, profile.name, link.state, active, allowed, supported, changed, revision]);
+  }, [request, profile.name]);
   /**
    * Sends one action and waits for the computer to carry it out. Throws its
    * answer, in words, if it refused or the action failed.
@@ -99,5 +101,5 @@ export function useAccounts(active = true) {
     reload();
   }, [session, profile.name, reload]);
   const unfollow = useCallback(() => { following.delete(session); setFollowed(null); }, [session]);
-  return { view, error, loading, allowed, supported, act, reload, followed, unfollow };
+  return { view, error, allowed, supported, fresh: checked === request, act, reload, followed, unfollow };
 }

@@ -1,6 +1,6 @@
 [
   {
-    "name": "U18-1-in_process",
+    "name": "in_process",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -29,7 +29,7 @@
     ]
   },
   {
-    "name": "U18-1-separate_process",
+    "name": "separate_process",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -70,7 +70,7 @@
     ]
   },
   {
-    "name": "U18-2-stop-receipt-order",
+    "name": "stop-receipt-order",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -115,7 +115,7 @@
     ]
   },
   {
-    "name": "U18-3-tablet",
+    "name": "tablet",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -247,7 +247,7 @@
     ]
   },
   {
-    "name": "U18-3-tablet-keyboard",
+    "name": "tablet-keyboard",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -432,7 +432,7 @@
     ]
   },
   {
-    "name": "U18-3-phone",
+    "name": "phone",
     "width": 390,
     "height": 844,
     "scale": 1,
@@ -564,7 +564,7 @@
     ]
   },
   {
-    "name": "U18-4-terminal-sessions",
+    "name": "terminal-sessions",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -573,6 +573,18 @@
       [
         "clickSel",
         ".nav__tab:nth-child(2)"
+      ],
+      [
+        "wait",
+        400
+      ],
+      [
+        "click",
+        "Terminals",
+        {
+          "role": "radio",
+          "starts": true
+        }
       ],
       [
         "wait",
@@ -588,7 +600,15 @@
       ],
       [
         "eval",
-        "[...document.querySelectorAll('h2')].find(e=>e.textContent==='Terminals')?.scrollIntoView({block:'start'});const buttons=[...document.querySelectorAll('button')];if(buttons.filter(b=>b.textContent==='Attach').length!==1)throw Error('Running Attach missing');if(!buttons.some(b=>b.textContent==='View output')||!buttons.some(b=>b.textContent==='Remove'))throw Error('Exited actions missing');"
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      [
+        "wait",
+        200
+      ],
+      [
+        "eval",
+        "const part=document.querySelector('.control-part');if(part.querySelectorAll('[aria-label^=\"Attach \"]').length!==1)throw Error('Running row missing');const buttons=[...part.querySelectorAll('button')];if(!buttons.some(b=>b.textContent.startsWith('View output'))||!buttons.some(b=>b.textContent.startsWith('Remove')))throw Error('Exited actions missing');"
       ],
       [
         "shot",
@@ -604,7 +624,7 @@
       ],
       [
         "eval",
-        "if(!document.querySelector('.terminal-composer textarea')?.disabled)throw Error('Ended input is writable');"
+        "if([...document.querySelectorAll('.terminal-composer textarea')].some(t=>!t.disabled))throw Error('Ended input is writable');"
       ],
       [
         "shot",
@@ -628,7 +648,7 @@
       ],
       [
         "eval",
-        "if(document.querySelector('.control-list')?.textContent.includes('Finished shell'))throw Error('Ended row remains');"
+        "if(document.querySelector('.control-part')?.textContent.includes('Finished shell'))throw Error('Ended row remains');"
       ]
     ]
   }

@@ -36,7 +36,7 @@ impl Fixture {
             .await
             .unwrap();
         hub.write(|tx| {
-            let mut infos: Vec<HarnessInfo> = tx.read().require("meta", "harnesses")?;
+            let mut infos: Vec<HarnessInfo> = tx.read().require("meta", crate::CATALOG)?;
             for info in &mut infos {
                 info.modes = [TaskMode::Ask, TaskMode::Plan, TaskMode::Work]
                     .into_iter()
@@ -44,10 +44,11 @@ impl Fixture {
                         mode,
                         availability: Availability::Available,
                         enforcement: "Synthetic policy".into(),
+                        update: None,
                     })
                     .collect();
             }
-            tx.put("meta", "harnesses", &infos)
+            tx.put("meta", crate::CATALOG, &infos)
         })
         .unwrap();
         hub
@@ -381,7 +382,7 @@ async fn a_switch_back_without_resume_support_starts_fresh_with_recent_chat() {
     f.finish("codex-session", "codex-answer").await;
     f.hub
         .write(|tx| {
-            let mut infos: Vec<HarnessInfo> = tx.read().require("meta", "harnesses")?;
+            let mut infos: Vec<HarnessInfo> = tx.read().require("meta", crate::CATALOG)?;
             infos
                 .iter_mut()
                 .find(|h| h.kind == HarnessKind::ClaudeCode)
@@ -390,7 +391,7 @@ async fn a_switch_back_without_resume_support_starts_fresh_with_recent_chat() {
                 .resume_session = Availability::Unsupported {
                 reason: "Synthetic adapter cannot resume".into(),
             };
-            tx.put("meta", "harnesses", &infos)
+            tx.put("meta", crate::CATALOG, &infos)
         })
         .unwrap();
     f.turn(HarnessKind::ClaudeCode, "back").await;
@@ -432,5 +433,52 @@ async fn uncertain_delivery_does_not_append_the_handover_again_to_native_history
     assert!(!prepared.boundary.resumed);
     assert!(prepared.text.contains("claude-answer"));
     assert!(!prepared.text.contains("switch-message"));
+    f.close().await;
+}
+
+/// A chat whose new agent failed to launch, then turned into a task, still
+/// gives that agent what was said before; it never had it.
+#[tokio::test]
+async fn turning_a_chat_into_a_task_after_its_new_agent_failed_to_launch_keeps_the_handover() {
+    let f = Fixture::new().await;
+    f.finish("claude-session", "first-answer").await;
+    f.codex.fail_spawn.store(true, Ordering::SeqCst);
+    f.turn(HarnessKind::Codex, "switch-message").await;
+    f.spec().await;
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while f.run().state != RunState::Failed {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    let failed = f.run();
+    let intent: RunIntent = f
+        .hub
+        .read(|r| r.require("run_intent", failed.run_id))
+        .unwrap();
+    let frozen = intent.chat_handover_text.unwrap();
+    f.codex.fail_spawn.store(false, Ordering::SeqCst);
+    let mut command = CommandEnvelope::new(Command::SwitchToWork {
+        task_id: f.task,
+        approval_id: None,
+        text: Some("carry on as a task".into()),
+    });
+    command.expected_revision = Some(f.task().revision);
+    let receipt = f.hub.submit(&Caller::local_owner(), command).await;
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    tokio::time::timeout(Duration::from_secs(15), async {
+        while f.task().current_run == Some(failed.run_id) {
+            tokio::time::sleep(Duration::from_millis(2)).await;
+        }
+    })
+    .await
+    .unwrap();
+    assert!(!f.task().conversation);
+    let spec = f.spec().await;
+    assert!(spec.prompt.text.contains(&frozen), "{}", spec.prompt.text);
+    assert_eq!(spec.prompt.text.matches("first-answer").count(), 1);
+    assert!(spec.prompt.text.contains("carry on as a task"));
+    f.finish("codex-session", "done").await;
     f.close().await;
 }

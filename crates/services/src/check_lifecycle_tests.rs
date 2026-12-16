@@ -161,8 +161,14 @@ fn assert_queued_task_cannot_start(f: &Fixture, task_id: TaskId) {
         let mut task: Task = tx.read().require("task", task_id)?;
         assert!(task.current_run.is_none());
         let attempted = tx.attempt(|tx| {
-            f.hub
-                .new_run(tx, &mut task, CommandId::new(), None, None, false)
+            f.hub.new_run(
+                tx,
+                &mut task,
+                crate::runs::RunTrigger::automatic(CommandId::new()),
+                None,
+                None,
+                false,
+            )
         });
         assert!(
             matches!(attempted, Err(store::Error::Rule(ref cause)) if cause.code == ErrorCode::Conflict),
@@ -294,6 +300,7 @@ async fn actual_snapshot_excludes_no_change_even_when_the_agent_claims_changed_f
         usage: None,
         report: None,
         verification: None,
+        struggle: None,
     });
     assert!(!admit(&f, run_id, ending).await);
     assert!(jobs(&f, task_id).is_empty());
@@ -423,6 +430,7 @@ async fn ask_plan_read_only_interrupted_uncertain_helpers_and_needs_person_are_e
                         unknowns: vec![],
                         usage: None,
                         report: Some(RunReport {
+                            scheduled: None,
                             status: if exclusion == "needs-person" {
                                 ReportStatus::NeedsYou
                             } else {
@@ -437,6 +445,7 @@ async fn ask_plan_read_only_interrupted_uncertain_helpers_and_needs_person_are_e
                             new_work: vec![],
                         }),
                         verification: None,
+                        struggle: None,
                     })
                 }
                 "pending-question" => {
@@ -449,6 +458,7 @@ async fn ask_plan_read_only_interrupted_uncertain_helpers_and_needs_person_are_e
                         kind: ApprovalKind::Question,
                         title: "Which account?".into(),
                         headline: None,
+                        why_asked: None,
                         facts: vec![],
                         detail: None,
                         detail_lines: vec![],
@@ -827,7 +837,7 @@ async fn reported_needs_person_in_a_native_summary_excludes_checks_before_finali
     let mut ending = end(run_id);
     ending.outcome = Some(RunOutcome {
         summary: Some("Please choose.\n```ophio-outcome\n{\"status\":\"needs_you\",\"questions\":[\"Which account?\"]}\n```".into()),
-        changed_files: vec![], checks: vec![], still_active: vec![], unknowns: vec![], usage: None, report: None, verification: None,
+        changed_files: vec![], checks: vec![], still_active: vec![], unknowns: vec![], usage: None, report: None, verification: None, struggle: None,
     });
     assert!(!admit(&f, run_id, ending).await);
     assert!(jobs(&f, task_id).is_empty());

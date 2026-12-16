@@ -12,7 +12,7 @@ import { Notice } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
 import { Age } from "../../design/Age";
 import { announce } from "../../design/Announcer";
-import { transferManager, type TransferJob } from "./manager";
+import { transferManager, transferPhase, type TransferJob } from "./manager";
 import { chooseComposerFile, composerFileKey, transferComposer } from "./composer";
 import { transferBytes } from "./storage";
 import { saveToPhone } from "./saveToPhone";
@@ -43,10 +43,7 @@ interface Row {
   at: number;
 }
 function rowPhase(r: Row): string {
-  // The computer's record decides a check: nothing on the phone can.
-  return r.record?.state.state === "reconciliation_required"
-    ? "reconciliation_required"
-    : (r.job?.phase ?? r.record?.state.state ?? "unknown");
+  return transferPhase(r.job, r.record);
 }
 /** Moving, waiting on the person, or a download not yet saved. A record
  * alone waits only for a check: its failures belong to the phone that ran it. */
@@ -156,6 +153,7 @@ export default function Transfers(_props: RouteProps<"transfers">) {
       .query({ kind: "transfers" })
       .then((r) => {
         if (alive) {
+          manager.observe(r.transfers);
           setHistory(r.transfers);
           setCheckedAt(Date.now());
         }
@@ -166,14 +164,11 @@ export default function Transfers(_props: RouteProps<"transfers">) {
     return () => {
       alive = false;
     };
-  }, [online, grants, session, profile.name]);
+  }, [online, grants, session, profile.name, manager]);
   const records = {
     ...Object.fromEntries(history.map((r) => [r.transfer_id, r])),
     ...live,
   };
-  useEffect(() => {
-    manager.observe([...Object.values(live), ...history]);
-  }, [manager, history, live, jobs]);
   const localJobs = Object.values(jobs),
     known = new Set(localJobs.map((j) => j.transferId));
   const rows: Row[] = [
@@ -245,11 +240,10 @@ export default function Transfers(_props: RouteProps<"transfers">) {
   // destination, the name and what it would send. Once any of them changes,
   // or this view closes, its answer, late or shown, is not about what Send
   // now shows. Compared by value: choosing the same folder again is not a change.
+  const keyForDestination = (destination: typeof c.destination) => destination.kind === "project_dir"
+    ? `project_dir\0${destination.project_id}\0${destination.dir}` : destination.kind;
   const destinationCheck = useRef(0),
-    destinationKey =
-      c.destination.kind === "project_dir"
-        ? `project_dir\0${c.destination.project_id}\0${c.destination.dir}`
-        : c.destination.kind,
+    destinationKey = keyForDestination(c.destination),
     content = c.mode === "text" ? c.text : blob;
   useEffect(() => {
     setSendError(null);
@@ -259,7 +253,16 @@ export default function Transfers(_props: RouteProps<"transfers">) {
       destinationCheck.current++;
     };
   }, [destinationKey, name, content]);
+  const submitted = c.submitted?.revision === (c.revision ?? 0) ? c.submitted : undefined;
+  const canResend = (phase?: string) => phase === "failed" || phase === "cancelled";
   const send = (decision?: UploadCollision) => {
+    const latest = composer.get();
+    // A late destination reply from another pane must not send the same draft twice.
+    if (latest.mode !== c.mode || keyForDestination(latest.destination) !== destinationKey ||
+        (latest.mode === "text" ? latest.name !== c.name || latest.text !== c.text
+          : latest.fileId !== c.fileId || latest.fileName !== c.fileName) ||
+        (latest.submitted?.revision === (latest.revision ?? 0) && latest.submitted &&
+          !canResend(manager.get().jobs[latest.submitted.jobId]?.phase))) return;
     const source =
       c.mode === "text"
         ? new Blob([c.text], {
@@ -355,6 +358,7 @@ export default function Transfers(_props: RouteProps<"transfers">) {
     if (!j.destination || j.destination.kind === "artifact") return;
     setError(null);
     const b = await manager.blob(j.id).catch(() => null);
+    if (!canResend(manager.get().jobs[j.id]?.phase)) return;
     manager.retried(j.id);
     if (b) {
       composer.update({ mode: "file", destination: j.destination });
@@ -425,7 +429,7 @@ export default function Transfers(_props: RouteProps<"transfers">) {
         onPause={() => manager.pause(j.id)}
         onContinue={() => manager.continue(j.id)}
         onCancel={() => {
-          const target = { id: j.id, local: true, name: j.name, checking: checking(r) };
+          const target = { id: j.id, local: true, name: j.name, checking: checking(r, j) };
           if (target.checking) setCancel(target);
           else void cancelTransfer(target);
         }}
@@ -486,15 +490,7 @@ export default function Transfers(_props: RouteProps<"transfers">) {
                 !grants ||
                 !!picking ||
                 checkingDestination ||
-                (c.submitted?.revision === (c.revision ?? 0) &&
-                  !!c.submitted &&
-                  [
-                    "preparing",
-                    "sending",
-                    "verifying",
-                    "unknown",
-                    "paused",
-                  ].includes(jobs[c.submitted.jobId]?.phase ?? "unknown")) ||
+                (!!submitted && !canResend(jobs[submitted.jobId]?.phase)) ||
                 !!validName(name) ||
                 !!destinationError ||
                 !allowedName ||
@@ -774,7 +770,9 @@ export default function Transfers(_props: RouteProps<"transfers">) {
 /** An upload the computer couldn't confirm: cancelling it only acknowledges a check. */
 function checking(
   r: TransferRecord | undefined,
+  job?: TransferJob,
 ): { where: string | null } | null {
-  if (r?.state.state !== "reconciliation_required") return null;
-  return { where: r.publication ? publicationPath(r.publication) : null };
+  if (transferPhase(job, r) !== "reconciliation_required") return null;
+  const publication = r?.publication ?? job?.publication;
+  return { where: publication ? publicationPath(publication) : null };
 }

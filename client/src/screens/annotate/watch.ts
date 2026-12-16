@@ -9,7 +9,6 @@ import type { VideoMoment } from "../../protocol/types";
 import type { AnnotationDraft, SourceDraft, WatchAnchor } from "../../state/annotations";
 import { MAX_SOURCES, outgoingSources } from "../../state/annotations";
 
-export { MAX_SOURCES };
 /** A frame within this of another from the same video is the same moment. */
 export const SAME_FRAME_MS = 500;
 

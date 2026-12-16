@@ -3,7 +3,7 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { harnesses as simHarnesses, projects } from "../dev/sim/scenario";
 import type { HarnessInfo, Project } from "../protocol/types";
-import { asOffered, kindOf, remembered, rememberPr, rememberedPr, rememberUsual, usualAgent } from "./launchMemory";
+import { asOffered, chatsAgent, kindOf, remembered, rememberPr, rememberedPr, rememberUsual, usualAgent } from "./launchMemory";
 import { prefs } from "./prefs";
 
 const efforts = [{ id: "low", label: "Low" }, { id: "medium", label: "Medium" }, { id: "high", label: "High" }, { id: "xhigh", label: "Extra high" }];
@@ -105,5 +105,25 @@ describe("the usual agent for each kind of task", () => {
     rememberPr(P, tide.project_id, false);
     expect(JSON.parse(localStorage.getItem(`talk.applied-effort.${P}`)!)).toEqual({ efforts: { "codex/default": "high" }, models: { codex: null } });
     expect(Object.keys(localStorage).filter((k) => k.endsWith(P)).sort()).toEqual([`launch.usual.${P}`, `talk.applied-effort.${P}`].sort());
+  });
+});
+
+describe("the chat's own agent for the tasks it suggests", () => {
+  it("is the agent, model and effort the chat is using, with that agent's own permission default", () => {
+    rememberUsual(P, tide.project_id, "change", { harness: "claude_code", model: "claude-opus-5-5", effort: "high", launchPolicy: "accept_edits" });
+    expect(chatsAgent({ harness: "codex", model: "gpt-6-astra", effort: "low" }, "change", harnesses))
+      .toEqual({ harness: "codex", model: "gpt-6-astra", effort: "low", launchPolicy: "standard" });
+    expect(chatsAgent({ harness: "codex", model: "gpt-6-astra", effort: "low" }, "fix", harnesses)).toMatchObject({ harness: "codex", model: "gpt-6-astra" });
+  });
+
+  it("runs as this computer offers it", () => {
+    expect(chatsAgent({ harness: "codex", model: "a-model-gone-since", effort: "low" }, "change", harnesses))
+      .toEqual({ harness: "codex", model: null, effort: null, launchPolicy: "standard" });
+  });
+
+  it("isn't used where that agent can't start, or can't hold the kind read-only", () => {
+    // Codex can't hold a plan read-only here: the plan's usual agent is used.
+    expect(chatsAgent({ harness: "codex", model: null, effort: null }, "plan", harnesses)).toBeNull();
+    expect(chatsAgent({ harness: "codex", model: "gpt-6-astra", effort: null }, "change", harnesses.filter((h) => h.kind !== "codex"))).toBeNull();
   });
 });

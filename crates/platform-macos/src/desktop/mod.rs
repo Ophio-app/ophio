@@ -71,6 +71,9 @@ fn capabilities(capture: bool, input: bool, held: Option<&str>) -> DesktopCapabi
 }
 
 impl Driver for MacDriver {
+    fn paste_supported(&self) -> bool {
+        true
+    }
     fn monitors(&self) -> Result<Vec<Monitor>, PlatformError> {
         native::monitors()
     }

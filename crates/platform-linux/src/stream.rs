@@ -24,6 +24,7 @@ impl CaptureStream {
             let interval = Duration::from_secs_f64(1.0 / f64::from(fps));
             let mut capture = None;
             let mut capture_geometry = None;
+            let mut retried = false;
             loop {
                 let start = desktop.clock.monotonic();
                 let mut frame = async {
@@ -65,9 +66,20 @@ impl CaptureStream {
                 .await;
                 if matches!(frame, Err(PlatformError::GeometryChanged)) {
                     capture_geometry = None;
-                    tokio::task::yield_now().await;
+                    // A display that changed is tried again at once. Frames
+                    // that keep disagreeing with their display (a rotated
+                    // monitor whose picture comes unrotated, say) are
+                    // retried at the frame rate, not in a busy loop.
+                    if !retried {
+                        retried = true;
+                        tokio::task::yield_now().await;
+                    } else {
+                        let elapsed = desktop.clock.monotonic().saturating_duration_since(start);
+                        tokio::time::sleep(interval.saturating_sub(elapsed)).await;
+                    }
                     continue;
                 }
+                retried = false;
                 if matches!(
                     &frame,
                     Err(PlatformError::TemporarilyUnavailable(_)

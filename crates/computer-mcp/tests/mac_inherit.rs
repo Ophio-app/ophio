@@ -26,6 +26,8 @@ struct Handler;
 impl BridgeHandler for Handler {
     async fn bind(&self, token: &str) -> Option<BridgeBinding> {
         (token == "fixture-token").then(|| BridgeBinding {
+            helper_exposure: Default::default(),
+            proposal_exposure: Default::default(),
             run_id: RunId::new(),
             target_id: None,
             computer_use: false,

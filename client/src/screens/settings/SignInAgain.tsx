@@ -17,6 +17,7 @@ import { Notice } from "../../design/Notice";
 import type { HarnessKind } from "../../protocol/types";
 import { signInAttention, signedOutLine, startWhenShown, usePhoneSignIn, useSignInOffer } from "./signIn";
 import "./signIn.css";
+import { updateAction } from "../../app/updates";
 
 /** `leave` closes what the button sits in, as a sheet, before the sign-in opens. */
 export function SignInAgainButton({ accountId, size = "sm", variant = "primary", block, label = "Sign in again", leave }: {
@@ -34,7 +35,7 @@ export function SignInAgainButton({ accountId, size = "sm", variant = "primary",
 /** Puts this lapse's notice away: gone at once, back with the computer's
  * words if it refuses. The next lapse raises a new one. */
 export function NotNowButton({ item, size = "sm", block, then }: { item: AttentionItem; size?: ButtonSize; block?: boolean; then?: () => void }) {
-  const { session, profile } = useApp();
+  const { session, profile, ui } = useApp();
   const online = useLink().state === "online";
   const dismiss = async () => {
     const id = item.attention_id;
@@ -47,7 +48,7 @@ export function NotNowButton({ item, size = "sm", block, then }: { item: Attenti
       await commandResult(session, await session.command({ command: "account", action: { action: "dismiss_sign_in_notice", account_id: item.account_id! } }, { label: "Putting away the sign-in notice" }));
     } catch (e) {
       drop();
-      toast(describeError(e, profile.name), { tone: "stop" });
+      toast(describeError(e, profile.name), { tone: "stop", action: updateAction(e, ui) });
       return;
     }
     settle(session.state, drop, (s) => !s.attention[id] || s.attention[id]!.resolved_at !== null);

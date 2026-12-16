@@ -43,10 +43,16 @@ import { isTaskRunning } from "../../state/projection";
 import { accessHeld, newChatAccess, normalizedAccess, reachesOwnNetwork, widerThanRead } from "./access";
 import { WORK_CARDS_FEATURE } from "./workCards";
 import { NEW_CONVERSATION } from "./conversation";
+import { NEW_GOAL } from "./goal";
 import { accessBarShown, useMayDoRequest } from "./MayDoLine";
 import "./accessBar.css";
+import { updateAction } from "../../app/updates";
 
 type Side = "read" | "write";
+/** With the internet off, the sandbox still lets anything in it reach the
+ * agent's AI service, under any account, so the words say so. */
+const OFF = "Internet: AI service only";
+
 /** What can be waiting on the computer: either side, the internet, or Allow. */
 type Control = Side | "internet" | "allow" | "default";
 
@@ -80,7 +86,7 @@ export async function rememberChatAccess(session: HostSession, projectId: string
  * computer that holds it to what is chosen; or, with `newTask`, for an Ask
  * task drafted with what it may reach, such as a suggestion's, in Review,
  * where it reads and changes nothing. */
-export function AccessBar({ project, task, newTask = false }: { project: Project; task: Task | undefined; newTask?: boolean }) {
+export function AccessBar({ project, task, newTask = false, goal = false }: { project: Project; task: Task | undefined; newTask?: boolean; goal?: boolean }) {
   const { ui, session, profile } = useApp();
   const execute = useCommand();
   const [waiting, track] = useWaiting();
@@ -88,7 +94,7 @@ export function AccessBar({ project, task, newTask = false }: { project: Project
   const held = useHost((s) => accessHeld(s.capabilities));
   const remembers = useHost((s) => !!s.capabilities?.features?.includes(WORK_CARDS_FEATURE));
   const conversing = useUi((s) => s.conversing);
-  const draftId = newTask ? null : NEW_CONVERSATION;
+  const draftId = newTask ? null : goal ? NEW_GOAL : NEW_CONVERSATION;
   const drafted = useUi((s) => s.drafts[draftKey(pid, draftId)]?.access);
   const names = useHost((s) => Object.fromEntries(Object.values(s.projects).map((p) => [p.project_id, p.name])), shallowEqual);
   const may = useMay("tasks");
@@ -136,7 +142,7 @@ export function AccessBar({ project, task, newTask = false }: { project: Project
       try {
         await commandResult(session, receipt, { waitMs: APPLY_WAIT_MS });
       } catch (e) {
-        toast(describeError(e, profile.name), { tone: "stop" });
+        toast(describeError(e, profile.name), { tone: "stop", action: updateAction(e, ui) });
         return false;
       }
       if (ownChat) void rememberChatAccess(session, pid, access);
@@ -144,7 +150,7 @@ export function AccessBar({ project, task, newTask = false }: { project: Project
     });
   };
   const internet = async (on: boolean) => {
-    if (await change({ ...access, internet: on, local_network: false }, on ? "Turn the internet on" : "Turn the internet off", "internet")) toast(on ? "Internet on" : "Internet off", { tone: "good" });
+    if (await change({ ...access, internet: on, local_network: false }, on ? "Turn the internet on" : "Turn the internet off", "internet")) toast(on ? "Internet on" : OFF, { tone: "good" });
   };
   /** New chats here start read-only again; a draft does too. */
   const setBack = () => track("default", async () => {
@@ -152,7 +158,7 @@ export function AccessBar({ project, task, newTask = false }: { project: Project
       toast("Couldn’t reach the computer. New chats still start as before.", { tone: "stop" });
       return false;
     }
-    if (!task) ui.saveDraft(pid, NEW_CONVERSATION, { access: undefined });
+    if (!task) ui.saveDraft(pid, draftId, { access: undefined });
     toast("New chats here start read-only", { tone: "good" });
     return true;
   });
@@ -162,7 +168,7 @@ export function AccessBar({ project, task, newTask = false }: { project: Project
   const wider = widerThanRead(access, pid);
   const read = summary("read", access, project, names);
   const write = summary("write", access, project, names);
-  const net = local ? "Internet and your own network" : access.internet ? "Internet on" : "Internet off";
+  const net = local ? "Internet and your own network" : access.internet ? "Internet on" : OFF;
 
   return (
     <div ref={root} className={["access", called && "is-called", open && "is-open"].filter(Boolean).join(" ")} role="group" aria-label="What the agent may reach" tabIndex={-1}>

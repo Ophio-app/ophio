@@ -1,5 +1,49 @@
 # Private preview verification
 
+## Tilt and screen rotation on Android
+
+A private preview loads as the top-level page of an Android WebView, not inside
+an Ophio iframe. Its `http://preview-….localhost` address counts as a secure
+context. The WebView takes focus when it opens, so a game can use the Generic
+Sensor API (`Accelerometer` or `Gyroscope`) as well as `deviceorientation`
+and `devicemotion`. Only call `DeviceOrientationEvent.requestPermission()` when it exists; on
+platforms that expose it, call it from the player's tap.
+
+If the game embeds its content in an iframe, its own page controls which
+frames can read sensors. For a preview's own script-only sandboxed frame,
+`allow="accelerometer; gyroscope; magnetometer"` is enough when the site's
+`Permissions-Policy` permits it. Ophio does not add that attribute to a game's
+iframe or override its response policy.
+
+To keep the preview in portrait, use the game's normal fullscreen button to
+call `requestFullscreen()`, then await `screen.orientation.lock('portrait')`.
+The game can release the lock with `screen.orientation.unlock()`. Leaving
+fullscreen, loading another document, or closing the preview also restores
+Android's previous rotation setting. Android Back leaves fullscreen without
+closing the preview. The native preview controls stay visible.
+A lock is only available to the top-level preview while it is fullscreen;
+an installed web app's manifest is not an orientation request in a preview.
+
+The native test APK can exercise real virtual Android sensors in the private
+WebView without pairing a computer. Follow [E2E.md](E2E.md) for isolated ADB and
+the plugin build in [README.md](README.md). Use a disposable phone emulator
+with Android auto-rotate enabled and explicitly set `ANDROID_SERIAL` and
+`ADB_SERVER_SOCKET` to that emulator and its isolated server. Then run:
+
+```sh
+node client/src-tauri/tools/emulator/preview-motion.mjs motion
+node client/src-tauri/tools/emulator/preview-motion.mjs orientation
+```
+
+The page reports its secure context, screen orientation and sensor policy,
+plus motion values in the top-level page and in sandboxed frames with and
+without an explicit sensor delegation. The rotation check taps the real
+fullscreen control, sends tilt from the emulator, and checks the lock and its
+restoration after unlock, fullscreen exit, Android Back, navigation, and close.
+These tests do not replace a check of the actual game on a phone.
+
+## Paired app and computer
+
 This procedure checks private previews end to end with the packaged Android
 debug app, Øphio running in an isolated Linux fixture, and Vite 8. It uses an
 Android 15 / API 35 x86_64 emulator without a window, audio or snapshots, with

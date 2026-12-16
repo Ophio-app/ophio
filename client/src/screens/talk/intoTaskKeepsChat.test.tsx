@@ -59,7 +59,6 @@ it("passes the task sheet's picked agent, model and effort to its start handler"
   const taskSheet = () => within(screen.getByRole("dialog", { name: /Turn into a task/ }));
   fireEvent.click(taskSheet().getByRole("button", { name: /^Agent for this task:/ }));
   const picker = within(screen.getByRole("dialog", { name: /Agent for this task/ }));
-  fireEvent.click(picker.getByRole("button", { name: "Codex" }));
   fireEvent.click(picker.getByRole("button", { name: "GPT-6-Astra" }));
   fireEvent.click(picker.getByRole("button", { name: "Medium" }));
   expect(picker.getByRole("button", { name: "Medium" }).getAttribute("aria-pressed")).toBe("true");
@@ -79,8 +78,8 @@ it("does not invent effort for the simulator's long preview model", async () => 
   const sheet = await intoTask();
   fireEvent.click(sheet.getByRole("button", { name: /^Agent for this task:/ }));
   const picker = within(screen.getByRole("dialog", { name: /Agent for this task/ }));
-  fireEvent.click(picker.getByRole("button", { name: "Codex" }));
-  fireEvent.click(picker.getByRole("button", { name: preview.label }));
+  fireEvent.click(picker.getByRole("button", { name: "All models" }));
+  fireEvent.click(within(picker.getByRole("group", { name: "More models" })).getByRole("button", { name: preview.label }));
   expect(picker.getByText(/No effort choices reported for this model/)).toBeTruthy();
   fireEvent.click(picker.getByRole("button", { name: "Done" }));
   expect(within(screen.getByRole("dialog", { name: /Turn into a task/ })).getByRole("button", { name: `Agent for this task: Codex · ${preview.label}` })).toBeTruthy();
@@ -132,7 +131,6 @@ it("starts the task with the agent picked in the sheet, and says what that agent
   const sheet = await intoTask();
   fireEvent.click(sheet.getByRole("button", { name: /^Agent for this task:/ }));
   const picker = within(screen.getByRole("dialog", { name: /Agent for this task/ }));
-  fireEvent.click(picker.getByRole("button", { name: "Codex" }));
   fireEvent.click(picker.getByRole("button", { name: "GPT-6-Astra" }));
   fireEvent.click(picker.getByRole("button", { name: "Medium" }));
   fireEvent.click(picker.getByRole("button", { name: "Done" }));

@@ -240,7 +240,7 @@ async fn agent_text(phone: &mut Phone, task: TaskId) -> Vec<String> {
                 partial: false,
                 ..
             } => Some(text),
-            TimelineBody::Note { text } => Some(format!("[note] {text}")),
+            TimelineBody::Note { text, .. } => Some(format!("[note] {text}")),
             _ => None,
         })
         .collect()
@@ -288,6 +288,7 @@ async fn qualify(harness: HarnessKind) {
         .query(Query::Snapshot {
             reads_withheld: None,
             account_items: false,
+            schedule_digest: false,
         })
         .await
     else {

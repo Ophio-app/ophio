@@ -83,7 +83,7 @@ it("lists what agents showed in the project, from ended tasks too, and the pages
     { kind: "project_shown", project_id: ids.pTide, before: "ended", limit: 100 },
   ]);
   expect(screen.getByRole("heading", { name: "From agents in tidewater-api" })).toBeTruthy();
-  expect(tiles()).toEqual(["now.png", "ended.png", "oldest.png"]);
+  expect(tiles()).toEqual(["View picture: now.png", "ended.png", "View picture: oldest.png"]);
   // What agents added stays; a site found running is Control's.
   const pages = screen.getByRole("heading", { name: "Pages" }).parentElement!;
   expect(within(pages).getByRole("button", { name: "Open Checkout" })).toBeTruthy();
@@ -91,13 +91,20 @@ it("lists what agents showed in the project, from ended tasks too, and the pages
   expect(screen.getByRole("heading", { name: "Shared to this device" })).toBeTruthy();
 });
 
-it("opens one to draw on in the task it was shown in, or deletes it from the computer", async () => {
+it("opens zoom directly, then keeps the picture's drawing and deletion actions in its details", async () => {
   show();
   await tick();
-  fireEvent.click(screen.getByRole("button", { name: "oldest.png" }));
-  expect(screen.getByRole("button", { name: "Draw on it" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "View picture: oldest.png" }));
+  const viewer = screen.getByRole("dialog", { name: "oldest.png" });
+  expect(within(viewer).getByRole("img", { name: "oldest.png" }).getAttribute("src")).toBe("blob:oldest");
+  fireEvent.click(within(viewer).getByRole("button", { name: /^close/i }));
+  expect(screen.queryByRole("dialog", { name: "oldest.png" })).toBeNull();
+  const details = screen.getByRole("dialog", { name: "Picture details" });
+  expect(within(details).getByRole("button", { name: "Draw on it" })).toBeTruthy();
+  fireEvent.click(within(details).getByRole("button", { name: "View picture: oldest.png" }));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "oldest.png" })).getByRole("button", { name: /^close/i }));
   const command = vi.spyOn(app.session, "command").mockResolvedValueOnce(null as never);
-  fireEvent.click(screen.getByRole("button", { name: "Delete" }));
+  fireEvent.click(within(details).getByRole("button", { name: "Delete" }));
   expect(screen.getByText("Delete this picture from studio?")).toBeTruthy();
   fireEvent.click(screen.getAllByRole("button", { name: "Delete" }).at(-1)!);
   await tick();
@@ -107,7 +114,17 @@ it("opens one to draw on in the task it was shown in, or deletes it from the com
     const { oldest: _, ...artifacts } = s.artifacts;
     return { ...s, artifacts };
   }));
-  expect(tiles()).toEqual(["now.png", "ended.png"]);
+  expect(tiles()).toEqual(["View picture: now.png", "ended.png"]);
+});
+
+it("plays gallery videos without opening picture zoom", async () => {
+  show();
+  await tick();
+  fireEvent.click(screen.getByRole("button", { name: "ended.png" }));
+  const details = screen.getByRole("dialog", { name: "Video" });
+  expect(details.querySelector("video")?.getAttribute("src")).toBe("blob:ended");
+  expect(within(details).getByRole("button", { name: "Talk over it" })).toBeTruthy();
+  expect(screen.getAllByRole("dialog")).toEqual([details]);
 });
 
 it("says to update the computer when it can't list what ended tasks showed", async () => {
@@ -120,5 +137,5 @@ it("says to update the computer when it can't list what ended tasks showed", asy
   expect(asked).toEqual([]);
   expect(screen.getByText(/Update Øphio on studio to list pictures and videos from tasks that have ended/)).toBeTruthy();
   // What running tasks showed is still there.
-  expect(tiles()).toEqual(["now.png"]);
+  expect(tiles()).toEqual(["View picture: now.png"]);
 });

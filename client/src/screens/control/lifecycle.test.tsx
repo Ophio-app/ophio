@@ -443,20 +443,61 @@ it("Start review persists the goal and submits only the chosen eligible target a
   const mounted = draw(); await advance(500);
   expect(command).not.toHaveBeenCalled();
   // The project's default agent, Codex, is chosen with its default model until another agent is.
-  const agents = within(screen.getByRole("group", { name: "Eligible agents" }));
-  expect(agents.getAllByRole("button").map((b) => b.querySelector("strong")?.textContent).slice(0, 2)).toEqual(["Claude Code", "Codex"]);
-  expect(screen.getByRole("button", { name: /Codex/ }).getAttribute("aria-pressed")).toBe("true");
-  expect(screen.getByRole("button", { name: /GPT-6-Astra/ }).getAttribute("aria-pressed")).toBe("true");
+  const models = within(screen.getByRole("group", { name: "Models" }));
+  expect(models.getByRole("button", { name: /GPT-6-Astra/ }).getAttribute("aria-pressed")).toBe("true");
+  expect(screen.getByText("Tool: Codex")).toBeTruthy();
+  expect(screen.queryByRole("combobox", { name: "Runs in" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: /HDMI-A-1/ }));
-  fireEvent.click(screen.getByRole("button", { name: /Claude Code/ }));
+  fireEvent.click(screen.getByRole("button", { name: /Fable \(latest\)/ }));
   fireEvent.change(screen.getByLabelText("Goal"), { target: { value: "Review a chart" } });
   mounted.unmount(); draw();
   expect((screen.getByLabelText("Goal") as HTMLTextAreaElement).value).toBe("Review a chart");
   fireEvent.click(screen.getByRole("button", { name: /^Start computer use$/ }));
   await advance(700);
-  expect(command.mock.calls[0]?.[0]).toMatchObject({ command: "create_task", kind: "computer_use", harness: "claude_code", target_id: ids.tgHdmi, prompt: "Review a chart" });
+  expect(command.mock.calls[0]?.[0]).toMatchObject({ command: "create_task", kind: "computer_use", agent_chosen: true, harness: "claude_code", model: "fable", target_id: ids.tgHdmi, prompt: "Review a chart" });
   expect(app.ui.get().stacks.control.at(-1)?.screen).toBe("computer_use");
   command.mockRestore();
+});
+
+it("does not offer models from tools that cannot do computer use", async () => {
+  const { default: ComputerReview } = await import("./ComputerReviewScreen");
+  const { RouteProvider } = await import("../../shell/Screen");
+  const route = { screen: "computer_use_review" as const, projectId: ids.pNotes };
+  render(<RouteProvider value={{ tab: "control", route, depth: 1, active: true }}><ComputerReview route={route} /></RouteProvider>, { wrapper });
+  await advance(500);
+  act(() => app.session.state.set((s) => ({ ...s, harnesses: s.harnesses.map((h) => h.kind !== "claude_code" ? h : {
+    ...h, capabilities: { ...h.capabilities, computer_use_delegation: { state: "unsupported", reason: "Computer control not supported" } },
+  }) })));
+  const models = within(screen.getByRole("group", { name: "Models" }));
+  expect(models.queryByRole("button", { name: /Fable \(latest\)/ })).toBeNull();
+  expect(models.getByRole("button", { name: /GPT-6-Astra/ }).getAttribute("aria-pressed")).toBe("true");
+});
+
+it("keeps a newly hidden choice visible but does not start it or offer its hidden default", async () => {
+  const { default: ComputerReview } = await import("./ComputerReviewScreen");
+  const { RouteProvider } = await import("../../shell/Screen");
+  const route = { screen: "computer_use_review" as const, projectId: ids.pNotes };
+  render(<RouteProvider value={{ tab: "control", route, depth: 1, active: true }}><ComputerReview route={route} /></RouteProvider>, { wrapper });
+  await advance(500);
+  const command = vi.spyOn(app.session, "command");
+  const models = within(screen.getByRole("group", { name: "Models" }));
+  const hideAstra = () => act(() => app.session.state.set((s) => ({ ...s, harnesses: s.harnesses.map((h) => h.kind !== "codex" ? h : {
+    ...h, model_identities: { ...h.model_identities, "gpt-6-astra": {
+      key: "openai:gpt-6-astra", maker_tool: "codex", hidden_by_default: false, show_route: false,
+    } },
+  }) })));
+  fireEvent.click(models.getByRole("button", { name: /GPT-6-Astra/ }));
+  fireEvent.click(screen.getByRole("button", { name: /HDMI-A-1/ }));
+  fireEvent.change(screen.getByLabelText("Goal"), { target: { value: "Review a chart" } });
+  hideAstra();
+  expect(models.getByRole<HTMLButtonElement>("button", { name: /GPT-6-Astra.*current choice/ }).disabled).toBe(true);
+  expect(models.queryByRole("button", { name: /Default model.*Codex/ })).toBeNull();
+  const start = screen.getByRole<HTMLButtonElement>("button", { name: /^Start computer use$/ });
+  expect(start.disabled).toBe(true);
+  fireEvent.click(start);
+  expect(command).not.toHaveBeenCalled();
+  fireEvent.click(models.getByRole("button", { name: /Fable \(latest\)/ }));
+  expect(start.disabled).toBe(false);
 });
 
 it("an unanswered Start unlocks request checking and keeps its reviewed goal", async () => {
@@ -468,14 +509,22 @@ it("an unanswered Start unlocks request checking and keeps its reviewed goal", a
   await advance(500);
   const command = vi.spyOn(app.session, "command").mockReturnValue(new Promise(() => {}));
   fireEvent.click(screen.getByRole("button", { name: /HDMI-A-1/ }));
-  fireEvent.click(screen.getByRole("button", { name: /Claude Code/ }));
+  fireEvent.click(screen.getByRole("button", { name: /Fable \(latest\)/ }));
   fireEvent.change(screen.getByLabelText("Goal"), { target: { value: "Review a chart" } });
   fireEvent.click(screen.getByRole("button", { name: /^Start computer use$/ }));
   await advance(8100);
   expect(screen.getByRole("alert").textContent).toContain("hasn’t confirmed Start");
   expect((screen.getByRole("button", { name: "Check Start request" }) as HTMLButtonElement).disabled).toBe(false);
   expect((screen.getByLabelText("Goal") as HTMLTextAreaElement).value).toBe("Review a chart");
+  const models = within(screen.getByRole("group", { name: "Models" }));
+  expect(models.getAllByRole<HTMLButtonElement>("button").every((button) => button.disabled)).toBe(true);
+  fireEvent.click(models.getByRole("button", { name: /GPT-6-Astra/ }));
   expect(command).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole("button", { name: "Check Start request" }));
+  await advance(500);
+  expect(command).toHaveBeenCalledTimes(1);
+  fireEvent.click(screen.getByRole("button", { name: "Retry reviewed Start" }));
+  expect(command.mock.calls[1]).toEqual(command.mock.calls[0]);
 });
 
 it("safety receipts expire on the next control change even while the sheet is closed", async () => {

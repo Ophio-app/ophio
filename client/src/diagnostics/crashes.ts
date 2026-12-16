@@ -114,16 +114,25 @@ export const addCrashSource = (source: CrashSource) => crashes.addCrashSource(so
 
 const CrashReportOverlay = lazy(() => import("../reports/ReportsOverlay").then(m => ({ default: m.ReportsOverlay })));
 
-export class DiagnosticsBoundary extends Component<{ children: ReactNode; registry?: CrashRegistry; reload?: () => void }, { failed: boolean }> {
+/**
+ * Shows the crash screen in place of what failed to draw, and records the
+ * crash. Around the whole app it reports from startup and brings its own
+ * report sheet; around one screen (`screen`) the app's own sheet is still
+ * there, the report says which screen it was, and `back`, when given, leaves
+ * the screen, so the rest of the app stays usable.
+ */
+export class DiagnosticsBoundary extends Component<{ children: ReactNode; registry?: CrashRegistry; reload?: () => void; screen?: boolean; back?: (() => void) | null }, { failed: boolean }> {
   state = { failed: false };
   static getDerivedStateFromError() { return { failed: true }; }
   componentDidCatch(error: unknown, _info: ErrorInfo) { (this.props.registry ?? crashes).capture(error, "render"); }
   render() {
     if (!this.state.failed) return this.props.children;
+    const { screen, back } = this.props;
     return createElement("div", { className: "boot boot--error", role: "alert" },
       createElement("h1", { className: "boot__title" }, "Something went wrong"),
       createElement(Button, { variant: "primary", onClick: this.props.reload ?? (() => location.reload()) }, "Reload"),
-      createElement(Button, { variant: "quiet", onClick: () => openReport({ type: "error" }, { screen: "/startup", error: { code: "render_error" } }) }, "Report"),
-      createElement(Suspense, { fallback: null }, createElement(CrashReportOverlay)));
+      back && createElement(Button, { variant: "secondary", onClick: back }, "Go back"),
+      createElement(Button, { variant: "quiet", onClick: () => openReport({ type: "error" }, screen ? { error: { code: "render_error" } } : { screen: "/startup", error: { code: "render_error" } }) }, "Report"),
+      !screen && createElement(Suspense, { fallback: null }, createElement(CrashReportOverlay)));
   }
 }

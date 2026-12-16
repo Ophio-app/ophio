@@ -193,6 +193,7 @@ impl Fixture {
                 scroll_y: 0,
                 previous_tab: false,
                 app: None,
+                window_id: None,
             },
         }
     }

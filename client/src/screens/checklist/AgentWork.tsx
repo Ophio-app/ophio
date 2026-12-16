@@ -2,10 +2,10 @@
 // Task-side entries in To-Do. The computer remains the owner of these tasks:
 // the person can open a request or send words to the task, but cannot tick it.
 import type { ReactNode } from "react";
-import { useApp, useHost, shallowEqual } from "../../app/context";
+import { useApp } from "../../app/context";
 import { Button } from "../../design/Button";
 import { Pill } from "../../design/Chip";
-import { ListRow, Section } from "../../design/ListRow";
+import { ListRow } from "../../design/ListRow";
 import type { Checklist, ChecklistItem, QueueView, Task } from "../../protocol/types";
 import type { HostState } from "../../state/projection";
 import { listedAttention } from "../work/shared";
@@ -77,10 +77,6 @@ export function deriveAgentWork(state: HostState, projectId: string, list: Check
   return result;
 }
 
-export function useAgentWork(projectId: string, list: Checklist | null | undefined): AgentWorkEntryData[] {
-  return useHost(state => deriveAgentWork(state, projectId, list), shallowEqual);
-}
-
 export function AgentWorkEntry({ entry, onChecklist, projectLabel }: {
   entry: AgentWorkEntryData;
   onChecklist: (projectId: string, itemId?: string) => void;
@@ -101,16 +97,4 @@ export function AgentWorkEntry({ entry, onChecklist, projectLabel }: {
         : entry.kind === "next" && <Button size="sm" variant="quiet" onClick={open}>Open in Next up</Button>}
     </div>
   </li>;
-}
-
-export function AgentWork({ projectId, list, onChecklist }: {
-  projectId: string;
-  list: Checklist | null | undefined;
-  onChecklist: (projectId: string, itemId?: string) => void;
-}) {
-  const entries = useAgentWork(projectId, list);
-  if (!entries.length) return null;
-  return <Section title="Agents’ work"><ul className="agent-work-list">
-    {entries.map(entry => <AgentWorkEntry key={entry.id} entry={entry} onChecklist={onChecklist} />)}
-  </ul></Section>;
 }

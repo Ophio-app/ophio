@@ -65,7 +65,7 @@ export function OutsideAgents() {
         <p className="work-caption">A saved record does not establish whether an agent is running.</p>
         {records.map(row => <OutsideRow key={row.observed_id} row={row} refresh={() => setRetry(n => n + 1)} onReview={setReviewing} />)}
       </details>}
-      <p className="work-caption">{view?.coverage.join(" ") ?? "Claude Code and Codex are checked. Hermes, OpenClaw and Pi are not checked."}</p>
+      <p className="work-caption">{view?.coverage.join(" ") ?? "The computer reports which outside agents it can check."}</p>
       <Button disabled={link.state !== "online" || !granted || busy || reviewing} onClick={() => setRetry(n => n + 1)}>Refresh outside sessions</Button>
     </div>
   </Section>;

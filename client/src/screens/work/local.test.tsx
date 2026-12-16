@@ -56,6 +56,13 @@ describe("return visits", () => {
     act(() => window.dispatchEvent(new Event("pagehide")));
     expect(localStorage.getItem("work.visit")).toBe("50");
   });
+  it("saves the cutoff when the app goes to the background, which Android may end without a pagehide", () => {
+    renderHook(() => useVisitCutoff("visit", true, () => 60));
+    const visibility = vi.spyOn(document, "visibilityState", "get").mockReturnValue("hidden");
+    act(() => document.dispatchEvent(new Event("visibilitychange")));
+    visibility.mockRestore();
+    expect(localStorage.getItem("work.visit")).toBe("60");
+  });
 });
 describe("approval draft contract", () => {
   it("restores an unsent answer and disables decisions while offline", () => {

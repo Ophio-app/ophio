@@ -16,6 +16,10 @@ import type { Platform } from "../host/link";
 import { backgroundAlerts } from "./alerts";
 import { appLock } from "./lock";
 import type { HostSession } from "../host/session";
+import type { AttentionItem } from "../protocol/types";
+
+const computerNotice = (item: AttentionItem | undefined): boolean =>
+  !!item && !item.task_id && item.resolved_at === null && (!!item.new_version || !!item.schedule_digest);
 
 /** Every id already told, by computer, for as long as the app runs. */
 const told = new Map<string, Set<string>>();
@@ -30,13 +34,13 @@ function flush(): void {
   for (const [profileId, { platform, ids, session }] of batch) {
     const watcher = backgroundAlerts(platform);
     watcher?.handled(profileId, ids);
-    // Without Android's watcher, as on iPhone, a new version's notice is
-    // put away on the computer itself, which clears it everywhere.
+    // Without Android's watcher, as on iPhone, put a computer-wide notice
+    // away on the computer itself, which clears it everywhere.
     if (!watcher && session?.link.get().state === "online")
       for (const id of ids) {
         const item = session.state.get().attention[id];
         const tag = `${profileId}/${id}`;
-        if (item?.new_version && !item.task_id && item.resolved_at === null && !acknowledging.has(tag) && !told.get(profileId)?.has(id)) {
+        if (computerNotice(item) && !acknowledging.has(tag) && !told.get(profileId)?.has(id)) {
           acknowledging.add(tag);
           void session.command({ command: "acknowledge_attention", attention_id: id })
             .then(() => {
@@ -65,7 +69,7 @@ export function markHandled(platform: Platform, profileId: string, attentionIds:
     const item = session?.state.get().attention[id];
     // An iPhone has no background watcher: the computer must accept this
     // command before the notice counts as told, so another visit can retry.
-    if (!session || backgroundAlerts(platform) || !item?.new_version || item.task_id || item.resolved_at !== null)
+    if (!session || backgroundAlerts(platform) || !computerNotice(item))
       done.add(id);
   }
   const entry = waiting.get(profileId) ?? { platform, ids: [], session };

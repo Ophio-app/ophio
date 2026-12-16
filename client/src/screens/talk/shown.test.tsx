@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 // What an agent shows through Ophio appears in Talk with the person's way
 // to answer it, and the task's pictures and videos are kept in one place.
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../../app/context";
 import { COLLABORATION_FEATURE } from "../../app/collaborationFeature";
@@ -9,7 +9,9 @@ import { UiStore } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
 import { CommandError, HostSession } from "../../host/session";
-import type { ArtifactMeta, Shown } from "../../protocol/types";
+import type { ArtifactMeta, Shown, TimelineItem } from "../../protocol/types";
+import { applyTimelinePage } from "../../state/projection";
+import { Transcript } from "./Transcript";
 import { annotationStore, blobs } from "../../state/annotations";
 import { RouteProvider } from "../../shell/Screen";
 import { rows } from "./timeline";
@@ -36,7 +38,7 @@ vi.mock("../work/useTaskArtifacts", () => ({ useTaskArtifacts: () => ({ loading:
 
 let app: App;
 beforeEach(async () => {
-  localStorage.clear(); vi.useFakeTimers();
+  localStorage.clear(); expired.clear(); vi.useFakeTimers();
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   HTMLDialogElement.prototype.close = function () { this.open = false; };
@@ -54,6 +56,7 @@ beforeEach(async () => {
 });
 afterEach(() => { cleanup(); app.session.stop(); window.__sim?.host.dispose(); vi.clearAllTimers(); vi.useRealTimers(); vi.unstubAllGlobals(); vi.restoreAllMocks(); });
 const tick = async (ms = 180) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
+const dismiss = (dialog: HTMLElement) => fireEvent(dialog, new Event("cancel", { cancelable: true }));
 const show = (node: React.ReactNode) => render(
   <AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: 0, active: true, route: { screen: "talk" } }}>{node}</RouteProvider></AppProvider>,
 );
@@ -72,11 +75,73 @@ it("lists what the agent showed as a row of the conversation", () => {
   ]);
 });
 
+const delivery = (seq: number, shown: Shown, from_task?: string): TimelineItem => ({
+  seq, at: AT + seq, run_id: null, item: { kind: "shown", shown, from_task },
+});
+
+it("groups only successive visuals from one source, only in Chat", () => {
+  const pic = media("pic", "image/png", null);
+  const batch = [delivery(1, pic, "a"), delivery(2, pic, "a"), delivery(3, pic, "b"), delivery(4, pic),
+    delivery(5, pic, "b"), delivery(6, { what: "invitation", action: "capture", note: "Try it" }, "b")];
+  expect(rows(batch, [], true).map(r => r.kind === "results" ? [r.fromTask, r.items.length] : r.kind))
+    .toEqual([["a", 2], ["b", 1], "shown", ["b", 1], "shown"]);
+  expect(rows(batch).every(r => r.kind === "shown")).toBe(true);
+});
+
+it("keeps the playing video and selected picture as a large delivery grows at either end, and draws into Chat", async () => {
+  const task = app.session.state.get().tasks[ids.tDash]!;
+  const chat = { ...task, task_id: "review-chat", current_run: null, conversation: true };
+  const pictureAt = (n: number) => delivery(n, media(`pic${n}`, "image/png", "draw"), task.task_id);
+  const clipAt = (n: number) => delivery(n, media(`clip${n}`, "video/webm", "talk"), task.task_id);
+  const batch = [...Array.from({ length: 100 }, (_, i) => pictureAt(i + 3)), clipAt(103),
+    delivery(104, { what: "preview", preview_id: "pv", label: "Play", note: "Try this level.", url: "https://example.com/play" }, task.task_id)];
+  app.session.state.set(s => applyTimelinePage({ ...s, tasks: { ...s.tasks, [chat.task_id]: chat },
+    previews: { ...s.previews, [task.project_id]: [] } }, chat.task_id, batch, true));
+  loaded.length = 0;
+  show(<Transcript task={chat} agent="Agent" />);
+  expect(screen.getAllByRole("img")).toHaveLength(1);
+  expect(screen.getByText("Try this level.")).toBeTruthy();
+  expect(new Set(loaded.filter(Boolean))).toEqual(new Set(["pic3"]));
+  const picker = screen.getByRole<HTMLSelectElement>("combobox", { name: "Choose picture" });
+  expect(picker.options).toHaveLength(100);
+  fireEvent.change(picker, { target: { value: picker.options[99]!.value } });
+  fireEvent.click(screen.getByRole("button", { name: "Watch video: clip103.webm" }));
+  const player = document.querySelector("video");
+  expect(player?.getAttribute("src")).toBe("blob:clip103");
+  act(() => app.session.state.set(s => applyTimelinePage(s, chat.task_id, [clipAt(105), pictureAt(106)], true)));
+  expect(document.querySelector("video")).toBe(player);
+  act(() => app.session.state.set(s => applyTimelinePage(s, chat.task_id, [clipAt(1), pictureAt(2)], false, true)));
+  expect(document.querySelector("video")).toBe(player);
+  expect(screen.getByRole("img").getAttribute("src")).toBe("blob:pic102");
+  expect(new Set(loaded.filter(Boolean))).toEqual(new Set(["pic3", "pic102", "clip103"]));
+  fireEvent.click(screen.getByRole("button", { name: "Draw on it" }));
+  await act(() => vi.waitFor(() => expect(app.ui.route()).toMatchObject({ screen: "annotate" })));
+  expect(app.ui.draft(task.project_id, chat.task_id)?.annotationId).toBeTruthy();
+  expect(app.ui.draft(task.project_id, task.task_id)?.annotationId).toBeUndefined();
+});
+
+it("opens zoom from the picture itself without starting a drawing", () => {
+  show(<ShownCard shown={media("pic", "image/png", "draw")} taskId={ids.tDash} at={AT} />);
+  const preview = screen.getByRole("button", { name: "View picture: pic.png" });
+  const draw = screen.getByRole("button", { name: "Draw on it" });
+  const image = within(preview).getByRole("img", { name: "Here it is now." });
+  fireEvent.click(image);
+  const viewer = screen.getByRole("dialog", { name: "pic.png" });
+  expect(within(viewer).getByRole("img", { name: "Here it is now." }).getAttribute("src")).toBe("blob:pic");
+  expect(app.ui.route()).toMatchObject({ screen: "talk" });
+  expect(app.ui.draft(ids.pTide, ids.tDash)?.annotationId).toBeUndefined();
+
+  dismiss(viewer);
+  expect(screen.queryByRole("dialog", { name: "pic.png" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Draw on it" })).toBe(draw);
+});
+
 it("opens a picture the agent showed in the task's drawing, as its own source", async () => {
   show(<ShownCard shown={media("pic", "image/png", "draw")} taskId={ids.tDash} at={AT} />);
   expect(screen.getByText("Here it is now.")).toBeTruthy();
   expect(screen.getByText(/Picture from the agent · pic\.png/)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Draw on it" }));
+  expect(screen.queryByRole("dialog", { name: "pic.png" })).toBeNull();
   // Hashing the picture takes real time.
   await act(() => vi.waitFor(() => expect(app.ui.route()).toMatchObject({ screen: "annotate" })));
   const route = app.ui.route();
@@ -101,6 +166,7 @@ it("waits to load a video until the person plays it, and answers it by talking",
   expect(loaded.filter(Boolean)).toEqual([]);
   fireEvent.click(screen.getByRole("button", { name: "Watch clip.webm" }));
   expect(document.querySelector("video")?.getAttribute("src")).toBe("blob:clip");
+  expect(screen.queryByRole("dialog")).toBeNull();
   expect(screen.getByRole("button", { name: "Talk over it" })).toBeTruthy();
 });
 
@@ -109,6 +175,7 @@ it("says when a picture the agent showed has expired, with nothing left to do ov
   show(<ShownCard shown={media("old", "image/png", "draw")} taskId={ids.tDash} at={AT} />);
   expect(screen.getByText(EXPIRED)).toBeTruthy();
   expect(screen.getByText(/Picture from the agent · old\.png/)).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "View picture: old.png" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Try again" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Draw on it" })).toBeNull();
 });
@@ -191,6 +258,36 @@ it("shows the preview the agent started, and says when it is gone", () => {
   expect(screen.getByRole("button", { name: /Open\s*Shop/ })).toBeTruthy();
 });
 
+it("zooms a gallery thumbnail on the first tap and keeps drawing separate", async () => {
+  act(() => app.session.state.set((s) => ({
+    ...s,
+    artifacts: { ...s.artifacts, galleryPic: artifact("galleryPic", "image/png", AT, "shown") },
+  })));
+  show(<MediaSheet open onClose={() => {}} taskId={ids.tDash} projectId={ids.pTide} />);
+  const tile = screen.getByRole("button", { name: "From the agent: galleryPic.png" });
+  fireEvent.click(tile.querySelector("img")!);
+  const viewer = screen.getByRole("dialog", { name: "galleryPic.png" });
+  expect(within(viewer).getByRole("img", { name: "galleryPic.png" }).getAttribute("src")).toBe("blob:galleryPic");
+  expect(app.ui.route()).toMatchObject({ screen: "talk" });
+  expect(app.ui.draft(ids.pTide, ids.tDash)?.annotationId).toBeUndefined();
+
+  act(() => { expect(window.systemBack?.()).toBe(true); });
+  expect(screen.queryByRole("dialog", { name: "galleryPic.png" })).toBeNull();
+  expect(screen.getByRole("dialog", { name: "Pictures and videos" })).toBeTruthy();
+  const preview = screen.getByRole("button", { name: "View picture: galleryPic.png" });
+  fireEvent.click(within(preview).getByRole("img", { name: "galleryPic.png" }));
+  dismiss(screen.getByRole("dialog", { name: "galleryPic.png" }));
+  const backToGrid = screen.getByRole("button", { name: "All pictures and videos" });
+  fireEvent.click(screen.getByRole("button", { name: "Draw on it" }));
+  await act(() => vi.waitFor(() => expect(app.ui.route()).toMatchObject({ screen: "annotate" })));
+  const id = app.ui.draft(ids.pTide, ids.tDash)!.annotationId!;
+  expect(annotationStore(app.profile.profileId).get()[id]?.sources[0]?.artifactId).toBe("galleryPic");
+
+  act(() => app.ui.back());
+  fireEvent.click(backToGrid);
+  expect(screen.getByRole("button", { name: "From the agent: galleryPic.png" })).toBeTruthy();
+});
+
 it("keeps the task's pictures and videos newest first, and deletes only what wasn't sent", async () => {
   act(() => app.session.state.set((s) => ({
     ...s,
@@ -211,6 +308,7 @@ it("keeps the task's pictures and videos newest first, and deletes only what was
 
   // What the person sent stays with their message.
   fireEvent.click(screen.getByRole("button", { name: "You sent: old.png" }));
+  dismiss(screen.getByRole("dialog", { name: "old.png" }));
   expect(screen.queryByRole("button", { name: "Delete" })).toBeNull();
   expect(screen.queryByRole("button", { name: "Draw on it" })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "All pictures and videos" }));

@@ -14,6 +14,41 @@ async fn add(f: &Fixture, folder: &std::path::Path) -> CommandReceipt {
         .await
 }
 
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cleanup_claim_refuses_overlapping_project_roots_and_aliases() {
+    let f = Fixture::new().await;
+    let folders = tempfile::tempdir().unwrap();
+    let base = folders.path().canonicalize().unwrap();
+    let ancestor = base.join("work");
+    let claimed = ancestor.join("cache");
+    let child = claimed.join("child");
+    let sibling = ancestor.join("cache-other");
+    let alias = base.join("alias");
+    std::fs::create_dir_all(&child).unwrap();
+    std::fs::create_dir(&sibling).unwrap();
+    std::os::unix::fs::symlink(&claimed, &alias).unwrap();
+    f.hub
+        .write(|tx| crate::health_facts::actions::test_claim_location(tx, &claimed))
+        .unwrap();
+
+    for path in [&ancestor, &claimed, &child, &alias] {
+        let receipt = add(&f, path).await;
+        assert_eq!(
+            receipt.status,
+            ReceiptStatus::Rejected,
+            "{path:?}: {receipt:?}"
+        );
+        assert_eq!(
+            receipt.error.unwrap().code,
+            ErrorCode::TemporarilyUnavailable
+        );
+    }
+    let receipt = add(&f, &sibling).await;
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    f.close().await;
+}
+
 #[tokio::test]
 async fn a_project_is_not_the_disk_the_home_folder_or_ophios_own() {
     let outer = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -354,9 +389,148 @@ async fn an_upload_names_a_project_folder_it_cannot_use_when_declared() {
     f.close().await;
 }
 
+/// A phone allowed to send files never places one where Git, an agent or
+/// an editor would find commands to run: in a repository's own folder, by
+/// a name such tools read their hooks and settings from, or through a link
+/// into one.
+#[tokio::test]
+async fn an_upload_never_lands_where_git_or_an_agent_runs_commands() {
+    let f = Fixture::new().await;
+    let project_id = f.project().await;
+    let folder = f.project_dir();
+    for dir in [".git/hooks", ".GIT/info", "docs", "remote.git/hooks"] {
+        std::fs::create_dir_all(folder.join(dir)).unwrap();
+    }
+    for dir in ["remote.git/objects", "remote.git/refs"] {
+        std::fs::create_dir_all(folder.join(dir)).unwrap();
+    }
+    std::fs::write(folder.join("remote.git/HEAD"), "ref: refs/heads/main\n").unwrap();
+    // A repository whose hooks are in an ordinary folder, and a folder with
+    // one of a repository folder's marks already.
+    std::fs::write(
+        folder.join(".git/config"),
+        "[core]\n\thooksPath = scripts/git-hooks\n",
+    )
+    .unwrap();
+    for dir in ["scripts/git-hooks", "half"] {
+        std::fs::create_dir_all(folder.join(dir)).unwrap();
+    }
+    std::fs::write(folder.join("half/HEAD"), "ref: refs/heads/main\n").unwrap();
+    let owner = Caller::local_owner();
+    let declare = |dir: &str, name: &str| {
+        CommandEnvelope::new(Command::CreateUpload {
+            evidence: None,
+            name: name.into(),
+            size: 1,
+            sha256: hash(b"x"),
+            destination: TransferDestination::ProjectDir {
+                project_id,
+                dir: dir.into(),
+            },
+        })
+    };
+    let refused = [
+        (".git/hooks", "pre-commit"),
+        (".GIT/info", "attributes"),
+        ("", ".envrc"),
+        ("", ".mcp.json"),
+        ("docs", ".gitconfig"),
+        ("remote.git/hooks", "post-receive"),
+        ("remote.git", "config"),
+        ("scripts/git-hooks", "pre-commit"),
+        ("half", "commondir"),
+    ];
+    // A link into one is refused as a folder files can't be sent to.
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(folder.join(".git/hooks"), folder.join("hooks-link")).unwrap();
+        let error = f
+            .hub
+            .submit(&owner, declare("hooks-link", "pre-commit"))
+            .await
+            .error;
+        assert_eq!(error.map(|e| e.code), Some(ErrorCode::PathNotAllowed));
+    }
+    for (dir, name) in refused {
+        let error = f
+            .hub
+            .submit(&owner, declare(dir, name))
+            .await
+            .error
+            .unwrap_or_else(|| panic!("{dir}/{name} must be refused"));
+        assert_eq!(error.code, ErrorCode::PathNotAllowed, "{dir}/{name}");
+        assert!(
+            error.message.contains("commands"),
+            "{dir}/{name}: {}",
+            error.message
+        );
+    }
+    let inbox = f
+        .hub
+        .submit(
+            &owner,
+            CommandEnvelope::new(Command::CreateUpload {
+                evidence: None,
+                name: ".envrc".into(),
+                size: 1,
+                sha256: hash(b"x"),
+                destination: TransferDestination::Inbox,
+            }),
+        )
+        .await;
+    assert_eq!(
+        inbox.error.map(|e| e.code),
+        Some(ErrorCode::PathNotAllowed),
+        "an .envrc in the inbox runs on entering it"
+    );
+    let declared: Vec<TransferRecord> = f.hub.read(|r| r.list("transfer")).unwrap();
+    assert!(declared.is_empty(), "{declared:?}");
+    for (dir, name) in [
+        ("", "notes.txt"),
+        ("docs", ".gitignore"),
+        ("docs", "git.rs"),
+        ("scripts", "build.sh"),
+        ("half", "config"),
+    ] {
+        let receipt = f.hub.submit(&owner, declare(dir, name)).await;
+        assert_eq!(
+            receipt.status,
+            ReceiptStatus::Accepted,
+            "{dir}/{name}: {receipt:?}"
+        );
+    }
+    f.close().await;
+}
+
 fn homes(f: &Fixture) -> Vec<Project> {
     let projects: Vec<Project> = f.hub.read(|r| r.list("project")).unwrap();
     projects.into_iter().filter(|p| p.home).collect()
+}
+
+#[cfg(target_os = "linux")]
+#[tokio::test]
+async fn cleanup_claim_refuses_to_repoint_home_without_changing_the_saved_folder() {
+    let folders = tempfile::tempdir().unwrap();
+    let base = folders.path().canonicalize().unwrap();
+    let home = base.join("home");
+    let destination = base.join("new-home");
+    let claimed = destination.join("old-cache");
+    std::fs::create_dir(&home).unwrap();
+    std::fs::create_dir_all(&claimed).unwrap();
+    let f = Fixture::with(|b| b.home_dir(&home)).await;
+    let existing = homes(&f);
+    let now = f.hub.inner.clock.now();
+    f.hub
+        .write(|tx| crate::health_facts::actions::test_claim_location(tx, &claimed))
+        .unwrap();
+
+    let error = f
+        .hub
+        .write(|tx| crate::commands::settle_home(tx, Some(&destination), now))
+        .unwrap_err();
+    assert_eq!(error.code, ErrorCode::TemporarilyUnavailable);
+    assert_eq!(homes(&f), existing);
+    f.close().await;
 }
 
 /// Every computer has its home folder as Home, which stays, follows the

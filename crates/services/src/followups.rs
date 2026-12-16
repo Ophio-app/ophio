@@ -2,9 +2,10 @@
 //! What Ophio still has to pass on to a task's agent: an answer given after
 //! the agent went on without it, the wake an agent asked for, or another
 //! agent's answer to what it asked (`crate::asking`), or what the person did
-//! on the project's checklist (`crate::checklist`). Answers go into an
-//! existing turn or start the next one; wakes wait for a free turn. Each is
-//! kept until it has gone (answers have a one-day delivery limit).
+//! on the project's checklist (`crate::checklist`), or a chat's report on
+//! the work it started (`crate::chat_report`). Answers go into an existing
+//! turn or start the next one; wakes and reports wait for a free turn. Each
+//! is kept until it has gone (answers have a one-day delivery limit).
 
 use crate::{CompanionHub, github_watch::as_creator};
 use protocol::{
@@ -30,6 +31,25 @@ pub(crate) enum FollowupKind {
     Wake,
     Reply,
     Checklist,
+    /// Ophio asking a chat's agent whether its goal is done (`crate::goal`).
+    Goal,
+    /// Ophio asking a chat's agent, in a read-only turn, to report back on
+    /// the work the chat started that has ended (`crate::chat_report`).
+    ChatReport,
+}
+
+impl FollowupKind {
+    /// Waits for a free turn, however long that takes, never steered into
+    /// one that runs or queued behind another.
+    pub(crate) fn waits(&self) -> bool {
+        matches!(self, Self::Wake | Self::Goal | Self::ChatReport)
+    }
+
+    /// Starts a read-only turn: one that only reads and answers, takes no
+    /// writer and has none of Ophio's tools.
+    pub(crate) fn reads_only(&self) -> bool {
+        matches!(self, Self::ChatReport)
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -42,6 +62,10 @@ pub(crate) struct Followup {
     pub due_at: Timestamp,
     pub made_at: Timestamp,
     pub kind: FollowupKind,
+    /// A timed reminder asked for by a goal turn, not by an ordinary chat.
+    /// Missing on reminders written before we kept their origin.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub wake_from_goal: Option<bool>,
 }
 
 impl Followup {
@@ -60,6 +84,7 @@ impl Followup {
             due_at: now,
             made_at: now,
             kind: FollowupKind::Answer,
+            wake_from_goal: None,
         }
     }
 
@@ -74,6 +99,7 @@ impl Followup {
             due_at,
             made_at: now,
             kind: FollowupKind::Wake,
+            wake_from_goal: Some(false),
         }
     }
 
@@ -88,6 +114,7 @@ impl Followup {
             due_at: now,
             made_at: now,
             kind: FollowupKind::Reply,
+            wake_from_goal: None,
         }
     }
 
@@ -102,6 +129,23 @@ impl Followup {
             due_at: now,
             made_at: now,
             kind: FollowupKind::Checklist,
+            wake_from_goal: None,
+        }
+    }
+
+    /// `chat_id`'s report on the work it started, to ask for at `due_at`.
+    /// A chat has one: later ends move it, and a report that went makes way
+    /// for the next.
+    pub(crate) fn chat_report(chat_id: TaskId, due_at: Timestamp, now: Timestamp) -> Self {
+        Self {
+            key: crate::chat_report::key(chat_id),
+            command_id: CommandId::new(),
+            task_id: chat_id,
+            text: crate::chat_report::ASK.into(),
+            due_at,
+            made_at: now,
+            kind: FollowupKind::ChatReport,
+            wake_from_goal: None,
         }
     }
 
@@ -111,11 +155,31 @@ impl Followup {
             .is_some_and(|saved| saved.command_id == self.command_id))
     }
 
+    /// An old goal reminder must not become an ordinary chat message once
+    /// the goal stops. A reminder asked for by a later ordinary turn is fine.
+    fn obsolete(&self, r: &store::Read<'_>, task: &Task) -> store::Result<bool> {
+        Ok(!crate::goal::active(task)
+            && (self.kind == FollowupKind::Goal || crate::watching::goal_wake(r, task, self)?))
+    }
+
+    /// An accepted delivery is no longer a reason to wait, even before the
+    /// worker has erased the stored copy (or if Ophio restarted before that).
+    pub(crate) fn was_admitted(&self, r: &store::Read<'_>) -> store::Result<bool> {
+        Ok(r.command(self.command_id)?
+            .is_some_and(|command| command.receipt.status != ReceiptStatus::Rejected))
+    }
+
     pub(crate) fn require_current(&self, r: &store::Read<'_>) -> store::Result<()> {
         if !self.is_current(r)? {
             return Err(
                 crate::error(ErrorCode::Expired, "Follow-up was cancelled or replaced").into(),
             );
+        }
+        if self.kind.waits()
+            && let Some(task) = r.get::<Task>("task", self.task_id)?
+            && self.obsolete(r, &task)?
+        {
+            return Err(crate::error(ErrorCode::Expired, "The goal is no longer working").into());
         }
         Ok(())
     }
@@ -128,10 +192,84 @@ impl Followup {
 /// Check locally before issuing a command, rather than recording a refused
 /// resume every time the guard looks. The admission transaction still enforces
 /// the writer and cleanup gates if anything changes after this check.
+/// Whether follow-up `f` for `task` waits for its turn.
+pub(crate) fn waiting_for(r: &store::Read<'_>, task: &Task, f: &Followup) -> store::Result<bool> {
+    // A terminal run may not yet have applied its goal report. Do not let a
+    // wake start another turn and replace that run before the report is read.
+    if f.kind == FollowupKind::Wake
+        && crate::goal::active(task)
+        && crate::goal::turn_unsettled(r, task)?
+    {
+        return Ok(true);
+    }
+    if f.kind.reads_only() {
+        return reads_wait(r, task);
+    }
+    waits_for_turn(r, task, f.kind.waits(), carries_on(r, task, f)?)
+}
+
+/// Whether a read-only turn of `task` that Ophio asks for waits: for a turn
+/// running or still finishing, for the person's own message in Next up,
+/// for checks of the last turn, or for its agent to be there. Never for
+/// the project's writer, as it takes none.
+fn reads_wait(r: &store::Read<'_>, task: &Task) -> store::Result<bool> {
+    if task.checking.is_some() {
+        return Ok(true);
+    }
+    let queued = r
+        .get::<QueueView>("queue", task.project_id)?
+        .is_some_and(|q| {
+            q.items
+                .iter()
+                .any(|item| item.task_id == task.task_id && item.is_pending())
+        });
+    if queued {
+        return Ok(true);
+    }
+    if let Some(id) = task.current_run {
+        let Some(run) = r.get::<Run>("run", id)? else {
+            return Ok(true);
+        };
+        if !run.state.is_terminal() || crate::runs::still_finishing(&run) {
+            return Ok(true);
+        }
+    }
+    let catalog: Vec<protocol::capability::HarnessInfo> =
+        r.get("meta", crate::CATALOG)?.unwrap_or_default();
+    Ok(catalog
+        .iter()
+        .find(|info| info.kind == task.harness)
+        .is_some_and(|info| {
+            domain::task_mode(info, TaskMode::Ask)
+                .is_err_and(|e| e.code == ErrorCode::TemporarilyUnavailable)
+                || domain::availability(&info.capabilities.resume_session)
+                    .is_err_and(|e| e.code == ErrorCode::TemporarilyUnavailable)
+        }))
+}
+
+/// Whether follow-up `f` carries `task`, a chat cut off with nothing left
+/// running, on, as the person's next message would. A goal's check does, and
+/// in a chat working toward a goal so does any other: nobody is there to
+/// write, so a wake or an answer it waited for that couldn't would leave the
+/// goal stuck.
+pub(crate) fn carries_on(r: &store::Read<'_>, task: &Task, f: &Followup) -> store::Result<bool> {
+    Ok((f.kind == FollowupKind::Goal || crate::goal::active(task))
+        && crate::cut_off::carryable(r, task)?)
+}
+
 pub(crate) fn waiting_for_turn(
     r: &store::Read<'_>,
     task: &Task,
     wake: bool,
+) -> store::Result<bool> {
+    waits_for_turn(r, task, wake, false)
+}
+
+fn waits_for_turn(
+    r: &store::Read<'_>,
+    task: &Task,
+    wake: bool,
+    can_carry_on: bool,
 ) -> store::Result<bool> {
     // Checks belong to the turn that just ended. Its follow-ups wait until
     // that complete result is published, rather than steering an ended agent.
@@ -155,8 +293,10 @@ pub(crate) fn waiting_for_turn(
             // Missing evidence is not permission to start another turn.
             return Ok(true);
         };
+        let can_start_after = run.state.is_terminal()
+            || (can_carry_on && run.state == protocol::model::RunState::ReconciliationRequired);
         if crate::runs::still_finishing(&run)
-            || (!run.state.is_terminal()
+            || (!can_start_after
                 && (wake
                     || !matches!(task.state, TaskState::Working | TaskState::AwaitingDecision)))
         {
@@ -185,7 +325,7 @@ pub(crate) fn waiting_for_turn(
     // therefore wait locally too, not grow the rejected-command log forever.
     if wake {
         let catalog: Vec<protocol::capability::HarnessInfo> =
-            r.get("meta", "harnesses")?.unwrap_or_default();
+            r.get("meta", crate::CATALOG)?.unwrap_or_default();
         if let Some(info) = catalog.iter().find(|info| info.kind == task.harness)
             && (domain::task_mode(info, task.mode)
                 .is_err_and(|e| e.code == ErrorCode::TemporarilyUnavailable)
@@ -279,17 +419,19 @@ impl CompanionHub {
                 self.drop_followup(&f, None)?;
                 return Ok(true);
             }
-            let changed = self.write(|tx| {
-                if !f.is_current(&tx.read())? {
-                    return Ok(false);
-                }
-                f.command_id = CommandId::new();
-                f.put(tx)?;
-                Ok(true)
-            })?;
-            if !changed {
+            if !self.renew_followup(&mut f)? {
                 return Ok(false);
             }
+        }
+        // Sent into a running turn before a restart, say: it went, unless it
+        // is known never to have reached the agent.
+        match self.read(|r| crate::runs::steered_followup(r, f.command_id))? {
+            Some(true) => {
+                self.drop_followup(&f, None)?;
+                return Ok(true);
+            }
+            Some(false) if !self.renew_followup(&mut f)? => return Ok(false),
+            Some(false) | None => {}
         }
         let task: Option<Task> = self.read(|r| r.get("task", f.task_id))?;
         let Some(task) = task.clone().filter(|t| t.state != TaskState::Archived) else {
@@ -303,14 +445,12 @@ impl CompanionHub {
             self.drop_followup(&f, None)?;
             return Ok(false);
         };
-        if f.kind != FollowupKind::Wake
-            && now.0.saturating_sub(f.due_at.0) > KEPT_FOR.as_millis() as i64
-        {
+        if !f.kind.waits() && now.0.saturating_sub(f.due_at.0) > KEPT_FOR.as_millis() as i64 {
             let why = match f.kind {
                 FollowupKind::Answer => {
                     "Ophio couldn't pass the answer on to the agent within a day, so it stopped trying."
                 }
-                FollowupKind::Wake => {
+                FollowupKind::Wake | FollowupKind::Goal | FollowupKind::ChatReport => {
                     "Ophio couldn't wake the agent within a day, so it stopped trying."
                 }
                 FollowupKind::Reply => {
@@ -323,15 +463,41 @@ impl CompanionHub {
             self.drop_followup(&f, Some(why))?;
             return Ok(false);
         }
-        if self.read(|r| waiting_for_turn(r, &task, f.kind == FollowupKind::Wake))? {
+        if self.read(|r| f.obsolete(r, &task))? {
+            self.drop_followup(&f, None)?;
+            return Ok(false);
+        }
+        if f.kind == FollowupKind::ChatReport {
+            match self.read(|r| crate::chat_report::ready(r, &task, &f, now))? {
+                crate::chat_report::Ready::Ask => {}
+                crate::chat_report::Ready::Wait => return Ok(false),
+                // The chat keeps its line for each task, as without reports.
+                crate::chat_report::Ready::Skip => {
+                    self.drop_followup(&f, None)?;
+                    return Ok(false);
+                }
+            }
+        }
+        if self.read(|r| waiting_for(r, &task, &f))? {
+            return Ok(false);
+        }
+        if f.kind == FollowupKind::Goal && self.read(|r| crate::goal::check_waits(r, &task))? {
             return Ok(false);
         }
         match (task.state, task.current_run) {
+            // A goal check asks only between turns.
+            (TaskState::Working | TaskState::AwaitingDecision, Some(_))
+                if matches!(f.kind, FollowupKind::Goal | FollowupKind::ChatReport) =>
+            {
+                Ok(false)
+            }
             (TaskState::Working | TaskState::AwaitingDecision, Some(run)) => {
+                // Sent under the follow-up's own id, so a restart can tell
+                // it went.
                 let sent = self
                     .send_message_with_followup(
                         &as_creator(&task),
-                        CommandId::new(),
+                        f.command_id,
                         run,
                         &f.text,
                         None,
@@ -343,23 +509,32 @@ impl CompanionHub {
                     Ok(()) => {}
                     // It may have reached the agent: it isn't sent twice.
                     Err(e) if e.code == ErrorCode::OutcomeUnknown => {}
-                    // The turn is ending: it starts the next one.
-                    Err(_) => return Ok(false),
+                    // The turn is ending: it starts the next one, under a
+                    // new id as these words didn't go.
+                    Err(_) => {
+                        self.renew_followup(&mut f)?;
+                        return Ok(false);
+                    }
                 }
                 self.drop_followup(&f, None)?;
                 Ok(true)
             }
+            // A goal's turn cut off with nothing left running carries on,
+            // as with the person's next message.
             (
                 TaskState::Accepted
                 | TaskState::Interrupted
                 | TaskState::Completed
-                | TaskState::Failed,
+                | TaskState::Failed
+                | TaskState::ReconciliationRequired,
                 _,
-            ) => {
+            ) if task.state != TaskState::ReconciliationRequired
+                || self.read(|r| carries_on(r, &task, &f))? =>
+            {
                 // Answers can wait visibly in Next up. Wakes keep their
                 // replaceable per-task slot even if a writer arrived since
                 // the local check; admission rechecks before starting the turn.
-                let command = match f.kind != FollowupKind::Wake
+                let command = match !f.kind.waits()
                     && task.state != TaskState::Accepted
                     && self.read(|r| held_by_another(r, &task))?
                 {
@@ -377,7 +552,7 @@ impl CompanionHub {
                         bundle: None,
                         mode: None,
                         carried_plan: None,
-                        read_only: false,
+                        read_only: f.kind.reads_only(),
                         model: None,
                         effort: None,
                     },
@@ -397,6 +572,25 @@ impl CompanionHub {
                     ErrorCode::StaleRevision
                     | ErrorCode::Conflict
                     | ErrorCode::TemporarilyUnavailable => Ok(false),
+                    // The goal relied on this check or wake to carry on.
+                    // Retiring it without putting the goal on hold would
+                    // leave it working with nothing left to start it.
+                    _ if f.kind == FollowupKind::Goal
+                        || (f.kind == FollowupKind::Wake && crate::goal::active(&task)) =>
+                    {
+                        self.goal_followup_refused(&f, task.revision, &e.message)?;
+                        Ok(false)
+                    }
+                    // The chat still has its line for each task: no more
+                    // need be said than that the report didn't come.
+                    _ if f.kind == FollowupKind::ChatReport => {
+                        let why = format!(
+                            "Ophio couldn't ask the agent to report back on the finished work: {}",
+                            e.message
+                        );
+                        self.drop_followup(&f, Some(&why))?;
+                        Ok(false)
+                    }
                     _ => {
                         let why =
                             format!("Ophio couldn't pass this on to the agent: {}", e.message);
@@ -425,6 +619,7 @@ impl CompanionHub {
             crate::checklist::for_another(&f.text)
         );
         let envelope = CommandEnvelope::new(Command::CreateTask {
+            goal: false,
             origin: None,
             from_chat: None,
             project_id: archived.project_id,
@@ -447,6 +642,7 @@ impl CompanionHub {
             placement: protocol::command::TaskPlacement::StartNow,
             agent_chosen: None,
             conversation: None,
+            continue_outside: None,
             access: crate::access::held_to(crate::access::held(archived), true),
             review: None,
         });
@@ -458,6 +654,19 @@ impl CompanionHub {
             None => Ok(()),
             Some(e) => Err(e),
         }
+    }
+
+    /// Gives a follow-up a new id after an attempt under its old one didn't
+    /// go. False when it was cancelled or replaced meanwhile.
+    fn renew_followup(&self, f: &mut Followup) -> Result<bool, ProtocolError> {
+        self.write(|tx| {
+            if !f.is_current(&tx.read())? {
+                return Ok(false);
+            }
+            f.command_id = CommandId::new();
+            f.put(tx)?;
+            Ok(true)
+        })
     }
 
     fn drop_followup(&self, f: &Followup, why: Option<&str>) -> Result<(), ProtocolError> {
@@ -499,9 +708,14 @@ impl CompanionHub {
                         seq: 0,
                         at: now,
                         run_id: None,
-                        item: TimelineBody::Note { text: text.into() },
+                        item: TimelineBody::Note { text: text.into(), update: None },
                     },
                 })?;
+            }
+            // A goal resting on this answer must not be left working with
+            // nothing to start its next turn.
+            if f.kind == FollowupKind::Reply && why.is_some() {
+                crate::goal::answer_lost(tx, f.task_id, now)?;
             }
             Ok(())
         })

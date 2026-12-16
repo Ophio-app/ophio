@@ -1,21 +1,31 @@
 # Windows and macOS: current differences
 
-Windows 11 x86_64 has an experimental unsigned ZIP in the 0.3.0 release,
-not a beta support promise. Paid signing is optional and is not required for
-that download. Read
-[Windows warnings and how to continue](../../packaging/windows/INSTALL.md#windows-warnings-and-how-to-continue)
-before installing. 0.3.0 also adds an experimental Mac archive for Apple
-silicon, described in [The Mac download](#the-mac-download). The public beta
-targets Android phones and Linux computers only. See
-[SUPPORT.md](../../SUPPORT.md). The checks below do not establish a complete
-phone-to-computer experience, real agent inference, or desktop permission behavior.
+The 0.4.0 Windows 11 x86_64 and Apple-silicon Mac downloads are experimental.
+Windows programs are unsigned. Read the
+[Windows warning instructions](../../packaging/windows/INSTALL.md#windows-warnings-and-how-to-continue)
+before installing. The Mac programs are not notarized; read the
+[Mac install guide](../../packaging/macos/INSTALL.md) first. The beta targets
+Android phones and Linux computers. See [platform support](../../SUPPORT.md).
 
-The [final Windows ZIP checks](#final-windows-030-zip-checks) cover installation
-and a limited update cycle in a Windows 11 virtual machine, with a known
-service-start output issue. The [final Mac archive checks](#the-mac-download)
-cover archive integrity, signatures and command-line version output on macOS
-27.2, not installation or full workflows. Earlier-build results below do not
-qualify these final files.
+## 0.4.0 checks
+
+Both downloads contain the same signed Android app as the standalone
+0.4.0 download. We checked the final archives for the expected files,
+software licences, checksums and private build details.
+
+The Windows programs were built on Linux. We did not run the programs or
+test installation, updates or rollback on Windows for this release.
+
+On one Apple-silicon Mac, 113 selected automated tests passed during the
+build. Both programs from the final archive started in an isolated folder,
+and `ophio --version` reported 0.4.0. Both passed ad hoc signature checks,
+but Gatekeeper rejected them. Neither has an Apple Developer ID signature
+or Apple notarization. These checks did not install a login service, test
+updates or use the screen, keyboard or clipboard.
+
+The [0.3.0 Windows results](#final-windows-030-zip-checks) and
+[0.3.0 Mac results](#the-mac-download) below are separate. They do not
+establish that a phone can control a computer running 0.4.0.
 
 Chat, Tasks, approvals, pairing, file transfers, Library and most preview
 handling use shared services. Native adapters still determine whether agent
@@ -25,7 +35,7 @@ processes, terminals, storage and desktop actions work on each system.
 
 | Area | Windows | macOS | Remaining qualification |
 | --- | --- | --- | --- |
-| Computer updates | Per-user installation, idle scheduling, journaled replacement, rollback and interrupted-update recovery through a stable launcher are implemented. Recovery checks the earlier version when interruption happened before replacement. | Per-user idle updates, a health check after restarting, automatic return to the earlier version when that fails, and `ophio update --rollback` are implemented. | The final Windows ZIP passed update, retained-version rollback and re-update from a synthetic managed baseline. Locked-file recovery passed with an earlier 0.3.0 archive, not the final ZIP. Normal upgrade from an inherited-permission flat ZIP install, direct older-download downgrade and power-loss recovery remain unqualified. Earlier Mac archive update and rollback checks do not qualify the final Mac archive; its lifecycle operations were not tested. |
+| Computer updates | Per-user installation, idle scheduling, journaled replacement, rollback and interrupted-update recovery through a stable launcher are implemented. Recovery checks the earlier version when interruption happened before replacement. | Per-user idle updates, a health check after restarting, automatic return to the earlier version when that fails, and `ophio update --rollback` are implemented. | The final 0.3.0 Windows ZIP passed update, rollback and re-update from a synthetic managed baseline. Locked-file recovery passed with an earlier 0.3.0 archive, not the final ZIP. Normal upgrade from an inherited-permission flat ZIP install, direct older-download downgrade and power-loss recovery remain unqualified. Earlier Mac update and rollback results do not cover the 0.4.0 download. |
 | Automatic preview discovery | A native adapter verifies the user, process lifetime, listener and working-folder identity before admitting a project server. | Local project servers can be discovered automatically. | Windows code passes cross-compilation checks; the connected native workflow checks manually registered previews, not automatic discovery end to end. |
 | Apps and windows | Native listing, focus, close and launch adapters exist. | Native listing, focus, close and launch are wired. | Real app activation, lock changes and permission changes still need desktop checks. |
 | Voice commands for named controls | Windows accessibility is wired. | A native accessibility adapter retains control identities and checks authority before acting. | Real controls, permission revocation and Stop during native activation remain unqualified. |
@@ -127,6 +137,11 @@ remain unqualified. The Mac download is signed ad hoc and not notarized; see
 these permissions.
 
 ## The Mac download
+
+For 0.4.0, see the [current checks](#040-checks). The archive details below
+are for the older download. Do **not** use its checksum for a later release.
+
+### 0.3.0 Mac archive
 
 The experimental 0.3.0 Apple-silicon archive is 30,087,616 bytes and has SHA-256:
 

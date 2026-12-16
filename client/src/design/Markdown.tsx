@@ -3,23 +3,29 @@
 // Safe Markdown rendering: no raw HTML, no remote images fetched implicitly,
 // links open outside the app only when tapped.
 
-import { createContext, memo, useContext, type CSSProperties, type ReactNode } from "react";
+import { Component, createContext, memo, useContext, useMemo, type CSSProperties, type ReactNode } from "react";
 import ReactMarkdown, { defaultUrlTransform, type Components } from "react-markdown";
 import remarkGfm from "remark-gfm";
 import { splitFrontMatter } from "./frontMatter";
+import { MAX_MARKDOWN_NESTING, markdownNesting } from "./markdownNesting";
 import { remarkWindowsFileLinks } from "./windowsFileLinks";
 
-const LinkTo = createContext<((href: string) => void) | undefined>(undefined);
+const LinkTo = createContext<{
+  open: (href: string) => void;
+  allows?: (href: string) => boolean;
+} | null>(null);
 
 function Link({ href, children }: { href?: string; children?: ReactNode }) {
-  const onLink = useContext(LinkTo);
+  const links = useContext(LinkTo);
+  if (!href || !links || (links.allows && !links.allows(href))) return <span>{children}</span>;
   return (
     <a
       href={href}
       onClick={(e) => {
         e.preventDefault();
-        if (href && onLink) onLink(href);
+        links.open(href);
       }}
+      onAuxClick={(e) => e.preventDefault()}
       rel="noreferrer noopener"
     >
       {children}
@@ -79,22 +85,61 @@ const urlTransform = (url: string) => {
   return /^[^:/?#\\]+\.[^:/?#\\]+:\d+(?:[:-]\d+)?$/.test(url) ? url : defaultUrlTransform(url);
 };
 
-/** `document` shows leading YAML front matter as properties; leave it off for
- * chat and summaries, where a leading `---` is ordinary Markdown. */
+/** A host must supply a handler to make links interactive. `document` shows
+ * leading YAML front matter as properties, not as ordinary Markdown. */
 export function Markdown({
   onLink,
+  linkAllowed,
   ...rest
 }: {
   text: string;
   onLink?: (href: string) => void;
+  linkAllowed?: (href: string) => boolean;
   className?: string;
   document?: boolean;
 }) {
+  const links = useMemo(() => onLink ? { open: onLink, allows: linkAllowed } : null, [onLink, linkAllowed]);
   return (
-    <LinkTo.Provider value={onLink}>
-      <Rendered {...rest} />
+    <LinkTo.Provider value={links}>
+      <Fallback text={rest.text} className={rest.className}>
+        <Rendered {...rest} />
+      </Fallback>
     </LinkTo.Provider>
   );
+}
+
+const plainStyle: CSSProperties = { margin: 0, font: "inherit", whiteSpace: "pre-wrap" };
+
+/** The text as written, where Markdown can't be shown. */
+function Plain({ text, className }: { text: string; className?: string }) {
+  return (
+    <div className={["md", className].filter(Boolean).join(" ")}>
+      <pre style={plainStyle}>{text}</pre>
+    </div>
+  );
+}
+
+// A streamed reply can fail on every piece; a few reports say as much.
+let reported = 0;
+
+/** Text that fails to render is shown as written, here and nowhere else, so
+ * one reply or file can't take the rest of the app down with it. The next
+ * text tries Markdown again, as a streamed reply grows past the bad part. */
+class Fallback extends Component<{ text: string; className?: string; children: ReactNode }, { failed: boolean }> {
+  state = { failed: false };
+  static getDerivedStateFromError() { return { failed: true }; }
+  componentDidCatch(error: unknown) {
+    // Imported when needed: a static import pulls the registry into the
+    // chunk the screens share, the first page load then fetches that chunk,
+    // and its styles load before the app-wide ones (css-order-check.mjs).
+    if (reported < 3) { reported++; void import("../diagnostics/crashes").then(({ crashes }) => crashes.capture(error, "render")); }
+  }
+  componentDidUpdate(previous: { text: string }) {
+    if (this.state.failed && previous.text !== this.props.text) this.setState({ failed: false });
+  }
+  render() {
+    return this.state.failed ? <Plain text={this.props.text} className={this.props.className} /> : this.props.children;
+  }
 }
 
 const Rendered = memo(function Rendered({
@@ -109,6 +154,9 @@ const Rendered = memo(function Rendered({
   const { front, body } = document
     ? splitFrontMatter(text)
     : { front: null, body: text };
+  // Rendering goes a level deeper for each level of nesting; past the limit
+  // the stack could run out.
+  if (markdownNesting(body) > MAX_MARKDOWN_NESTING) return <Plain text={text} className={className} />;
   return (
     <div className={["md", className].filter(Boolean).join(" ")}>
       {front && (

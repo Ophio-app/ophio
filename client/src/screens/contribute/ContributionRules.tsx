@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The game's rules and the person's check that the handoff is Clankerhub's
-// (CH-016 J5, D-4). One confirmation covers both of the receiver's gates, so
+// The game's rules and the person's check that the handoff is Clankerhub's.
+// One confirmation covers both of the receiver's gates, so
 // this screen says both: what trusting the rules means, and that Øphio can't
 // yet confirm the handoff with Clankerhub on its own. The person checks the
 // listing themselves; that check is what the computer is given, it counts

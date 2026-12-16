@@ -67,6 +67,8 @@ pub struct Run<'a> {
     pub argv: &'a [String],
     pub extra: Vec<(String, OsString)>,
     pub pty: bool,
+    /// Variables excluded from a pipe-based sign-in.
+    pub remove_env: &'a [&'a str],
     pub tools: &'a Tools,
     pub opener: &'a dyn Opener,
     /// Private and emptied afterwards: the browser stand-in and what it saw.
@@ -222,7 +224,9 @@ async fn follow_phone(
                 // Only a code the tool is waiting for is written; the
                 // computer refuses others before they come this far.
                 if seen.awaiting_code() {
-                    proc.type_code(&code);
+                    if !proc.type_code(&code).await {
+                        return Ended::Failed("Ophio could not send the sign-in code. Try again.".into());
+                    }
                     seen.sent(&code);
                     seen.show(stage);
                 }
@@ -320,7 +324,16 @@ impl OnPhone {
         if self.code.is_none() {
             self.code = one_time_code(&text);
         }
-        if self.paste_code && text.to_ascii_lowercase().contains("paste code") {
+        let lower = text.to_ascii_lowercase();
+        if self.paste_code
+            && [
+                "paste code",
+                "paste the authorization code",
+                "enter the authorization code",
+            ]
+            .iter()
+            .any(|prompt| lower.contains(prompt))
+        {
             self.prompted = true;
         }
         // Claude Code says so and keeps waiting for another.
@@ -889,6 +902,9 @@ impl Proc {
             });
         }
         let mut command = run.tools.command(run.argv, extra);
+        for name in run.remove_env {
+            command.env_remove(name);
+        }
         command
             .current_dir(&run.scratch)
             .stdin(std::process::Stdio::piped())
@@ -947,19 +963,26 @@ impl Proc {
     }
 
     /// Writes `code` and Enter, once, as the owner would type them.
-    fn type_code(&mut self, code: &Secret) {
+    async fn type_code(&mut self, code: &Secret) -> bool {
         let mut line = Zeroizing::new(Vec::with_capacity(code.expose().len() + 1));
         line.extend_from_slice(code.expose().as_bytes());
         match &mut self.io {
             Io::Plain { stdin, .. } => {
                 line.push(b'\n');
-                if let Some(stdin) = stdin.as_mut() {
-                    let _ = tokio::io::AsyncWriteExt::write_all(stdin, &line).now_or_never();
-                }
+                let Some(stdin) = stdin.as_mut() else {
+                    return false;
+                };
+                // A full callback URL may span more than one pipe write.
+                tokio::time::timeout(
+                    Duration::from_secs(1),
+                    tokio::io::AsyncWriteExt::write_all(stdin, &line),
+                )
+                .await
+                .is_ok_and(|result| result.is_ok())
             }
             Io::Pty { press, .. } => {
                 line.push(b'\r');
-                let _ = press.try_send(Press::Code(line));
+                press.try_send(Press::Code(line)).is_ok()
             }
         }
     }

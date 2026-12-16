@@ -1,9 +1,10 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Build unsigned ARM64 Android artifacts and sign a separate local test copy."""
+"""Package the website Android app or a public, unsigned Google Play bundle."""
 
 from __future__ import annotations
 
+import argparse
 import json
 import os
 from pathlib import Path
@@ -13,8 +14,10 @@ import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
 import zipfile
 
+from artifact_scan import scan
 from sign_android import public_mode
 from release_common import (
     ROOT,
@@ -22,6 +25,7 @@ from release_common import (
     digest,
     identity,
     manifest,
+    personal_signing,
     readable_output,
     require_licences,
     release_environment,
@@ -45,10 +49,18 @@ def verify_assets(path: Path, licences: Path, prefix: str) -> None:
                 raise ReleaseError(f"Android embedded licence asset differs: {name}")
 
 
-def public_destination(*, staging: Path | None = None) -> Path:
+ANDROID = "{http://schemas.android.com/apk/res/android}"
+PLAY_FORBIDDEN_PERMISSIONS = {
+    "android.permission.REQUEST_INSTALL_PACKAGES",
+    "android.permission.UPDATE_PACKAGES_WITHOUT_USER_ACTION",
+}
+PLAY_ABIS = {"arm64-v8a", "x86_64"}
+
+
+def public_destination(*, staging: Path | None = None, play: bool = False) -> Path:
     """Refuse old artifacts before building or writing a public candidate."""
     dist = ROOT / "dist"
-    destination = dist / "android-public-unsigned"
+    destination = dist / ("android-play-public-unsigned" if play else "android-public-unsigned")
     if dist.is_symlink() or (dist.exists() and not dist.is_dir()):
         raise ReleaseError("Public distribution directory must not be a symbolic link or file")
     if destination.is_symlink() or (destination.exists() and not destination.is_dir()):
@@ -61,7 +73,7 @@ def public_destination(*, staging: Path | None = None) -> Path:
     return destination
 
 
-def publish_candidates(paths: list[tuple[Path, str]], licences: Path, verification: str, *, public: bool = False) -> None:
+def publish_candidates(paths: list[tuple[Path, str]], licences: Path, verification: str, *, public: bool = False, play: bool = False) -> None:
     # Personal packaging retains its existing output and manifest behavior.
     if not public:
         destination = ROOT / "dist/android"
@@ -74,7 +86,7 @@ def publish_candidates(paths: list[tuple[Path, str]], licences: Path, verificati
         print(manifest(), end="")
         return
 
-    destination = public_destination()
+    destination = public_destination(play=play)
     destination.parent.mkdir(parents=True, exist_ok=True)
     existed = destination.exists()
     # No candidate is visible until all copies and the verification note complete.
@@ -87,7 +99,7 @@ def publish_candidates(paths: list[tuple[Path, str]], licences: Path, verificati
             shutil.copyfile(licences / name, staged / name)
         (staged / "verification.txt").write_text(verification, encoding="utf-8")
         # A caller may have changed dist while the copies were in progress.
-        public_destination(staging=Path(temporary))
+        public_destination(staging=Path(temporary), play=play)
         original = Path(temporary) / "original-empty-directory"
         if existed:
             os.replace(destination, original)
@@ -113,20 +125,101 @@ def check_identity(path: Path, tools: Path, environment: dict, version: str) -> 
         [str(tools / "aapt2"), "dump", "badging", str(path)],
         env=environment, text=True, encoding="utf-8",
     )
-    config = json.loads((ROOT / "client/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
-    if not re.search(
-        r"package: name='" + re.escape(config["identifier"])
-        + r"'.*versionName='" + re.escape(version) + "'", badging,
-    ):
-        raise ReleaseError("APK application id/version differs from Tauri/workspace")
+    expected_package = "app.ophio.dev" if personal_signing() else "app.ophio"
+    package = re.search(r"^package: name='([^']*)'(.*)$", badging, re.MULTILINE)
+    if not package:
+        raise ReleaseError(f"APK package is missing; expected {expected_package}")
+    if package[1] != expected_package:
+        raise ReleaseError(f"APK package must be {expected_package}; found {package[1]}")
+    if not re.search(r"\bversionName='" + re.escape(version) + r"'", package[2]):
+        raise ReleaseError("APK version differs from the workspace version")
     if "native-code: 'arm64-v8a'" not in badging:
         raise ReleaseError("APK ABI is not the requested ARM64 target")
     return badging
 
 
-def main() -> None:
-    if public_mode():
-        public_destination()
+def require_unsigned_bundle(path: Path) -> None:
+    with zipfile.ZipFile(path) as archive:
+        if any(
+            re.fullmatch(r"META-INF/[^/]+\.(?:SF|RSA|DSA|EC)", name, re.I)
+            for name in archive.namelist()
+        ):
+            raise ReleaseError("Expected an unsigned AAB, found signing entries")
+
+
+def check_play_manifest(text: str, identifier: str, version: str, version_code: int) -> None:
+    manifest_xml = ET.fromstring(text)
+    if (
+        manifest_xml.tag != "manifest"
+        or manifest_xml.get("package") != identifier
+        or manifest_xml.get(ANDROID + "versionName") != version
+        or manifest_xml.get(ANDROID + "versionCode") != str(version_code)
+    ):
+        raise ReleaseError("Play AAB identity/version differs from the expected Android build")
+    permissions = {
+        node.get(ANDROID + "name")
+        for node in manifest_xml
+        if node.tag == "uses-permission" or node.tag.startswith("uses-permission-sdk-")
+    }
+    forbidden = permissions & PLAY_FORBIDDEN_PERMISSIONS
+    if forbidden:
+        raise ReleaseError("Play AAB requests package installation: " + ", ".join(sorted(forbidden)))
+    if "android.permission.REQUEST_IGNORE_BATTERY_OPTIMIZATIONS" not in permissions:
+        raise ReleaseError("Play AAB lost the battery optimization permission")
+    target_sdk = manifest_xml.find("uses-sdk")
+    target = target_sdk.get(ANDROID + "targetSdkVersion", "") if target_sdk is not None else ""
+    if not target.isdecimal() or int(target) < 37:
+        raise ReleaseError("Play AAB does not target Android SDK 37 or newer")
+
+
+def check_play_bundle(path: Path, bundletool: Path, project: Path, environment: dict, version: str) -> str:
+    require_unsigned_bundle(path)
+    with zipfile.ZipFile(path) as archive:
+        names = archive.namelist()
+        modules = {
+            name.split("/", 1)[0]
+            for name in names
+            if re.fullmatch(r"[^/]+/manifest/AndroidManifest.xml", name)
+        }
+        # This app ships only the base module; never ignore a feature manifest.
+        if modules != {"base"}:
+            raise ReleaseError("Play AAB must contain only the checked base manifest")
+        abis = {
+            match[1] for name in names
+            if (match := re.fullmatch(r"base/lib/([^/]+)/[^/]+\.so", name))
+        }
+        if abis != PLAY_ABIS:
+            raise ReleaseError(f"Unexpected Play AAB ABIs: {', '.join(sorted(abis))}")
+    java = [str(Path(environment["JAVA_HOME"]) / "bin/java"), "-jar", str(bundletool)]
+    command([*java, "validate", f"--bundle={path}"], ROOT, environment)
+    merged = subprocess.check_output(
+        [*java, "dump", "manifest", f"--bundle={path}", "--module=base"],
+        env=environment, text=True, encoding="utf-8",
+    )
+    config = json.loads((ROOT / "client/src-tauri/tauri.conf.json").read_text(encoding="utf-8"))
+    props = (project / "client/src-tauri/gen/android/app/tauri.properties").read_text(encoding="utf-8")
+    code = re.search(r"^tauri\.android\.versionCode=(\d+)$", props, re.M)
+    if not code:
+        raise ReleaseError("Tauri did not generate an Android version code")
+    check_play_manifest(merged, config["identifier"], version, int(code[1]))
+    findings = scan([path])
+    for hit in findings:
+        print(f"{hit['rule']}: {hit['path']}")
+    if findings:
+        raise ReleaseError("Play AAB failed the artifact/private-term scan")
+    print("Play AAB passed the artifact/private-term scan.")
+    return merged
+
+
+def main(*, play: bool = False) -> None:
+    public = public_mode()
+    if play and not public:
+        raise ReleaseError("Use OPHIO_PUBLIC_RELEASE=1 to package a Play bundle")
+    if public:
+        public_destination(play=play)
+    bundletool = Path(os.environ.get("OPHIO_BUNDLETOOL_JAR", ""))
+    if play and (not bundletool.is_absolute() or not bundletool.is_file()):
+        raise ReleaseError("Set OPHIO_BUNDLETOOL_JAR to an absolute path to bundletool-all.jar")
     _, slug, version = identity()
     target = Path(os.environ.get("CARGO_TARGET_DIR", ROOT / "target"))
     work = target / "packaging/android"
@@ -137,6 +230,10 @@ def main() -> None:
     # Release-owned destinations compiled into Welcome; no distribution default.
     environment["VITE_OPHIO_DOWNLOAD_URL"] = environment.get("OPHIO_DOWNLOAD_URL", "")
     environment["VITE_OPHIO_CHECKSUM_URL"] = environment.get("OPHIO_CHECKSUM_URL", "")
+    channel = "play" if play else "direct"
+    environment["VITE_OPHIO_ANDROID_CHANNEL"] = channel
+    environment["OPHIO_ANDROID_CHANNEL"] = channel
+    environment["ORG_GRADLE_PROJECT_ophioAndroidChannel"] = channel
     for key in list(environment):
         if key.startswith("TAURI_ANDROID_KEYSTORE_") or key in {
             "DISPLAY",
@@ -165,9 +262,11 @@ def main() -> None:
     wrapper = android / "gradlew"
     text = wrapper.read_text(encoding="utf-8")
     first, rest = text.split("\n", 1)
+    workers = 3 if play else 8
     wrapper.write_text(
         first
-        + '\nset -- --offline --no-daemon --no-configuration-cache --max-workers=8 --init-script "$RELEASE_GRADLE_INIT" "$@"\n'
+        + f'\nset -- --offline --no-daemon --no-configuration-cache --max-workers={workers}'
+        + ' --init-script "$RELEASE_GRADLE_INIT" "$@"\n'
         + rest,
         encoding="utf-8",
     )
@@ -182,7 +281,7 @@ def main() -> None:
         "--ci",
         "--target",
         "aarch64",
-        "--apk",
+        *(["x86_64"] if play else ["--apk"]),
         "--aab",
     ]
     command(tauri, client, environment)
@@ -207,6 +306,7 @@ def main() -> None:
             str(client / "dist"),
             "--output",
             str(output),
+            *(["--android-x86-64"] if play else []),
         ],
         ROOT,
         environment,
@@ -223,10 +323,21 @@ def main() -> None:
         json.dumps({"build": {"beforeBuildCommand": ""}}), encoding="utf-8"
     )
     command([*tauri, "--config", str(overlay)], client, environment)
+    aabs = sorted((android / "app/build/outputs/bundle/universalRelease").glob("*.aab"))
+    if play:
+        if len(aabs) != 1:
+            raise ReleaseError("Expected one unsigned universal Play AAB")
+        verify_assets(aabs[0], licences, "base/assets/licenses/")
+        merged = check_play_bundle(aabs[0], bundletool, project, environment, version)
+        publish_candidates(
+            [(aabs[0], f"{slug}-{version}-play-unsigned.aab")], licences,
+            "UNSIGNED ONLY. A Play upload signature is still required.\n" + merged,
+            public=True, play=True,
+        )
+        return
     apks = sorted(
         (android / "app/build/outputs/apk/universal/release").glob("*-unsigned.apk")
     )
-    aabs = sorted((android / "app/build/outputs/bundle/universalRelease").glob("*.aab"))
     if len(apks) != 1 or len(aabs) != 1:
         raise ReleaseError("Expected one unsigned universal ARM64 APK and one AAB")
     tools = Path(environment["ANDROID_HOME"]) / "build-tools/37.0.0"
@@ -253,13 +364,8 @@ def main() -> None:
         )
     verify_assets(unsigned, licences, "assets/licenses/")
     verify_assets(aabs[0], licences, "base/assets/licenses/")
-    with zipfile.ZipFile(aabs[0]) as archive:
-        if any(
-            re.fullmatch(r"META-INF/[^/]+\.(?:SF|RSA|DSA|EC)", name, re.I)
-            for name in archive.namelist()
-        ):
-            raise ReleaseError("Expected an unsigned AAB, found signing entries")
-    if public_mode():
+    require_unsigned_bundle(aabs[0])
+    if public:
         badging = check_identity(unsigned, tools, environment, version)
         publish_candidates(
             [(unsigned, unsigned.name), (aabs[0], f"{slug}-{version}-arm64-unsigned.aab")],
@@ -342,10 +448,14 @@ def main() -> None:
 
 if __name__ == "__main__":
     readable_output()
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--channel", choices=("direct", "play"), default="direct")
+    args = parser.parse_args()
     try:
-        main()
+        main(play=args.channel == "play")
     except (
         ReleaseError,
+        ET.ParseError,
         OSError,
         ValueError,
         subprocess.SubprocessError,

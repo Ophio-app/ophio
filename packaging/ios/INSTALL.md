@@ -1,9 +1,9 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Build Øphio for iPhone
 
-Ophio for iPhone is not on the App Store or TestFlight yet. We are awaiting
-Apple's developer-account approval. This guide will gain a TestFlight link
-once approval makes that distribution available.
+Ophio for iPhone is not on the App Store or TestFlight. There is no iPhone
+download, and no date for one. If that changes, the release notes and this
+guide will say so.
 
 For now, developers can build the app on a Mac, run it in Apple's simulator,
 or try installing it on their own iPhone with their own free Apple ID and
@@ -61,8 +61,8 @@ export LC_ALL=en_US.UTF-8
 
 ## Prepare the source and your own app identity
 
-These instructions describe the 0.3.0 source. Use its source checkout or
-release source archive; an older published version may not contain this
+These instructions describe the 0.4.0 source. Use its source checkout or
+release source archive; a version older than 0.3.0 may not contain this
 workflow. The public repository is
 [ophio-app/ophio](https://github.com/ophio-app/ophio).
 Start in the source tree's top-level folder, which contains `Cargo.toml`,

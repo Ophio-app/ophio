@@ -17,6 +17,8 @@ struct QueuedTurn {
     run_id: RunId,
     seq: u64,
     principal: protocol::auth::Principal,
+    #[serde(default)]
+    started_by: RunStarter,
     choice: AgentChoice,
     conversation: bool,
     mode: TaskMode,
@@ -30,19 +32,38 @@ impl CompanionHub {
         &self,
         tx: &mut store::Write<'_>,
         caller: &Caller,
-        command_id: CommandId,
+        trigger: RunTrigger,
         task: &Task,
         text: &str,
         bundle: Option<&AnnotationBundle>,
         choice: AgentChoice,
     ) -> store::Result<()> {
+        let RunTrigger {
+            command_id,
+            started_by,
+        } = trigger;
         let run_id = task
             .current_run
             .ok_or_else(|| error(ErrorCode::Conflict, "No active run"))?;
-        if stopped(&tx.read(), run_id)? {
+        let run: Run = tx.read().require("run", run_id)?;
+        // A reply that ended, with or without helpers still running, has not
+        // been stopped by ending: only a Stop turns away its chat's next
+        // message.
+        // Stopping Ophio's read-only report back stops nothing of theirs.
+        let turned_away = if task.state == TaskState::Completed {
+            tx.read().get::<bool>("stopped", run_id)?.unwrap_or(false)
+                && !crate::chat_report::is_turn(&tx.read(), run_id)?
+        } else {
+            stopped(&tx.read(), run_id)?
+        };
+        if turned_away {
             return Err(error(
                 ErrorCode::Conflict,
-                "This task is stopping; send your message after it stops",
+                if still_finishing(&run) || task.state != TaskState::Completed {
+                    "This task is stopping; send your message after it stops"
+                } else {
+                    "This chat was stopped; send your message again"
+                },
             )
             .into());
         }
@@ -51,7 +72,6 @@ impl CompanionHub {
         }
         // What the agent has written so far is shown before this message,
         // as it is for a message handed to the live agent.
-        let run: Run = tx.read().require("run", run_id)?;
         self.partial_boundary(tx, &run)?;
         let seq = tx.emit(Event::TimelineAppended {
             task_id: task.task_id,
@@ -71,7 +91,7 @@ impl CompanionHub {
             tx,
             task.task_id,
             seq,
-            self.is_from_person(command_id),
+            started_by == RunStarter::Person,
         )?;
         tx.put(
             QUEUED,
@@ -82,6 +102,7 @@ impl CompanionHub {
                 run_id,
                 seq,
                 principal: caller.principal,
+                started_by,
                 choice,
                 conversation: task.conversation,
                 mode: task.mode,
@@ -275,6 +296,7 @@ impl CompanionHub {
                 .read()
                 .get::<bool>("stopped", previous.run_id)?
                 .unwrap_or(false)
+                && !crate::chat_report::is_turn(&tx.read(), previous.run_id)?
             {
                 self.cancel_chat_turns(tx, message.task_id, true)?;
                 continue;
@@ -285,6 +307,11 @@ impl CompanionHub {
                 .as_ref()
                 .is_none_or(|c| c.stage != CommandStage::Observed)
             {
+                continue;
+            }
+            let project: Project = tx.read().require("project", task.project_id)?;
+            if !cleanup_location_idle(&tx.read(), &project)? {
+                // The claim is temporary. Keep the queued message to try again.
                 continue;
             }
             let id = CommandId::new();
@@ -300,16 +327,20 @@ impl CompanionHub {
                     task = tx.read().require("task", message.task_id)?;
                 }
                 message.choice.apply(&mut task);
+                // Finishing the previous run only releases the queued message.
+                // The sender of that message started this turn.
                 let run = self.new_run(
                     tx,
                     &mut task,
-                    id,
+                    RunTrigger::new(id, message.started_by),
                     Some(message.text.clone()),
                     message.bundle.clone(),
                     false,
                 )?;
                 self.track_start_message(tx, task.task_id, Some(run), message.seq)?;
-                crate::proposals::person_turn(tx, run)?;
+                if message.started_by == RunStarter::Person {
+                    crate::proposals::person_turn(tx, run)?;
+                }
                 let envelope = CommandEnvelope::new(Command::ResumeTask {
                     observed_reply: None,
                     task_id: task.task_id,
@@ -369,6 +400,7 @@ impl CompanionHub {
                                     "The queued message could not start: {}",
                                     reason.message
                                 ),
+                                update: None,
                             },
                         },
                     })?;

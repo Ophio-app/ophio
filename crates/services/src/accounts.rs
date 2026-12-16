@@ -6,6 +6,8 @@
 //! names and states.
 use crate::identity::{hash, random_secret};
 use crate::{Caller, CompanionHub, error, unsupported};
+use ::accounts::{antigravity::AntigravityStatus, tool::Tools};
+use harness_acp::antigravity::{PROGRAM, account};
 use ports::accounts::{
     Accounts, AccountsError, MASKED_FROM, RENEW_ENV, mask_again, mask_cut_codes, mask_streamed,
     mask_strings, mask_value,
@@ -13,12 +15,57 @@ use ports::accounts::{
 use ports::agent_browser::Observation;
 use ports::harness::{HarnessEvent, RunEnv};
 use protocol::{
-    ErrorCode, ProtocolError, RunId, TaskId, accounts::AccountAction, auth::Principal,
-    capability::HarnessKind, command::CommandResult, model::Approval,
+    ErrorCode, ProtocolError, RunId, TaskId,
+    accounts::AccountAction,
+    auth::Principal,
+    capability::HarnessKind,
+    command::CommandResult,
+    model::{Approval, ApprovalFact},
 };
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::path::PathBuf;
 use std::sync::Arc;
+
+/// Bridges the account vault to the harness's ACP status and logout calls.
+#[derive(Debug)]
+pub struct AntigravityAuth;
+
+fn antigravity_environment(tools: &Tools) -> BTreeMap<String, String> {
+    tools
+        .env
+        .iter()
+        .filter_map(|(name, value)| {
+            let name = name.to_str()?;
+            if name.eq_ignore_ascii_case(account::API_KEY_ENV)
+                || name.eq_ignore_ascii_case("GOOGLE_API_KEY")
+            {
+                return None;
+            }
+            Some((name.to_owned(), value.to_str()?.to_owned()))
+        })
+        .collect()
+}
+
+#[async_trait::async_trait]
+impl ::accounts::antigravity::AntigravityAuth for AntigravityAuth {
+    async fn probe(&self, tools: &Tools, key: Option<&str>) -> AntigravityStatus {
+        let mut extra = antigravity_environment(tools);
+        if let Some(key) = key {
+            extra.insert(account::API_KEY_ENV.into(), key.into());
+        }
+        match account::probe(&tools.find(PROGRAM), &extra).await {
+            account::Status::SignedIn { tier_name, tier_id } => {
+                AntigravityStatus::SignedIn { tier_name, tier_id }
+            }
+            account::Status::SignedOut => AntigravityStatus::SignedOut,
+            account::Status::Unknown(reason) => AntigravityStatus::Unknown(reason),
+        }
+    }
+
+    async fn logout(&self, tools: &Tools) -> Result<(), String> {
+        account::logout(&tools.find(PROGRAM), &antigravity_environment(tools)).await
+    }
+}
 
 /// Messages whose ends one run can have held back at once. Past this the run
 /// sends no more live text: what was held can't be checked against what comes
@@ -36,6 +83,12 @@ struct Hide {
     secrets: Vec<String>,
     codes: Vec<String>,
 }
+fn mask_facts(hide: &Hide, facts: &mut [ApprovalFact]) {
+    for fact in facts {
+        hide.cut(&mut fact.text);
+    }
+}
+
 impl Hide {
     fn is_empty(&self) -> bool {
         self.secrets.is_empty() && self.codes.is_empty()
@@ -57,7 +110,6 @@ impl Hide {
 
 /// What masking keeps for one run.
 pub(crate) struct RunSecrets {
-    task_id: TaskId,
     /// The keys and tokens it was given or has renewed, and its credential.
     secrets: Vec<String>,
     /// Sign-in codes typed into its pages, hidden however short they are.
@@ -74,9 +126,8 @@ pub(crate) struct RunSecrets {
 }
 
 impl RunSecrets {
-    fn new(task_id: TaskId, secrets: Vec<String>, renew: Option<[u8; 32]>) -> Self {
+    fn new(secrets: Vec<String>, renew: Option<[u8; 32]>) -> Self {
         Self {
-            task_id,
             secrets,
             codes: Vec::new(),
             renew,
@@ -168,12 +219,18 @@ impl CompanionHub {
                     .run_secrets
                     .lock()
                     .expect("run secrets poisoned")
-                    .insert(run_id, RunSecrets::new(task_id, Vec::new(), None));
+                    .insert(run_id, RunSecrets::new(Vec::new(), None));
             }
             return Ok(Default::default());
         };
+        // Scheduled tasks and their Ask helpers don't get the GitHub account.
+        let without: &[&str] = if self.read(|r| crate::asking::held_as_scheduled(r, task_id))? {
+            &["github"]
+        } else {
+            &[]
+        };
         let mut given = accounts
-            .for_run(harness, task_id)
+            .for_run_without(harness, task_id, run_id, without)
             .await
             .map_err(account_error)?;
         // Lets `ophio token` inside the run renew what the run was given,
@@ -181,7 +238,7 @@ impl CompanionHub {
         let renew = match random_secret() {
             Ok(renew) => renew,
             Err(e) => {
-                accounts.run_ended(task_id);
+                accounts.run_ended(run_id);
                 return Err(e);
             }
         };
@@ -192,10 +249,7 @@ impl CompanionHub {
             .run_secrets
             .lock()
             .expect("run secrets poisoned")
-            .insert(
-                run_id,
-                RunSecrets::new(task_id, given.secrets, Some(renew_hash)),
-            );
+            .insert(run_id, RunSecrets::new(given.secrets, Some(renew_hash)));
         Ok((given.env, given.files))
     }
 
@@ -219,8 +273,8 @@ impl CompanionHub {
                     bool::from(subtle::ConstantTimeEq::ct_eq(&renew[..], &wanted[..]))
                 })
             })
-            .map(|(run_id, run)| (*run_id, run.task_id));
-        let Some((run_id, task_id)) = found else {
+            .map(|(run_id, _)| *run_id);
+        let Some(run_id) = found else {
             return Err(error(
                 ErrorCode::PermissionDenied,
                 "This task has ended, so it can't renew its accounts.",
@@ -228,7 +282,7 @@ impl CompanionHub {
         };
         let token = self
             .accounts()?
-            .renew(task_id, account)
+            .renew(run_id, account)
             .await
             .map_err(account_error)?;
         // The run may have ended while the token was fetched: it gets
@@ -274,8 +328,8 @@ impl CompanionHub {
             .lock()
             .expect("run secrets poisoned")
             .remove(&run_id);
-        if let (Some(run), Some(accounts)) = (released, &self.inner.accounts) {
-            accounts.run_ended(run.task_id);
+        if let (Some(_), Some(accounts)) = (released, &self.inner.accounts) {
+            accounts.run_ended(run_id);
         }
     }
 
@@ -369,6 +423,16 @@ impl CompanionHub {
         }
     }
 
+    /// Masks the short bits of stored Activity that a finished receipt repeats.
+    pub(crate) fn receipt_masking(&self, run_id: RunId) -> impl Fn(&str) -> String + use<> {
+        let hide = self.hide_for(run_id);
+        move |text| {
+            let mut text = text.to_owned();
+            hide.cut(&mut text);
+            hide_github_tokens(&text)
+        }
+    }
+
     /// Hides keys and tokens in an approval a run's tool asks for. What the
     /// tool is answered with is kept apart, unmasked.
     pub(crate) fn mask_approval(&self, run_id: RunId, approval: &mut Approval) {
@@ -379,13 +443,19 @@ impl CompanionHub {
         let f = &mut |text: &mut String| hide.cut(text);
         f(&mut approval.title);
         approval.headline.iter_mut().for_each(&mut *f);
-        for fact in &mut approval.facts {
-            f(&mut fact.text);
-        }
+        mask_facts(&hide, &mut approval.facts);
         approval.detail.iter_mut().for_each(&mut *f);
         approval.raw_request.iter_mut().for_each(&mut *f);
         ports::harness::visit_serialized(&mut approval.detail_lines, f);
         ports::harness::visit_question_text(&mut approval.questions, f);
+    }
+
+    /// Hides keys and tokens in what an approval says a request would do.
+    /// The facts are worked out from the request itself, which the run's
+    /// masking leaves as it is, so a path or address holding a value would
+    /// otherwise show it.
+    pub(crate) fn mask_approval_facts(&self, run_id: RunId, facts: &mut [ApprovalFact]) {
+        mask_facts(&self.hide_for(run_id), facts);
     }
 
     /// A copy of a tool's input with the run's keys and tokens hidden, for
@@ -440,10 +510,21 @@ impl CompanionHub {
     /// A message from the agent browser for a run's agent, with the run's
     /// keys and tokens hidden.
     pub(crate) fn masked_message(&self, run_id: RunId, text: &str) -> String {
-        let Some(hide) = self.hide_browsing(run_id) else {
+        self.masked_message_with(run_id, text.to_owned(), vec![])
+    }
+
+    /// Hide any other credentials in the same pass, so overlapping secrets
+    /// from the two tools cannot leave part of either one visible.
+    pub(crate) fn masked_message_with(
+        &self,
+        run_id: RunId,
+        mut text: String,
+        extra: Vec<String>,
+    ) -> String {
+        let Some(mut hide) = self.hide_browsing(run_id) else {
             return run_ended().message;
         };
-        let mut text = text.to_owned();
+        hide.secrets.extend(extra);
         hide.cut(&mut text);
         text
     }
@@ -576,3 +657,7 @@ pub(crate) fn account_error(e: AccountsError) -> ProtocolError {
         AccountsError::Failed(m) => error(ErrorCode::TemporarilyUnavailable, m),
     }
 }
+
+#[cfg(all(test, unix))]
+#[path = "antigravity_accounts_tests.rs"]
+mod antigravity_tests;

@@ -66,6 +66,12 @@ impl voice_control::Launcher for Opened {
                 vec![AppRole::Terminal],
                 None,
             ),
+            app(
+                "org.gnome.TextEditor.desktop",
+                "Text Editor",
+                vec![AppRole::TextEditor],
+                None,
+            ),
             app("firefox.desktop", "Firefox", vec![], None),
             app(
                 "org.mozilla.firefox.desktop",
@@ -191,6 +197,8 @@ async fn a_computer_use_agent_opens_apps_by_name_under_its_lease() {
     let run = run_started(&f, task).await;
     let target = f.desktop.target.lock().unwrap().target_id;
     let binding = BridgeBinding {
+        proposal_exposure: Default::default(),
+        helper_exposure: Default::default(),
         checks: false,
         run_id: run,
         target_id: Some(target),
@@ -207,7 +215,7 @@ async fn a_computer_use_agent_opens_apps_by_name_under_its_lease() {
     };
     // Like any input, only after it has looked at the screen.
     assert!(
-        open("a terminal")
+        open("a text editor")
             .await
             .unwrap_err()
             .contains("observe_target")
@@ -218,8 +226,14 @@ async fn a_computer_use_agent_opens_apps_by_name_under_its_lease() {
             .await,
         BridgeResponse::Observation { .. }
     ));
-    let done = open("a terminal").await.unwrap();
-    assert!(done.contains("Alacritty"), "{done}");
+    let done = open("a text editor").await.unwrap();
+    assert!(done.contains("Text Editor"), "{done}");
+    // Never a terminal: what is typed there runs as the person.
+    for terminal in ["a terminal", "alacritty"] {
+        let refused = open(terminal).await.unwrap_err();
+        assert!(refused.contains("is a terminal"), "{refused}");
+        assert!(refused.contains("request_human"), "{refused}");
+    }
     // Two of one name: the agent is told how to say which.
     let several = open("firefox").await.unwrap_err();
     assert!(several.contains("Firefox, Firefox (Flatpak)"), "{several}");
@@ -232,10 +246,10 @@ async fn a_computer_use_agent_opens_apps_by_name_under_its_lease() {
     );
     // A name is never a command line.
     assert!(open("sh -c 'rm -rf ~'").await.is_err());
-    assert_eq!(*opened.0.lock().unwrap(), ["Alacritty.desktop"]);
+    assert_eq!(*opened.0.lock().unwrap(), ["org.gnome.TextEditor.desktop"]);
     // Once the lease lapses, nothing opens.
     f.clock.advance(Duration::from_secs(4));
-    let late = tokio::time::timeout(Duration::from_millis(300), open("a terminal")).await;
+    let late = tokio::time::timeout(Duration::from_millis(300), open("a text editor")).await;
     assert!(late.is_err() || late.unwrap().is_err());
     assert_eq!(opened.0.lock().unwrap().len(), 1);
     f.close().await;
@@ -263,6 +277,8 @@ async fn a_launch_that_could_not_be_stopped_ends_control_and_stop_says_an_app_ma
     let run = run_started(&f, task).await;
     let target = f.desktop.target.lock().unwrap().target_id;
     let binding = BridgeBinding {
+        proposal_exposure: Default::default(),
+        helper_exposure: Default::default(),
         checks: false,
         run_id: run,
         target_id: Some(target),
@@ -283,7 +299,7 @@ async fn a_launch_that_could_not_be_stopped_ends_control_and_stop_says_an_app_ma
             .handle(
                 &binding,
                 BridgeRequest::OpenApp {
-                    name: "a terminal".into(),
+                    name: "a text editor".into(),
                 },
             )
             .await,
@@ -369,6 +385,8 @@ async fn a_local_stop_during_an_agents_launch_stops_the_app_opening() {
     let run = run_started(&f, task).await;
     let target = f.desktop.target.lock().unwrap().target_id;
     let binding = BridgeBinding {
+        proposal_exposure: Default::default(),
+        helper_exposure: Default::default(),
         checks: false,
         run_id: run,
         target_id: Some(target),
@@ -391,7 +409,7 @@ async fn a_local_stop_during_an_agents_launch_stops_the_app_opening() {
                 hub.handle(
                     &binding,
                     BridgeRequest::OpenApp {
-                        name: "a terminal".into(),
+                        name: "a text editor".into(),
                     },
                 )
                 .await,
@@ -444,6 +462,8 @@ async fn a_dropped_launch_is_waited_for_and_kept_when_it_cannot_be_stopped() {
     let run = run_started(&f, task).await;
     let target = f.desktop.target.lock().unwrap().target_id;
     let binding = BridgeBinding {
+        proposal_exposure: Default::default(),
+        helper_exposure: Default::default(),
         checks: false,
         run_id: run,
         target_id: Some(target),
@@ -465,7 +485,7 @@ async fn a_dropped_launch_is_waited_for_and_kept_when_it_cannot_be_stopped() {
             hub.handle(
                 &binding,
                 BridgeRequest::OpenApp {
-                    name: "a terminal".into(),
+                    name: "a text editor".into(),
                 },
             )
             .await
@@ -516,6 +536,8 @@ async fn a_launch_that_panics_after_its_call_is_dropped_is_kept_as_unresolved() 
     let run = run_started(&f, task).await;
     let target = f.desktop.target.lock().unwrap().target_id;
     let binding = BridgeBinding {
+        proposal_exposure: Default::default(),
+        helper_exposure: Default::default(),
         checks: false,
         run_id: run,
         target_id: Some(target),
@@ -537,7 +559,7 @@ async fn a_launch_that_panics_after_its_call_is_dropped_is_kept_as_unresolved() 
             hub.handle(
                 &binding,
                 BridgeRequest::OpenApp {
-                    name: "a terminal".into(),
+                    name: "a text editor".into(),
                 },
             )
             .await
@@ -581,6 +603,8 @@ async fn stop_task_on_a_marked_display_records_it_truthfully() {
     let run = run_started(&f, task).await;
     let target = f.desktop.target.lock().unwrap().target_id;
     let binding = BridgeBinding {
+        proposal_exposure: Default::default(),
+        helper_exposure: Default::default(),
         checks: false,
         run_id: run,
         target_id: Some(target),
@@ -606,7 +630,7 @@ async fn stop_task_on_a_marked_display_records_it_truthfully() {
             .handle(
                 &binding,
                 BridgeRequest::OpenApp {
-                    name: "a terminal".into(),
+                    name: "a text editor".into(),
                 },
             )
             .await,
@@ -694,6 +718,8 @@ async fn a_display_an_agents_launch_marked_clears_once_the_launch_is_confirmed_s
     let run = run_started(&f, task).await;
     let target = f.desktop.target.lock().unwrap().target_id;
     let binding = BridgeBinding {
+        proposal_exposure: Default::default(),
+        helper_exposure: Default::default(),
         checks: false,
         run_id: run,
         target_id: Some(target),
@@ -712,7 +738,7 @@ async fn a_display_an_agents_launch_marked_clears_once_the_launch_is_confirmed_s
             .handle(
                 &binding,
                 BridgeRequest::OpenApp {
-                    name: "a terminal".into(),
+                    name: "a text editor".into(),
                 },
             )
             .await,

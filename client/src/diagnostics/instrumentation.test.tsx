@@ -78,6 +78,14 @@ it("keeps one line in the trail for a burst of reconnects, with why the link wen
   expect(trail.snapshot().filter(e => e.event.type === "notice" && e.event.key === "storm_check")).toHaveLength(2);
 });
 
+it("records a very long offline reason without stalling the page", () => {
+  // The reason is another computer's words, of any length.
+  const session = new HostSession("fake", {} as ControlLink, Date.now);
+  const before = trail.snapshot().length;
+  session.link.set({ state: "offline", since: 1, reason: "“".repeat(300_000), retryAt: null });
+  const errors = trail.snapshot().slice(before).map(e => e.event).filter(e => e.type === "error");
+  expect(errors).toEqual([{ type: "error", error: { code: "link_offline", message: "“".repeat(160) + "…" } }]);
+});
 it("tells notices that share a key apart by their words, without recording the words", () => {
   const count = () => trail.snapshot().filter(e => e.event.type === "notice" && e.event.key === "toast").length;
   const before = count();

@@ -3,9 +3,18 @@
 use crate::{Caller, CompanionHub, error};
 use async_trait::async_trait;
 use base64::Engine;
-use ports::{DesktopBackend, InputSink, MediaEncoder, windows::WindowActions};
+use ports::{
+    DesktopBackend, InputSink, MediaEncoder, PlatformError,
+    windows::{WindowActions, WindowAuthority},
+};
 use protocol::{
-    auth::Principal, capability::Availability, command::CommandResult, control::*, voice::*, *,
+    auth::Principal,
+    capability::Availability,
+    command::CommandResult,
+    control::*,
+    voice::*,
+    windows::{WindowAction, WindowInfo},
+    *,
 };
 use std::{
     collections::HashMap,
@@ -53,7 +62,7 @@ fn mapped(e: VoiceError) -> ProtocolError {
         VoiceError::Stopped => ErrorCode::Expired,
         _ => ErrorCode::TemporarilyUnavailable,
     };
-    error(code, e.to_string())
+    error(code, e.user_message())
 }
 impl CompanionHub {
     pub fn configure_voice(&self, config: VoiceConfig) -> Result<(), ProtocolError> {
@@ -216,6 +225,7 @@ impl CompanionHub {
         let state = live.state.lock().await;
         if state.view.ended.is_some()
             || state.idle()
+            || live.stopping.load(std::sync::atomic::Ordering::SeqCst)
             || target.removed
             || target
                 .deadline
@@ -493,6 +503,13 @@ impl CompanionHub {
                     .map_err(|_| mapped(VoiceError::Unavailable(SLOW_SCREEN.into())))?
                     .map_err(mapped)?;
                 {
+                    let mut target = lock.lock().await;
+                    if kind == VoiceTarget::Desktop {
+                        self.check_desktop_lock(&mut target).await?;
+                    }
+                    self.check_voice_lease(caller, &live, &mut target).await?;
+                }
+                {
                     let mut state = live.state.lock().await;
                     state
                         .begin(utterance_id, *revision, text.clone(), snapshot.clone())
@@ -649,8 +666,18 @@ impl CompanionHub {
                     None => Err(VoiceError::Stopped),
                 }
             };
-            let failed = outcome.is_err();
-            let after = if failed || !execute {
+            let outcome = match outcome {
+                // The separate browser uses a direct navigation request, not
+                // desktop keys. A negative reply is safe to recover from.
+                Err(VoiceError::Unavailable(_)) if action.kind == VoiceActionKind::Navigate => {
+                    Err(address_refusal())
+                }
+                other => other,
+            };
+            // A known refusal from the launcher or window adapter never sent
+            // input, and its helper has ended. Keep the session and its lease.
+            let failed = outcome.is_err() && !matches!(outcome, Err(VoiceError::OpenRefused(_)));
+            let after = if outcome.is_err() || !execute {
                 None
             } else {
                 tokio::time::timeout(Duration::from_millis(500), live.driver.snapshot())
@@ -660,7 +687,7 @@ impl CompanionHub {
             };
             let ended = {
                 let mut state = live.state.lock().await;
-                state.complete(&action, outcome, after);
+                state.complete(&action, outcome, &fresh, after);
                 self.save_voice(live.device, &state.view)?;
                 state.view.ended.is_some()
             };
@@ -691,13 +718,41 @@ impl CompanionHub {
                 && l.boot_epoch == lease.boot_epoch
         });
         if !own {
-            // Its lease is gone already; this session still ends.
-            drop(target);
-            live.stopping
-                .store(true, std::sync::atomic::Ordering::SeqCst);
-            let mut state = live.state.lock().await;
-            state.stop(VoiceStopCause::Stop);
-            return self.save_voice(live.device, &state.view);
+            use std::sync::atomic::Ordering::SeqCst;
+            // Its lease is gone already; this session still ends. Whatever
+            // ended the lease didn't fence this session, so it lets go of
+            // its own input here, as a fence would: a session left attached
+            // would be found, and saved, again on every expiry tick.
+            live.stopping.store(true, SeqCst);
+            live.interpreter.cancel();
+            let recorded = {
+                let mut state = live.state.lock().await;
+                state.stop(VoiceStopCause::Stop);
+                let saved = self.save_voice(live.device, &state.view);
+                live.unrecorded.store(saved.is_err(), SeqCst);
+                saved
+            };
+            let released = match tokio::time::timeout(Duration::from_secs(2), async {
+                live.driver.barrier().await?;
+                live.driver.detach().await
+            })
+            .await
+            {
+                Ok(Ok(())) => {
+                    live.detached.store(true, SeqCst);
+                    Ok(())
+                }
+                // Its input is let go; a launch it couldn't stop marks the
+                // display, as when a fence finds one.
+                Ok(Err(VoiceError::LaunchUnstopped)) => {
+                    live.detached.store(true, SeqCst);
+                    self.mark_launch(&mut target);
+                    Err(mapped(VoiceError::LaunchUnstopped))
+                }
+                Ok(Err(e)) => Err(mapped(e)),
+                Err(_) => Err(mapped(VoiceError::OutcomeUnknown)),
+            };
+            return released.and(recorded);
         }
         self.revoke_locked(&mut target, false).await
     }
@@ -969,10 +1024,7 @@ impl std::fmt::Debug for DesktopDriver {
     }
 }
 fn reason(e: VoiceError) -> String {
-    match e {
-        VoiceError::Unavailable(reason) => reason,
-        other => other.to_string(),
-    }
+    e.user_message()
 }
 impl DesktopDriver {
     /// What is on the desktop now. Unreadable controls are a fact about the
@@ -1004,11 +1056,27 @@ impl DesktopDriver {
             };
             (focused, read)
         };
-        let (listed, (focused, read)) = tokio::join!(listed, seen);
+        let catalog = async {
+            if apps {
+                // Window discovery is best effort: a slow or unsupported
+                // window backend must not block the commands that need none.
+                Some(
+                    tokio::time::timeout(WINDOW_LIST_LIMIT, self.open_windows())
+                        .await
+                        .unwrap_or_default(),
+                )
+            } else {
+                None
+            }
+        };
+        let (listed, (focused, read), catalog) = tokio::join!(listed, seen, catalog);
         let mut snapshot = match read {
             Ok(snapshot) => snapshot,
             Err(e) => Snapshot::unreadable(String::new(), reason(e)),
         };
+        if let Some(windows) = catalog {
+            snapshot.set_windows(windows, focused.as_ref().map(|w| w.app.as_str()));
+        }
         if let Some(window) = focused {
             snapshot.context = format!("window:{}:{}", window.id, window.app);
             snapshot.window = Some(VoiceBounds {
@@ -1024,7 +1092,73 @@ impl DesktopDriver {
         snapshot.desktop = true;
         snapshot
     }
+
+    async fn open_windows(&self) -> Vec<WindowInfo> {
+        match &self.windows {
+            Some(windows) => windows
+                .catalog("")
+                .await
+                .map(|c| c.windows)
+                .unwrap_or_default(),
+            None => Vec::new(),
+        }
+    }
+
+    async fn focus_window(
+        &self,
+        window: &WindowInfo,
+        authority: Arc<dyn voice_control::Authority>,
+    ) -> Result<(), VoiceError> {
+        let windows = self.windows.as_ref().ok_or_else(window_refusal)?;
+        // Held like an input, so a release's barrier waits for a switch
+        // already past its check instead of reporting control ended while
+        // the compositor may still move focus.
+        let _input = self.sink.lock().await;
+        authority.check()?;
+        windows
+            .act(
+                &WindowAction::Focus {
+                    window_id: window.window_id.clone(),
+                },
+                Arc::new(VoiceWindowAuthority(authority)),
+            )
+            .await
+            .map_err(|e| match e {
+                PlatformError::OutcomeUnknown(_) | PlatformError::LaunchUnstopped => {
+                    VoiceError::OutcomeUnknown
+                }
+                PlatformError::PermissionMissing(_) => VoiceError::Stopped,
+                _ => window_refusal(),
+            })?;
+        Ok(())
+    }
 }
+/// Only a web address with a host, short and free of spaces and control
+/// characters, goes to the computer's address opener.
+fn web_address(url: &str) -> bool {
+    url.len() <= 2048
+        && !url.chars().any(|c| c.is_whitespace() || c.is_control())
+        && url::Url::parse(url)
+            .ok()
+            .is_some_and(|url| matches!(url.scheme(), "https" | "http") && url.has_host())
+}
+const WINDOW_LIST_LIMIT: Duration = Duration::from_millis(750);
+
+fn address_refusal() -> VoiceError {
+    VoiceError::OpenRefused("Couldn't open that address.".into())
+}
+fn window_refusal() -> VoiceError {
+    VoiceError::OpenRefused("Couldn't switch to that window.".into())
+}
+struct VoiceWindowAuthority(Arc<dyn voice_control::Authority>);
+impl WindowAuthority for VoiceWindowAuthority {
+    fn check(&self) -> Result<(), PlatformError> {
+        self.0
+            .check()
+            .map_err(|_| PlatformError::PermissionMissing("Voice control ended".into()))
+    }
+}
+
 impl DesktopDriver {
     /// Opens `app`, or else `url`, counted among the display's launches
     /// from before its final authority check until it has ended, and
@@ -1070,7 +1204,13 @@ impl DesktopDriver {
             );
         }
         guard.ended(!unstopped, authority.take());
-        outcome
+        outcome.map_err(|e| match e {
+            VoiceError::Unavailable(_) | VoiceError::StaleTarget => match app {
+                Some(app) => VoiceError::OpenRefused(format!("Couldn't open {}.", app.name)),
+                None => address_refusal(),
+            },
+            other => other,
+        })
     }
 }
 fn keys(keys: &[&str]) -> InputAction {
@@ -1101,12 +1241,31 @@ impl Driver for DesktopDriver {
     ) -> Result<(), VoiceError> {
         match action.kind {
             VoiceActionKind::Launch => {
+                if let Some(id) = &action.window_id {
+                    let window = old.window_by_id(id).ok_or(VoiceError::StaleTarget)?;
+                    return self.focus_window(window, authority).await;
+                }
                 let app = action.app.as_ref().ok_or(VoiceError::StaleTarget)?;
                 authority.check()?;
                 return self.launching(authority, Some(app), None).await;
             }
             VoiceActionKind::Navigate => {
                 let url = action.literal.as_deref().ok_or(VoiceError::StaleTarget)?;
+                if !web_address(url) {
+                    return Err(address_refusal());
+                }
+                // An address never goes in as typed keys. On Hyprland, keys
+                // typed into an address bar just after a window switch went
+                // to the window that was in front before, a terminal that ran
+                // them, though the window list already showed the browser in
+                // front (measured 2026-11-19). The browser is brought forward,
+                // then the computer's own address opener opens the address.
+                if let Some(id) = &action.window_id {
+                    let window = old.window_by_id(id).ok_or(VoiceError::StaleTarget)?;
+                    if !window.focused {
+                        self.focus_window(window, authority.clone()).await?;
+                    }
+                }
                 authority.check()?;
                 return self.launching(authority, None, Some(url)).await;
             }

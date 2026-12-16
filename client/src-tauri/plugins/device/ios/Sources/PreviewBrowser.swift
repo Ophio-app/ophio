@@ -2,9 +2,9 @@
 //
 // A private preview of what an agent is building, served by the computer and
 // reached through the app's own loopback port. Its web view never receives
-// Tauri scripts, script message handlers or device credentials, keeps nothing
-// once closed, and loads nothing but that one port. Pictures the person takes
-// wait in the app's own files until the app has sent them.
+// Tauri scripts, page-accessible native message handlers or device credentials,
+// keeps nothing once closed, and loads nothing but that one port. Pictures the
+// person takes wait in the app's own files until the app has sent them.
 
 import Foundation
 import Tauri
@@ -37,8 +37,11 @@ final class PreviewBrowser {
       let id = try? args.string("id"), let profileId = try? args.string("profileId"),
       let previewId = try? args.string("previewId")
     else { return invoke.reject(failed) }
+    let sourceUrl = args.optString("sourceUrl").flatMap { raw in
+      URL(string: raw).flatMap { PreviewController.webLink($0) ? raw : nil }
+    }
     let setup = PreviewController.Setup(
-      url: url, port: port, profileId: profileId, previewId: previewId,
+      url: url, sourceUrl: sourceUrl, port: port, profileId: profileId, previewId: previewId,
       taskId: args.optString("taskId") ?? "", asked: args.array("questions"),
       given: args.array("answers"))
     opening = true
@@ -132,11 +135,24 @@ final class PreviewBrowser {
   }
 }
 
+private final class PreviewLinkHandler: NSObject, WKScriptMessageHandler {
+  private let receive: (WKScriptMessage) -> Void
+
+  init(receive: @escaping (WKScriptMessage) -> Void) {
+    self.receive = receive
+  }
+
+  func userContentController(_ controller: WKUserContentController, didReceive message: WKScriptMessage) {
+    receive(message)
+  }
+}
+
 final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDelegate,
   UITextFieldDelegate
 {
   struct Setup {
     let url: URL
+    let sourceUrl: String?
     let port: Int
     let profileId: String
     let previewId: String
@@ -162,7 +178,7 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     }
   }
 
-  private static let leaves = "This link leaves the private preview."
+  private static let leaves = "This link can’t open from the private preview."
   private static let lost = "The preview connection was lost. Close and open it again."
 
   private let setup: Setup
@@ -244,6 +260,7 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     config.preferences.javaScriptCanOpenWindowsAutomatically = false
     config.allowsInlineMediaPlayback = true
     config.userContentController.add(rules)
+    watchOutsideLinks(config.userContentController)
     web = WKWebView(frame: .zero, configuration: config)
     web.navigationDelegate = self
     web.uiDelegate = self
@@ -275,8 +292,22 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         self.close()
       }, for: .primaryActionTriggered)
     let picture = icon("camera", "Take picture") { [weak self] in self?.takePicture() }
+    let options = icon("ellipsis.circle", "More preview options")
+    let copy = UIAction(
+      title: "Copy link", image: UIImage(systemName: "doc.on.doc"),
+      attributes: setup.sourceUrl == nil ? .disabled : []
+    ) { [weak self] _ in
+      guard let self = self, let url = self.setup.sourceUrl else { return }
+      UIPasteboard.general.setItems([["public.utf8-plain-text": url]], options: [.localOnly: true])
+      self.briefly("Computer link copied.")
+    }
+    options.menu = UIMenu(
+      title: "Private preview",
+      subtitle: "This page runs on your computer. Only Ophio can open it on this phone.",
+      children: [copy])
+    options.showsMenuAsPrimaryAction = true
 
-    let bar = UIStackView(arrangedSubviews: [close, heading, annotation, picture])
+    let bar = UIStackView(arrangedSubviews: [close, heading, annotation, picture, options])
     bar.axis = .horizontal
     bar.alignment = .center
     bar.spacing = 8
@@ -373,15 +404,82 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     }
   }
 
+  static func webLink(_ url: URL) -> Bool {
+    guard let scheme = url.scheme?.lowercased(), let host = url.host else { return false }
+    return (scheme == "http" || scheme == "https") && !host.isEmpty && url.user == nil
+      && url.password == nil
+  }
+
   private func allowed(_ url: URL) -> Bool {
     url.scheme == "http" && url.host == "127.0.0.1" && url.port == setup.port && url.user == nil
       && url.password == nil
   }
 
+  private func allowed(_ url: URL, main: Bool) -> Bool {
+    allowed(url) || url.absoluteString == "about:blank"
+      || (!main && ["about", "data", "blob"].contains(url.scheme ?? ""))
+  }
+
+  private func watchOutsideLinks(_ controller: WKUserContentController) {
+    // WebKit reports scripted anchor clicks as link activations too. The
+    // preview page cannot call this handler or replace the listener's APIs:
+    // both are installed in an isolated world, not the page's JavaScript world.
+    let world = WKContentWorld.world(name: "OphioPreviewLinks")
+    let name = "openOutsideLink"
+    controller.add(
+      PreviewLinkHandler { [weak self] in self?.openOutsideLink($0) },
+      contentWorld: world, name: name)
+    let script = """
+      window.addEventListener('click', event => {
+        if (!event.isTrusted || event.defaultPrevented || event.button !== 0 || !event.cancelable) return;
+        const link = event.composedPath().find(node => node instanceof HTMLAnchorElement ||
+          node instanceof HTMLAreaElement || node instanceof SVGAElement);
+        if (!link?.hasAttribute('href') || link.hasAttribute('download')) return;
+        const target = (link.getAttribute('target') ||
+          document.querySelector('base[target]')?.target || '_self').toLowerCase();
+        if (!['_self', '_blank', '_parent', '_top'].includes(target)) return;
+        let url;
+        try { url = new URL(link.getAttribute('href'), document.baseURI); } catch { return; }
+        if (!['http:', 'https:'].includes(url.protocol) || url.origin === location.origin ||
+          url.username || url.password) return;
+        event.preventDefault();
+        window.webkit.messageHandlers.\(name).postMessage(url.href);
+      });
+      """
+    controller.addUserScript(WKUserScript(
+      source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: world))
+  }
+
+  private func openOutsideLink(_ message: WKScriptMessage) {
+    let origin = message.frameInfo.securityOrigin
+    guard !finished, message.webView === web, message.frameInfo.isMainFrame,
+      origin.protocol == "http", origin.host == "127.0.0.1", origin.port == setup.port,
+      let raw = message.body as? String, let url = URL(string: raw), Self.webLink(url)
+    else { return }
+    // WebKit serializes the URL before sending it here, normalizing IP literals.
+    // Do not hand the phone's relay (including loopback aliases) to another app.
+    let host = (url.host ?? "").lowercased().trimmingCharacters(in: CharacterSet(charactersIn: "[]."))
+    let octets = host.split(separator: ".", omittingEmptySubsequences: false)
+    let loopbackV4 = octets.count == 4 && octets[0] == "127"
+      && octets.allSatisfy { UInt8($0) != nil }
+    guard host != "localhost", !host.hasSuffix(".localhost"), !loopbackV4,
+      host != "::1", !host.hasPrefix("::ffff:7f")
+    else { return leaving() }
+    UIApplication.shared.open(url, options: [:]) { [weak self] opened in
+      if !opened, self?.finished == false {
+        self?.briefly("This link could not open in your browser.")
+      }
+    }
+  }
+
   private func leaving() {
-    say(PreviewController.leaves)
+    briefly(Self.leaves)
+  }
+
+  private func briefly(_ message: String) {
+    say(message)
     DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
-      if self?.notice.text == PreviewController.leaves { self?.say(nil) }
+      if self?.notice.text == message { self?.say(nil) }
     }
   }
 
@@ -393,11 +491,7 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
   ) {
     guard let url = action.request.url else { return decisionHandler(.cancel) }
     let main = action.targetFrame?.isMainFrame ?? true
-    if allowed(url) || url.absoluteString == "about:blank"
-      || (!main && ["about", "data", "blob"].contains(url.scheme ?? ""))
-    {
-      return decisionHandler(.allow)
-    }
+    if allowed(url, main: main) { return decisionHandler(.allow) }
     if main { leaving() }
     decisionHandler(.cancel)
   }
@@ -406,6 +500,10 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     _ webView: WKWebView, decidePolicyFor response: WKNavigationResponse,
     decisionHandler: @escaping (WKNavigationResponsePolicy) -> Void
   ) {
+    guard let url = response.response.url, allowed(url, main: response.isForMainFrame) else {
+      if response.isForMainFrame { leaving() }
+      return decisionHandler(.cancel)
+    }
     if response.isForMainFrame, let http = response.response as? HTTPURLResponse,
       http.statusCode >= 400
     {
@@ -442,7 +540,7 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     say(PreviewController.lost)
   }
 
-  /// Pages open their new windows here, as on Android.
+  /// A same-preview popup can reuse this view. Outside links never open here.
   func webView(
     _ webView: WKWebView, createWebViewWith configuration: WKWebViewConfiguration,
     for action: WKNavigationAction, windowFeatures: WKWindowFeatures
@@ -805,12 +903,14 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
 
   // MARK: Pieces
 
-  private func icon(_ symbol: String, _ label: String, _ action: @escaping () -> Void) -> UIButton {
+  private func icon(_ symbol: String, _ label: String, _ action: (() -> Void)? = nil) -> UIButton {
     let button = UIButton(type: .system)
     button.setImage(UIImage(systemName: symbol), for: .normal)
     button.tintColor = palette.ink
     button.accessibilityLabel = label
-    button.addAction(UIAction { _ in action() }, for: .primaryActionTriggered)
+    if let action = action {
+      button.addAction(UIAction { _ in action() }, for: .primaryActionTriggered)
+    }
     NSLayoutConstraint.activate([
       button.widthAnchor.constraint(equalToConstant: 48),
       button.heightAnchor.constraint(equalToConstant: 48),

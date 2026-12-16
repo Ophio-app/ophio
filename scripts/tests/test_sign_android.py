@@ -41,13 +41,18 @@ class PolicyTests(unittest.TestCase):
                 sign_android.sign(argparse.Namespace(policy=self.policy))
             run.assert_not_called()
 
-    def test_public_policy_rejects_personal_or_malformed_certificate(self):
-        for certificate in (sign_android.PERSONAL_CERTIFICATE, "", "ab", "A" * 64, 123):
+    def test_public_policy_accepts_only_the_official_certificate(self):
+        for certificate in ("1" * 64, "", "ab", "A" * 64, 123):
             self.policy_for(certificate)
             with self.subTest(certificate=certificate), self.assertRaises(ReleaseError):
                 sign_android.public_certificate(self.policy)
-        self.policy_for("1" * 64)
-        self.assertEqual(sign_android.public_certificate(self.policy), "1" * 64)
+        self.policy_for(sign_android.PUBLIC_CERTIFICATE)
+        self.assertEqual(sign_android.public_certificate(self.policy), sign_android.PUBLIC_CERTIFICATE)
+
+    def test_checked_in_public_policy_matches_the_companion_and_official_signer(self):
+        public, personal = release_common.companion_certificates()
+        self.assertIsNone(personal)
+        self.assertEqual(public, sign_android.public_certificate(release_common.ROOT / sign_android.POLICY))
 
     def test_personal_builds_need_no_public_policy(self):
         with mock.patch.dict(os.environ, {"OPHIO_PUBLIC_RELEASE": "0"}):
@@ -59,16 +64,20 @@ class PolicyTests(unittest.TestCase):
             with self.assertRaises(FileNotFoundError):
                 sign_android.public_build_check(self.root)
             self.policy_for("1" * 64)
+            with mock.patch.object(release_common, "release_certificate", return_value="1" * 64):
+                with self.assertRaisesRegex(ReleaseError, "official Android release certificate"):
+                    sign_android.public_build_check(self.root)
+            self.policy_for(sign_android.PUBLIC_CERTIFICATE)
             with mock.patch.object(release_common, "release_certificate", return_value="2" * 64):
                 with self.assertRaisesRegex(ReleaseError, "differs from the companion"):
                     sign_android.public_build_check(self.root)
-            with mock.patch.object(release_common, "release_certificate", return_value="1" * 64):
+            with mock.patch.object(release_common, "release_certificate", return_value=sign_android.PUBLIC_CERTIFICATE):
                 self.assertTrue(sign_android.public_build_check(self.root))
 
     def test_public_packaging_cannot_fall_back_when_no_phone_is_supplied(self):
         self.policy_for(None)
         with mock.patch.dict(os.environ, {"OPHIO_PUBLIC_RELEASE": "1", "OPHIO_PHONE_APK": ""}):
-            for call in (lambda: release_common.phone_app(self.root), lambda: release_common.release_environment("android", self.root)):
+            for call in (lambda: release_common.phone_app_bytes(self.root), lambda: release_common.release_environment("android", self.root)):
                 with self.assertRaisesRegex(ReleaseError, "not configured"):
                     call()
 
@@ -133,6 +142,7 @@ class RealSigningTests(unittest.TestCase):
         temporary = tempfile.TemporaryDirectory(dir=self.root)
         self.addCleanup(temporary.cleanup)
         self.work = Path(temporary.name)
+        self.enterContext(mock.patch.object(sign_android, "PUBLIC_CERTIFICATE", self.certificates["new"]))
         self.policy = self.work / "policy.json"
         self.policy.write_text(json.dumps({"schema": 1, "certificate_sha256": self.certificates["new"]}), encoding="utf-8")
         self.args = argparse.Namespace(policy=self.policy, input=self.unsigned, input_sha256=release_common.digest(self.unsigned), output=self.work / "signed.apk", build_tools=self.tools, keystore=self.root / "new.p12", alias="new")
@@ -162,8 +172,9 @@ class RealSigningTests(unittest.TestCase):
         self.assertFalse(self.args.output.exists())
         self.args.input_sha256 = release_common.digest(self.unsigned)
         self.policy.write_text(json.dumps({"schema": 1, "certificate_sha256": self.certificates["old"]}), encoding="utf-8")
-        with self.assertRaisesRegex(ReleaseError, "differs"):
-            self.sign()
+        with mock.patch.object(sign_android, "PUBLIC_CERTIFICATE", self.certificates["old"]):
+            with self.assertRaisesRegex(ReleaseError, "differs"):
+                self.sign()
         self.assertFalse(self.args.output.exists())
 
     def test_signed_input_and_unattended_use_are_refused(self):
@@ -194,7 +205,7 @@ class RealSigningTests(unittest.TestCase):
         # must reject this genuinely valid mixed-certificate rotation artifact.
         with mock.patch.dict(os.environ, {"OPHIO_PHONE_APK": str(rotated), "OPHIO_PUBLIC_RELEASE": "0"}), mock.patch.object(release_common, "release_certificate", return_value=self.certificates["old"]):
             with self.assertRaisesRegex(ReleaseError, "not .*release key"):
-                release_common.phone_app()
+                release_common.phone_app_bytes()
         with self.assertRaisesRegex(ReleaseError, "rotation is not supported"):
             sign_android.verify(rotated, self.tools, self.certificates["new"])
 

@@ -22,7 +22,7 @@ import { Button } from "../../design/Button";
 import { Pill, type Tone } from "../../design/Chip";
 import { TextArea } from "../../design/Field";
 import { Empty, ListRow, Section } from "../../design/ListRow";
-import { Markdown } from "../../design/Markdown";
+import { ExternalMarkdown } from "../../app/Markdown";
 import { Notice } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
 import { toast } from "../../design/Toast";
@@ -72,7 +72,8 @@ function FindingsView({ project }: { project: Project }) {
   const check = useFindingsCheck(project.project_id);
   const reviewSupported = useReviewSupported();
   const [fixing, setFixing] = useState<Finding | "all" | null>(null);
-  const [shown, setShown] = useState<number | null>(null);
+  // A file can repeat a number, as when a second review numbered from 1 again, so a finding is told apart by its title too.
+  const [shown, setShown] = useState<Pick<Finding, "number" | "title"> | null>(null);
   const open = findings?.filter((f) => !f.done && !isSetAside(f)) ?? [];
   const aside = findings?.filter((f) => !f.done && isSetAside(f)) ?? [];
   const done = findings?.filter((f) => f.done) ?? [];
@@ -80,21 +81,21 @@ function FindingsView({ project }: { project: Project }) {
   const expectChecks = reviewSupported || !!findings?.some((f) => f.verdict);
   const checking = check === "checking";
   const pid = project.project_id;
-  const finding = shown === null ? undefined : findings?.find((f) => f.number === shown);
+  const finding = shown && (findings?.find((f) => f.number === shown.number && f.title === shown.title) ?? findings?.find((f) => f.number === shown.number));
   if (!supported) {
     return <Notice tone="warn" title="Update the computer">{profile.name} can’t keep findings in a file yet. Update {PRODUCT_NAME} on it to use Find & fix without GitHub.</Notice>;
   }
-  const row = (f: Finding) => {
+  const row = (f: Finding, at: number) => {
     const verdict = f.done ? null : verdictLine(f, expectChecks);
     return (
-      <ListRow key={f.number} icon={f.done ? CheckCircle2 : f.verdict === "confirmed" ? ShieldCheck : CircleDashed} title={`${f.number}. ${f.title}`} chevron onClick={() => setShown(f.number)}
+      <ListRow key={`${at}:${f.number}`} icon={f.done ? CheckCircle2 : f.verdict === "confirmed" ? ShieldCheck : CircleDashed} title={`${f.number}. ${f.title}`} chevron onClick={() => setShown(f)}
         subtitle={f.done ? f.note ?? "Ticked" : <>{f.where}{verdict && <span className="github-item__note">{verdict}</span>}</>}
         meta={!f.done && f.severity && <Pill tone={SEVERITY_TONE[f.severity]}>{SEVERITY_WORDS[f.severity]}</Pill>} />
     );
   };
   // A set-aside finding leads with why: that is what the person weighs.
-  const asideRow = (f: Finding) => (
-    <ListRow key={f.number} icon={CircleSlash} title={`${f.number}. ${f.title}`} chevron onClick={() => setShown(f.number)}
+  const asideRow = (f: Finding, at: number) => (
+    <ListRow key={`${at}:${f.number}`} icon={CircleSlash} title={`${f.number}. ${f.title}`} chevron onClick={() => setShown(f)}
       subtitle={<>{f.reason ? cap(f.reason) : "The second agent gave no reason."}{f.where && <span className="github-item__note">{f.where}</span>}</>}
       meta={<Pill tone="neutral">{SET_ASIDE_WORDS[f.verdict as "rejected" | "uncertain"]}</Pill>} />
   );
@@ -183,7 +184,7 @@ function FindingSheet({ finding, expectChecks, onClose, onFix }: { finding: Find
             {aside && !finding.done && " Fix all leaves it alone. You can still have it fixed if you think it’s real."}
           </Notice>
         )}
-        {body ? <Markdown text={body} /> : <p className="settings-meta">The review wrote nothing more about it.</p>}
+        {body ? <ExternalMarkdown text={body} /> : <p className="settings-meta">The review wrote nothing more about it.</p>}
       </div>
     </Sheet>
   );

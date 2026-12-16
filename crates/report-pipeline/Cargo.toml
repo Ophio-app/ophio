@@ -15,13 +15,11 @@ serde_json.workspace = true
 schemars.workspace = true
 thiserror.workspace = true
 rusqlite = { version = "0.41.0", features = ["bundled"] }
-ed25519-dalek = "2.2"
+ed25519-dalek = "3.0"
 sha2 = "0.10"
 getrandom = "0.3.4"
 zeroize = "1.9"
 toml = "0.9"
-
-[dev-dependencies]
 tempfile = "3.27.0"
 
 [lints]

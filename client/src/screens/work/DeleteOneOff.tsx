@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { useState, type ReactNode } from "react";
+import { useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import {
   describeError,
@@ -16,19 +16,26 @@ import type { Project } from "../../protocol/types";
 import { CommandFeedback, useUnconfirmedCommand } from "./shared";
 import "./work.css";
 import { useWarning } from "../../app/warnings";
+import { updateAction } from "../../app/updates";
 
 /** Deletes a one-off: `onDeleted` hears as soon as it leaves the lists, and
- * a toast says when its folder has gone too. */
+ * a toast says when its folder has gone too. A refusal is a toast unless
+ * the caller shows the command's feedback itself (`inline`); a second tap
+ * while one is on its way does nothing. */
 export function useDeleteOneOff() {
-  const { session, profile } = useApp();
+  const { session, profile, ui } = useApp();
   const send = useCommand();
   const [pending, setPending] = useState(false);
-  const run = async (project: Project, onDeleted: () => void) => {
+  const sending = useRef(false);
+  const run = async (project: Project, onDeleted: () => void, inline = false) => {
+    if (sending.current) return;
+    sending.current = true;
     setPending(true);
     const receipt = await send(
       { command: "delete_one_off", project_id: project.project_id },
-      { toastErrors: false, label: `Delete ${project.name}` },
+      { toastErrors: !inline, label: `Delete ${project.name}` },
     );
+    sending.current = false;
     setPending(false);
     if (!receipt || receipt.error) return;
     onDeleted();
@@ -37,7 +44,7 @@ export function useDeleteOneOff() {
       await commandResult(session, receipt);
       toast(`Deleted ${project.name}`);
     } catch (e) {
-      toast(describeError(e, profile.name), { tone: "stop" });
+      toast(describeError(e, profile.name), { tone: "stop", action: updateAction(e, ui) });
     }
   };
   return { run, pending };
@@ -72,7 +79,7 @@ export function DeleteOneOff({
         variant="stop"
         disabled={!online || !admin || uncertain}
         pending={remove.pending}
-        onClick={() => { warn.agreed(); void remove.run(project, onDeleted); }}
+        onClick={() => { warn.agreed(); void remove.run(project, onDeleted, true); }}
       >
         Delete {project.name}
       </Button>

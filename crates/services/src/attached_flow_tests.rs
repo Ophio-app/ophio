@@ -359,6 +359,7 @@ async fn a_device_attaches_only_files_it_uploaded() {
     let own = uploaded(&f, &phone, "mine.txt", b"this device's").await;
     let send = |files: Vec<AttachedFile>| {
         let mut command = CommandEnvelope::new(Command::CreateTask {
+            goal: false,
             origin: None,
             from_chat: None,
             github: None,
@@ -381,6 +382,7 @@ async fn a_device_attaches_only_files_it_uploaded() {
             place: None,
             browser: None,
             conversation: None,
+            continue_outside: None,
             access: None,
             review: None,
         });
@@ -569,6 +571,7 @@ async fn files_go_a_week_after_their_conversation_is_archived() {
     let owner = Caller::local_owner();
     let file = uploaded(&f, &owner, "report.pdf", b"kept a while").await;
     let command = CommandEnvelope::new(Command::CreateTask {
+        goal: false,
         origin: None,
         from_chat: None,
         github: None,
@@ -594,6 +597,7 @@ async fn files_go_a_week_after_their_conversation_is_archived() {
         place: None,
         browser: None,
         conversation: None,
+        continue_outside: None,
         access: None,
         review: None,
     });
@@ -697,6 +701,7 @@ async fn uploaded_as(
 /// A new chat waiting in Next up, sent by `caller` with `bundle`.
 fn queued_chat(project: ProjectId, bundle: Box<AnnotationBundle>) -> CommandEnvelope {
     CommandEnvelope::new(Command::CreateTask {
+        goal: false,
         origin: None,
         from_chat: None,
         github: None,
@@ -722,6 +727,7 @@ fn queued_chat(project: ProjectId, bundle: Box<AnnotationBundle>) -> CommandEnve
         place: None,
         browser: None,
         conversation: None,
+        continue_outside: None,
         access: None,
         review: None,
     })

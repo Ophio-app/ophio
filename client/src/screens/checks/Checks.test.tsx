@@ -55,6 +55,16 @@ it("lists a project's checks and uses the computer's factual lines in the ordere
   expect(dialog.getByText(/Expected Retry-After/)).toBeTruthy();
 });
 
+it("reads the checks list once while a check's sheet is open, not again for the sheet", async () => {
+  const query = vi.spyOn(app.session, "query");
+  await openCheck();
+  const lists = () => query.mock.calls.filter(([q]) => (q as Query).kind === "checks_list").length;
+  const before = lists();
+  window.__sim!.host.emit({ type: "project_upserted", project: app.session.state.get().projects[ids.pTide]! });
+  await tick(800);
+  expect(lists() - before).toBe(1);
+});
+
 it("groups checks at Home and keeps projects without checks to one quiet line", async () => {
   render(<Checks projectId={null} />, { wrapper }); await tick(800);
   expect(screen.getByRole("heading", { name: "tidewater-api" })).toBeTruthy();

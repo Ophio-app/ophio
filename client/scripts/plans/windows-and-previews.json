@@ -363,7 +363,7 @@
     "name": "previews-light",
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -371,8 +371,24 @@
         500
       ],
       [
+        "click",
+        "Previews",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      [
+        "wait",
+        200
+      ],
+      [
         "eval",
-        "document.querySelector('#control-previews').scrollIntoView()"
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      [
+        "wait",
+        200
       ]
     ],
     "scale": 1,
@@ -382,7 +398,7 @@
     "name": "previews-dark",
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -390,8 +406,24 @@
         500
       ],
       [
+        "click",
+        "Previews",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      [
+        "wait",
+        200
+      ],
+      [
         "eval",
-        "document.querySelector('#control-previews').scrollIntoView()"
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      [
+        "wait",
+        200
       ]
     ],
     "scale": 1,
@@ -402,7 +434,7 @@
     "name": "previews-large",
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -410,8 +442,24 @@
         500
       ],
       [
+        "click",
+        "Previews",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      [
+        "wait",
+        200
+      ],
+      [
         "eval",
-        "document.querySelector('#control-previews').scrollIntoView()"
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      [
+        "wait",
+        200
       ]
     ],
     "scale": 1,
@@ -424,7 +472,7 @@
     "name": "previews-wide",
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -432,8 +480,24 @@
         500
       ],
       [
+        "click",
+        "Previews",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      [
+        "wait",
+        200
+      ],
+      [
         "eval",
-        "document.querySelector('#control-previews').scrollIntoView()"
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      [
+        "wait",
+        200
       ]
     ],
     "scale": 1,
@@ -445,7 +509,7 @@
     "name": "previews-lifecycle",
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -461,8 +525,24 @@
         "const h=window.__sim.host;h.control=h.control.map(v=>({...v,input_state:'ready',lease:null}));for(const view of h.control)h.emit({type:'control_changed',view});h.tasks=h.tasks.map(t=>({...t,state:'completed'}));for(const task of h.tasks)h.emit({type:'task_upserted',task});h.runs=h.runs.map(r=>({...r,state:'completed'}));for(const run of h.runs)h.emit({type:'run_upserted',run});"
       ],
       [
+        "click",
+        "Previews",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      [
+        "wait",
+        200
+      ],
+      [
         "eval",
-        "document.querySelector('#control-previews').scrollIntoView()"
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      [
+        "wait",
+        200
       ],
       [
         "eval",
@@ -470,7 +550,7 @@
       ],
       [
         "clickSel",
-        ".preview-card .preview-actions button:first-child"
+        ".preview-card .control-keys button:first-child"
       ],
       [
         "shot",
@@ -487,6 +567,18 @@
       [
         "click",
         "Take picture"
+      ],
+      [
+        "wait",
+        350
+      ],
+      [
+        "click",
+        "Close",
+        {
+          "in": "dialog",
+          "exact": true
+        }
       ],
       [
         "wait",
@@ -518,7 +610,7 @@
       ],
       [
         "clickSel",
-        ".preview-card .preview-actions button:first-child"
+        ".preview-card .control-keys button:first-child"
       ],
       [
         "wait",
@@ -534,7 +626,7 @@
       ],
       [
         "clickSel",
-        ".preview-card .preview-actions button:first-child"
+        ".preview-card .control-keys button:first-child"
       ],
       [
         "wait",
@@ -556,7 +648,7 @@
     "name": "previews-offline",
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -564,8 +656,24 @@
         500
       ],
       [
+        "click",
+        "Previews",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      [
+        "wait",
+        200
+      ],
+      [
         "eval",
-        "document.querySelector('#control-previews').scrollIntoView()"
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      [
+        "wait",
+        200
       ],
       [
         "eval",
@@ -579,7 +687,7 @@
     "name": "previews-empty",
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -588,7 +696,27 @@
       ],
       [
         "eval",
-        "const h=window.__sim.host;h.previews=[];for(const project of h.projects)h.emit({type:'previews_changed',project_id:project.project_id,previews:[]});document.querySelector('#control-previews').scrollIntoView()"
+        "const h=window.__sim.host;h.previews=[];for(const project of h.projects)h.emit({type:'previews_changed',project_id:project.project_id,previews:[]})"
+      ],
+      [
+        "click",
+        "Previews",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      [
+        "wait",
+        200
+      ],
+      [
+        "eval",
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      [
+        "wait",
+        200
       ]
     ],
     "scale": 1,
@@ -600,7 +728,7 @@
     "fresh": false,
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -616,8 +744,24 @@
         "const h=window.__sim.host;h.control=h.control.map(v=>({...v,input_state:'ready',lease:null}));for(const view of h.control)h.emit({type:'control_changed',view});h.tasks=h.tasks.map(t=>({...t,state:'completed'}));for(const task of h.tasks)h.emit({type:'task_upserted',task});h.runs=h.runs.map(r=>({...r,state:'completed'}));for(const run of h.runs)h.emit({type:'run_upserted',run});"
       ],
       [
+        "click",
+        "Previews",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      [
+        "wait",
+        200
+      ],
+      [
         "eval",
-        "document.querySelector('#control-previews').scrollIntoView()"
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      [
+        "wait",
+        200
       ],
       [
         "eval",
@@ -625,7 +769,7 @@
       ],
       [
         "clickSel",
-        ".preview-card .preview-actions button:first-child"
+        ".preview-card .control-keys button:first-child"
       ],
       [
         "wait",
@@ -643,7 +787,7 @@
     "fresh": false,
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -659,12 +803,28 @@
         "const h=window.__sim.host;h.control=h.control.map(v=>({...v,input_state:'ready',lease:null}));for(const view of h.control)h.emit({type:'control_changed',view});h.tasks=h.tasks.map(t=>({...t,state:'completed'}));for(const task of h.tasks)h.emit({type:'task_upserted',task});h.runs=h.runs.map(r=>({...r,state:'completed'}));for(const run of h.runs)h.emit({type:'run_upserted',run});"
       ],
       [
+        "click",
+        "Previews",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      [
+        "wait",
+        200
+      ],
+      [
         "eval",
-        "document.querySelector('#control-previews').scrollIntoView()"
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      [
+        "wait",
+        200
       ],
       [
         "clickSel",
-        ".preview-card .preview-actions button:first-child"
+        ".preview-card .control-keys button:first-child"
       ],
       [
         "wait",
@@ -690,7 +850,7 @@
     "fresh": false,
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -706,12 +866,28 @@
         "const h=window.__sim.host;h.control=h.control.map(v=>({...v,input_state:'ready',lease:null}));for(const view of h.control)h.emit({type:'control_changed',view});h.tasks=h.tasks.map(t=>({...t,state:'completed'}));for(const task of h.tasks)h.emit({type:'task_upserted',task});h.runs=h.runs.map(r=>({...r,state:'completed'}));for(const run of h.runs)h.emit({type:'run_upserted',run});"
       ],
       [
+        "click",
+        "Previews",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      [
+        "wait",
+        200
+      ],
+      [
         "eval",
-        "document.querySelector('#control-previews').scrollIntoView()"
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      [
+        "wait",
+        200
       ],
       [
         "clickSel",
-        ".preview-card .preview-actions button:first-child"
+        ".preview-card .control-keys button:first-child"
       ],
       [
         "wait",

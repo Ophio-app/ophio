@@ -14,7 +14,7 @@ Cargo.toml contains explicit compatible version requirements.
 | portable-pty 0.9.0, nix 0.29.0 | MIT |
 | windows-sys 0.61.2 | Apache-2.0 OR MIT |
 | tempfile 3.27.0 (Library tests) | Apache-2.0 OR MIT |
-| serde 1.0.229, serde_json 1.0.151 | Apache-2.0 OR MIT |
+| serde 1.0.230, serde_json 1.0.157 | Apache-2.0 OR MIT |
 | uuid 1.26.1 | Apache-2.0 OR MIT |
 | bytes 1.12.1 | MIT |
 

@@ -29,6 +29,8 @@ import { isActiveTask, type HostState } from "../../state/projection";
 import { AttentionList, TaskRow } from "./shared";
 import { SignInNeedsYou } from "../settings/SignInAgain";
 import "./work.css";
+import { UpdateButton } from "../../app/UpdateButton";
+import { StarPrompt } from "./StarPrompt";
 
 interface Reach {
   entry: ComputerEntry;
@@ -116,6 +118,9 @@ export function LeftOut({ reach, what }: { reach: Reach[]; what: string }) {
     {out.length > 0 && <Notice tone="unknown" report={false} icon={CloudOff} title={`${out.length} offline`}>
       {away.length > 0 && <p>{names(away)} {away.length === 1 ? "isn’t" : "aren’t"} connected, so {away.length === 1 ? "its" : "their"} {what} aren’t shown here. They show again once {away.length === 1 ? "it’s" : "they’re"} back.</p>}
       {stuck.map((r) => <p key={r.entry.profile.profileId}><bdi>{r.entry.profile.name}</bdi> {remedy(r)}</p>)}
+      {/* This phone's app is updated from Versions, whichever computer is on
+          screen; a computer's own Øphio is updated on that computer. */}
+      {stuck.some((r) => r.failed === "incompatible_version" && r.phoneOutdated) && <UpdateButton update={{ of: "app" }} />}
     </Notice>}
     {waiting.length > 0 && <p className="work-muted" aria-busy="true">Still connecting to {names(waiting)}…</p>}
   </>;
@@ -156,6 +161,7 @@ export function AllWork() {
         {results.map((r) => <OnComputer key={r.entry.profile.profileId} entry={r.entry}><AttentionList projectId={null} review quiet where /></OnComputer>)}
       </Section>}
       {!live.length && !all.some((r) => r.offline) && <Empty icon={Inbox} title="Waiting for your computers">Their tasks appear here once they answer.</Empty>}
+      <StarPrompt covered={!live.length || counts.needs > 0 || counts.asking > 0} />
       {readers}
     </Screen>
   );

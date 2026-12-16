@@ -17,6 +17,8 @@ serde.workspace = true
 tracing.workspace = true
 tempfile = "3"
 sha2 = "0.10"
+# Reads which account a Codex sign-in is for, from its tokens.
+base64 = "0.22.1"
 
 [target.'cfg(any(target_os = "linux", target_os = "macos"))'.dependencies]
 libc = "0.2"
@@ -25,6 +27,10 @@ hyper = { version = "1.6", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio"] }
 http-body-util = "0.1"
 bytes.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+# Reads Antigravity's Google sign-in from the keyring, outside the sandbox.
+zbus = { version = "5.19", default-features = false, features = ["tokio"] }
 
 [lints]
 workspace = true

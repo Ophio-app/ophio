@@ -27,7 +27,7 @@ pub const DEFAULT_PORT: u16 = 47100;
 
 pub(crate) fn running_build() -> Option<services::report_fixes::RunningBuildInfo> {
     use sha2::{Digest, Sha256};
-    let commit = option_env!("OPHIO_SOURCE_COMMIT")?;
+    let commit = option_env!("OPHIO_SOURCE_COMMIT").filter(|value| !value.is_empty())?;
     let bytes = std::fs::read(std::env::current_exe().ok()?).ok()?;
     let digest: String = Sha256::digest(bytes)
         .iter()
@@ -531,6 +531,10 @@ impl Paths {
     }
     pub fn identity(&self) -> PathBuf {
         self.data.join("identity.json")
+    }
+    /// The phones alerts are pushed to, and the key they are signed with.
+    pub fn push(&self) -> PathBuf {
+        self.data.join("push.json")
     }
 
     pub fn lock(&self) -> Result<store::InstanceLock> {

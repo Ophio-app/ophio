@@ -6,6 +6,7 @@ import type { HarnessKind } from "./HarnessKind";
 import type { HumanCheck } from "./HumanCheck";
 import type { HumanResolution } from "./HumanResolution";
 import type { LaunchPolicy } from "./LaunchPolicy";
+import type { ReportedRun } from "./ReportedRun";
 import type { RunId } from "./RunId";
 import type { RunOutcome } from "./RunOutcome";
 import type { RunRevisions } from "./RunRevisions";
@@ -91,4 +92,17 @@ mode?: TaskMode, revisions?: RunRevisions,
  * A later run on the task had to change things after this one finished
  * as done.
  */
-follow_up?: FollowUp, };
+follow_up?: FollowUp, 
+/**
+ * Work started from this chat that this turn of it was told of: each
+ * task's run that ended since the chat's agent last heard. The chat
+ * shows what each came to, its pictures and what it waits on, with
+ * this turn's reply. Recorded as the turn starts, on a computer that
+ * advertises `chat_reports_v1`, while reports are on.
+ */
+reported?: Array<ReportedRun>, 
+/**
+ * Øphio started this turn, read-only, for the chat's agent to report
+ * back on the work in `reported`: no message of the person's.
+ */
+chat_report?: boolean, };

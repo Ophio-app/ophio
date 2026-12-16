@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 import { Markdown } from "../../design/Markdown";
+import { TaskMarkdown } from "./TaskMarkdown";
 
-export type ReadableInput = { text: string; kind: "code" | "text" | "plan" };
+type ReadableInput = { text: string; kind: "code" | "text" | "plan" };
 
 const SHELL = ["bash", "shell", "shell_command", "exec_command", "commandexecution"];
 const EDIT = ["edit", "multiedit", "edit_file", "write", "write_file", "notebookedit", "filechange"];
@@ -49,10 +50,13 @@ export function toolInput(tool: string, detail: string): ReadableInput | null {
   return null;
 }
 
-export function ToolInput({ tool, detail }: { tool: string; detail: string }) {
+export function ToolInput({ tool, detail, taskId }: { tool: string; detail: string; taskId?: string }) {
   const readable = toolInput(tool, detail);
+  if (readable?.kind === "plan") {
+    return taskId ? <TaskMarkdown text={readable.text} taskId={taskId} /> : <Markdown text={readable.text} />;
+  }
   return <>
-    {readable?.kind === "plan" ? <Markdown text={readable.text} /> : readable && <pre className="talk-steps__detail">{readable.kind === "code" ? <code>{readable.text}</code> : readable.text}</pre>}
-    {readable?.kind !== "plan" && <details className="tool-input-details"><summary>Details</summary><pre className="talk-steps__detail">{detail}</pre></details>}
+    {readable && <pre className="talk-steps__detail">{readable.kind === "code" ? <code>{readable.text}</code> : readable.text}</pre>}
+    <details className="tool-input-details"><summary>Details</summary><pre className="talk-steps__detail">{detail}</pre></details>
   </>;
 }

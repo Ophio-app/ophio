@@ -554,7 +554,7 @@ pub(crate) fn may(g: &protocol::auth::Grants) -> String {
         (g.view, "watch the desktop"),
         (g.control_input, "control input"),
         (g.terminal, "open terminals"),
-        (g.tasks, "run agent tasks"),
+        (g.tasks, "run tasks that can give agents full access"),
         (g.approvals, "answer agent requests"),
         (g.computer_use, "let an agent use the desktop"),
         (g.library_read, "read the Library"),
@@ -1115,6 +1115,7 @@ pub async fn execute(cli: Cli, factory: &dyn HubFactory) -> Result<()> {
                 Query::Snapshot {
                     reads_withheld: Some(true),
                     account_items: false,
+                    schedule_digest: false,
                 },
             )
             .await?;
@@ -1434,6 +1435,7 @@ pub async fn execute(cli: Cli, factory: &dyn HubFactory) -> Result<()> {
                 Query::Snapshot {
                     reads_withheld: Some(true),
                     account_items: false,
+                    schedule_digest: false,
                 },
             )
             .await?
@@ -1577,6 +1579,22 @@ pub async fn run(paths: Paths, factory: &dyn HubFactory) -> Result<()> {
     result
 }
 
+/// What pushes alerts to phones that can't reach this computer, unless
+/// pushing is off here. A push file that can't be read leaves pushing off
+/// rather than stopping Øphio.
+fn open_push(paths: &Paths) -> Option<Arc<crate::push::Pusher>> {
+    // Off: the phone is told so when it offers.
+    let servers = crate::push::servers_from_env()?;
+    let store = Box::new(FileSecretStore::new(paths.push()));
+    match crate::push::Pusher::open(store, crate::push::Options::new(servers)) {
+        Ok(push) => Some(push),
+        Err(error) => {
+            tracing::warn!(%error, "pushed alerts are off: the push file couldn't be read");
+            None
+        }
+    }
+}
+
 async fn serve(paths: &Paths, factory: &dyn HubFactory) -> Result<()> {
     let _lock = paths.lock()?;
     // Before anything is started, so that everything started afterwards counts.
@@ -1595,6 +1613,7 @@ async fn serve(paths: &Paths, factory: &dyn HubFactory) -> Result<()> {
         let mut deps = ServerDeps::new(application.hub.clone(), identity)?;
         deps.owner = Some(application.owner.clone());
         deps.addresses = discovery.offer_addresses(&config)?.into();
+        deps.push = open_push(paths);
         let mut server = Server::bind(deps.clone(), &discovery.listen_addresses(&config)?).await?;
         let (listening, later) = (server.local_addresses()?, server.later());
         let local = crate::local::LocalServer::bind(&paths.socket(), started).await?;
@@ -1608,6 +1627,9 @@ async fn serve(paths: &Paths, factory: &dyn HubFactory) -> Result<()> {
             tokio::signal::windows::ctrl_close()?,
         );
         let shutdown = tokio_util::sync::CancellationToken::new();
+        if let Some(push) = &deps.push {
+            push.start(deps.clone(), shutdown.clone());
+        }
         let signal_token = shutdown.clone();
         let health_owner = application.owner.clone();
         let health_stop = shutdown.clone();
@@ -1706,6 +1728,7 @@ async fn checklist_project(client: &mut OwnerClient, named: &str) -> Result<prot
         Query::Snapshot {
             reads_withheld: Some(true),
             account_items: false,
+            schedule_digest: false,
         },
     )
     .await?
@@ -1947,6 +1970,10 @@ pub(crate) async fn pair(paths: &Paths, phone: Option<crate::phone::LinkTo>) -> 
     let from_task = std::env::var_os(ports::TASK_ENV).is_some();
     let mut answers = (std::io::stdin().is_terminal() && !from_task).then(terminal_lines);
     let mut asking: Option<PairingPrompt> = None;
+    // Why Ophio refuses to show who asks, while it does: to a program an
+    // agent may have started, always, and to anyone while an agent uses the
+    // screen. Nothing typed meanwhile is read as an answer.
+    let mut refused: Option<String> = None;
     loop {
         let remaining = offer
             .expires_at
@@ -1960,13 +1987,36 @@ pub(crate) async fn pair(paths: &Paths, phone: Option<crate::phone::LinkTo>) -> 
                 "This pairing code expired. Nothing was paired. Run `{COMMAND} pair` again to pair a device."
             )));
         }
-        let OwnerResponse::PairingWaiting(waiting) =
-            client.request(&OwnerRequest::WaitingPairing).await?
-        else {
-            return Err(Error::Closed);
+        let waiting = match ask_owner(&mut client, paths, &OwnerRequest::WaitingPairing).await {
+            Ok(OwnerResponse::PairingWaiting(waiting)) => waiting,
+            // Whatever asked may still be asking: say why it can't be shown,
+            // and keep what was shown until it can be again.
+            Err(Error::Protocol(error)) if error.code == protocol::ErrorCode::PermissionDenied => {
+                if refused.as_deref() != Some(error.message.as_str()) {
+                    eprintln!();
+                    println!("{}", error.message);
+                    refused = Some(error.message);
+                }
+                // The person may confirm it meanwhile, where they can.
+                if let Some(device) = paired_devices(&mut client)
+                    .await?
+                    .into_iter()
+                    .find(|d| !previous.contains(&d.device_id) && d.revoked_at.is_none())
+                {
+                    println!("\n{}", pairing_complete(&device.name));
+                    return Ok(());
+                }
+                tokio::time::sleep(Duration::from_secs(1)).await;
+                continue;
+            }
+            Err(error) => return Err(error),
+            Ok(_) => return Err(Error::Closed),
         };
+        // After a refusal, what is still asking is asked again, so nothing
+        // typed while it was refused answers it.
+        let resumed = refused.take().is_some();
         match (waiting, asking.take()) {
-            (Some(prompt), Some(shown)) if prompt == shown => asking = Some(shown),
+            (Some(prompt), Some(shown)) if prompt == shown && !resumed => asking = Some(shown),
             (Some(prompt), _) if !prompt.shows_code => {
                 // The computer never pairs it; refusing lets it stop waiting.
                 eprintln!();
@@ -1975,9 +2025,15 @@ pub(crate) async fn pair(paths: &Paths, phone: Option<crate::phone::LinkTo>) -> 
                     code: prompt.code.clone(),
                     confirm: false,
                 };
-                match client.request(&refuse).await {
+                match ask_owner(&mut client, paths, &refuse).await {
                     Ok(OwnerResponse::PairingAnswered(_)) => {}
                     Err(Error::Protocol(error)) if error.code == protocol::ErrorCode::NotFound => {}
+                    Err(Error::Protocol(error))
+                        if error.code == protocol::ErrorCode::PermissionDenied =>
+                    {
+                        println!("{}", error.message);
+                        refused = Some(error.message);
+                    }
                     Err(error) => return Err(error),
                     Ok(_) => return Err(Error::Closed),
                 }
@@ -2029,7 +2085,7 @@ pub(crate) async fn pair(paths: &Paths, phone: Option<crate::phone::LinkTo>) -> 
             line = lines.recv() => {
                 let confirm = line.is_some_and(|l| matches!(l.trim(), "y" | "Y" | "yes" | "Yes" | "YES"));
                 let answer = OwnerRequest::AnswerPairing { code: prompt.code.clone(), confirm };
-                match client.request(&answer).await {
+                match ask_owner(&mut client, paths, &answer).await {
                     Ok(OwnerResponse::PairingAnswered(Some(device))) => {
                         println!("{}", pairing_complete(&device.name));
                         return Ok(());
@@ -2041,6 +2097,14 @@ pub(crate) async fn pair(paths: &Paths, phone: Option<crate::phone::LinkTo>) -> 
                         println!("{}", pairing_withdrawn(&prompt.device_name));
                         asking = None;
                     }
+                    // An agent took the screen meanwhile: the device still
+                    // asks, and is asked about again once it lets go.
+                    Err(Error::Protocol(error))
+                        if error.code == protocol::ErrorCode::PermissionDenied =>
+                    {
+                        println!("{}", error.message);
+                        refused = Some(error.message);
+                    }
                     Err(error) => return Err(error),
                     Ok(_) => return Err(Error::Closed),
                 }
@@ -2048,6 +2112,19 @@ pub(crate) async fn pair(paths: &Paths, phone: Option<crate::phone::LinkTo>) -> 
             () = tick => {}
         }
     }
+}
+/// Asks the running Øphio once. An owner request it refuses ends that
+/// connection, so `client` connects again for the next one.
+async fn ask_owner(
+    client: &mut OwnerClient,
+    paths: &Paths,
+    request: &OwnerRequest,
+) -> Result<OwnerResponse> {
+    let result = client.request(request).await;
+    if matches!(result, Err(Error::Protocol(_))) {
+        *client = OwnerClient::connect(&paths.socket()).await?;
+    }
+    result
 }
 async fn confirm_pairing(paths: &Paths, code: &str) -> Result<()> {
     let mut client = OwnerClient::connect(&paths.socket()).await?;
@@ -2412,6 +2489,7 @@ async fn uninstall_data(
         "setup.json",
         "setup-skills",
         "agents",
+        "antigravity-api-key",
         "reporter.key",
         "report-trail.json",
         "report-crashes.json",
@@ -3052,7 +3130,7 @@ mod fingerprint_tests {
             ],
             now,
         );
-        assert!(text.starts_with("Tablet (android), paired 3 days ago, last seen 5 minutes ago\n  It may watch the desktop, run agent tasks.\n"));
+        assert!(text.starts_with("Tablet (android), paired 3 days ago, last seen 5 minutes ago\n  It may watch the desktop, run tasks that can give agents full access.\n"));
         assert!(text.ends_with("1 revoked device not shown; `--json` lists it.\n"));
         assert!(!text.contains("Not seen for"));
         // A tablet paired minutes ago says nothing about the phone.
@@ -3102,6 +3180,10 @@ mod fingerprint_tests {
             phone_sign_in: false,
             note: None,
             used_by: vec![],
+            api_key_sign_in: false,
+            sign_in_method: None,
+            plan: None,
+            plan_id: None,
         };
         let view = AccountsView {
             accounts: vec![

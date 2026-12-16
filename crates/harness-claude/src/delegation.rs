@@ -9,9 +9,6 @@ pub(crate) const TOOLS: [&str; 7] = ports::bridge::COMPUTER_TOOLS;
 pub(crate) const SPECIALIST: &str = "computer-specialist";
 const SUPERVISOR: &str = "computer-supervisor";
 
-pub(crate) async fn availability(binary: &std::path::Path) -> Availability {
-    availability_in(super::io::inspect(binary, &["--help"]).await.as_ref())
-}
 /// Whether `claude --help`, as `help` printed it, offers what delegation needs.
 pub(crate) fn availability_in(help: Option<&std::process::Output>) -> Availability {
     if help.is_some_and(|output| {

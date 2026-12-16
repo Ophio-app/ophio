@@ -5,11 +5,14 @@
 //! straight back, with word to answer it itself or hold it for the summary
 //! that ends its turn, and the person isn't interrupted.
 
-use crate::{CompanionHub, carry_on::CARRY_ON_AFTER};
+use crate::{
+    CompanionHub,
+    carry_on::{ApprovalHandoff, CARRY_ON_AFTER},
+};
 use ports::harness::HOLD_QUESTIONS;
 use protocol::{
     Event, ProtocolError, RunId, TaskId,
-    model::{TimelineBody, TimelineItem},
+    model::{DeliveryState, Task, TimelineBody, TimelineItem},
 };
 
 impl CompanionHub {
@@ -18,10 +21,21 @@ impl CompanionHub {
         Ok(self.read(Self::agent_preferences)?.questions)
     }
 
-    /// What `can_ask` tells the agent.
-    pub(crate) fn can_ask(&self) -> Result<String, ProtocolError> {
-        if !self.questions_on()? {
-            return Ok(HOLD_QUESTIONS.into());
+    /// What an agent of `task` that asks while it may not is told.
+    pub(crate) fn hold_questions(&self, task: &Task) -> &'static str {
+        match crate::goal::active(task) {
+            true => crate::goal::NO_QUESTIONS,
+            false => HOLD_QUESTIONS,
+        }
+    }
+
+    /// What `can_ask` tells `task`'s agent. A chat working toward a goal
+    /// asks the person nothing.
+    pub(crate) fn can_ask(&self, task: &Task) -> Result<String, ProtocolError> {
+        let live: Option<Task> = self.read(|r| r.get("task", task.task_id))?;
+        let task = live.as_ref().unwrap_or(task);
+        if !crate::goal::questions_allowed(task, self.questions_on()?) {
+            return Ok(self.hold_questions(task).into());
         }
         Ok(format!(
             "Questions are on: ask the person when you need to, in plain words, naming any choices and the one you would pick. If nobody answers in {} minutes, the question comes back to you; then finish what doesn't depend on it and end your turn.",
@@ -36,7 +50,36 @@ impl CompanionHub {
         task_id: TaskId,
         run_id: RunId,
         title: &str,
+        handoff: ApprovalHandoff,
     ) -> Result<(), ProtocolError> {
+        let goal = self
+            .read(|r| r.get::<Task>("task", task_id))?
+            .is_some_and(|t| crate::goal::active(&t));
+        let description = match handoff {
+            ApprovalHandoff::Declined {
+                guidance: Some(DeliveryState::QueuedForBoundary),
+            } => {
+                "Questions are off, so Ophio declined the question and queued guidance for the agent"
+            }
+            ApprovalHandoff::Declined { guidance: Some(_) } => {
+                "Questions are off, so Ophio gave the agent its question back, to answer itself or keep for the end of its turn"
+            }
+            ApprovalHandoff::Declined { guidance: None } => {
+                "Questions are off, so Ophio declined the question but could not confirm that any instructions reached the agent"
+            }
+            ApprovalHandoff::DenialUnconfirmed => {
+                "Questions are off, but Ophio could not confirm that the agent received the denial"
+            }
+            ApprovalHandoff::Refused => return Ok(()),
+        };
+        let description = match goal {
+            true => description.replacen(
+                "Questions are off",
+                "This chat works toward a goal on its own",
+                1,
+            ),
+            false => description.to_owned(),
+        };
         let now = self.inner.clock.now();
         self.write(|tx| {
             tx.emit(Event::TimelineAppended {
@@ -46,10 +89,8 @@ impl CompanionHub {
                     at: now,
                     run_id: Some(run_id),
                     item: TimelineBody::Note {
-                        text: format!(
-                            "Questions are off, so Ophio gave the agent its question back, to answer itself or keep for the end of its turn: “{}”",
-                            title.trim()
-                        ),
+                        text: format!("{description}: “{}”", title.trim()),
+                        update: None,
                     },
                 },
             })?;

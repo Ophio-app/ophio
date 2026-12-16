@@ -128,6 +128,14 @@
     "project": false
   },
   {
+    "type": "schedule_digest",
+    "name": "Morning schedule digest",
+    "description": "One summary of the scheduled runs grouped overnight.",
+    "group": "worth_a_look",
+    "tier": "silent",
+    "project": false
+  },
+  {
     "type": "finished",
     "name": "Finished tasks",
     "description": "A task finished. Turn on “Tell me when it’s done” on a task to hear about that one.",

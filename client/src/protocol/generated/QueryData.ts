@@ -23,6 +23,7 @@ import type { ContributionCapabilities } from "./ContributionCapabilities";
 import type { ContributionPolicyDocument } from "./ContributionPolicyDocument";
 import type { ContributionView } from "./ContributionView";
 import type { ControlTarget } from "./ControlTarget";
+import type { CronPreview } from "./CronPreview";
 import type { DeviceRecord } from "./DeviceRecord";
 import type { DirListing } from "./DirListing";
 import type { DisabledItem } from "./DisabledItem";
@@ -32,13 +33,17 @@ import type { GithubItems } from "./GithubItems";
 import type { GithubPrView } from "./GithubPrView";
 import type { GithubProjectView } from "./GithubProjectView";
 import type { HarnessInfo } from "./HarnessInfo";
+import type { HealthFactsReport } from "./HealthFactsReport";
 import type { InboxReportCode } from "./InboxReportCode";
 import type { InstructionSource } from "./InstructionSource";
 import type { LibraryRecovery } from "./LibraryRecovery";
 import type { LibraryRecoveryItem } from "./LibraryRecoveryItem";
 import type { LibraryTrashItem } from "./LibraryTrashItem";
+import type { ModelToolRules } from "./ModelToolRules";
 import type { NotificationSettings } from "./NotificationSettings";
 import type { ObservedSessions } from "./ObservedSessions";
+import type { OutsideConversations } from "./OutsideConversations";
+import type { OutsidePreview } from "./OutsidePreview";
 import type { PendingChannelLink } from "./PendingChannelLink";
 import type { PreviewEndpoint } from "./PreviewEndpoint";
 import type { ProjectChecks } from "./ProjectChecks";
@@ -54,6 +59,11 @@ import type { ReportDetail } from "./ReportDetail";
 import type { ReportsView } from "./ReportsView";
 import type { ReusableFormat } from "./ReusableFormat";
 import type { Run } from "./Run";
+import type { ScheduleDetail } from "./ScheduleDetail";
+import type { ScheduleDigest } from "./ScheduleDigest";
+import type { ScheduleDigestSettings } from "./ScheduleDigestSettings";
+import type { ScheduleTemplatesView } from "./ScheduleTemplatesView";
+import type { SchedulesView } from "./SchedulesView";
 import type { SearchHit } from "./SearchHit";
 import type { Secret } from "./Secret";
 import type { Snapshot } from "./Snapshot";
@@ -73,11 +83,11 @@ export type QueryData = { "kind": "checks_list", projects: Array<ProjectChecksVi
  * Latest durable execution stage. The receipt remains the original
  * admission result, so command retries cannot change its meaning.
  */
-stage?: CommandStage, result?: CommandResult, error?: ProtocolError, } | { "kind": "task_timeline", items: Array<TimelineItem>, has_more: boolean, } | { "kind": "project_folders", listing: ProjectFolderListing, } | { "kind": "harnesses", harnesses: Array<HarnessInfo>, } | { "kind": "control_targets", targets: Array<ControlTarget>, } | { "kind": "library_list", listing: DirListing, } | { "kind": "library_read", file: FileContent, } | { "kind": "library_search", hits: Array<SearchHit>, } | { "kind": "instructions", sources: Array<InstructionSource>, } | { "kind": "terminals", terminals: Array<TerminalInfo>, } | { "kind": "previews", previews: Array<PreviewEndpoint>, } | { "kind": "checklists", checklists: Array<ChecklistSummary>, } | { "kind": "checklist", checklist: Checklist | null, } | { "kind": "file_delivery", view: FileDeliveryView, } | { "kind": "project_branches", listing: BranchListing | null, } | { "kind": "findings", text: string | null, } | { "kind": "catalog", catalog: Catalog, } | { "kind": "readiness", report: ReadinessReport, } | { "kind": "system_stats", stats: SystemStats, } | { "kind": "devices", devices: Array<DeviceRecord>, identities: Array<ChannelIdentity>, } | { "kind": "channel_link", link: PendingChannelLink, } | { "kind": "transfers", transfers: Array<TransferRecord>, } | { "kind": "queue", queue: QueueView, } | { "kind": "artifact", artifact: ArtifactMeta, } | { "kind": "library_trash", items: Array<LibraryTrashItem>, } | { "kind": "agent_files", files: Array<AgentFile>, 
+stage?: CommandStage, result?: CommandResult, error?: ProtocolError, } | { "kind": "task_timeline", items: Array<TimelineItem>, has_more: boolean, } | { "kind": "project_folders", listing: ProjectFolderListing, } | { "kind": "harnesses", harnesses: Array<HarnessInfo>, } | { "kind": "control_targets", targets: Array<ControlTarget>, } | { "kind": "library_list", listing: DirListing, } | { "kind": "library_read", file: FileContent, } | { "kind": "library_search", hits: Array<SearchHit>, } | { "kind": "instructions", sources: Array<InstructionSource>, } | { "kind": "terminals", terminals: Array<TerminalInfo>, } | { "kind": "previews", previews: Array<PreviewEndpoint>, } | { "kind": "checklists", checklists: Array<ChecklistSummary>, } | { "kind": "checklist", checklist: Checklist | null, } | { "kind": "file_delivery", view: FileDeliveryView, } | { "kind": "project_branches", listing: BranchListing | null, } | { "kind": "findings", text: string | null, } | { "kind": "catalog", catalog: Catalog, } | { "kind": "readiness", report: ReadinessReport, } | { "kind": "system_stats", stats: SystemStats, } | { "kind": "health_facts", report: HealthFactsReport | null, refreshing: boolean, } | { "kind": "devices", devices: Array<DeviceRecord>, identities: Array<ChannelIdentity>, } | { "kind": "channel_link", link: PendingChannelLink, } | { "kind": "transfers", transfers: Array<TransferRecord>, } | { "kind": "queue", queue: QueueView, } | { "kind": "artifact", artifact: ArtifactMeta, } | { "kind": "library_trash", items: Array<LibraryTrashItem>, } | { "kind": "agent_files", files: Array<AgentFile>, 
 /**
  * More were kept than are listed.
  */
-truncated: boolean, } | { "kind": "disabled_in_ophio", items: Array<DisabledItem>, } | { "kind": "library_trash_read", file: FileContent, } | { "kind": "reusable_draft", text: string, } | { "kind": "upload_destination", check: UploadDestinationCheck, } | { "kind": "task_artifacts", history: TaskArtifactHistory, } | { "kind": "project_shown", history: TaskArtifactHistory, } | { "kind": "agent_updates", view: AgentUpdatesView, } | { "kind": "agent_preferences", view: AgentPreferences, } | { "kind": "notification_settings", view: NotificationSettings, } | { "kind": "release_check", view: ReleaseCheckView, } | { "kind": "reports", view: ReportsView, } | { "kind": "report", detail: ReportDetail | null, } | { "kind": "inbox_report_code", code: InboxReportCode | null, } | { "kind": "report_task_project", project_id: ProjectId | null, } | { "kind": "report_preview", part: ComputerPart, } | { "kind": "voice", view: VoiceView, } | { "kind": "windows", catalog: WindowCatalog, } | { "kind": "observed_sessions", view: ObservedSessions, } | { "kind": "reusable_formats", native_version: string | null, formats: Array<ReusableFormat>, } | { "kind": "library_recovery_list", items: Array<LibraryRecoveryItem>, } | { "kind": "library_recovery_read", recovery: LibraryRecovery, } | { "kind": "project_stages", history: ProjectStageHistory, } | { "kind": "task_history", records: TaskRecords, 
+truncated: boolean, } | { "kind": "disabled_in_ophio", items: Array<DisabledItem>, } | { "kind": "library_trash_read", file: FileContent, } | { "kind": "reusable_draft", text: string, } | { "kind": "upload_destination", check: UploadDestinationCheck, } | { "kind": "task_artifacts", history: TaskArtifactHistory, } | { "kind": "project_shown", history: TaskArtifactHistory, } | { "kind": "agent_updates", view: AgentUpdatesView, } | { "kind": "agent_preferences", view: AgentPreferences, } | { "kind": "star_prompt", due: boolean, } | { "kind": "model_tool_rules", rules: ModelToolRules, } | { "kind": "notification_settings", view: NotificationSettings, } | { "kind": "schedule_digest_settings", settings: ScheduleDigestSettings, } | { "kind": "schedule_digest", digest: ScheduleDigest | null, next_offset?: number, total_runs?: number, } | { "kind": "release_check", view: ReleaseCheckView, } | { "kind": "reports", view: ReportsView, } | { "kind": "report", detail: ReportDetail | null, } | { "kind": "inbox_report_code", code: InboxReportCode | null, } | { "kind": "report_task_project", project_id: ProjectId | null, } | { "kind": "report_preview", part: ComputerPart, } | { "kind": "voice", view: VoiceView, } | { "kind": "windows", catalog: WindowCatalog, } | { "kind": "observed_sessions", view: ObservedSessions, } | { "kind": "outside_conversations", view: OutsideConversations, } | { "kind": "outside_conversation", preview: OutsidePreview, } | { "kind": "reusable_formats", native_version: string | null, formats: Array<ReusableFormat>, } | { "kind": "library_recovery_list", items: Array<LibraryRecoveryItem>, } | { "kind": "library_recovery_read", recovery: LibraryRecovery, } | { "kind": "project_stages", history: ProjectStageHistory, } | { "kind": "task_history", records: TaskRecords, 
 /**
  * Where the next page begins; absent after the oldest task.
  */
@@ -86,4 +96,4 @@ next: TaskCursor | null, } | { "kind": "task", records: TaskRecords, } | { "kind
  * Pending approvals left out to stay within one frame, each read
  * alone with `Query::Approval`.
  */
-withheld_approvals?: Array<ApprovalId>, } | { "kind": "approval", approval: Approval, } | { "kind": "accounts", view: AccountsView, } | { "kind": "agent_logins", view: AgentLoginsView, } | { "kind": "agent_login_password", password: Secret, } | { "kind": "github_project", view: GithubProjectView, } | { "kind": "github_items", items: GithubItems, } | { "kind": "github_pr", pr: GithubPrView, };
+withheld_approvals?: Array<ApprovalId>, } | { "kind": "approval", approval: Approval, } | { "kind": "accounts", view: AccountsView, } | { "kind": "agent_logins", view: AgentLoginsView, } | { "kind": "schedules", view: SchedulesView, } | { "kind": "schedule", detail: ScheduleDetail | null, } | { "kind": "schedule_preview", preview: CronPreview, } | { "kind": "schedule_templates", view: ScheduleTemplatesView, } | { "kind": "agent_login_password", password: Secret, } | { "kind": "github_project", view: GithubProjectView, } | { "kind": "github_items", items: GithubItems, } | { "kind": "github_pr", pr: GithubPrView, };

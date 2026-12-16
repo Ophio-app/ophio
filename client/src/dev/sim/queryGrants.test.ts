@@ -51,3 +51,25 @@ it("answers a device allowed to approve when it reads one approval", async () =>
   }]);
   control.disconnect();
 });
+
+
+it("does not expose outside conversations to a phone without the tasks grant", async () => {
+  vi.useFakeTimers();
+  vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
+  const platform = createSimPlatform();
+  const profile = (await platform.profiles())[0]!;
+  const control = platform.control(profile.profileId);
+  const results: ServerFrame[] = [];
+  control.listen((e) => { if (e.type === "frame" && e.frame.type === "query_result") results.push(e.frame); });
+  window.__sim?.permissions({ tasks: false, view: true });
+  control.connect();
+  await vi.advanceTimersByTimeAsync(900);
+  expect(control.send({ type: "query", query_id: "outside", query: { kind: "outside_conversations" } })).toBe(true);
+  expect(control.send({ type: "query", query_id: "outside-preview", query: { kind: "outside_conversation", harness: "claude_code", native_session: "any" } })).toBe(true);
+  await vi.advanceTimersByTimeAsync(900);
+  expect(results).toEqual(["outside", "outside-preview"].map((query_id) => ({
+    type: "query_result", query_id,
+    result: { Err: { code: "permission_denied", message: expect.any(String) } },
+  })));
+  control.disconnect();
+});

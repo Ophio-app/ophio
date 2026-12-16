@@ -1,6 +1,6 @@
 [
   {
-    "name": "U19-1-preview-delivered",
+    "name": "preview-delivered",
     "width": 1280,
     "height": 800,
     "scale": 1,
@@ -102,7 +102,7 @@
     "fresh": false
   },
   {
-    "name": "U19-2-terminal-ended",
+    "name": "terminal-ended",
     "width": 1280,
     "height": 800,
     "scale": 1,
