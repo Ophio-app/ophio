@@ -4,8 +4,9 @@
 // still run, the message is sent to be held until they end. A reply the
 // computer refuses as a version behind goes again when the chat it was
 // written to is still the same chat.
-import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+import { Toasts } from "../../design/Toast";
 import { AppProvider, type App } from "../../app/context";
 import { UiStore } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
@@ -15,7 +16,7 @@ import { appLock, unavailableLock } from "../../platform/lock";
 import type { Command, Run, Task } from "../../protocol/types";
 import { RouteProvider } from "../../shell/Screen";
 import { stopStore } from "../control/stops";
-import { CHAT_REPLY_HELD_FEATURE, composerMode, defaultIntent, repliesAfterHelpers } from "./intent";
+import { CHAT_REPLY_BESIDE_FEATURE, CHAT_REPLY_HELD_FEATURE, composerMode, defaultIntent, repliesAfterHelpers, repliesBeside } from "./intent";
 import { sameChat, send } from "./send";
 import Talk from "./Talk";
 
@@ -70,6 +71,39 @@ describe("the composer on a chat whose last reply left something running", () =>
   });
 });
 
+describe("a message to a chat whose agent stays on for its helpers", () => {
+  const helper = { child_id: "h-1", native_ref: "h-1", label: "Check the docs", lifetime: "in_process", state: "active", started_at: now, ended_at: null, provenance: "native" } as Run["children"][number];
+  const own = { harness: "claude_code", model: "sonnet", effort: "high" } as const;
+  const task = chat(own);
+  const run = ended({ harness: "claude_code", requested_model: "sonnet", requested_effort: "high", children: [helper] });
+
+  it("is answered now unless it changes the agent, model or effort", () => {
+    expect(repliesBeside(task, run)).toBe("now");
+    expect(repliesBeside(task, run, own)).toBe("now");
+    for (const change of [{ harness: "codex" as const }, { model: "opus" }, { effort: "low" as const }, { model: null }])
+      expect(repliesBeside(task, run, { ...own, ...change })).toBe("changes");
+  });
+
+  it("is held as before for an agent that doesn't stay on, or with no helper known to run", () => {
+    expect(repliesBeside(chat({ ...own, harness: "codex" }), { ...run, harness: "codex" })).toBeNull();
+    expect(repliesBeside(task, { ...run, children: [] })).toBeNull();
+    expect(repliesBeside(task, { ...run, children: [{ ...helper, state: "unknown" }] })).toBeNull();
+    expect(repliesBeside(chat({ ...own, conversation: false }), run)).toBeNull();
+  });
+
+  it("says what happens to it, and why when it waits", () => {
+    const detail = (beside: ReturnType<typeof repliesBeside>) => {
+      const m = composerMode(task, run, claude, null, "api", false, undefined, true, beside);
+      if (m.mode !== "ended") throw new Error(m.mode);
+      expect(m.options.map((o) => o.intent)).toEqual([{ kind: "message", delivery: "next_turn" }]);
+      return m.options[0]!.detail;
+    };
+    expect(detail("now")).toBe("Claude Code replies now. What its last reply started keeps running.");
+    expect(detail("changes")).toMatch(/A different agent, model or effort needs a fresh start, so your message is held until .*, then Claude Code replies\.$/);
+    expect(detail(null)).not.toContain("fresh start");
+  });
+});
+
 describe("whether a chat is still the one a reply was written to", () => {
   const seen = chat({ revision: 7, access: { projects: [], folders: ["/a", "/b"] } as unknown as Task["access"] });
 
@@ -109,7 +143,7 @@ describe("in Chat", () => {
     app.ui.selectProject(ids.pTide);
     await tick(100);
     const route = { screen: "talk" as const };
-    render(<AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: 0, active: true, route }}><Talk route={route} /></RouteProvider></AppProvider>);
+    render(<AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: 0, active: true, route }}><Talk route={route} /><Toasts /></RouteProvider></AppProvider>);
     await tick(100);
   });
   afterEach(() => { cleanup(); stopStore(app.session).dispose(); app.session.stop(); window.__sim?.host.dispose(); vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
@@ -186,6 +220,97 @@ describe("in Chat", () => {
     fireEvent.click(screen.getByRole("button", { name: "Send" }));
     await tick(1000);
     expect(screen.getByText("Held until what the last reply started ends")).toBeTruthy();
+  });
+
+  /** A helper the last reply started, still at work. */
+  const helping = (): Partial<Run> => ({ holds_writer: true, cleanup_pending: true, children: [{ child_id: "h-1", native_ref: "h-1", label: "Check the docs",
+    lifetime: "in_process", state: "active", started_at: Date.now(), ended_at: null, provenance: "native" }] as Run["children"] });
+  const write = (text: string) => {
+    fireEvent.change(composer(), { target: { value: text } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  };
+  const without = (feature: string) => act(() => app.session.state.set((s) => ({ ...s, capabilities: { ...s.capabilities!, features: s.capabilities!.features.filter((f) => f !== feature) } })));
+
+  it("has a message answered at once while the helpers go on", async () => {
+    const taskId = await begin();
+    await leaveRunning(taskId, helping());
+    const run = onHost(taskId).current_run!;
+    const replies = () => app.session.state.get().timelines[taskId]!.items.filter((i) => i.item.kind === "agent_message").length;
+    const before = replies();
+    write("How far are you?");
+    await tick(300);
+    expect(screen.getByText("How far are you?")).toBeTruthy();
+    expect(screen.queryByText(/^Held until/)).toBeNull();
+    await tick(700);
+    expect(onPhone(taskId)).toMatchObject({ state: "working", current_run: run });
+    expect(screen.queryByText(/^Held until/)).toBeNull();
+    // The agent is at work as in any turn: Stop is there.
+    expect(screen.getAllByRole("button", { name: /^Stop/ }).length).toBeGreaterThan(0);
+    await tick(8000);
+    expect(replies()).toBe(before + 1);
+    expect(onPhone(taskId)).toMatchObject({ state: "completed", current_run: run });
+    expect(app.session.state.get().runs[run]!.children).toMatchObject([{ child_id: "h-1", state: "active" }]);
+    expect(screen.queryByText(/^Held until|not sent/i)).toBeNull();
+    // And the next one the same way.
+    write("And now?");
+    await tick(9000);
+    expect(replies()).toBe(before + 2);
+  });
+
+  it("has the message answer what the turn asked, and keeps what it suggested", async () => {
+    const taskId = await begin();
+    const was = host().runs.find((r) => r.run_id === onHost(taskId).current_run)!;
+    await leaveRunning(taskId, { ...helping(), outcome: { ...was.outcome!, report: { status: "needs_you", questions: ["Shall I publish it?"], remaining: ["Publish it."],
+      new_work: [{ title: "Copy the settings", brief: "Copy the settings.", mode: "work" }] } } });
+    write("Yes, publish it.");
+    await tick(1000);
+    const { runs, timelines } = app.session.state.get();
+    const run = runs[was.run_id]!;
+    const message = timelines[taskId]!.items.find((i) => i.item.kind === "user_message" && i.item.text === "Yes, publish it.")!;
+    expect(run.answered_by).toBe(message.seq);
+    expect(run.outcome!.report).toMatchObject({ status: "done", questions: [], remaining: [], new_work: [{ title: "Copy the settings" }] });
+  });
+
+  it("says a message that changes the model waits, and holds it", async () => {
+    const taskId = await begin();
+    await leaveRunning(taskId, helping());
+    const run = host().runs.find((r) => r.run_id === onHost(taskId).current_run)!;
+    // As if the composer's choice had moved on from what the agent runs.
+    Object.assign(run, { requested_model: "another" });
+    host().emit({ type: "run_upserted", run });
+    await tick(100);
+    write("Use this one instead.");
+    await tick(1000);
+    expect(screen.getAllByText("A different model needs a fresh start, so this waits for the helpers to finish.").length).toBeGreaterThan(0);
+    expect(onHost(taskId).state).toBe("completed");
+    expect(screen.getByText("Held until “Check the docs” ends")).toBeTruthy();
+  });
+
+  it("still says Held on a computer that keeps the message for the helpers' end", async () => {
+    const taskId = await begin();
+    host().host.capabilities.features = host().host.capabilities.features.filter((f) => f !== CHAT_REPLY_BESIDE_FEATURE);
+    await without(CHAT_REPLY_BESIDE_FEATURE);
+    await leaveRunning(taskId, helping());
+    write("How far are you?");
+    await tick(1000);
+    expect(screen.getByText("Held until “Check the docs” ends")).toBeTruthy();
+    expect(onHost(taskId).state).toBe("completed");
+  });
+
+  it("names the command a held reply waits for, and shows it", async () => {
+    const taskId = await begin();
+    host().host.capabilities.features = host().host.capabilities.features.filter((f) => f !== CHAT_REPLY_BESIDE_FEATURE);
+    await without(CHAT_REPLY_BESIDE_FEATURE);
+    await leaveRunning(taskId, { holds_writer: true, cleanup_pending: true, children: [{ child_id: "left-1", native_ref: "left-1", label: "Serve the preview",
+      lifetime: "separate_process", state: "active", started_at: Date.now(), ended_at: null, provenance: "native", stop: { state: "available" } }] });
+    fireEvent.change(composer(), { target: { value: "And the tests." } });
+    fireEvent.click(screen.getByRole("button", { name: "Send" }));
+    await tick(1000);
+    expect(screen.getByText("Held until “Serve the preview” ends")).toBeTruthy();
+    fireEvent.click(screen.getByRole("button", { name: "Show what is still running" }));
+    const sheet = within(screen.getByRole("dialog", { name: "Still running" }));
+    expect(sheet.getByText(/Your message waits until it ends\./)).toBeTruthy();
+    expect(sheet.getByRole("button", { name: "Stop command · Serve the preview" })).toBeTruthy();
   });
 
   it("replies as before on a computer that doesn't hold the message", async () => {

@@ -21,7 +21,12 @@ fn authorize(
     if token.run_id != binding.run_id || token.epoch != hub.inner.epoch {
         return Err(error(ErrorCode::Expired, "This run's bridge is no longer active").into());
     }
-    if crate::runs::stopped(read, binding.run_id)? {
+    // An agent carrying on after its turn reads checks and drafts none.
+    let closed = match proposing {
+        true => crate::runs::stopped(read, binding.run_id)?,
+        false => crate::runs::tools_closed(read, binding.run_id)?,
+    };
+    if closed {
         return Err(error(ErrorCode::Expired, "Run is no longer active").into());
     }
     let run: Run = read.require("run", binding.run_id)?;

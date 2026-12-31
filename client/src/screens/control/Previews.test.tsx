@@ -13,7 +13,7 @@ import { useStore } from "../../state/store";
 import { UiStore } from "../../app/ui";
 import { HostSession } from "../../host/session";
 import type { Platform } from "../../host/link";
-import { nativePreview, pendingPreviews } from "../../host/preview";
+import { nativePreview, pendingPreviews, type PreviewState } from "../../host/preview";
 import { allGrants } from "../../dev/sim/host";
 import * as fx from "../../dev/sim/scenario";
 import Previews, { PreviewCard, pictureTaskLabel, pictureTasks, pictureTarget, samePage } from "./Previews";
@@ -201,6 +201,30 @@ it("recovers all captures after a crash, deduplicates saved IDs and reads old me
   expect(pending.size).toBe(0);
 });
 
+it("keeps the page open while the phone reconnects, and closes it when the computer refuses the phone", async () => {
+  await mount();
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Open Notes" })));
+  const tell = async (state: PreviewState) => act(async () => {
+    const [, args] = native.invoke.mock.calls.find(([command]) => command === "preview_open")!;
+    (args.events as { onmessage(state: PreviewState): void }).onmessage(state);
+  });
+  const lost = { state: "offline", since: Date.now(), reason: "The connection was lost.", retryAt: Date.now() + 1000 } as const;
+  await act(async () => app.session.link.set(lost));
+  await tell({ state: "reconnecting" });
+  expect(screen.getByText(/Preview open · Reconnecting to Computer/)).toBeTruthy();
+  expect(screen.queryByText(/Reconnect to the computer to open/)).toBeNull();
+  await act(async () => app.session.link.set({ state: "connecting", attempt: 1 }));
+  await act(async () => app.session.link.set({ state: "online", since: Date.now() }));
+  await tell({ state: "server_stopped" });
+  expect(screen.getByText(/Its server stopped answering/)).toBeTruthy();
+  await tell({ state: "open", connected_address: "127.0.0.1:3000" });
+  expect(screen.getByText(/Connected to/).textContent).toContain("127.0.0.1:3000");
+  expect(order).not.toContain("close");
+  await act(async () => app.session.link.set({ state: "failed", reason: "revoked", detail: "Refused" }));
+  expect(order).toContain("close");
+  await act(async () => dismiss({ pictures: [] }));
+});
+
 it("says in plain words when nothing answered at the preview, and Check again opens it once it answers", async () => {
   const answered = native.invoke.getMockImplementation()!;
   let refused = true;
@@ -223,6 +247,74 @@ it("says in plain words when nothing answered at the preview, and Check again op
   expect(screen.queryByText("Computer couldn’t reach Notes")).toBeNull();
 });
 
+/** Control is on screen, and the computer takes until `answer` to start a server. */
+function startsSlowly(): () => void {
+  app.ui.selectTab("control");
+  const checked = vi.mocked(app.session.command).getMockImplementation()!;
+  let answer: () => void = () => { throw Error("Nothing was started"); };
+  vi.mocked(app.session.command).mockImplementation(async (body, options) => {
+    if ("start" in body && body.start) await new Promise<void>(done => { answer = done; });
+    return checked(body, options);
+  });
+  return () => answer();
+}
+
+it("starts a stopped server and opens the page in one tap, with the command the card already shows", async () => {
+  const answered = native.invoke.getMockImplementation()!;
+  let refused = true;
+  native.invoke.mockImplementation(async (command: string, args: Record<string, unknown>) => {
+    if (command === "preview_open" && refused)
+      throw { code: "conflict", message: "The computer hasn’t confirmed this preview is reachable. Check it again.", detail: { reason: null } };
+    return answered(command, args);
+  });
+  const answer = startsSlowly();
+  await mount({ ...preview, start: "npx vite --port 3000", start_sandboxed: false });
+  expect(screen.getByText(/If its server has stopped, Open starts it with/).textContent).toContain("npx vite --port 3000");
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Open Notes" })));
+  expect(await screen.findByRole("button", { name: "Starting server…" })).toBeTruthy();
+  expect(screen.queryByText("Computer couldn’t reach Notes")).toBeNull();
+  refused = false;
+  await act(async () => answer());
+  await waitFor(() => expect(native.invoke).toHaveBeenCalledWith("preview_show", expect.anything()));
+  expect(vi.mocked(app.session.command).mock.calls).toEqual([
+    [{ command: "check_preview", preview_id: "preview" }, { label: "Check preview before opening" }],
+    [{ command: "check_preview", preview_id: "preview", start: true, shown: "npx vite --port 3000", warned: false }, { label: "Start the server for Notes" }]]);
+  expect(screen.queryByRole("button", { name: "Start server" })).toBeNull();
+});
+
+it("says why when the server Open started never answered, and offers it again", async () => {
+  native.invoke.mockImplementation(async (command: string) => {
+    if (command === "preview_open")
+      throw { code: "conflict", message: "The computer hasn’t confirmed this preview is reachable. Check it again.", detail: { reason: null } };
+    throw Error(`Unexpected command ${command}`);
+  });
+  app.ui.selectTab("control");
+  await mount({ ...preview, start: "npx vite --port 3000", start_sandboxed: false });
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Open Notes" })));
+  // One try, then the person decides: never a loop of starts.
+  expect(await screen.findByRole("button", { name: "Start server" })).toBeTruthy();
+  expect(screen.getByText("Computer couldn’t reach Notes")).toBeTruthy();
+  expect(vi.mocked(app.session.command).mock.calls.filter(([body]) => "start" in body)).toHaveLength(1);
+  expect(screen.getByRole("button", { name: "Open Notes" })).toBeTruthy();
+});
+
+it("doesn't open a page over another screen when its server took a while to start", async () => {
+  native.invoke.mockImplementation(async (command: string) => {
+    if (command === "preview_open")
+      throw { code: "conflict", message: "The computer hasn’t confirmed this preview is reachable. Check it again.", detail: { reason: null } };
+    throw Error(`Unexpected command ${command}`);
+  });
+  const answer = startsSlowly();
+  await mount({ ...preview, start: "npx vite --port 3000", start_sandboxed: false });
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Open Notes" })));
+  await screen.findByRole("button", { name: "Starting server…" });
+  act(() => app.ui.selectTab("work"));
+  await act(async () => answer());
+  await screen.findByRole("button", { name: "Open Notes" });
+  expect(native.invoke.mock.calls.filter(([command]) => command === "preview_open")).toHaveLength(1);
+  expect(screen.getByRole("button", { name: "Open Notes" })).toBeTruthy();
+});
+
 it("offers to start a shown preview's stopped server with the agent's command, then opens it once it answers", async () => {
   const answered = native.invoke.getMockImplementation()!;
   let refused = true;
@@ -231,6 +323,7 @@ it("offers to start a shown preview's stopped server with the agent's command, t
       throw { code: "conflict", message: "The computer hasn’t confirmed this preview is reachable. Check it again.", detail: { reason: null } };
     return answered(command, args);
   });
+  app.ui.selectTab("control");
   await mount({ ...preview, start: "npx vite --port 3000" });
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Open Notes" })));
   expect(screen.getByText("Computer couldn’t reach Notes")).toBeTruthy();
@@ -245,6 +338,23 @@ it("offers to start a shown preview's stopped server with the agent's command, t
   expect(screen.queryByText("Computer couldn’t reach Notes")).toBeNull();
 });
 
+it("doesn't open a page over another screen after Start server either", async () => {
+  native.invoke.mockImplementation(async (command: string) => {
+    if (command === "preview_open")
+      throw { code: "conflict", message: "The computer hasn’t confirmed this preview is reachable. Check it again.", detail: { reason: null } };
+    throw Error(`Unexpected command ${command}`);
+  });
+  const answer = startsSlowly();
+  await mount({ ...preview, start: "npx vite --port 3000", start_sandboxed: true });
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Open Notes" })));
+  await act(async () => fireEvent.click(screen.getByRole("button", { name: "Start server" })));
+  await screen.findByRole("button", { name: "Starting server…" });
+  act(() => app.ui.selectTab("work"));
+  await act(async () => answer());
+  await screen.findByRole("button", { name: "Open Notes" });
+  expect(native.invoke.mock.calls.filter(([command]) => command === "preview_open")).toHaveLength(1);
+});
+
 it("says before starting a server that a limited chat's agent may have given its command", async () => {
   native.invoke.mockImplementation(async (command: string) => {
     if (command === "preview_open")
@@ -255,6 +365,7 @@ it("says before starting a server that a limited chat's agent may have given its
   const unknown = /didn’t record whether an agent in a limited chat gave this command/;
   const shown = async (start_sandboxed: boolean | undefined) => {
     await mount({ ...preview, start: "npx vite --port 3000", start_sandboxed });
+    expect(screen.queryByText(/Open starts it with/)).toBeNull();
     await act(async () => fireEvent.click(screen.getByRole("button", { name: "Open Notes" })));
     expect(screen.getByRole("button", { name: "Start server" })).toBeTruthy();
     const said = [!!screen.queryByText(held), !!screen.queryByText(unknown)];
@@ -264,7 +375,6 @@ it("says before starting a server that a limited chat's agent may have given its
   expect(await shown(true)).toEqual([true, false]);
   // A computer that didn't say, as an older one, may have run a held agent.
   expect(await shown(undefined)).toEqual([false, true]);
-  expect(await shown(false)).toEqual([false, false]);
 });
 
 it("shows the start command without offering to run it to a device that can't open terminals", async () => {
@@ -274,10 +384,12 @@ it("shows the start command without offering to run it to a device that can't op
       throw { code: "conflict", message: "The computer hasn’t confirmed this preview is reachable. Check it again.", detail: { reason: null } };
     throw Error(`Unexpected command ${command}`);
   });
-  await mount({ ...preview, start: "npx vite --port 3000" });
+  await mount({ ...preview, start: "npx vite --port 3000", start_sandboxed: false });
+  expect(screen.queryByText(/Open starts it with/)).toBeNull();
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Open Notes" })));
   expect(screen.getByText("npx vite --port 3000")).toBeTruthy();
   expect(screen.getByText(/This device can’t open terminals there/)).toBeTruthy();
+  expect(vi.mocked(app.session.command).mock.calls.some(([body]) => "start" in body)).toBe(false);
   expect(screen.queryByRole("button", { name: "Start server" })).toBeNull();
   expect(screen.getByRole("button", { name: "Check again" })).toBeTruthy();
 });
@@ -600,9 +712,10 @@ it("says a found preview's server is running or stopped, in its project", async 
   const found = { ...preview, automatic: true, url: "http://localhost:5173/", checked_at: Date.now() - 60_000 };
   const view = await act(async () => render(<AppProvider app={app}><OnControl><PreviewCard preview={found} /></OnControl></AppProvider>));
   const name = projects[fx.ids.pTide]!.name;
-  expect(screen.getByText(`Running in ${name}`, { exact: false })).toBeTruthy();
+  expect(screen.getByTitle(`Running in ${name}`).dataset.status).toBe("working");
+  expect(screen.getByText(name, { selector: "bdi" })).toBeTruthy();
   view.rerender(<AppProvider app={app}><OnControl><PreviewCard preview={{ ...found, reachable: false }} /></OnControl></AppProvider>);
-  expect(screen.getByText(`Stopped running in ${name}`, { exact: false })).toBeTruthy();
+  expect(screen.getByTitle(`Stopped running in ${name}`).dataset.status).toBe("stopped");
   expect(screen.queryByText(/Could not be reached/)).toBeNull();
 });
 

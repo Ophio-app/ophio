@@ -11,6 +11,9 @@ phone.
   progress, or have them find and fix issues on GitHub. After each task,
   Øphio runs the project's own checks, which you approve, so you can see
   whether the work actually works.
+- **[Summary mode](docs/run-results.md#summary-mode)** puts questions,
+  approvals and results first. Switch it off in a chat or task to see the
+  full history, including tool calls.
 - **[Schedules](docs/scheduled-tasks.md)**: have the same work run on its own
   every morning, every Monday or on any timing, from ready-made templates such
   as a health check or a dependency check, or from a task you liked.
@@ -19,13 +22,19 @@ phone.
   text while watching, pause it, or take over for a private step.
 - **Point and ask**: capture the screen, draw on it, and send the agent
   exactly what you mean.
+- **[Live](docs/live.md)**: talk to the agent in a chat or task and hear
+  its reply. Choose whether a question includes recent screen pictures,
+  camera pictures or sound from your phone.
+- **[Record feedback](docs/recorded-feedback.md)** on Android: show what
+  happens while you play a game, scroll a site or inspect a picture. Talk as
+  you go, then review and send it to a chat or task.
 - **Library**: read and edit the Markdown that shapes your agents — skills,
   agent definitions, instructions and notes — with conflict-safe saves.
 - **To-Do**: keep the steps only you can take alongside the agent work waiting
   on them, with a project picker and an all-projects view.
 
 The Øphio app on your phone pairs directly with Øphio on each computer
-(Linux, with experimental Windows and Mac downloads in 0.4.0; see
+(Linux, with experimental Windows and Mac downloads in 0.5.0; see
 [SUPPORT.md](SUPPORT.md)). Your phone and computer talk to each other
 directly, with no Øphio server in between. The one optional exception is
 [Alerts when away](docs/alerts-when-away.md): when the phone can't receive
@@ -52,10 +61,10 @@ your phone to scan.
 
 ### What it runs on
 
-| | In 0.4.0 |
+| | In 0.5.0 |
 |---|---|
 | **Linux** on an x86_64 PC, with glibc 2.39 or later (Ubuntu 24.04 or newer) | The supported computer for the beta. |
-| **Mac** with Apple silicon (M1 or later), macOS 13 or later | Experimental. Program checks on one Mac, not an installation test. Not notarized by Apple. |
+| **Mac** with Apple silicon (M1 or later), macOS 13 or later | Experimental. Not notarized by Apple. |
 | **Windows 11** on an x64 PC | Experimental. The download isn't signed yet, so Windows may warn about it. |
 | **Android** phone (64-bit ARM) | The supported phone. Installed from the release, not from Google Play. |
 | **iPhone** | [Build it yourself on a Mac](packaging/ios/INSTALL.md), for developers only. No App Store or TestFlight download. |
@@ -105,7 +114,7 @@ release](https://github.com/ophio-app/ophio/releases/latest), check one
 against the other, and follow the guide for your computer:
 [Linux](packaging/linux/INSTALL.md), [Mac](packaging/macos/INSTALL.md) or
 [Windows](packaging/windows/INSTALL.md).
-For the experimental, unsigned Windows 11 x86_64 ZIP in 0.4.0, read
+For the experimental, unsigned Windows 11 x86_64 ZIP in 0.5.0, read
 [Windows warnings and how to continue](packaging/windows/INSTALL.md#windows-warnings-and-how-to-continue)
 for the **Windows protected your PC** and Smart App Control steps before installing.
 
@@ -132,7 +141,7 @@ a Mac can follow the [iPhone build guide](packaging/ios/INSTALL.md); only
 simulator runs have been tested, not installation on a real iPhone.
 
 **Android:** Setup's **Phone** step shows a code to scan with your phone's camera, which
-opens the download. Or download `ophio-0.4.0-arm64.apk` from the [latest
+opens the download. Or download `ophio-0.5.0-arm64.apk` from the [latest
 release](https://github.com/ophio-app/ophio/releases/latest) on the phone.
 Because the app doesn't come from Google Play, Android checks with you twice:
 
@@ -156,17 +165,18 @@ describes every step of `ophio setup`.
 
 ### Already using Øphio?
 
-Before you update, [back up your data and settings](docs/upgrading.md#going-back-to-030).
-The previous programs alone may not be enough to go back: 0.3.0 can't open
-some new records, including tasks that used Antigravity.
+Before you update, [back up your data and settings](docs/upgrading.md#going-back-to-040).
+The update doesn't make a backup, and 0.4.0 drops details it doesn't know if
+you go back. Work waiting in Next up
+[may start by itself after updating](docs/upgrading.md#work-that-may-start-after-updating).
 
-0.4.0 has a new phone app. If you already use Øphio, update the computer
-first with `ophio update ophio-0.4.0-x86_64-linux.tar.gz`; a paired phone is
+0.5.0 has a new phone app. If you already use Øphio, update the computer
+first with `ophio update ophio-0.5.0-x86_64-linux.tar.gz`; a paired phone is
 then offered the new app by the computer, under Settings › Versions ›
-**Update now**. You can also install `ophio-0.4.0-arm64.apk` from the release
+**Update now**. You can also install `ophio-0.5.0-arm64.apk` from the release
 by hand. Most new features need both ends updated.
-[What's new in 0.4.0](docs/whats-new.md) walks through the new features, and
-[Upgrading](docs/upgrading.md#updating-to-040) has the details.
+[What's new in 0.5.0](docs/whats-new.md) walks through the new features, and
+[Upgrading](docs/upgrading.md#updating-to-050) has the details.
 
 ## Star Ophio on GitHub
 

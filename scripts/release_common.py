@@ -3,7 +3,9 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
+import io
 import json
 import os
 from pathlib import Path
@@ -12,7 +14,7 @@ import shlex
 import subprocess
 import sys
 import tempfile
-import tomllib
+import zipfile
 
 ROOT = Path(__file__).resolve().parents[1]
 
@@ -146,6 +148,8 @@ def _add_c_flags(environment: dict[str, str], added: list[str]) -> None:
 
 
 def identity(root: Path = ROOT) -> tuple[str, str, str]:
+    import tomllib  # Not needed by the iOS build hook on older system Python.
+
     # This is the single source of the generated distribution's display name.
     brand = (root / "client/src/brand.ts").read_text(encoding="utf-8")
     match = re.search(r'export const PRODUCT_NAME = "([^"\n]+)";', brand)
@@ -321,6 +325,11 @@ def personal_signing() -> bool:
     mode = os.environ.get("OPHIO_PERSONAL_SIGNING", "0")
     if mode not in {"0", "1"}:
         raise ReleaseError("OPHIO_PERSONAL_SIGNING must be 0 or 1")
+    public = os.environ.get("OPHIO_PUBLIC_RELEASE", "0")
+    if public not in {"0", "1"}:
+        raise ReleaseError("OPHIO_PUBLIC_RELEASE must be 0 or 1")
+    if mode == public == "1":
+        raise ReleaseError("A public build cannot trust the personal development key; unset OPHIO_PERSONAL_SIGNING")
     return mode == "1"
 
 
@@ -372,8 +381,6 @@ def companion_certificates(root: Path = ROOT) -> tuple[str, str | None]:
         raise ReleaseError("The companion must choose RELEASE_CERT_SHA256 between its two pins")
     if not personal_signing():
         return public, None
-    if os.environ.get("OPHIO_PUBLIC_RELEASE") == "1":
-        raise ReleaseError("A public build cannot trust the personal development key; unset OPHIO_PERSONAL_SIGNING")
     personal = os.environ.get("OPHIO_PERSONAL_CERT_SHA256", "")
     if not re.fullmatch(r"[0-9a-f]{64}", personal):
         raise ReleaseError("OPHIO_PERSONAL_CERT_SHA256 must be 64 lowercase hex characters")
@@ -410,6 +417,106 @@ def require_executable_trust(executable: bytes, root: Path = ROOT) -> None:
             "The companion executable was built with a different signing setting; "
             "rebuild it with the same OPHIO_PERSONAL_SIGNING and certificate settings used for packaging"
         )
+    require_companion_mode(executable, personal is not None)
+
+
+# Independent traces of negotiation, delivery, storage and event collection.
+# The public check rejects even one trace, not just a complete implementation.
+WIRE_TRACES = (b"trouble_log_v1", b"trouble_batch", b"trouble_saved", b"tap_nothing", b"tap_repeated")
+WEB_TRACES = (*WIRE_TRACES, b"diagnostics.trouble.v1")
+# The tool agents have for the same log, and the kind of line it writes. Only the companion has them.
+HOST_TRACES = (*WIRE_TRACES, b"note_trouble", b"agent_note")
+PRIVATE_TRACES = (*WEB_TRACES, *HOST_TRACES, b"draft_dropped", b"/assets/personal-", b"companion::trouble::")
+
+
+def require_standard(data: bytes) -> None:
+    if any(trace in data for trace in PRIVATE_TRACES):
+        raise ReleaseError("Personal build content found in a standard artifact; rebuild without OPHIO_PERSONAL_SIGNING")
+
+
+def require_companion_mode(data: bytes, personal: bool) -> None:
+    if not personal:
+        require_standard(data)
+    elif any(trace not in data for trace in HOST_TRACES):
+        raise ReleaseError("Personal companion is incomplete; rebuild with OPHIO_PERSONAL_SIGNING=1")
+
+
+# Tauri compresses scripts inside each native executable. It also embeds the
+# asset keys and the CSP hashes of the uncompressed scripts (tauri-codegen's
+# EmbeddedAssets and tauri-utils' normalize_script_for_csp). Match both, so a
+# fresh web build cannot vouch for stale native code or a missing lazy chunk.
+SCRIPT_PATH = re.compile(rb"/assets/[\w.$-]+-[\w-]{8}\.js")
+SCRIPT_HASH = re.compile(rb"'sha256-[A-Za-z0-9+/]{43}='")
+WebBuild = tuple[set[bytes], set[bytes]]
+
+
+def require_script_paths(paths: set[bytes], personal: bool) -> bytes:
+    prefix = b"/assets/personal-" if personal else b"/assets/standard-"
+    entries = [path for path in paths if path.startswith(prefix + b"entry-")]
+    if len(entries) != 1 or any(not path.startswith(prefix) for path in paths):
+        raise ReleaseError("Missing or mixed web build; rebuild with the same OPHIO_PERSONAL_SIGNING setting")
+    return entries[0]
+
+
+def checked_web_build(dist: Path, personal: bool) -> WebBuild:
+    paths, hashes, found = set(), set(), set()
+    for path in dist.rglob("*"):
+        if path.is_symlink():
+            raise ReleaseError("Unexpected symbolic link in the web build")
+        if not path.is_file():
+            continue
+        data = path.read_bytes()
+        if not personal:
+            require_standard(data)
+        if path.suffix not in {".js", ".mjs"}:
+            continue
+        key = b"/" + path.relative_to(dist).as_posix().encode()
+        if not SCRIPT_PATH.fullmatch(key):
+            raise ReleaseError("Unexpected script name in web build")
+        paths.add(key)
+        script = data.replace(b"\r\n", b"\n").replace(b"\r", b"\n")
+        hashes.add(b"'sha256-" + base64.b64encode(hashlib.sha256(script).digest()) + b"'")
+        found.update(trace for trace in WEB_TRACES if trace in data)
+    entry = require_script_paths(paths, personal)
+    if b'src="' + entry + b'"' not in (dist / "index.html").read_bytes():
+        raise ReleaseError("The web page does not load the checked entry script")
+    if personal and found != set(WEB_TRACES):
+        raise ReleaseError("Personal web build is incomplete; rebuild with OPHIO_PERSONAL_SIGNING=1")
+    return paths, hashes
+
+
+def require_embedded_web(data: bytes, personal: bool, web: WebBuild | None = None) -> None:
+    if not personal:
+        require_standard(data)
+    paths = set(SCRIPT_PATH.findall(data))
+    require_script_paths(paths, personal)
+    hashes = set(SCRIPT_HASH.findall(data))
+    if not hashes or (web is not None and (paths != web[0] or not web[1].issubset(hashes))):
+        raise ReleaseError("The embedded scripts differ from the checked web build; rebuild the app")
+
+
+def require_android_web(package: bytes, personal: bool, web: WebBuild | None = None, *,
+                        bundle: bool = False, play: bool = False) -> None:
+    """Check each shipped architecture, including an APK re-packaged on a different host."""
+    prefix = "base/lib/" if bundle else "lib/"
+    abis = {"arm64-v8a", "x86_64"} if play else {"arm64-v8a"}
+    expected = {prefix + abi + "/libphone_shell.so" for abi in abis}
+    try:
+        with zipfile.ZipFile(io.BytesIO(package)) as archive:
+            if sum(member.file_size for member in archive.infolist()) > 512 * 1024 * 1024:
+                raise ReleaseError("Android app exceeds the verification size limit")
+            for member in archive.infolist():
+                if member.filename.endswith("/libphone_shell.so"):
+                    if member.filename not in expected:
+                        raise ReleaseError("Unexpected or duplicate Android phone shell")
+                    expected.remove(member.filename)
+                    require_embedded_web(archive.read(member), personal, web)
+                elif not personal:
+                    require_standard(archive.read(member))
+    except (zipfile.BadZipFile, RuntimeError, NotImplementedError):
+        raise ReleaseError("Cannot verify Android app contents") from None
+    if expected:
+        raise ReleaseError("The Android app lacks a required phone shell")
 
 
 def apk_signers(data: bytes) -> list[str]:
@@ -503,8 +610,8 @@ def _check_phone_signers(data: bytes, certificate: str) -> None:
 def phone_app_bytes(root: Path = ROOT) -> bytes | None:
     """Snapshot the bundled APK; public mode verifies exactly these staged bytes.
 
-    Personal packaging retains its existing certificate-only check and needs no
-    Android tools. Public packaging never signs or chooses tools from PATH/SDK
+    Personal packaging checks certificate and web mode without Android tools.
+    Public packaging never signs or chooses tools from PATH/SDK
     defaults, and never returns a path that an archive could reopen after checks.
     """
     from sign_android import verify
@@ -515,6 +622,7 @@ def phone_app_bytes(root: Path = ROOT) -> bytes | None:
     _, data, certificate, public = app
     if not public:
         _check_phone_signers(data, certificate)
+        require_android_web(data, personal_signing())
         return data
     selected = os.environ.get("OPHIO_ANDROID_BUILD_TOOLS", "")
     tools = Path(selected)

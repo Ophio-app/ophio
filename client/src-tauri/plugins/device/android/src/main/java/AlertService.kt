@@ -70,6 +70,7 @@ class AlertService : Service() {
             stopSelf()
             return false
         }
+        AlertWatcher.serviceRunning(true)
         watchNetwork()
         return true
     }
@@ -107,6 +108,7 @@ class AlertService : Service() {
             } catch (_: Exception) {}
         }
         network = null
+        runCatching { AlertWatcher.serviceRunning(false) }
         AlertWatcher.stop()
         // The app open keeps watching in its own process.
         if (AlertWatcher.screenAlive) AlertWatcher.startHere(this)

@@ -62,7 +62,7 @@ describe("simulated queue authority", () => {
       status_line: "Removed from Next up before starting",
     });
   });
-  it("names the admitted run when pause loses the race", async () => {
+  it("names the task that had already started when pause loses the race", async () => {
     const h = host();
     h.work.admitNextBeforePause();
     await command(h, { command: "queue_pause", project_id: ids.pTide });

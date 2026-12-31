@@ -8,14 +8,13 @@
 // computer on screen, as All lists them.
 
 import { useEffect, useState, type ReactNode } from "react";
-import { useHost } from "./context";
-import { listedEverywhere, useComputerEntries, useEveryComputer, type ComputerEntry } from "./fleet";
+import { needsCount, needsYou, useNeeds } from "../screens/work/needsYou";
+import { useComputerEntries, useEveryComputer, type ComputerEntry } from "./fleet";
 import { OnComputer } from "./onComputer";
 import type { LinkState } from "../host/link";
 import type { HostState } from "../state/projection";
 import { Store, useStore } from "../state/store";
 import { useReportQuestions } from "../reports/Questions";
-import { signInAttention } from "./signInFeature";
 
 export interface AllCounts { needs: number; asking: number; todo: number }
 const NONE: AllCounts = { needs: 0, asking: 0, todo: 0 };
@@ -50,8 +49,7 @@ export function useAllCounts(todoBadge: () => number): { counts: AllCounts; read
 }
 
 function Count({ id, online, phone, into, todoBadge }: { id: string; online: boolean; phone: boolean; into: Store<Record<string, AllCounts>>; todoBadge: () => number }) {
-  // An agent that isn't signed in is listed under Needs you too.
-  const needs = useHost((s) => listedEverywhere(s).length + signInAttention(s).length);
+  const needs = useNeeds((s) => needsCount(needsYou(s)));
   const asking = useReportQuestions(!phone);
   const todo = todoBadge();
   const value = online ? { needs, asking, todo } : { needs: 0, asking, todo: 0 };

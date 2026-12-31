@@ -14,4 +14,11 @@ client_nonce: string, client_version: string,
 /**
  * Which connection this is; each kind is authenticated independently.
  */
-channel: ConnectionKind, };
+channel: ConnectionKind, 
+/**
+ * The client reads a large control frame sent compressed, as
+ * [`crate::fast_load::DEFLATE_TAG`] describes. An older companion
+ * ignores this and an older client never says it, so either way frames
+ * stay plain text.
+ */
+deflate?: boolean, };

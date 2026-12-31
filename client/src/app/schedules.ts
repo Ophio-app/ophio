@@ -218,6 +218,9 @@ function timeZone(zone: string) {
   }
 }
 
+/** This phone's own zone, for a time that isn't a schedule's. */
+export const deviceTimeZone = () => Intl.DateTimeFormat().resolvedOptions().timeZone;
+
 /** Use calendar days in the computer's zone, not the phone's or a 24-hour difference. */
 export function scheduleTime(at: number, zone: string, now = Date.now()): string {
   const timeZoneValue = timeZone(zone);

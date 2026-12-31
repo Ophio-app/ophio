@@ -7,6 +7,7 @@ import { Button } from "../design/Button";
 import { MAX_FRAMES, MAX_REPORT_CODE, MAX_TRAIL_EVENTS } from "./constants";
 import { scrub } from "./scrub";
 import { SavedDiagnostics } from "./storage";
+import { observe } from "./trouble";
 import { trail } from "./trail";
 
 const identifier = (value: string | undefined) => value && /^[A-Za-z_$][\w$.<>]*(?: \[as [\w$]+\])?$/.test(value) ? value.slice(0, MAX_REPORT_CODE) : undefined;
@@ -78,7 +79,10 @@ export class CrashRegistry {
     try {
       const safe: CrashRecord = { at: crash.at, side: "phone", kind: crash.kind, code: crashCode(crash.code, crash.kind), build: crash.build.slice(0, MAX_REPORT_CODE), message: scrub(crash.message ?? ""), frames: crash.frames.filter((f) => /^[\w-]+\.[\w]+$/.test(f.file)).slice(0, MAX_FRAMES).map(f => ({ file: f.file, line: Math.min(0xffffffff, Math.max(0, Math.trunc(f.line))), ...(f.column !== undefined ? { column: Math.min(0xffffffff, Math.max(0, Math.trunc(f.column))) } : {}), function: identifier(f.function) })) };
       const key = JSON.stringify(safe);
-      if (!this.#pending.some((c) => JSON.stringify(c) === key)) this.#pending.unshift(safe);
+      if (!this.#pending.some((c) => JSON.stringify(c) === key)) {
+        this.#pending.unshift(safe);
+        if (__PERSONAL_BUILD__) observe(log => log.crash(safe.code, safe.frames[0], safe.message));
+      }
       this.#pending = this.#pending.slice(0, MAX_TRAIL_EVENTS);
       this.#saved.save(this.#pending);
     } catch { /* A broken crash source cannot break reporting. */ }

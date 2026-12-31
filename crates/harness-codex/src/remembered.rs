@@ -35,6 +35,17 @@ pub(crate) fn keep<T>(
     });
 }
 
+/// Read a verified answer without treating this use as another failed probe.
+pub(crate) fn current<'a, T>(
+    slot: &'a Option<Remembered<T>>,
+    program: &Path,
+    version: Option<&str>,
+) -> Option<&'a T> {
+    let kept = slot.as_ref()?;
+    (version.is_some() && kept.program == program && kept.version.as_deref() == version)
+        .then_some(&kept.value)
+}
+
 /// The answer kept for the same program and version, unless it has already
 /// stood in for [`REPEATS`] failed checks in a row. Anything else forgets it.
 pub(crate) fn recall<T: Clone>(
@@ -42,12 +53,8 @@ pub(crate) fn recall<T: Clone>(
     program: &Path,
     version: Option<&str>,
 ) -> Option<T> {
-    let usable = slot.as_ref().is_some_and(|kept| {
-        version.is_some()
-            && kept.program == program
-            && kept.version.as_deref() == version
-            && kept.repeated < REPEATS
-    });
+    let usable = current(slot, program, version).is_some()
+        && slot.as_ref().is_some_and(|kept| kept.repeated < REPEATS);
     if !usable {
         *slot = None;
         return None;

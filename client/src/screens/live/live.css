@@ -1,0 +1,93 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.live-entry {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: var(--s1);
+  min-height: var(--target);
+  padding-inline: var(--s2);
+  color: var(--accent-text);
+  font-weight: 600;
+  font-size: var(--text-sm);
+  border-radius: var(--r-md);
+}
+.live-entry:active { background: var(--surface-pressed); }
+.live-entry svg { flex: none; }
+.live-bar, .live-footer, .live-ask, .live-check {
+  display: flex;
+  gap: var(--s2);
+  align-items: center;
+}
+.live-bar {
+  background: var(--accent-soft);
+  color: var(--accent-text);
+  border-radius: var(--r-md);
+  gap: var(--s1);
+  container: live-bar / inline-size;
+  flex: 1 1 100%;
+  min-width: 0;
+}
+.live-bar > .live-entry { min-width: 0; justify-content: flex-start; }
+.live-bar > .live-entry span { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.live-bar > :not(.live-entry, .live-inputs) { flex: none; }
+.bar__tools:has(> .live-bar) { flex: 1 1 100%; }
+.bar__tools > .live-bar { order: 1; }
+.live-inputs { flex: 1; font-size: var(--text-xs); min-width: 0; overflow-wrap: anywhere; }
+.live-input-count, .live-short-status { display: none; }
+@container live-bar (width < 15rem) {
+  .live-full-status { display: none; }
+  .live-short-status { display: block; }
+}
+/* Keep both Stop buttons reachable at large text sizes. Screen readers
+   still get the complete list, which the panel shows on tap. */
+@container live-bar (width < 21rem) {
+  .live-inputs { flex: 1 0 max-content; }
+  .live-input-names { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .live-input-count { display: inline; white-space: nowrap; }
+}
+.live-footer { justify-content: space-between; flex-wrap: wrap; }
+.live-panel {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s3);
+  overflow-wrap: anywhere;
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  line-height: 1.45;
+}
+.live-panel p { margin: 0; }
+.live-status { color: var(--accent-text); font-weight: 650; }
+.live-notice { color: var(--warn-text); }
+.live-answer { color: var(--ink); font-size: 1rem; }
+.live-ask textarea {
+  border: 1px solid var(--line-strong);
+  border-radius: var(--r-md);
+  background: var(--surface);
+  color: var(--ink);
+  padding: var(--s2) var(--s3);
+  min-width: 0;
+  flex: 1;
+  font: inherit;
+  font-size: 1rem;
+  resize: vertical;
+}
+.live-sources { display: grid; gap: var(--s2); grid-template-columns: repeat(auto-fit, minmax(min(8.25rem, 100%), 1fr)); }
+.live-sources button {
+  display: grid;
+  grid-template-columns: auto minmax(0, 1fr);
+  align-items: center;
+  column-gap: var(--s2);
+  text-align: start;
+  padding: var(--s3);
+  min-height: var(--target);
+  color: var(--ink);
+  background: var(--surface-sunken);
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  font-weight: 550;
+}
+.live-sources button[aria-checked="true"] { background: var(--accent-soft); border-color: var(--accent); color: var(--accent-text); }
+.live-sources button:disabled { color: var(--ink-3); }
+.live-sources small { grid-column: 2; font-size: var(--text-xs); font-weight: 400; }
+.live-check { min-height: var(--target); color: var(--ink); }
+.live-check input { flex: none; }

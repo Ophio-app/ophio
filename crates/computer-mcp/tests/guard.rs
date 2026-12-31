@@ -185,3 +185,29 @@ fn gh_writes_are_refused_and_reads_reach_the_real_gh() {
         .unwrap();
     assert_eq!(out.status.code(), Some(127));
 }
+
+#[test]
+fn a_billing_notice_accompanies_check_reads_without_changing_their_output_or_allowing_writes() {
+    let read = |blocked: &str| {
+        Command::new(EXE)
+            .args(["gh", "pr", "checks", "7", "--json", "name"])
+            .env("OPHIO_REAL_GH", "/bin/echo")
+            .env(ports::github::BILLING_ENV, blocked)
+            .output()
+            .unwrap()
+    };
+    let normal = read("0");
+    let paused = read("1");
+    assert!(normal.status.success() && paused.status.success());
+    assert!(normal.stderr.is_empty());
+    assert_eq!(normal.stdout, paused.stdout);
+    assert!(String::from_utf8_lossy(&paused.stderr).contains(ports::github::BILLING_ADVICE));
+    let write = Command::new(EXE)
+        .args(["gh", "run", "rerun", "27"])
+        .env("OPHIO_REAL_GH", "/bin/echo")
+        .env(ports::github::BILLING_ENV, "1")
+        .output()
+        .unwrap();
+    assert!(!write.status.success());
+    assert!(write.stdout.is_empty());
+}

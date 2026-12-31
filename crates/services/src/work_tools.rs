@@ -15,7 +15,7 @@ use crate::github_tools::{
 };
 use crate::github_watch::as_creator;
 use crate::runs::{QueuePermit, bump_queue_revision, sync_queue_attention};
-use crate::{CompanionHub, error};
+use crate::{CompanionHub, error, internal};
 use ports::bridge::{AgentChoice, WorkCall};
 use ports::github::Method;
 use protocol::capability::{AccountReadiness, Availability, HarnessInfo, HarnessKind};
@@ -34,9 +34,9 @@ const MAX_PLANNED: u32 = 20;
 const MAX_ASKED: u32 = 10;
 /// What each run has filed and started, against `MAX_PLANNED`.
 const PLANNED: &str = "work_planned";
-/// How long work the person asked to start may start by itself: a day, so
-/// a batch queued behind a long task still starts.
-const START_PERMIT_MS: i64 = 24 * 3_600_000;
+/// How long work the person asked to start may start by itself, so a batch
+/// queued behind a long task still starts.
+const START_PERMIT_MS: i64 = crate::runs::QUEUE_PERMIT_MS;
 const OFF: &str = "The GitHub workflow is off for this project. Ask the person to turn it on in Tasks › GitHub; nothing was filed or started.";
 
 #[derive(Default, Serialize, Deserialize)]
@@ -124,6 +124,10 @@ fn described(h: &HarnessInfo, now: Timestamp) -> String {
         out.push_str(&format!("\n  - model \"{}\" ({})", m.id, m.label));
         if m.is_default {
             out.push_str(", its default");
+        }
+        let takes = crate::ask_files::takes(m);
+        if !takes.is_empty() {
+            out.push_str(&format!("; takes {}", takes.join(", ")));
         }
         if let Some(d) = m.details.as_ref().filter(|d| !d.efforts.is_empty()) {
             let efforts: Vec<String> = (d.efforts.iter())
@@ -219,7 +223,18 @@ impl CompanionHub {
                 agent,
                 prompt,
                 title,
-            } => self.ask_agent(run_id, task, agent, prompt, title).await,
+                files,
+            } => {
+                // To its end, even if the asking agent stops waiting for it:
+                // cut short, it would leave copies of files nobody was sent.
+                let (hub, task) = (self.clone(), task.clone());
+                tokio::spawn(async move {
+                    hub.ask_agent(run_id, &task, agent, prompt, title, files)
+                        .await
+                })
+                .await
+                .map_err(|_| internal("Asking stopped"))?
+            }
             WorkCall::Propose {
                 schedule: Some(schedule),
                 ..
@@ -348,6 +363,13 @@ impl CompanionHub {
         out.push(format!(
             "ask_agent asks one of these, read-only, and brings its answer back to you. You may ask {MAX_ASKED} in this run."
         ));
+        // Watching can need a service a limited chat's agents don't reach.
+        if crate::access::held(task).is_some()
+            && (catalog.iter().flat_map(|h| &h.models))
+                .any(|m| crate::ask_files::takes(m).contains(&"video"))
+        {
+            out.push("This chat's access is limited, so an agent you ask may not be able to watch a video itself; it says so if it can't.".into());
+        }
         if !planning {
             return Ok(out.join("\n"));
         }
@@ -372,6 +394,9 @@ impl CompanionHub {
             ),
             Some((owner, name)) => {
                 out.push(format!("GitHub: {owner}/{name}, this project's `origin`."));
+                if self.read(|r| crate::github_billing::blocked(r, &owner))? {
+                    out.push(crate::github_billing::ADVICE.into());
+                }
                 out.push(match settings.mode {
                     GithubMode::Off => OFF.into(),
                     GithubMode::ThroughMerge => "The workflow is on: agents' pull requests merge by themselves once they're green.".into(),

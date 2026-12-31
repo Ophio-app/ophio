@@ -12,6 +12,6 @@ it("presents prose completion checks as requested outcomes, without claiming exe
 it("separates recorded command results from an unconfirmed request", () => {
   const { container } = render(<RequestedChecks requests={["cargo test", "Check portrait"]} checks={[{ name: "Unit tests", command: "cargo test", status: "passed", provenance: "observed", detail: null }]} />);
   expect(container.querySelector("code")?.textContent).toBe("cargo test");
-  expect(screen.getByText("Passed · Checked on the computer")).toBeTruthy();
+  expect(screen.getByText("Checked on the computer").querySelector('[data-status="done"] .visually-hidden')?.textContent).toBe("Passed");
   expect(screen.getByText(/No result explicitly matching/)).toBeTruthy();
 });

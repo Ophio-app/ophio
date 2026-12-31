@@ -19,6 +19,7 @@ export function retainedQuery(data: QueryData): QueryData {
     case "approval": return { ...data, approval: retainedApproval(data.approval) };
     case "snapshot":
     case "run": return { ...data, approvals: data.approvals.map(retainedApproval) };
+    case "resume": return { ...data, snapshot: { ...data.snapshot, approvals: data.snapshot.approvals.map(retainedApproval) } };
     case "task":
     case "task_history": return { ...data, records: { ...data.records, approvals: data.records.approvals.map(retainedApproval) } };
     default: return data;

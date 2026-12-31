@@ -80,11 +80,15 @@ pub(crate) struct Batch {
     /// The person was told what merged.
     #[serde(default)]
     pub told: bool,
+    /// The combined check could not start. No splitting or stall clock.
+    #[serde(default)]
+    pub billing_blocked: bool,
 }
 
 /// What the merge check's checks say.
 pub(crate) enum Verdict {
     Waiting,
+    Billing,
     Red(Vec<String>),
     Green,
 }
@@ -105,6 +109,9 @@ pub(crate) fn verdict(view: &GithubPrView) -> Verdict {
         .collect();
     if !failed.is_empty() {
         return Verdict::Red(failed);
+    }
+    if view.summary.billing_blocked {
+        return Verdict::Billing;
     }
     if considered.is_empty() || considered.iter().any(|c| c.state == CheckState::Pending) {
         return Verdict::Waiting;
@@ -142,6 +149,7 @@ fn waiting(tasks: &[Task], here: &str) -> Vec<Car> {
             let waits = g.stage == Some(PrStage::Merging)
                 && !g.link.read_only()
                 && pr.state == PrState::Open
+                && !pr.billing_blocked
                 && g.repo.as_deref().is_none_or(|linked| linked == here)
                 && speaking(tasks, here, pr.number).is_some_and(|s| s.task_id == t.task_id);
             waits.then(|| Car {
@@ -329,6 +337,7 @@ impl CompanionHub {
             green: false,
             refused: 0,
             told: false,
+            billing_blocked: false,
         };
         let untested = match batch.cars.as_slice() {
             _ if repo.runs_checks == Some(false) => true,
@@ -441,6 +450,20 @@ impl CompanionHub {
             return self.abandon(gh, path, project_id, train).await;
         }
         match verdict(&view) {
+            Verdict::Billing => {
+                if let Some(current) = train.batch.as_mut().filter(|b| !b.billing_blocked) {
+                    current.billing_blocked = true;
+                    self.save_train(project_id, train)?;
+                }
+                Ok(())
+            }
+            Verdict::Waiting if batch.billing_blocked => {
+                if let Some(batch) = train.batch.as_mut() {
+                    batch.billing_blocked = false;
+                    batch.at = self.inner.clock.now();
+                }
+                self.save_train(project_id, train)
+            }
             Verdict::Waiting => {
                 let now = self.inner.clock.now();
                 if now.0 - batch.at.0 < STALL_MS {
@@ -467,6 +490,7 @@ impl CompanionHub {
             Verdict::Green => {
                 if let Some(batch) = train.batch.as_mut() {
                     batch.green = true;
+                    batch.billing_blocked = false;
                 }
                 self.save_train(project_id, train)?;
                 let repo = self.read(|r| r.get::<GithubRepo>(REPO, project_id))?;
@@ -537,6 +561,11 @@ impl CompanionHub {
                     batch.base = sha;
                     train.batch = Some(batch.clone());
                     self.save_train(project_id, train)?;
+                }
+                Ok(MergeResult::BillingBlocked) => {
+                    // A job was refused between the watch and the last
+                    // read before merging. Let the watcher take it back.
+                    return Ok(());
                 }
                 Err(e) => {
                     batch.refused += 1;

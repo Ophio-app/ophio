@@ -61,7 +61,7 @@ export LC_ALL=en_US.UTF-8
 
 ## Prepare the source and your own app identity
 
-These instructions describe the 0.4.0 source. Use its source checkout or
+These instructions describe the 0.5.0 source. Use its source checkout or
 release source archive; a version older than 0.3.0 may not contain this
 workflow. The public repository is
 [ophio-app/ophio](https://github.com/ophio-app/ophio).

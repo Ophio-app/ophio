@@ -10,7 +10,7 @@ import type { HostState } from "../../state/projection";
 import { useMay } from "../../shell/NotAllowed";
 import { HARNESS_ACCOUNT, SIGN_IN_ON_PHONE_FEATURE } from "../../app/signInFeature";
 
-export { HARNESS_ACCOUNT, SIGN_IN_ON_PHONE_FEATURE, isSignInItem, shortService, signInAttention, signedOutLine, signedOutWords, startWhenShown, takeStart } from "../../app/signInFeature";
+export { HARNESS_ACCOUNT, isSignInItem, shortService, signInAttention, signedOutLine, startWhenShown, takeStart } from "../../app/signInFeature";
 
 export const hasPhoneSignIn = (s: Pick<HostState, "capabilities">): boolean =>
   !!s.capabilities?.features.includes(SIGN_IN_ON_PHONE_FEATURE);

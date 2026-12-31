@@ -16,9 +16,17 @@ not a reason to ask for more access, unless you say to do it there. It
 writes each task's brief for an agent that never saw the chat and says in
 one line that the work is on a card.
 
-In Chat, one call proposes one task, an ordered set of up to eight, or
-fixing every open issue (below). What a turn proposes shows as its card
+In Chat, one call proposes up to eight tasks in the agent's recommended
+order, or fixing every open issue (below). The agent marks steps that
+must wait for an earlier one. What a turn proposes shows as its card
 when the turn ends, together with anything it suggested in its report.
+
+A brief reaches the new task whole. One holds up to 20,000 characters, and
+agents are told so. A longer one is never cut and started: the tool refuses it
+and says how long it was, so the agent can shorten it or split the work, and
+one written in a turn's closing report stays on the card without a Start
+button, saying why. Suggestions past the eighth in a report are named under
+what is left to do.
 
 A scheduled occurrence can also suggest independent follow-up tasks. They
 appear on its receipt and each needs its own Start tap, even if the project
@@ -140,12 +148,20 @@ description, and the computer refuses any start that differs from it.
 
 | The suggestion | Task it starts | What it may reach | Card line, for example |
 | --- | --- | --- | --- |
-| Find out something | Ask | Its own project, read-only, plus only the projects it names to read, and the internet or your own network only when it says so | Find out · read-only · this project and the AI service only · starts now |
-| Plan something | Plan | Read-only | Plan · read-only, then you decide · this project · starts now |
-| Change something | Work | Its own project, with your usual permission setting; its own branch and pull request where GitHub is on and you usually use one | Change · own branch and pull request · asks before risky steps · starts now |
-| Fix issue #12 | Work on that issue, with the project's reviewer | As a change, always with its own branch and pull request | Fix issue #12 · own branch and pull request, reviewed · … |
-| Work on the desktop | Computer use | The screen you choose; Start opens the desktop's own review | On the desktop · you choose the screen first |
-| Something in another project | As above, in that project | Shown on the card in words | … plus "works in garden-planner" |
+| Find out something | Ask | Its own project, read-only, plus only the projects it names to read, and the internet or your own network only when it says so | Looks into it and changes nothing. No internet access. |
+| Plan something | Plan | Read-only | Writes a plan and changes nothing until you decide. |
+| Change something | Work | Its own project, with your usual permission setting; its own branch and pull request where GitHub is on and you usually use one | Makes the change on its own branch and opens a pull request. Asks before risky steps. |
+| Fix issue #12 | Work on that issue, with the project's reviewer | As a change, always with its own branch and pull request | Fixes issue #12 on its own branch and opens a pull request. The project’s reviewer checks it. |
+| Work on the desktop | Computer use | The screen you choose; Start opens the desktop's own review | Works on the desktop. You choose the screen first. |
+| Something in another project | As above, in that project | Shown on the card in words | "In garden-planner." first, then the same words |
+
+**What it will do** on a suggestion opens the exact instructions its agent
+will get, before anything starts. A card for a schedule, or one of a set shown
+one at a time, shows its instructions on the card instead, and may shorten
+them. Once it is started, the same row says what
+the task is doing now, what it waits for or what it stopped at. A finished
+one says what it came to until the chat's report has told it, and then the row
+doesn't repeat it.
 
 The card spells out a different destination and any extra access, such as
 other folders, your network, the desktop, or no permission prompts. Work
@@ -197,10 +213,14 @@ changes. It is never refused for that. The card shows the task as a plan
 and says "Started as a plan, because the issue comes from outside the
 project."
 
-A card's Start never resumes a paused Next up. If the suggestion would wait
-in Next up to start by itself while Next up is paused, the computer refuses
-it with "Next up is paused, so this can't start by itself. Start it again
-from the card: it waits in Next up until you start it."
+A card's Start never resumes a paused Next up. If the project is busy or
+Next up is paused, the task waits in Next up with your go-ahead, and the card
+says so beside **Resume Next up**. Once you resume it, the task starts by
+itself in its turn; you don't have to allow it a second time. A go-ahead lasts
+a week, and after that the task asks you first. Work that nobody tapped,
+which an agent starts by itself, is still refused while Next up is paused. A
+computer that hasn't been updated keeps the older way, where the task asks you
+again after you resume.
 
 ### Started from Review
 
@@ -220,7 +240,27 @@ Review is a new task, as before, and the card can still be started.
 
 ## A set of tasks, in order
 
-Steps that must happen one after another, such as "add the new store",
+**When you can choose the order.** For several independent suggestions,
+**Start all in order** puts them in Next up in the order the agent
+recommends. Each waits for the one before it to succeed. Once the computer
+has the tasks, the phone doesn't need to stay connected. To pick just one,
+open the numbered list and tap **Start** beside it instead.
+
+If Next up is paused, **Start all in order** leaves it paused, and the card
+says that none of them starts until you tap **Resume Next up**. Then they run
+in order by themselves. With an older computer, the button may say **Queue all
+in order** there, and you are asked again for each.
+
+If a task needs a choice, open the list to review it first. Schedules and
+**Fix every open issue** stay separate. On a computer that can't enforce your
+chosen order, the individual buttons still work.
+
+If the computer accepts only the first few tasks, **Start the rest in
+order** continues from there without starting those tasks twice. If you
+already started tasks out of order, use their individual buttons instead.
+
+**When the steps depend on one another.** Steps that must happen one after
+another, such as "add the new store",
 "copy the settings across", "read from the new store", "remove the old one",
 come as one card: "4 tasks, in order". It opens to the numbered list, and
 **Start all** puts every step in Next up, each waiting for the one before
@@ -315,8 +355,10 @@ A started task stays on its card in the chat, and the card says how it
 stands in the same words its row in Tasks uses: In Next up, Starting,
 Working, needs you (with what it needs), Pull request open, Merged, Failed.
 The line changes in place as the work moves; nothing about it alerts.
-Tapping it opens the task, and Back, on screen or Android's, comes back to
-the chat.
+Tapping it opens the task. **Back**, on screen or on Android, returns to
+where you opened it. From a chat, you get the same chat with the list
+still open. If you opened another task along the way, Back returns to that
+task first. From Tasks, you return to the list you were reading.
 
 The task is also in Tasks as usual. Its row, its place in Next up, its
 heading and its receipt say "From chat “…”" with the chat's name, and on
@@ -477,8 +519,8 @@ memory fills in the message box and Review.
 
 A card can't be dismissed. It stays under the chat's turn that suggested it,
 on every device, until its work is started, and the whole card goes when
-the chat is archived. Whether the list of a set is open is kept only while
-the chat is on screen.
+the chat is archived. The phone remembers expanded lists while you follow
+links to tasks and back. Other phones don't have to show the same lists open.
 
 ## What a project's chats start with
 
@@ -526,6 +568,10 @@ it needs you.
   in `crates/ports/src/harness.rs`, sent only when the tool bridge's `chat`
   flag is set. Both agent programs allow `READ_ONLY_TOOLS`
   (`crates/ports/src/bridge.rs`) on a read-only turn.
+- `chat_start_in_order_v1` lets the person add a prerequisite to a task
+  that didn't have one. `TaskOrigin.after` is the earlier suggestion's
+  index in the original reply, not the displayed row number. The computer
+  checks it and links the two real queue items, just as for `NewWork.after`.
 - Sets, the Run all card and starting without asking come with the feature
   string `chat_work_sets_v1`. A set's order is `NewWork.after`; Run all from a
   card is `github_run::from_card`; the project setting is

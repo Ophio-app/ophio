@@ -291,7 +291,7 @@ function Connect({
               <code className="cmd">{`"$HOME/.local/bin/${PROGRAM_NAME}" setup`}</code>
               <p className="fine">Windows: once the install has finished, in PowerShell, not as administrator.</p>
               <code className="cmd">{`& "$env:LOCALAPPDATA\\Programs\\Ophio\\${PROGRAM_NAME}.exe" setup`}</code>
-              <p className="fine">Setup starts {PRODUCT_NAME} now and whenever you sign in, and its phone step shows the code to scan here.</p>
+              <p className="fine">Setup starts {PRODUCT_NAME} now and whenever you sign in, and its phone step shows the {canScan ? "code to scan" : "link to paste"} here.</p>
             </details>
           </div>
         </li>
@@ -310,7 +310,7 @@ function Connect({
             3
           </span>
           <div className="steps__text">
-            <p>It shows a QR code for a few minutes. Scan it with this {deviceKind()}, then confirm on the computer when it asks.</p>
+            <p>It shows a {canScan ? "QR code" : "pairing link"} for a few minutes. {canScan ? `Scan it with this ${deviceKind()}` : "Paste it below"}, then confirm on the computer when it asks.</p>
           </div>
         </li>
       </ol>
@@ -447,6 +447,10 @@ function Confirm({
   onDone: (r: PairingResult) => void;
 }) {
   const left = useExpiry(offer.expires_at);
+  // Where nothing here can scan, the way back in is the link beside the code.
+  const canScan = Boolean(platform.scanPairingCode);
+  const readNew = canScan ? "scan the new code" : "paste the new link";
+  const newCodeIcon = canScan ? Camera : undefined;
   const suggested = useDeviceName(platform);
   // Stays null until the person types, so a name the platform reports late still fills the field.
   const [edited, setEdited] = useState<string | null>(null);
@@ -609,10 +613,10 @@ function Confirm({
             : `Nobody confirmed this ${deviceKind()} on ${offer.host_name} before the code expired, so nothing was paired.`}
         </p>
         <p className="welcome__body">
-          To try again, run {command} on the computer, scan the new code, then confirm on the computer when it asks.
+          To try again, run {command} on the computer, {readNew}, then confirm on the computer when it asks.
         </p>
         <div className="welcome__actions">
-          <Button variant="primary" size="lg" block icon={Camera} onClick={onRescan}>
+          <Button variant="primary" size="lg" block icon={newCodeIcon} onClick={onRescan}>
             Use a new code
           </Button>
         </div>
@@ -676,7 +680,7 @@ function Confirm({
             <Button variant={network.step === "blocked" && openSettings ? "secondary" : "primary"} block pending={pending} onClick={() => void pair("retry")}>Retry pairing</Button>
           </>}
           {pending ? <Button variant="quiet" block onClick={cancel}>Cancel</Button> :
-            <Button variant="quiet" block icon={Camera} onClick={onRescan}>Use a new code</Button>}
+            <Button variant="quiet" block icon={newCodeIcon} onClick={onRescan}>Use a new code</Button>}
         </div>
       </section>
     );
@@ -695,7 +699,7 @@ function Confirm({
         the computer, it removes the earlier device and gives this pairing that device’s permissions. Your drafts and Inbox items move to the new pairing.
       </Notice>}
       {full && <Notice tone="stop" title={`This ${deviceKind()} already remembers ${MAX_COMPUTERS} computers`}>
-        Forget one of them in Connections, then scan a new code to pair with {offer.host_name}.
+        Forget one of them in Connections, then {canScan ? "scan a new code" : "paste a new link"} to pair with {offer.host_name}.
       </Notice>}
       {paired === null && !error && <p role="status">Checking existing pairings…</p>}
 
@@ -723,7 +727,7 @@ function Confirm({
 
       {expired ? (
         <Notice tone="warn" title="This code has expired">
-          Run {command} on the computer again and scan the new code.
+          Run {command} on the computer again and {readNew}.
         </Notice>
       ) : !full && (
         <>
@@ -766,7 +770,7 @@ function Confirm({
             Cancel
           </Button>
         ) : (
-          <Button variant={expired ? "primary" : "quiet"} size={expired ? "lg" : "md"} block icon={Camera} onClick={onRescan}>
+          <Button variant={expired ? "primary" : "quiet"} size={expired ? "lg" : "md"} block icon={newCodeIcon} onClick={onRescan}>
             Use a new code
           </Button>
         )}

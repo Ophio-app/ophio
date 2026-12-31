@@ -1,5 +1,10 @@
 # Reproduction clips
 
+This describes an **imported** video. To record what you are looking at in
+Øphio on Android, use [Record video](../../../../docs/recorded-feedback.md).
+That separate review sends timed pictures with optional voice or a transcript
+and saves the complete recording on the computer.
+
 Import a video with the existing picker or share intake, choose a range of up to
 60 seconds, then choose **Create clip and key frames**. Creation is local and
 produces a new silent clip and three PNG frames. The original stays in the draft.

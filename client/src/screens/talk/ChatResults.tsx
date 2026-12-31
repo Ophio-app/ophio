@@ -2,7 +2,8 @@
 import { ChevronLeft, ChevronRight } from "lucide-react";
 import { useState } from "react";
 import { useHost } from "../../app/context";
-import { IconButton } from "../../design/Button";
+import { Button, IconButton } from "../../design/Button";
+import { PictureGrid, type MediaItem } from "./PictureGrid";
 import type { ResultItem, Visual } from "./resultItems";
 import { ShownCard } from "./Shown";
 
@@ -12,12 +13,13 @@ const kindOf = (shown: Visual): Kind => shown.what === "preview" ? "Preview"
 const label = (shown: Visual) => shown.what === "preview" ? shown.label
   : shown.caption || shown.path.split("/").at(-1);
 
-/** One mounted card of each kind, so even a hundred screenshots can't
- * bury the game or fetch a hundred files. Each picker is independent. */
+/** Pictures and videos are all there to see, up to a few: nothing the
+ * person has to judge waits behind a control. Of several pages one is open,
+ * each being an app of its own. */
 export function ChatResults({ items, chatId, fromTask, inReport }: {
-  items: ResultItem[]; chatId: string; fromTask: string; inReport?: boolean;
+  items: ResultItem[]; chatId: string; fromTask?: string; inReport?: boolean;
 }) {
-  const title = useHost(s => s.tasks[fromTask]?.title);
+  const title = useHost(s => fromTask ? s.tasks[fromTask]?.title : undefined);
   const groups = new Map<Kind, ResultItem[]>();
   for (const item of items) {
     const kind = kindOf(item.shown);
@@ -25,15 +27,31 @@ export function ChatResults({ items, chatId, fromTask, inReport }: {
     if (group) group.push(item);
     else groups.set(kind, [item]);
   }
-  const heading = title ? `From “${title}”` : "From Tasks";
+  const heading = !fromTask ? "What it showed you" : title ? `From “${title}”` : "From Tasks";
   return <div className="chat-results" role="group" aria-label={heading}>
     {!inReport && <h3 className="chat-results__heading">{heading}</h3>}
-    {[...groups].map(([kind, entries]) => <ResultPicker key={kind} kind={kind} items={entries} chatId={chatId} fromTask={fromTask} />)}
+    {[...groups].map(([kind, entries]) => kind === "Preview" ? <ResultPicker key={kind} kind={kind} items={entries} chatId={chatId} fromTask={fromTask} />
+      : <div key={kind} className="chat-results__kind">
+        {kind === "Video" ? <Videos items={entries} chatId={chatId} fromTask={fromTask} />
+          : entries.length > 1 ? <PictureGrid items={entries as MediaItem[]} taskId={chatId} />
+          : <ShownCard shown={entries[0]!.shown} at={entries[0]!.at} taskId={chatId} fromTask={fromTask} />}
+      </div>)}
   </div>;
 }
 
+const VIDEOS = 3;
+/** A video is a line until it is played, so a few cost nothing. */
+function Videos({ items, chatId, fromTask }: { items: ResultItem[]; chatId: string; fromTask?: string }) {
+  const [all, setAll] = useState(false);
+  const shown = all || items.length <= VIDEOS + 1 ? items : items.slice(0, VIDEOS);
+  return <>
+    {shown.map((r) => <ShownCard key={r.key} shown={r.shown} at={r.at} taskId={chatId} fromTask={fromTask} />)}
+    {shown.length < items.length && <Button size="sm" className="picture-grid__more" onClick={() => setAll(true)}>{`Show all ${items.length} videos`}</Button>}
+  </>;
+}
+
 function ResultPicker({ kind, items, chatId, fromTask }: {
-  kind: Kind; items: ResultItem[]; chatId: string; fromTask: string;
+  kind: Kind; items: ResultItem[]; chatId: string; fromTask?: string;
 }) {
   const [selected, select] = useState(items[0]!.key);
   const index = Math.max(0, items.findIndex(r => r.key === selected));

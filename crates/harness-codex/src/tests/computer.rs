@@ -188,8 +188,10 @@ async fn computer_steer_without_a_native_turn_is_never_queued_or_started() {
             .send_message(
                 MessageRef(protocol::CommandId::new()),
                 PromptInput {
+                    feedback: None,
                     text: "correction".into(),
                     images: vec![],
+                    media: vec![],
                 },
                 MessageDelivery::Steer,
             )
@@ -211,8 +213,10 @@ async fn computer_steer_cannot_follow_an_explicit_message_into_a_new_native_turn
     while !matches!(event(&mut run.events).await, HarnessEvent::TurnStarted) {}
     let first = run.control.computer_turn().unwrap();
     let input = |text: &str| PromptInput {
+        feedback: None,
         text: text.into(),
         images: vec![],
+        media: vec![],
     };
     let id = || MessageRef(protocol::CommandId::new());
     assert_eq!(
@@ -268,8 +272,10 @@ async fn computer_steer_targets_one_turn_and_never_retries_a_native_rejection() 
             .send_message(
                 message,
                 PromptInput {
+                    feedback: None,
                     text: text.into(),
                     images: vec![],
+                    media: vec![],
                 },
                 MessageDelivery::Steer,
             )

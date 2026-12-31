@@ -53,6 +53,16 @@ class ArtifactScan(unittest.TestCase):
             self.rules("ophio.tar.gz", download),
         )
 
+    def test_one_personal_trace_is_enough_even_in_an_embedded_phone_binary(self) -> None:
+        for name, trace in (("phone.ipa", b"/assets/personal-entry-abcd0123.js"),
+                            ("phone.apk", b"tap_repeated"), ("phone.aab", b"trouble_log_v1")):
+            with self.subTest(name=name):
+                download = tarred({name: zipped({"binary": trace})})
+                self.assertIn(("personal-build-content", f"host.tar.gz!{name}!binary"), self.rules("host.tar.gz", download))
+        for encoding in ("utf-16le", "utf-16be"):
+            data = b"x" + "trouble_batch".encode(encoding)
+            self.assertIn(("personal-build-content", "host.exe"), self.rules("host.exe", data))
+
     def test_finds_home_folders_but_not_examples_or_a_bare_prefix(self) -> None:
         self.assertEqual(self.rules("ophio", b"x" + HOME + b"pat/.cargo/registry"), [("absolute-home-path", "ophio")])
         self.assertEqual(self.rules("ophio", b"x" + HOME + b"sam/project " + HOME + b"/users"), [])

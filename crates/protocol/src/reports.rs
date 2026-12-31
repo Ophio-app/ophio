@@ -161,6 +161,22 @@ pub fn pseudonym(salt: &str, kind: PseudonymKind, id: &str) -> String {
     format!("{}:{hex}", kind.prefix())
 }
 
+/// A list from a report, leaving out any entry this version can't read. The
+/// intake is updated apart from the app, so a report can name an agent program
+/// or an event newer than it: read strictly, that one entry would have the
+/// whole report refused, and every later one from the same computer.
+fn known_entries<'de, D, T>(deserializer: D) -> Result<Vec<T>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: serde::de::DeserializeOwned,
+{
+    let values = Vec::<serde_json::Value>::deserialize(deserializer)?;
+    Ok(values
+        .into_iter()
+        .filter_map(|v| serde_json::from_value(v).ok())
+        .collect())
+}
+
 /// One problem report, whole, as the intake receives it.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
 #[ts(export)]
@@ -183,11 +199,11 @@ pub struct ReportBundle {
     pub versions: ReportVersions,
     pub context: ReportContext,
     /// What the phone did, oldest first.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known_entries")]
     pub phone_trail: Vec<TrailEvent>,
     /// What the computer did, oldest first. Empty in a report the phone sent
     /// straight to the intake.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known_entries")]
     pub computer_trail: Vec<TrailEvent>,
     /// The phone's store with every id a pseudonym and every text its length,
     /// for the simulator to load.
@@ -507,7 +523,7 @@ pub struct ComputerVersions {
     #[serde(default)]
     pub features: Vec<String>,
     /// Each agent program's version, as the computer runs it.
-    #[serde(default)]
+    #[serde(default, deserialize_with = "known_entries")]
     pub harnesses: Vec<HarnessVersion>,
 }
 
@@ -531,7 +547,12 @@ pub struct ReportContext {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub task: Option<String>,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
+    /// One newer than the intake reads as none there.
+    #[serde(
+        default,
+        skip_serializing_if = "Option::is_none",
+        deserialize_with = "crate::alerts::newer_is_none"
+    )]
     #[ts(optional)]
     pub harness: Option<HarnessKind>,
     /// The model the task runs, such as `claude-opus-5-5`.
@@ -1540,6 +1561,36 @@ fn digits(word: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_report_from_a_newer_app_is_read_without_what_this_version_does_not_know() {
+        let versions = |harnesses: serde_json::Value| {
+            serde_json::json!({ "computer": {
+                "build": "b2", "os": "linux", "protocol": { "major": 1, "minor": 0 },
+                "harnesses": harnesses,
+            } })
+        };
+        let known = serde_json::json!({ "harness": "codex", "version": "codex-cli 1" });
+        let opened = serde_json::json!({ "at": 1, "event": { "type": "route", "route": "/talk" } });
+        let newer = serde_json::json!({ "at": 2, "event": { "type": "not_known_yet", "x": 1 } });
+        let bundle: ReportBundle = serde_json::from_value(serde_json::json!({
+            "schema": REPORT_SCHEMA, "report_id": ReportId::new(), "created_at": 0,
+            "origin": { "type": "settings" },
+            "signature": { "code": "empty", "screen": "/talk", "build": "b2" },
+            "versions": versions(serde_json::json!([
+                known, { "harness": "not_known_yet", "version": "2" },
+            ])),
+            "context": { "screen": "/talk", "harness": "not_known_yet" },
+            "phone_trail": [opened, newer], "computer_trail": [newer],
+        }))
+        .unwrap();
+        let harnesses = bundle.versions.computer.unwrap().harnesses;
+        assert_eq!(harnesses.len(), 1);
+        assert_eq!(harnesses[0].harness, HarnessKind::Codex);
+        assert_eq!(bundle.context.harness, None);
+        assert_eq!(bundle.phone_trail.len(), 1);
+        assert!(bundle.computer_trail.is_empty());
+    }
 
     #[test]
     fn rust_library_files_keep_a_name_without_the_builders_folders() {

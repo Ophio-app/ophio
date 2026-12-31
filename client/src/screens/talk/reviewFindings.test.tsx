@@ -133,7 +133,7 @@ it("an accepted task without a queue item does not promise a future start", () =
   expect(screen.getByText("Not queued")).toBeTruthy();
   expect(screen.queryByText(/starts when/)).toBeNull();
 });
-it("offline Chat labels last reported activity and removes both streaming carets and spinners", async () => {
+it("offline Chat labels last reported activity and moves no mark", async () => {
   const task = app.session.state.get().tasks[ids.tDash]!;
   const project = app.session.state.get().projects[task.project_id]!;
   const loading = app.session.loadTimeline(task.task_id); await tick(); await loading;
@@ -141,9 +141,10 @@ it("offline Chat labels last reported activity and removes both streaming carets
     timelines: { ...s.timelines, [task.task_id]: { loaded: true, hasMore: false, items: [{ seq: 50, at: Date.now(), run_id: task.current_run, item: { kind: "agent_message", text: "An interrupted partial reply", partial: true } }] } } }));
   const { container } = view(<><TalkHeader project={project} task={task} run={undefined} /><Transcript task={task} agent="Claude Code" /></>);
   expect(container.querySelector(".talk-caret")).toBeNull();
-  expect(container.querySelector(".talk-working .stateline__spinner")).toBeTruthy();
+  // The heading's mark says the chat is working; the conversation adds none.
+  expect(container.querySelector(".chat-head__state [data-status='working']")).toBeTruthy();
+  expect(container.querySelector(".talk-log .stateline__spinner")).toBeNull();
   await act(async () => window.__sim!.offline());
-  expect(container.querySelector(".talk-working .stateline__spinner")).toBeNull();
   expect(container.querySelector(".chat-head__sub")?.textContent).toContain("Last reported");
   expect(container.querySelector(".talk-working")?.textContent).toContain("last reported");
 });
@@ -153,11 +154,16 @@ it("offline, Chat's conversations say each state is only what the computer last 
   const project = app.session.state.get().projects[task.project_id]!;
   act(() => app.session.state.set((s) => ({ ...s, tasks: Object.fromEntries(Object.entries(s.tasks).map(([id, t]) => [id, t.project_id === project.project_id ? { ...t, conversation: true } : t])) })));
   view(<TalkConversations project={project} />);
-  const pills = () => [...document.querySelectorAll(".talk-tasks .row__pills .pill")].map((p) => p.textContent).filter((p) => p !== "New reply" && p !== "Draft");
-  expect(pills().length).toBeGreaterThan(0);
-  expect(pills().some((p) => p?.startsWith("Last reported"))).toBe(false);
+  const states = () => [...document.querySelectorAll(".talk-tasks .talk-conversation-state")];
+  const before = states().map(p => p.textContent);
+  expect(before.length).toBeGreaterThan(0);
+  // A mark with something to say stands in front of it, on the same line.
+  const beside = [...document.querySelectorAll(".talk-tasks .standing:not(.standing--asks) > .status-mark, .talk-tasks .standing:not(.standing--asks) > .pill")].map(p => p.textContent);
+  expect(beside.length).toBeGreaterThan(0);
+  expect(document.querySelector(".talk-tasks [data-status='working']")).toBeTruthy();
   await act(async () => window.__sim!.offline());
-  expect(pills().every((p) => p?.startsWith("Last reported · "))).toBe(true);
+  expect(states().map(p => p.textContent)).toEqual(expect.arrayContaining([...before, ...beside].map(label => `Last reported ${label}`)));
+  expect(states().every(p => p.classList.contains("row__reported"))).toBe(true);
 });
 it("a Continue blocked by another task says so, waits in Next up, and opens the task", async () => {
   const state = app.session.state.get();
@@ -182,7 +188,7 @@ it("offline Agents qualifies activity and desktop input", async () => {
   await act(async () => window.__sim!.offline());
   const { container } = view(<Agents route={{ screen: "agents" }} />);
   expect(container.textContent).toContain("last reported");
-  expect(screen.getByText("Agent last reported with desktop input")).toBeTruthy();
+  expect(screen.getByText("Last seen using this computer’s screen")).toBeTruthy();
 });
 it("a receipt opens its current Markdown file on the same stack and uses the reusable route", async () => {
   const route = { screen: "receipt", taskId: workIds.receipt } as const;

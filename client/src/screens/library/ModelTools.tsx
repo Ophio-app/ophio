@@ -9,6 +9,7 @@ import { TextField } from "../../design/Field";
 import { Empty, ListRow, Section } from "../../design/ListRow";
 import { availabilityText, Notice } from "../../design/Notice";
 import { Changing } from "../../design/StateLine";
+import { StatusMark } from "../../design/StatusMark";
 import { commandResult } from "../../host/commandResult";
 import type { HarnessInfo, HelperChoice, ModelOption, ModelToolRule, ModelToolRules } from "../../protocol/types";
 import { NotAllowed } from "../../shell/NotAllowed";
@@ -58,8 +59,10 @@ function RouteList({ harnesses }: { harnesses: HarnessInfo[] }) {
         <div className="group">
           {models.map((m) => {
             const shown = showsModelRoute(h, m.id);
-            return <ListRow key={m.id} title={m.label}
-              subtitle={shown ? "Shown in the model picker" : "Hidden in the model picker"}
+            return <ListRow key={m.id} title={m.label} className="model-tools__route"
+              subtitle={shown
+                ? <StatusMark kind="visible" label="Shown in the model picker" />
+                : <StatusMark kind="hidden" label="Hidden in the model picker" />}
               ariaLabel={`${m.label} on ${h.display_name}`} chevron
               onClick={() => ui.push({ screen: "model_tools", model: { harness: h.kind, id: m.id } })} />;
           })}

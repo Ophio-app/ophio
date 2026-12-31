@@ -140,7 +140,7 @@ export function AppUpdate({ found: given }: { found?: AppOfferFound | null } = {
     {!offers?.length && <p className="settings-meta">
       {profile.name} doesn’t offer app updates. Update {PRODUCT_NAME} on it first; its new version brings the app for this phone.
     </p>}
-    {offers?.length && found && !offer && <p className="settings-meta">This app is up to date with {profile.name}.</p>}
+    {offers?.length && found && !offer && <p className="settings-meta">{profile.name} has no newer version this app can install.</p>}
     {offer && <>
       <p>{profile.name} has {PRODUCT_NAME} {offer.version} for this phone ({bytes(offer.size)}).</p>
       <p className="settings-meta">

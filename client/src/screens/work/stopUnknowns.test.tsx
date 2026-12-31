@@ -24,7 +24,7 @@ afterEach(() => { cleanup(); app.session.stop(); window.__sim?.host.dispose(); v
 const tick = async (ms = 250) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
 const send = (body: Command) => window.__sim!.host.command({ command_id: crypto.randomUUID(), issued_at: Date.now(), expires_at: null, expected_revision: null, body });
 
-it("what Stop could not confirm stays under Still running / unknown, not just in the Stop receipt", async () => {
+it("what Stop could not confirm stays under May not be finished, not just in the Stop receipt", async () => {
   const host = window.__sim!.host;
   const task = host.tasks.find(t => t.state === "working" && t.harness === "claude_code")!;
   await send({ command: "stop_task", task_id: task.task_id });
@@ -35,9 +35,9 @@ it("what Stop could not confirm stays under Still running / unknown, not just in
   await tick(900);
   const outcomes = within(screen.getByRole("list", { name: "Stop outcomes" })).getAllByRole("listitem").map(li => li.textContent);
   expect(outcomes.some(o => o?.startsWith("Shell commands started by the agent · Unknown"))).toBe(true);
-  const remaining = screen.getByRole("heading", { name: "Still running / unknown" }).closest("section")!;
+  const remaining = screen.getByRole("heading", { name: "May not be finished" }).closest("section")!;
   expect(within(remaining).getByText("Shell commands started by the agent · Unknown")).toBeTruthy();
-  expect(within(remaining).queryByText("No remaining work or unknowns reported in this result.")).toBeNull();
+  expect(within(remaining).queryByText("Nothing it knows of is still running.")).toBeNull();
   // Confirmed facts stay in the Stop receipt only.
   expect(within(remaining).queryByText(/Desktop access withdrawn/)).toBeNull();
 });

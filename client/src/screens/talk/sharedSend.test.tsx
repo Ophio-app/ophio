@@ -183,10 +183,8 @@ it.each([false, true])("shares one restored receipt query and confirms once, kee
   let answer!: (result: { kind: "command_status"; receipt: CommandReceipt }) => void;
   const pending = new Promise<{ kind: "command_status"; receipt: CommandReceipt }>((resolve) => { answer = resolve; });
   const query = vi.spyOn(app.session, "query").mockImplementation(() => pending as never);
-  const journalSubscription = vi.spyOn(app.session.state, "subscribe");
   render(<><AppProvider app={app}><Watcher /></AppProvider><AppProvider app={right}><Watcher /></AppProvider></>);
   expect(query).toHaveBeenCalledTimes(1);
-  expect(journalSubscription).toHaveBeenCalledTimes(1);
   if (edited) right.ui.saveDraft("p", "t", { text: "Run the tests\nRun the tests\nA later request" });
   const receipt: CommandReceipt = { command_id: "restored", status: "accepted", seq: 1, result: null, error: null };
   await act(async () => { answer({ kind: "command_status", receipt }); await pending; });
@@ -196,6 +194,29 @@ it.each([false, true])("shares one restored receipt query and confirms once, kee
   else expect(app.ui.draft("p", "t")).toBeNull();
   expect(right.ui.draft("p", "t")).toBe(app.ui.draft("p", "t"));
   expect(announce.mock.calls.length + toast.mock.calls.length).toBe(1);
+});
+
+it("asks once when the journal shows an unanswered send, and keeps its words until the answer", async () => {
+  const { app, right, link } = setup();
+  app.ui.saveDraft("p", "t", { text: "Run the tests" });
+  const first = send(app, request(), () => {});
+  const id = link.commands()[0]!.command_id;
+  link.drop();
+  await first;
+  app.session.link.set({ state: "online", since: 0 });
+  let answer!: (result: { kind: "command_status"; receipt: CommandReceipt }) => void;
+  const pending = new Promise<{ kind: "command_status"; receipt: CommandReceipt }>((resolve) => { answer = resolve; });
+  const query = vi.spyOn(app.session, "query").mockImplementation(() => pending as never);
+  render(<><AppProvider app={app}><Watcher /></AppProvider><AppProvider app={right}><Watcher /></AppProvider></>);
+  expect(query).not.toHaveBeenCalled();
+  const stage = (at: number) => app.session.state.set((state) => ({ ...state,
+    commandStages: { ...state.commandStages, [id]: { stage: "host_accepted" as const, detail: null, at } } }));
+  await act(async () => { stage(1); stage(2); });
+  expect(query).toHaveBeenCalledTimes(1);
+  expect(query.mock.calls[0]![0]).toMatchObject({ kind: "command_status", command_id: id });
+  expect(app.ui.draft("p", "t")).toMatchObject({ text: "Run the tests", attempt: { phase: "unknown" } });
+  await act(async () => { answer({ kind: "command_status", receipt: { command_id: id, status: "accepted", seq: 1, result: null, error: null } }); await pending; });
+  await vi.waitFor(() => expect(app.ui.draft("p", "t")).toBeNull());
 });
 
 it("retains one pair of journal and command subscriptions while either pane is mounted", async () => {

@@ -25,10 +25,12 @@ from release_common import (
     identity,
     manifest,
     notice,
+    personal_signing,
     phone_app_bytes,
     readable_output,
     require_licences,
     require_executable_trust,
+    require_standard,
 )
 
 
@@ -52,6 +54,8 @@ def write_tarball(path: Path, name: str, files: dict, epoch: int, check) -> None
                 if source.is_symlink() or not source.is_file():
                     raise ReleaseError(f"Unsafe/missing package input: {filename}")
                 data = source.read_bytes()
+            if filename not in {"ophio", "ophio.apk"} and not personal_signing():
+                require_standard(data)
             check(filename, data)
             entry = tarfile.TarInfo(f"{name}/{filename}")
             entry.size, entry.mtime, entry.mode = (

@@ -852,3 +852,66 @@ async fn stopped_by_the_person_it_tells_them_nothing() {
     }
     r.f.close().await;
 }
+
+#[tokio::test]
+async fn billing_in_merge_together_waits_for_the_same_combined_check_then_resumes() {
+    let r = open_at_def().await;
+    r.act(&Caller::local_owner(), r.pick(&[7, 8], "def"))
+        .await
+        .unwrap();
+    r.gh.query(
+        "pullRequest(number:$number",
+        super::github_billing_tests::blocked_read(&r),
+    );
+    for hours in [0, 8, 24] {
+        r.f.clock.advance(Duration::from_secs(hours * 3600));
+        r.f.hub.watch_prs().await.unwrap();
+        assert_eq!(r.states(), [(7, Testing), (8, Testing)]);
+        assert_eq!(r.together().unwrap().billing_wait, [7, 8]);
+        assert!(r.calls_to("PUT ").is_empty());
+        let open = super::github_billing_tests::notices(&r);
+        assert_eq!(open.len(), 1);
+        assert!(open[0].body.as_deref().unwrap().contains("2 pull requests"));
+    }
+    r.gh.query("pullRequest(number:$number", read_at_def(None));
+    r.f.hub.watch_prs().await.unwrap();
+    assert!(super::github_billing_tests::notices(&r).is_empty());
+    r.advance_together().await;
+    assert_eq!(r.states(), [(7, Testing), (8, Testing)]);
+    assert_eq!(r.calls_to("POST /repos/octo/app/git/refs").len(), 1);
+    r.f.close().await;
+}
+
+#[tokio::test]
+async fn billing_on_a_pick_holds_a_stale_phone_merge_and_does_not_start_a_combined_check() {
+    let r = open_at_def().await;
+    let me = Caller::local_owner();
+    r.gh.query(
+        "pullRequest(number:$number",
+        super::github_billing_tests::blocked_read(&r),
+    );
+    let merge = GithubAction::MergePr {
+        project_id: r.project_id,
+        repo: "octo/app".into(),
+        number: 7,
+        expected_head: "def".into(),
+        method: MergeMethod::Squash,
+        approval_shown: None,
+    };
+    assert_eq!(r.act(&me, merge).await, Err(ErrorCode::Conflict));
+    r.act(&me, r.pick(&[7, 8], "def")).await.unwrap();
+    for _ in 0..2 {
+        r.f.hub.watch_prs().await.unwrap();
+        assert_eq!(r.states(), [(7, Waiting), (8, Waiting)]);
+        assert_eq!(r.together().unwrap().billing_wait, [7, 8]);
+        assert_eq!(super::github_billing_tests::notices(&r).len(), 1);
+        assert!(r.calls_to("PUT ").is_empty());
+        assert!(r.calls_to("POST /repos/octo/app/git/refs").is_empty());
+    }
+    r.gh.query("pullRequest(number:$number", read_at_def(None));
+    r.f.hub.watch_prs().await.unwrap();
+    assert_eq!(r.states(), [(7, Testing), (8, Testing)]);
+    assert_eq!(r.calls_to("POST /repos/octo/app/git/refs").len(), 1);
+    assert!(super::github_billing_tests::notices(&r).is_empty());
+    r.f.close().await;
+}

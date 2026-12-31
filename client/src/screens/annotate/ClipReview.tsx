@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { RecordVideo } from "../feedback/RecordVideo";
 import { useState } from "react";
 import { useApp, useHost, useLink, describeError } from "../../app/context";
 import { Button } from "../../design/Button";
@@ -27,6 +28,7 @@ export function ClipReview({
     allowed = useHost((s) => s.grants?.transfers === true);
   const { url, error: storageError } = useSourceUrl(source);
   const [busy, setBusy] = useState<"save" | "send" | null>(null),
+    [savedAs, setSavedAs] = useState<string | null>(null),
     [error, setError] = useState<string | null>(null);
   const identity = source.reproduction;
   if (!identity) return null;
@@ -47,13 +49,14 @@ export function ClipReview({
           source,
         );
         announce("The computer confirmed the trimmed clip.");
-      } else {
+      } else if (app.platform.saveToPhone) {
+        setSavedAs(null);
         const blob = await verifiedSource(source);
-        await app.platform.saveToPhone?.(
+        const saved = await app.platform.saveToPhone(
           blob,
           `reproduction-${source.key}.${source.mediaType === "video/mp4" ? "mp4" : "webm"}`,
         );
-        announce("Trimmed clip saved to this device.");
+        setSavedAs(saved.savedAs);
       }
     } catch (error) {
       setError(describeError(error, app.profile.name));
@@ -77,11 +80,13 @@ export function ClipReview({
           className="an-video"
           src={url}
           controls
+          controlsList="nodownload"
           playsInline
           preload="auto"
           aria-label={`Review trimmed clip ${source.key}`}
         />
       )}
+      {url && <RecordVideo projectId={draft.projectId} taskId={draft.taskId} />}
       {(storageError || error) && (
         <Notice tone="stop">{error ?? storageError}</Notice>
       )}
@@ -164,6 +169,7 @@ export function ClipReview({
           </Button>
         )}
       </div>
+      {savedAs && <p className="fine" role="status">Saved to {savedAs}</p>}
       {link.state !== "online" ? (
         <p className="fine">
           {link.state === "failed" && link.reason === "revoked"

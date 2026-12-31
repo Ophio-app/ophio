@@ -963,6 +963,7 @@ async fn front_go_ahead_attention_is_unique_and_clears_with_queue_decisions() {
         let f = Fixture::new().await;
         let owner = Caller::local_owner();
         let project = f.project().await;
+        super::schedules_tests::set_next_up(&f, project, true).await;
         let (first, _) = f
             .task(
                 project,
@@ -2153,12 +2154,6 @@ async fn a_go_ahead_put_away_and_back_asks_again_without_another_alert() {
         assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
         settle(&f.hub, id).await;
     };
-    if queue().paused {
-        act(Command::QueueResume {
-            project_id: project,
-        })
-        .await;
-    }
     // Each ask open now: its task, and whether it was quiet.
     let asking = || -> Vec<(TaskId, bool)> {
         let items = f

@@ -73,17 +73,18 @@ impl Github for Content {
         body: Option<Value>,
     ) -> Result<Value, GithubError> {
         let value = self.gh.rest(method, path, body).await?;
-        let incomplete = path.ends_with(&format!("page={MAX_CONTENT_PAGES}"))
-            && value.as_array().is_some_and(|items| items.len() >= 100);
-        if incomplete {
-            // Unread tails have no provenance. They must not give a turn
-            // ordinary access to fetch the rest itself.
-            self.items.lock().unwrap().push(Value::Null);
-        }
         // A file's patch has the pull request's provenance; it has no author
-        // association of its own. All other calls here read authored content.
+        // association of its own, so files left unread say nothing new about
+        // who wrote them. All other calls here read authored content.
         if !path.contains("/files?") {
             let mut items = self.items.lock().unwrap();
+            if path.ends_with(&format!("page={MAX_CONTENT_PAGES}"))
+                && value.as_array().is_some_and(|items| items.len() >= 100)
+            {
+                // Unread tails have no provenance. They must not give a turn
+                // ordinary access to fetch the rest itself.
+                items.push(Value::Null);
+            }
             match &value {
                 Value::Array(values) => items.extend(values.iter().cloned()),
                 _ => items.push(value.clone()),

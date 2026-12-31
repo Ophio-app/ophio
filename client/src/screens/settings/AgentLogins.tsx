@@ -11,6 +11,7 @@ import { TextArea, TextField } from "../../design/Field";
 import { Empty, ListRow, Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
+import { StatusMark } from "../../design/StatusMark";
 import { toast } from "../../design/Toast";
 import type { AgentLogin, AgentLoginAction, AgentLoginsView, LoginDetails, LoginHow, LoginStatus, LoginWho } from "../../protocol/types";
 import { NotAllowed } from "../../shell/NotAllowed";
@@ -22,6 +23,7 @@ import { EVENT_WORDS, HOW_WORDS, SHOW_MS, STATUS_WORDS, generatePassword, splitS
 import "./accounts.css";
 import "./agentLogins.css";
 
+const LOGIN_MARK = { ready: "done", paused: "paused", needs_attention: "attention" } as const;
 const TONE: Record<LoginStatus["status"], Tone> = { ready: "ok", paused: "neutral", needs_attention: "warn" };
 const EXPLAIN = `Accounts are what ${PRODUCT_NAME}’s tools sign in as. Agent logins are usernames and passwords agents can use on websites, in ${PRODUCT_NAME}’s own browser.`;
 const PAUSE_WORDS = "Pause stops agents filling this login and opening its sites. Tasks keep running.";
@@ -112,7 +114,7 @@ export default function AgentLogins(_: RouteProps<"agent_logins">) {
                         title={l.name}
                         subtitle={[l.sites[0], l.username].filter(Boolean).join(" · ")}
                         meta={<span className="account-row__meta">
-                          <Pill tone={TONE[l.status.status]}>{STATUS_WORDS[l.status.status]}</Pill>
+                          <StatusMark kind={LOGIN_MARK[l.status.status]} label={STATUS_WORDS[l.status.status]} />
                           <span className="settings-meta"><WhoWords who={l.who} /></span>
                           <span className="settings-meta">{l.last_used != null ? <>Used <Age at={l.last_used} suffix=" ago" /></> : "Not used yet"}</span>
                         </span>} />

@@ -139,12 +139,13 @@ it("with defaults saved, Run all asks nothing, and keeps the go-ahead of a fix a
   // An earlier fix for #219 waits for a go-ahead, as #6's did: it isn't anyone's question.
   const host = sim();
   host.projects = host.projects.map((p) => p.project_id === ids.pTide ? { ...p, active_writer: "elsewhere" } : p);
+  host.emit({ type: "project_upserted", project: host.projects.find((p) => p.project_id === ids.pTide)! }); await tick();
   fireEvent.click(section("Agent can take it").getByRole("button", { name: /#219/ })); await tick();
-  fireEvent.click(dialog("#219 Retry flake in the orders webhook test").getByRole("button", { name: "Add to Next up" })); await tick(); await tick();
+  fireEvent.click(dialog("#219 Retry flake in the orders webhook test").getByRole("button", { name: "Start when free" })); await tick(); await tick();
   const queue = host.talk.queue(ids.pTide);
   queue.items[0]!.authorization = "ask_before_start"; host.talk.refresh(queue); host.talk.put(queue); await tick();
   host.projects = host.projects.map((p) => p.project_id === ids.pTide ? { ...p, active_writer: null } : p);
-  await tick();
+  host.emit({ type: "project_upserted", project: host.projects.find((p) => p.project_id === ids.pTide)! }); await tick();
   expect(listed("Agent can take it")).toEqual([219]);
   expect(section("Agent can take it").getByText("In Next up")).toBeTruthy();
   expect(listed("Needs you")).toEqual([221]);
@@ -168,7 +169,10 @@ it("pause stops the working fix where it is and holds the rest; resume carries i
   expect(card().getByRole("status").textContent).toBe("0 of 3 done · 2 waiting");
   expect(card().getAllByRole("listitem").map((li) => li.textContent)).toEqual(["#219", "#230", "#231"]);
 
+  // What Pause does is said before it's tapped, and not once it's paused.
+  expect(card().getByText("Pause stops #219 where it is and pauses Next up until you resume.")).toBeTruthy();
   fireEvent.click(card().getByRole("button", { name: "Pause" })); await tick(); await tick(); await tick();
+  expect(card().queryByText(/^Pause stops/)).toBeNull();
   expect(fixFor(219)?.state).toBe("interrupted");
   expect(card().getByRole("heading").textContent).toBe("Paused");
   expect(card().getByRole("status").textContent).toBe("#219 carries on at Resume · 2 waiting");

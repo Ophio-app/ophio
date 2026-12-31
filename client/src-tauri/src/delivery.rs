@@ -12,6 +12,7 @@
 //! [`deliver`] takes over every channel message and evaluates it whole, with
 //! the same number, so nothing the page waits for can go missing.
 use base64::{Engine, engine::general_purpose::STANDARD};
+use std::borrow::Cow;
 use tauri::{
     Runtime, Webview,
     ipc::{CallbackFn, InvokeResponseBody},
@@ -33,11 +34,11 @@ pub fn deliver<R: Runtime>(
 /// The script that hands message `index` of a channel to the page.
 fn script(callback: CallbackFn, index: usize, body: &InvokeResponseBody) -> String {
     let message = match body {
-        InvokeResponseBody::Json(json) => json.clone(),
-        InvokeResponseBody::Raw(bytes) => format!(
+        InvokeResponseBody::Json(json) => Cow::Borrowed(json.as_str()),
+        InvokeResponseBody::Raw(bytes) => Cow::Owned(format!(
             "Uint8Array.from(atob(\"{}\"), (c) => c.charCodeAt(0)).buffer",
             STANDARD.encode(bytes)
-        ),
+        )),
     };
     format!(
         "window.__TAURI_INTERNALS__.runCallback({}, {{ message: {message}, index: {index} }})",

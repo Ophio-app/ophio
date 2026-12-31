@@ -11,7 +11,7 @@ it("offers the decision again when the request it went stale against comes back 
   // Another device's decision was admitted first; its hand-off to the agent then
   // failed, so the computer re-opened the request at revision 2.
   const onDecide = vi.fn()
-    .mockRejectedValueOnce(new CommandError({ code: "already_resolved", message: "Approval decision already admitted" }, null))
+    .mockRejectedValueOnce(new CommandError({ code: "already_resolved", message: "This request has already been answered" }, null))
     .mockResolvedValue(undefined);
   const card = (approval = first) => <ApprovalCard approval={approval} agent="Claude Code" myDeviceId="phone" canDecide onDecide={onDecide} />;
   const { rerender } = render(card());

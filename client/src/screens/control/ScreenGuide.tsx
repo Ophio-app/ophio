@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { RecordVideo } from "../feedback/RecordVideo";
 import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { Camera, RefreshCw, Send } from "lucide-react";
 import { describeError, useApp, useHost, useLink, useUi } from "../../app/context";
@@ -8,6 +9,7 @@ import { TextArea } from "../../design/Field";
 import { Notice } from "../../design/Notice";
 import { PictureViewerSheet } from "../../design/PictureViewer";
 import { Sheet } from "../../design/Sheet";
+import { clockTime } from "../../design/time";
 import { CommandError, NotConnectedError, OutcomeUnknownError } from "../../host/session";
 import { uuidv7 } from "../../protocol/ids";
 import type { AnnotationBundle, ControlTarget } from "../../protocol/types";
@@ -167,10 +169,11 @@ export function ScreenGuide({ target, close }: { target: ControlTarget; close():
           {answer?.marker && <span className="picture-ring" aria-hidden style={{ left: `${answer.marker.x * 100}%`, top: `${answer.marker.y * 100}%` }} />}
         </button>
         <div className="guide-actions">
-          <span className="fine">Still picture · {new Date(still.bundle.sources[0]!.captured_at).toLocaleTimeString()}</span>
+          <span className="fine">Still picture · {clockTime(still.bundle.sources[0]!.captured_at)}</span>
           {!request && <Button size="sm" variant="quiet" icon={RefreshCw} disabled={!editable || dictation.busy || !!blocker} onClick={capture}>Retake</Button>}
         </div>
-        {zoom && <PictureViewerSheet open src={still.src} alt={alt} marker={answer?.marker} onClose={() => setZoom(false)} />}
+        {zoom && <PictureViewerSheet open src={still.src} alt={alt} marker={answer?.marker} onClose={() => setZoom(false)}
+          action={!dictation.busy && <RecordVideo variant="icon" taskId={taskId} projectId={projectId} />} />}
       </>}
       </div>
       <div className="guide-details">

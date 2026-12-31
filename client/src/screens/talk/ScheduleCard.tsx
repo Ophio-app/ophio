@@ -10,7 +10,7 @@
 // as the chat's agent saw it: one that has changed or gone since says so.
 
 import { CalendarClock, CalendarPlus, Pause, Play, Trash2 } from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { PRODUCT_NAME } from "../../brand";
 import { appliedHere, changeDone, CHAT_SCHEDULES_FEATURE, markApplied, OWN_TEMPLATE_NEEDS_LIBRARY, sameSuggestion, suggestedTemplate, type ChangeSuggestion, type NewSuggestion } from "../../app/chatSchedules";
 import { useApp, useHost } from "../../app/context";
@@ -18,11 +18,12 @@ import { useSchedule, useSchedules } from "../../app/schedules";
 import { factsNeedManage, useScheduleTemplates } from "../../app/scheduleTemplates";
 import { buildScheduleDraft } from "../../app/scheduleDraft";
 import { Button } from "../../design/Button";
-import { Pill } from "../../design/Chip";
+import { StatusBadge, StatusMark } from "../../design/StatusMark";
 import { Sheet } from "../../design/Sheet";
 import { toast } from "../../design/Toast";
 import type { Project, Run, SuggestedIn, Task } from "../../protocol/types";
 import { MODES } from "./ModePicker";
+import { markSettled, suggestionKey } from "./pathState";
 import type { Suggestion } from "./workCards";
 
 const NO_FEATURES: string[] = [];
@@ -58,6 +59,12 @@ export function ScheduleCard({ chat, run, project, index }: { chat: Task; run: R
     : <ChangeCard title={w.title} s={s} at={at} />;
 }
 
+/** Set up or changed, it leaves the steps Summary mode shows. */
+function useSettled(at: SuggestedIn, done: boolean) {
+  const key = suggestionKey(at.run, at.index);
+  useEffect(() => { if (done) markSettled(key); }, [done, key]);
+}
+
 function Shell({ label, title, lines, why, children }: { label: string; title: string; lines: string[]; why?: string | null; children?: ReactNode }) {
   return (
     <section className="work-cards schedule-card" aria-label={label}>
@@ -83,6 +90,7 @@ function NewCard({ title, s, at, project }: { title: string; s: NewSuggestion; a
   const computer = schedules.view?.computer ?? profile.name;
   const template = suggestedTemplate(templates.view, s);
   const made = schedules.view?.schedules.find((x) => sameSuggestion(x.suggested, at));
+  useSettled(at, !!made);
   const where = s.target.kind === "computer" ? "On the whole computer: each run is a task in Home."
     : `In ${(s.target.kind === "project" && projects[s.target.project_id]?.name) || project.name}.`;
   const what = s.template
@@ -105,7 +113,7 @@ function NewCard({ title, s, at, project }: { title: string; s: NewSuggestion; a
   if (made) {
     return <Shell label="Suggested schedule" title={title} lines={[made.when]}>
       <div className="work-card-item__go">
-        <Pill tone="ok">Set up</Pill>
+        <StatusMark kind="scheduled" label="Set up" />
         <Button size="sm" variant="secondary" icon={CalendarClock} onClick={() => ui.push({ screen: "schedule_detail", scheduleId: made.schedule_id })}>Open schedule</Button>
       </div>
     </Shell>;
@@ -119,10 +127,10 @@ function NewCard({ title, s, at, project }: { title: string; s: NewSuggestion; a
 }
 
 const APPLY = {
-  pause: { label: "Pause", icon: Pause, done: "Paused", command: "Pause schedule" },
-  resume: { label: "Resume", icon: Play, done: "Running again", command: "Resume schedule" },
-  change_time: { label: "Change the time", icon: CalendarClock, done: "Time changed", command: "Change schedule time" },
-  delete: { label: "Delete…", icon: Trash2, done: "Deleted", command: "Delete schedule" },
+  pause: { label: "Pause", icon: Pause, doing: "Pausing…", done: "Paused", command: "Pause schedule" },
+  resume: { label: "Resume", icon: Play, doing: "Resuming…", done: "Running again", command: "Resume schedule" },
+  change_time: { label: "Change the time", icon: CalendarClock, doing: "Changing the time…", done: "Time changed", command: "Change schedule time" },
+  delete: { label: "Delete…", icon: Trash2, doing: "Deleting…", done: "Deleted", command: "Delete schedule" },
 } as const;
 
 function ChangeCard({ title, s, at }: { title: string; s: ChangeSuggestion; at: SuggestedIn }) {
@@ -136,10 +144,14 @@ function ChangeCard({ title, s, at }: { title: string; s: ChangeSuggestion; at: 
   const schedule = detail?.schedule;
   const apply = APPLY[s.action];
   const done = detail !== undefined && changeDone(s, schedule ? { paused: schedule.paused, cron: schedule.cron } : null, applied);
-  const lines = s.action === "change_time" ? [`Now: ${s.was}.`, `New: ${s.when}.`]
-    : s.action === "pause" ? [`Runs ${lower(s.when)}. Paused, it doesn’t run until you resume it.`]
-    : s.action === "resume" ? [`Runs ${lower(s.when)} again. Times missed while it was paused don’t run.`]
-    : ["It won’t run again on its own. Tasks it already started and their receipts stay on the computer."];
+  useSettled(at, done && !busy);
+  // Until it's applied, a card says what applying it would do; after, how the schedule stands.
+  const missed = "Times missed while it was paused don’t run.";
+  const kept = "Tasks it already started and their receipts stay on the computer.";
+  const lines = s.action === "change_time" ? (done ? [`Runs ${lower(s.when)}.`] : [`Now: ${s.was}.`, `New: ${s.when}.`])
+    : s.action === "pause" ? [done ? "It doesn’t run until you resume it." : `Runs ${lower(s.when)}. If you pause it, it doesn’t run until you resume it.`]
+    : s.action === "resume" ? [done ? `Runs ${lower(s.when)}. ${missed}` : `Paused now. If you resume it, it runs ${lower(s.when)} again. ${missed}`]
+    : [done ? `It won’t run again on its own. ${kept}` : `If you delete it, it won’t run again on its own. ${kept}`];
   const open = () => ui.push({ screen: "schedule_detail", scheduleId: s.schedule_id });
 
   const why = detail === null && !done ? "This schedule is no longer on the computer, so there is nothing to change."
@@ -177,7 +189,7 @@ function ChangeCard({ title, s, at }: { title: string; s: ChangeSuggestion; at: 
   const stale = !!why && !!schedule && schedule.revision !== s.revision && !done;
   return <Shell label="Suggested schedule change" title={title} lines={lines} why={why}>
     {done ? <div className="work-card-item__go">
-      <Pill tone="ok">{apply.done}</Pill>
+      {busy ? <StatusMark kind="syncing" label={apply.doing} /> : s.action === "resume" ? <StatusMark kind="started" label={apply.done} /> : <StatusBadge label={apply.done} tone="ok" />}
       {s.action !== "delete" && <Button size="sm" variant="secondary" icon={CalendarClock} onClick={open}>Open schedule</Button>}
     </div>
       : stale ? <Button size="sm" variant="secondary" icon={CalendarClock} onClick={open}>Open schedule</Button>

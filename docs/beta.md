@@ -1,9 +1,9 @@
 # Trying the Android-and-Linux beta
 
-This guide covers the 0.4.0 Android-and-Linux beta. The official files are
-attached to the [v0.4.0 release](https://github.com/ophio-app/ophio/releases/tag/v0.4.0): the Linux
-archive `ophio-0.4.0-x86_64-linux.tar.gz`, the source
-`ophio-0.4.0-source.tar.gz`, the Android app `ophio-0.4.0-arm64.apk`, and
+This guide covers the 0.5.0 Android-and-Linux beta. The official files are
+attached to the [v0.5.0 release](https://github.com/ophio-app/ophio/releases/tag/v0.5.0): the Linux
+archive `ophio-0.5.0-x86_64-linux.tar.gz`, the source
+`ophio-0.5.0-source.tar.gz`, the Android app `ophio-0.5.0-arm64.apk`, and
 `SHA256SUMS`, which lists the SHA-256 digest of each. Check what you downloaded against it, for
 example with `sha256sum -c SHA256SUMS` in the folder that holds the files (it
 reports the files you did not download as missing; `--ignore-missing` skips
@@ -12,8 +12,8 @@ digest is in [packaging/android/SIGNING.md](../packaging/android/SIGNING.md).
 Use only these files, not a build from some other source. Physical-device and
 real-agent checks remain separate from the virtual-device lab results.
 
-Read the [0.4.0 test results](qualification/linux.md#040-checks) for what was
-checked on Ubuntu and what remains untested. The
+Read the [0.5.0 test results](qualification/linux.md#050-checks) for what has
+been checked and what remains untested. The
 [0.3.0 tests](qualification/linux.md#030-release-file-checks) included Chat
 and Tasks with simulated agents, not real provider conversations. Those older
 checks do not establish that the same features work on a particular phone.
@@ -45,14 +45,14 @@ Do not disable system security globally to make a check pass.
 
 ## 1. Install and check the computer
 
-Download the Linux archive from the release and unpack it. The 0.4.0 archive
-is `ophio-0.4.0-x86_64-linux.tar.gz`; use the name of the file you
+Download the Linux archive from the release and unpack it. The 0.5.0 archive
+is `ophio-0.5.0-x86_64-linux.tar.gz`; use the name of the file you
 downloaded. It unpacks to a folder of the same name without `.tar.gz`. From
 the folder you downloaded it to, run as your ordinary user:
 
 ```sh
-tar -xzf ophio-0.4.0-x86_64-linux.tar.gz
-cd ophio-0.4.0-x86_64-linux
+tar -xzf ophio-0.5.0-x86_64-linux.tar.gz
+cd ophio-0.5.0-x86_64-linux
 sh install.sh
 ```
 
@@ -149,24 +149,24 @@ desktop control is qualified on your machine.
 ## 4. Check updates and recovery
 
 Before you update,
-[back up the computer's data and settings](upgrading.md#going-back-to-030).
+[back up the computer's data and settings](upgrading.md#going-back-to-040).
 The previous programs alone may not be enough to go back.
 
 When a newer Linux archive is available on the releases page, give that
-archive to the installed `ophio update` command. From 0.3.0, that is
-`ophio update ophio-0.4.0-x86_64-linux.tar.gz`. It normally waits for active
+archive to the installed `ophio update` command. From 0.4.0, that is
+`ophio update ophio-0.5.0-x86_64-linux.tar.gz`. It normally waits for active
 work to finish; `ophio update` without arguments shows its progress. Do not
 use a forced update while important work is running.
 
-0.4.0 has a new phone app, and the Linux archive carries it. Once the computer
-runs 0.4.0, a paired phone with the 0.3.0 app is offered it: a notification
+0.5.0 has a new phone app, and the Linux archive carries it. Once the computer
+runs 0.5.0, a paired phone with the 0.4.0 app is offered it: a notification
 says the update is ready, and **Settings → Versions → Update now** installs it
 over the phone's connection to the computer. Installing
-`ophio-0.4.0-arm64.apk` from the release by hand does the same. Either way
+`ophio-0.5.0-arm64.apk` from the release by hand does the same. Either way
 Android keeps your pairing and settings, because the new app is signed with
 the same release key. Android may ask you to allow Øphio to install apps if
 you have not already allowed it, and may ask you to confirm;
-[Upgrading](upgrading.md#updating-to-040) walks through it, including what
+[Upgrading](upgrading.md#updating-to-050) walks through it, including what
 works while the phone and the computer run different versions.
 
 **Expected:** the computer starts again, the phone reconnects, the paired
@@ -178,9 +178,9 @@ The computer keeps one previous program version. `ophio update --rollback`
 can restore it, but a database migration can also require restoring the
 pre-migration backup and losing later records. Rollback does not undo work an
 agent made in your projects. Read [upgrading and recovery](upgrading.md),
-and [going back to 0.3.0](upgrading.md#going-back-to-030) in particular,
-before attempting it: once Antigravity has been used on the computer, going
-back needs a copy of Øphio's data made before the update. Record recovery as
+and [going back to 0.4.0](upgrading.md#going-back-to-040) in particular,
+before attempting it: a copy of Øphio's data made before the update is the
+reliable way back. Record recovery as
 untested if you did not actually exercise it.
 
 ## 5. Send feedback without sharing private data

@@ -107,7 +107,7 @@ it.each(cases)("Next up's front item says what holds it (%s)", async (writer, _w
   const states = [...document.querySelectorAll(".work-queue-state")].map((p) => p.textContent);
   expect(states[0]).toBe(label);
   // Only the front item can be held by the writer; the rest wait on it.
-  expect(states.slice(1).every((s) => /^(After \d|Blocked)/.test(s ?? ""))).toBe(true);
+  expect(states.slice(1).every((s) => /^(After \d|Waiting Starts after “)/.test(s ?? ""))).toBe(true);
 });
 
 it("names the chat holding the writer in Review and Next up", async () => {

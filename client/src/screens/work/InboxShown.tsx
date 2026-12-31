@@ -1,9 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The capture inbox's part the agents fill: the pictures and videos they
-// showed in the project, newest first, and its pages. Each stays a week
-// after the person last opened it; a page whose server stopped can be
-// started again from its card.
+// showed in the project, newest first, and its pages. What was shown in a chat
+// stays while the chat is open, anything else a week after the person last
+// opened it; a page whose server stopped can be started again from its card.
 
 import { Image as ImageIcon } from "lucide-react";
 import { useState } from "react";
@@ -12,6 +12,7 @@ import { Button } from "../../design/Button";
 import { Empty, Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
+import { TIMELINE_MESSAGES_FEATURE } from "../../host/requestPolicy";
 import { NotAllowed } from "../../shell/NotAllowed";
 import { PreviewCard } from "../control/Previews";
 import { MediaDetail, Thumbnail } from "../talk/RecentMedia";
@@ -23,6 +24,8 @@ const PAGE = 24;
 export function InboxShown({ projectId }: { projectId: string }) {
   const { profile } = useApp();
   const project = useHost((s) => s.projects[projectId]?.name ?? "this project");
+  // An older computer clears a chat's pictures after a week too.
+  const keptWithChat = useHost((s) => !!s.capabilities?.features.includes(TIMELINE_MESSAGES_FEATURE));
   const [retry, setRetry] = useState(0);
   const shown = useProjectShown(projectId, retry);
   const pages = useProjectPages(projectId);
@@ -34,8 +37,9 @@ export function InboxShown({ projectId }: { projectId: string }) {
     <Section title={`From agents in ${project}`} id="inbox-from-agents">
       <div className="work-stack">
         <p className="work-muted">
-          What agents showed you. {profile.name} keeps each one for a week after
-          you last open it.
+          What agents showed you. {keptWithChat
+            ? `Anything from a chat stays while the chat is open. ${profile.name} keeps the rest for a week after you last open it.`
+            : `${profile.name} keeps each one for a week after you last open it.`}
         </p>
         {!shown.supported && (
           <Notice tone="unknown">
@@ -95,7 +99,8 @@ export function InboxShown({ projectId }: { projectId: string }) {
       </div>
       <Sheet open={!!picked} onClose={() => setSelected(null)} title={pickedVideo ? "Video" : "Picture details"}
         subtitle={picked?.label ?? undefined} size="tall">
-        {picked && <MediaDetail key={picked.artifact_id} artifact={picked} taskId={shownIn(picked)} projectId={projectId} onBack={() => setSelected(null)} zoomOnOpen={!pickedVideo} />}
+        {picked && <MediaDetail key={projectId} artifact={picked} media={shown.media} onSelect={setSelected}
+          taskId={shownIn(picked)} projectId={projectId} />}
       </Sheet>
     </Section>
   );

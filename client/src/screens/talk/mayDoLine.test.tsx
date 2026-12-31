@@ -5,6 +5,7 @@ import { AppProvider, type App } from "../../app/context";
 import { UiStore } from "../../app/ui";
 import { HostSession } from "../../host/session";
 import { createSimPlatform } from "../../dev/sim/platform";
+import { openMore } from "../../dev/sim/showFull";
 import { ids } from "../../dev/sim/scenario";
 import type { Task } from "../../protocol/types";
 import { RouteProvider } from "../../shell/Screen";
@@ -45,46 +46,53 @@ async function startConversation() {
   await tick(4000);
 }
 
-it("says what a chat may reach once, on the access line, not again in its heading", async () => {
+it("says what a chat may reach in a word beside its model, and opens the rest from there and its ⋯", async () => {
   await setup();
   await startConversation();
-  // The heading's second line names the model, never Ask or the access.
+  // The heading's second line has the model and that word, never Ask or the whole sentence.
   expect(line()).toBeNull();
   expect(document.querySelector(".chat-head")?.textContent).not.toMatch(/\bAsk\b|can read/);
   expect(document.querySelector(".chat-head__model")).toBeTruthy();
-  const access = document.querySelector(".access__line")!;
-  expect(access.textContent).toContain("Read: tidewater-api · Change: Nothing");
-  expect(access.textContent).toContain("Internet on");
-  fireEvent.click(access);
+  expect(document.querySelector(".access__line")).toBeNull();
+  const word = within(document.querySelector<HTMLElement>(".chat-head")!).getByRole("button", { name: /^Access: Read only\. Can read tidewater-api/ });
+  expect(word.textContent).toBe("Read only");
+  fireEvent.click(word);
   await tick(50);
-  const bar = screen.getByRole("group", { name: "What the agent may reach" });
+  fireEvent.click(within(screen.getByRole("dialog", { name: "This chat’s access" })).getByRole("button", { name: "Close" }));
+  await tick(500);
+  const row = () => openMore().getByRole("button", { name: /^Access/ });
+  expect(row().textContent).toMatch(/Can read tidewater-api/);
+  fireEvent.click(row());
+  await tick(50);
+  const sheet = within(screen.getByRole("dialog", { name: "This chat’s access" }));
   // Turning the internet off is said once the computer has it in force.
-  fireEvent.click(within(bar).getByRole("button", { name: "Internet" }));
+  const internet = within(sheet.getByRole("group", { name: "What the agent may reach" })).getByRole("button", { name: "Internet" });
+  expect(internet.getAttribute("aria-pressed")).toBe("true");
+  fireEvent.click(internet);
   await tick(1500);
-  expect(access.textContent).not.toContain("Internet on");
+  expect(internet.getAttribute("aria-pressed")).toBe("false");
 });
 
-it("opens the access controls when something asks for them, and points them out", async () => {
+it("opens the access controls when something asks for them", async () => {
   await setup();
   await startConversation();
   const task = window.__sim!.host.tasks.find((t) => t.conversation)!;
   act(() => openMayDo(app.ui, task));
   await tick(50);
-  const bar = screen.getByRole("group", { name: "What the agent may reach" });
-  expect(bar.classList.contains("is-called")).toBe(true);
-  expect(document.querySelector(".access__line")?.getAttribute("aria-expanded")).toBe("true");
-  expect(document.activeElement?.getAttribute("aria-label")).toMatch(/^Read: /);
-  await tick(2000);
-  expect(bar.classList.contains("is-called")).toBe(false);
+  const sheet = within(screen.getByRole("dialog", { name: "This chat’s access" }));
+  expect(sheet.getByRole("group", { name: "What the agent may reach" })).toBeTruthy();
+  expect(sheet.getByRole("button", { name: /^Read: / })).toBeTruthy();
 });
 
-it("says a Work task's mode and opens a sheet with it", async () => {
+it("says nothing of a Work task's mode, which is the usual one, and keeps it in its ⋯", async () => {
   await setup();
   act(() => app.ui.selectTask(ids.pTide, ids.tDash));
   await tick(100);
-  expect(line()?.textContent).toBe("Task in Work mode, can change tidewater-api");
+  expect(line()).toBeNull();
   expect(screen.queryByText(/read-only/)).toBeNull();
-  fireEvent.click(line()!);
+  const row = openMore().getByRole("button", { name: /^What it may do/ });
+  expect(row.textContent).toContain("can change tidewater-api");
+  fireEvent.click(row);
   await tick(50);
   const sheet = screen.getByRole("dialog", { name: "What this task may do" });
   expect((within(sheet).getByRole("radio", { name: "Work" }) as HTMLInputElement).checked).toBe(true);
@@ -97,7 +105,8 @@ it("says a Plan task changes nothing", async () => {
   await setup((tasks) => { tasks.find((t) => t.task_id === ids.tDash)!.mode = "plan"; });
   act(() => app.ui.selectTask(ids.pTide, ids.tDash));
   await tick(100);
-  expect(line()?.textContent).toBe("Task in Plan mode, changes nothing");
+  expect(line()?.textContent).toBe("Plan");
+  expect(line()?.getAttribute("aria-label")).toBe("Task in Plan mode, changes nothing. About its mode");
   fireEvent.click(line()!);
   await tick(50);
   const sheet = screen.getByRole("dialog", { name: "What this task may do" });
@@ -113,6 +122,5 @@ it("opens a task and its controls from elsewhere", async () => {
   const task = app.session.state.get().tasks[ids.tDash]!;
   act(() => openMayDo(app.ui, task));
   await tick(500);
-  expect(line()?.textContent).toBe("Task in Work mode, can change tidewater-api");
   expect(screen.getByRole("dialog", { name: "What this task may do" })).toBeTruthy();
 });

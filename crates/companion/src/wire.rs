@@ -2,7 +2,7 @@
 use crate::{Error, Result, error::invalid};
 use axum::extract::ws::{Message, WebSocket};
 use futures_util::{Sink, SinkExt, Stream, StreamExt};
-use protocol::{ErrorCode, ProtocolError, QueryResult, ServerFrame};
+use protocol::{ErrorCode, ProtocolError, QueryResult, ServerFrame, fast_load};
 use serde::{Serialize, de::DeserializeOwned};
 use std::{
     pin::Pin,
@@ -102,6 +102,49 @@ pub(crate) fn query_result(result: QueryResult) -> Result<Message> {
         )),
     }))
 }
+/// Text of this many bytes takes about a millisecond to compress, more than
+/// the async threads should be held for.
+const PACK_ELSEWHERE: usize = 96 * 1024;
+/// On 600 KB of real records, level 1 left 230 KB in 2.8 ms, level 3 179 KB in
+/// 6.6 ms and level 6 172 KB in 11.9 ms. A phone's link needs far longer than
+/// the difference for the 51 KB that level 3 saves, and not for level 6's 7.
+const LEVEL: u32 = 3;
+/// `message` as a client that said `deflate` is sent it: compressed, as
+/// [`fast_load::DEFLATE_TAG`] describes, when it is large enough to gain by it.
+pub(crate) async fn packed(message: Message, deflate: bool) -> Message {
+    let Message::Text(text) = &message else {
+        return message;
+    };
+    if !deflate || text.len() < fast_load::DEFLATE_MIN_BYTES {
+        return message;
+    }
+    let packed = if text.len() < PACK_ELSEWHERE {
+        pack(text)
+    } else {
+        let text = text.clone();
+        (tokio::task::spawn_blocking(move || pack(&text)).await).unwrap_or_default()
+    };
+    match packed {
+        Some(packed) => Message::Binary(packed.into()),
+        None => message,
+    }
+}
+fn pack(text: &str) -> Option<Vec<u8>> {
+    use std::io::Write;
+    let mut packed = Vec::with_capacity(text.len() / 3);
+    packed.push(fast_load::DEFLATE_TAG);
+    let mut deflate = flate2::write::DeflateEncoder::new(packed, flate2::Compression::new(LEVEL));
+    deflate.write_all(text.as_bytes()).ok()?;
+    let packed = deflate.finish().ok()?;
+    (packed.len() < text.len()).then_some(packed)
+}
+pub(crate) fn len(message: &Message) -> usize {
+    match message {
+        Message::Text(text) => text.len(),
+        Message::Binary(bytes) | Message::Ping(bytes) | Message::Pong(bytes) => bytes.len(),
+        Message::Close(_) => 0,
+    }
+}
 /// Owner requests can contain a bot token. Keep the serializer's allocation
 /// protected, including failure paths, until the transport takes its own copy.
 pub(crate) async fn send_owner_json<T: Serialize>(
@@ -127,14 +170,15 @@ pub(crate) async fn send_owner_json<T: Serialize>(
 
 pub(crate) fn parse<T: DeserializeOwned>(message: Message) -> Result<T> {
     match message {
-        Message::Text(text) if text.len() <= MAX_JSON_BYTES => {
-            let value: serde_json::Value =
-                serde_json::from_str(&text).map_err(|_| invalid("invalid JSON frame"))?;
-            protocol::integer::validate(&value).map_err(Error::from)?;
-            serde_json::from_value(value).map_err(|_| invalid("invalid JSON frame"))
-        }
+        Message::Text(text) if text.len() <= MAX_JSON_BYTES => parse_json(text.as_bytes()),
         _ => Err(invalid("expected JSON text frame")),
     }
+}
+pub(crate) fn parse_json<T: DeserializeOwned>(json: &[u8]) -> Result<T> {
+    let value: serde_json::Value =
+        serde_json::from_slice(json).map_err(|_| invalid("invalid JSON frame"))?;
+    protocol::integer::validate(&value).map_err(Error::from)?;
+    serde_json::from_value(value).map_err(|_| invalid("invalid JSON frame"))
 }
 pub(crate) async fn receive<T: DeserializeOwned>(reader: &mut Reader) -> Result<T> {
     parse(reader.next().await.ok_or(Error::Closed)??)

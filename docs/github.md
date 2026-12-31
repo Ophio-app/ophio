@@ -490,7 +490,10 @@ An agent's own subagent tool runs only its own models, so Claude Code can't
 ask Codex to review its change that way, nor Codex ask Claude Code. Every Work
 run, a GitHub item's included, has `ask_agent` instead: it names an agent from
 `ophio_agents`, optionally a model and effort, and the whole question, since
-the agent asked sees none of the conversation.
+the agent asked sees none of the conversation. It can send recordings, videos
+and pictures with the question. `ophio_agents` says which models take sound or
+video, and one that does hears or watches the file itself rather than a
+description or still pictures. An agent's own subagent tool can't pass them on.
 
 Ophio starts the agent asked as a task of its own in the same project, in Ask:
 read-only, without the browser or your launch flags, beside whatever holds the
@@ -758,15 +761,72 @@ minute while something is under way and every ten minutes otherwise. New
 failing checks, review threads and conflicts go back to the agent as data, in
 rounds. After five rounds, or six hours without a new commit, it stops and
 asks you. While it waits for you it still reads the pull request every ten
-minutes, only to see it merged or closed, on GitHub or anywhere else: then it
-no longer needs you and leaves Needs you. A check that was cancelled, went stale or ended any other way than
-passing counts as failing; only a skipped or neutral one counts as neither.
+minutes. Once it is merged or closed, it leaves Needs you. A check that was
+cancelled, went stale or ended any other way than passing normally counts as
+failing. Skipped and neutral checks count as neither. A job GitHub could not
+start is different, when GitHub gives enough evidence to tell.
 GitHub gives the first hundred checks of a pull request; one with more shows
 the rest as pending, so it doesn't merge by itself. A task that opens another
 pull request leaves the old one's rounds and check behind, and what is read
 of the old one afterwards isn't news to it. Turning the workflow Off holds a
 round or check that hadn't started; it starts once the workflow is back on and
 the pull request still needs it.
+
+**Checks not running** means GitHub stopped a job because a payment failed
+or the spending limit was reached. The job hasn't passed or failed. Øphio
+won't merge the pull request automatically, wake an agent, spend a fix
+round or ask you about it after six hours. It clears earlier requests for
+your help caused only by those jobs. Real failures, conflicts and review
+comments still get attention. A combined merge check waits too, without
+splitting the group. Agents are told you already know, to leave billing
+and retries alone and to verify their work locally. Local tests don't
+replace GitHub checks.
+
+**Open GitHub billing** takes you to GitHub. There is one notice per
+repository owner across projects on this computer, with the number of
+waiting pull requests. Dismiss it to stay quiet for this interruption.
+After fixing billing, open each affected workflow run in GitHub Actions and
+choose **Re-run failed jobs**. GitHub doesn't restart refused jobs on its
+own, and Øphio never retries a job refused for billing. As checks
+start again, Øphio picks up the pull requests on its normal polls and
+clears the notice when none are left waiting.
+
+Øphio checks GitHub's own Actions job and its billing message before making
+this distinction. A check name, a link or a message written by a workflow
+isn't enough. Without that evidence, a failure stays a failure. Older
+phones show the blocked check as pending.
+
+**GitHub had no machine free** means GitHub assigned no hosted machine to the
+job, so that check did not test the work. A cancellation or a long wait alone
+isn't enough: Øphio looks for GitHub's own statement that it couldn't assign a
+machine, confirms the job had no runner or steps, and checks that it belongs to
+the latest attempt on this commit. This isn't a failure for an agent to fix.
+For your own pull request in a private repository you own, if Øphio is already
+allowed to act and the current commit doesn't need your approval, Øphio can
+retry once for that commit. It only does this if the pull request isn't held
+for you and GitHub shows that retrying one job in the first attempt won't
+restart any others. All other jobs must have been created before that job
+ended and must have finished without being skipped or cancelled. If Øphio
+can't verify this, or GitHub still has no machine, the notice says the check
+didn't run. You can open the check on GitHub to try again. The pull request
+still needs its checks to pass.
+
+**One notice for stacked pull requests.** When open pull requests in the same
+repository are waiting for you, Øphio keeps one notice on the newest one that
+contains the others' current commits. It checks the commits in the local
+checkout or asks GitHub; names and pull request numbers aren't proof. That
+notice lists the pull requests it covers. It leaves out ordinary check waits
+on older pull requests, since the newest has those commits and its own checks.
+It groups repeated reasons and keeps separate review findings, conflicts and
+other holds. The older notices are taken out of Needs you, not just hidden on
+the phone. If the newer pull request closes without merging or no longer
+contains an older one's current commits, the older notice comes back with its
+original wording. If the newer one merges into the same branch, an older
+ordinary check wait can end,
+but a separate review finding or conflict still needs its own decision. This
+only changes what Øphio asks you. It doesn't merge or close a pull request or
+lift any hold on merging. If GitHub confirms a billing refusal, Øphio still
+withdraws the old check-failure notice and keeps any separate review finding.
 
 With Merge once checks pass on, a pull request whose checks pass waits in line
 to merge, and the line moves only once nothing in the project is running or
@@ -822,6 +882,23 @@ handed to you as ready, until that check reports. What a check finds goes to
 the task speaking for the pull request when it ends. If the computer stops as
 a check ends, its report is acted on once when it's back, and a verifier
 started or still to start goes on.
+
+A check that read something from outside, such as a comment by a bot or by
+someone who isn't a member, can't let a pull request through or send anything
+to the agent by itself. As soon as it ends, the pull request is left with you
+under Needs you. The reason says how many problems the check says it found and
+that its report is for you to read; **Read the reviewer's report** on the
+pull request opens it. The same goes for a verifier that read something from
+outside.
+
+One pull request is one item in Needs you, whatever is wrong with it. An
+unread report of its check is part of that item, and a newer check's result
+replaces an older one's. The item goes when the pull request merges, closes or
+goes on: a new check starts, the agent picks it up again, or it turns green
+where that was all it waited for. Items made by an earlier version are brought
+up to date when the computer starts. Two or more pull requests that need you
+in one project show as one line, "3 pull requests need you", that opens to
+each with its reason. The project list counts that line once.
 
 The review runs in rounds, kept on the pull request's task, with the commit
 each round read. The first reviews the whole change. When the head moves
@@ -882,7 +959,7 @@ Next up for each, with the Fix with agent. A finding it can't read is left in th
 so. If the computer stops part way through, nothing is filed or queued
 twice; a private report it was sending isn't sent again, and stays in the
 task. Those start by themselves only when the review says Fix by itself and Next
-up isn't paused, only for that run's own findings, and only within a day of
+up isn't paused, only for that run's own findings, and only within a week of
 the finder's end; acting on a run again never extends that. A fix that ends
 up linked to another repository, because `origin` was changed while it was
 being filed, never starts by itself, and the finder's alert says it waits for

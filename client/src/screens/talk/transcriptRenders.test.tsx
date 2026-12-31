@@ -25,7 +25,7 @@ import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
 import { HostSession } from "../../host/session";
 import type { TimelineItem } from "../../protocol/types";
-import { applyEvent, applyLive, applyReplay, applyTimelinePage, interruptLive } from "../../state/projection";
+import { applyEvent, applyLive, applyReplay, applyTimelinePage, interruptLive, taskRuns } from "../../state/projection";
 import { withHandBacks } from "./handBackHistory";
 import { rows, stepsSummary } from "./timeline";
 import { Transcript } from "./Transcript";
@@ -96,7 +96,8 @@ it("leaves the conversation alone while a reply streams, activity changes and th
   session.state.set((s) => applyTimelinePage({ ...s, tasks: { ...s.tasks, [task.task_id]: task } }, task.task_id, conversation("run"), false));
   render(<AppProvider app={app}><Transcript task={task} agent="Claude Code" /></AppProvider>);
   await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-  expect(screen.getByText("Working")).toBeTruthy();
+  // Said to a screen reader; the chat's heading shows it.
+  expect(screen.getByText("Working").closest("[role='status'].visually-hidden")).toBeTruthy();
   vi.mocked(withHandBacks).mockClear();
 
   await act(async () => { await vi.advanceTimersByTimeAsync(3000); });
@@ -106,6 +107,26 @@ it("leaves the conversation alone while a reply streams, activity changes and th
   expect(screen.getByText("Checking")).toBeTruthy();
   expect(screen.getByText("Reading the chart")).toBeTruthy();
   expect(withHandBacks).not.toHaveBeenCalled();
+});
+
+it("keeps ordinary messages and specific progress visible even when they resemble a status", async () => {
+  const { session } = app;
+  vi.spyOn(session, "loadTimeline").mockResolvedValue();
+  const task = { ...session.state.get().tasks[ids.tHeaders]!, state: "working" as const, current_run: "run" };
+  const items: TimelineItem[] = [
+    { seq: 1, at: 10, run_id: "run", item: { kind: "user_message", text: "Starting", bundle: null, delivery: "native_delivered" } },
+    { seq: 2, at: 11, run_id: "run", item: { kind: "agent_message", text: "Working", partial: false } },
+    { seq: 3, at: 12, run_id: "run", item: { kind: "note", text: "Working" } },
+    { seq: 4, at: 13, run_id: "run", item: { kind: "note", text: "Working on the next chapter" } },
+  ];
+  session.state.set(s => applyTimelinePage({ ...s, tasks: { ...s.tasks, [task.task_id]: task } }, task.task_id, items, false));
+  const { container } = render(<AppProvider app={app}><Transcript task={task} agent="Claude Code" /></AppProvider>);
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  expect(container.querySelector(".talk-user__text")?.textContent).toBe("Starting");
+  expect(container.querySelector(".talk-agent")?.textContent).toBe("Working");
+  expect(container.querySelector(".talk-user__text .status-mark, .talk-agent .status-mark")).toBeNull();
+  expect(container.querySelector(".talk-note [data-status='working']")).toBeTruthy();
+  expect(screen.getByText("Working on the next chapter").matches(".talk-note")).toBe(true);
 });
 
 it("renders only the row a new timeline item adds", async () => {
@@ -188,12 +209,42 @@ it("keeps the conversation on screen while a reconnect reloads its newest page",
   expect(screen.getByLabelText("Loading the conversation")).toBeTruthy();
 });
 
-it("shows the loading dots for a conversation it has not shown yet", async () => {
+it("shows the loading dots only for a conversation it holds nothing of", async () => {
   const { session } = app;
   vi.spyOn(session, "loadTimeline").mockResolvedValue();
   const task = session.state.get().tasks[ids.tHeaders]!;
-  session.state.set((s) => ({ ...s, timelines: { ...s.timelines, [task.task_id]: { items: conversation(task.current_run!), hasMore: true, loaded: false } } }));
+  const hold = (items: TimelineItem[]) => session.state.set((s) => ({ ...s, timelines: { ...s.timelines, [task.task_id]: { items, hasMore: true, loaded: false } } }));
+  hold([]);
   render(<AppProvider app={app}><Transcript task={task} agent="Claude Code" /></AppProvider>);
   await act(async () => { await vi.advanceTimersByTimeAsync(0); });
   expect(screen.getByLabelText("Loading the conversation")).toBeTruthy();
+  // What arrived for it meanwhile is shown while its page is on the way.
+  // What comes before that isn't known yet, so it isn't offered.
+  act(() => hold(conversation(task.current_run!)));
+  expect(screen.queryByLabelText("Loading the conversation")).toBeNull();
+  expect(screen.getByLabelText("Conversation").children.length).toBeGreaterThan(0);
+  expect(screen.queryByRole("button", { name: "Show earlier messages" })).toBeNull();
+});
+
+it("says offline that a conversation it holds only the end of has more", async () => {
+  const { session } = app;
+  vi.spyOn(session, "loadTimeline").mockResolvedValue();
+  const task = session.state.get().tasks[ids.tHeaders]!;
+  const hold = (items: TimelineItem[], hasMore: boolean) => session.state.set((s) => ({ ...s, timelines: { ...s.timelines, [task.task_id]: { items, hasMore, loaded: false } } }));
+  hold(conversation(task.current_run!), true);
+  render(<AppProvider app={app}><Transcript task={task} agent="Claude Code" /></AppProvider>);
+  await act(async () => { await vi.advanceTimersByTimeAsync(0); });
+  const more = () => screen.queryByText(`Earlier messages load once ${app.profile.name} is connected.`);
+  // Connected, its page is already on the way.
+  expect(more()).toBeNull();
+  await act(async () => { window.__sim!.offline(); await vi.advanceTimersByTimeAsync(100); });
+  expect(more()).toBeTruthy();
+  expect(screen.getByText("Question 1")).toBeTruthy();
+  // One held from its first run, or in full, has nothing earlier to load.
+  const first = taskRuns(session.state.get(), task.task_id).reduce((a, b) => a.admitted_at <= b.admitted_at ? a : b).run_id;
+  const start: TimelineItem = { seq: 1, at: 1, run_id: first, item: { kind: "run_started", run_id: first } };
+  act(() => hold([start, ...conversation(task.current_run!)], true));
+  expect(more()).toBeNull();
+  act(() => hold(conversation(task.current_run!), false));
+  expect(more()).toBeNull();
 });

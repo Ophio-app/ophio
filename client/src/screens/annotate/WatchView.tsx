@@ -8,6 +8,8 @@
 import { useEffect, useRef } from "react";
 import { Notice } from "../../design/Notice";
 import { MAX_SOURCES, outgoingSources, type AnnotationDraft, type AnnotationStore, type SourceDraft, type WatchAnchor } from "../../state/annotations";
+import { MediaDownload, useMediaVideo } from "../work/MediaDownload";
+import { verifiedSource } from "./derivatives";
 import { stillAt } from "./sources";
 import { useSourceUrl } from "./useSourceUrl";
 import { attachMoment, existingStill, leaveMomentless, SAME_FRAME_MS, unplacedMoments, videoAt } from "./watch";
@@ -18,14 +20,16 @@ const KEPT = 200;
  * means it stopped or moved without saying. */
 const ADRIFT_MS = SAME_FRAME_MS / 2;
 
-export function Watch({ draft: d, store, source, composing }: {
+export function Watch({ draft: d, store, source, composing, canSave = false }: {
   draft: AnnotationDraft;
   store: AnnotationStore;
   source: SourceDraft;
   composing: boolean;
+  canSave?: boolean;
 }) {
   const { url, error } = useSourceUrl(source);
   const video = useRef<HTMLVideoElement>(null);
+  const { player, failed } = useMediaVideo(url ?? undefined, { ref: video, className: "an-video", canSave });
   const id = d.id, key = source.key;
   // Talking over a video is about the video: a typed comment needs no mark.
   useEffect(() => {
@@ -80,7 +84,7 @@ export function Watch({ draft: d, store, source, composing }: {
       el.removeEventListener("timeupdate", moved);
       if (started) anchor(false);
     };
-  }, [store, id, key, url]);
+  }, [store, id, key, url, failed]);
   // Typing hides the player; it waits for the person.
   useEffect(() => {
     if (composing) video.current?.pause();
@@ -88,11 +92,11 @@ export function Watch({ draft: d, store, source, composing }: {
   return (
     <>
       <div className="an-source-caption">
-        <strong>{source.key} · Video from the agent</strong>
-        <span>Talk while it plays; what you say is matched to the moment.</span>
+        {!failed && !error && <span className="an-watch__hint">Talk while it plays to time your comments.</span>}
+        {canSave && url && <MediaDownload key={url} name={`video-${source.key}`} type={source.mediaType}
+          read={() => verifiedSource(source)} prominent={failed} />}
       </div>
-      {error ? <Notice tone="stop">{error}</Notice>
-        : url && <video ref={video} className="an-video" src={url} controls playsInline />}
+      {error ? <Notice tone="stop">{error}</Notice> : player}
     </>
   );
 }

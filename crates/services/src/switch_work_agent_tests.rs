@@ -10,6 +10,7 @@ fn run(task_id: TaskId, harness: HarnessKind) -> Run {
         human_resolution: None,
         carried_on: None,
         force_stoppable: false,
+        failure: None,
         cleanup_pending: false,
         nothing_running: false,
         run_id: RunId::new(),
@@ -36,6 +37,7 @@ fn run(task_id: TaskId, harness: HarnessKind) -> Run {
         follow_up: None,
         reported: Vec::new(),
         chat_report: false,
+        answered_by: None,
     }
 }
 

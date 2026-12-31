@@ -70,6 +70,27 @@ it("works out attention once while only live text and the time of last contact c
   expect(reads).toBe(2);
 });
 
+it("groups projects and finds running tasks once across streamed text, without sharing mutable lists", async () => {
+  const { projectTasks, runningTasks } = await import("./projection");
+  let scans = 0;
+  const task = { ...tasks(1000)[0]!, state: "working" as const, current_run: "run", checking: undefined };
+  const newer = { ...task, task_id: "newer", updated_at: task.updated_at + 1, state: "completed" as const, current_run: null };
+  const entries = { [task.task_id]: task, newer, other: { ...newer, task_id: "other", project_id: "another" } };
+  const s = { ...emptyHostState, tasks: new Proxy(entries, { ownKeys: target => { scans++; return Reflect.ownKeys(target); } }) };
+  projectTasks(s, task.project_id).length = 0;
+  runningTasks(s).length = 0;
+  for (let i = 0; i < 10; i++) {
+    const live = applyLive(s, { kind: "agent_text_delta", task_id: task.task_id, run_id: "run", message_key: "m", text: "note" }, 2000 + i);
+    expect(projectTasks(live, task.project_id)).toEqual([newer, task]);
+    expect(projectTasks(live, "another")).toEqual([entries.other]);
+    expect(runningTasks(live)).toEqual([task]);
+  }
+  expect(scans).toBe(2);
+  const ended = { ...runs(1000)[0]!, task_id: task.task_id, run_id: "run", state: "completed" as const, ended_at: 1001, holds_writer: false };
+  expect(runningTasks({ ...s, runs: { run: ended } })).toEqual([]);
+  expect(projectTasks({ ...s, tasks: { newer } }, task.project_id)).toEqual([newer]);
+});
+
 it("sorts the pending approvals once per change to the approvals, however many tasks ask", () => {
   let reads = 0;
   const first = approvals(1000)[0]!;

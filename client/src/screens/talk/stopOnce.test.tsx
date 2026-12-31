@@ -13,6 +13,7 @@ import { projects, runs, tasks } from "../../dev/sim/scenario";
 import { Toasts, toast } from "../../design/Toast";
 import { HostSession } from "../../host/session";
 import type { ReceiptFact, Run, Task, TimelineItem } from "../../protocol/types";
+import { RouteProvider } from "../../shell/Screen";
 import { emptyHostState, type HostState } from "../../state/projection";
 import { Store } from "../../state/store";
 import { untilStopped } from "../control/StopTask";
@@ -106,7 +107,7 @@ describe("a stopped chat's card is only the way on", () => {
     const task: Task = { ...tasks(now).find(t => t.task_id === run.task_id)!, conversation, state: "interrupted", current_run: run.run_id };
     const project = projects(now).find(p => p.project_id === task.project_id)!;
     const outcome = runOutcome(task, run)!;
-    render(<AppProvider app={app}><OutcomeCard task={task} run={run} project={project} outcome={outcome} plan={null} writing compact={compact} /></AppProvider>);
+    render(<AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: 0, active: true, route: { screen: "talk" } }}><OutcomeCard task={task} run={run} project={project} outcome={outcome} plan={null} writing compact={compact} /></RouteProvider></AppProvider>);
     return outcome;
   };
 

@@ -36,8 +36,8 @@ it("shows a reported diff as wrapped, signed and coloured lines with changed wor
   const route = { screen: "receipt", taskId: workIds.receipt } as const;
   render(<AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: 1, active: true, route }}><Receipt route={route} /></RouteProvider></AppProvider>);
   await act(async () => { await vi.advanceTimersByTimeAsync(250); });
-  fireEvent.click(screen.getByRole("button", { name: /notes\.md.*Open the recorded diff/ }));
-  const sheet = within(screen.getByRole("dialog", { name: /Agent-reported diff/ }));
+  fireEvent.click(screen.getByRole("button", { name: /notes\.md.*See what changed/ }));
+  const sheet = within(screen.getByRole("dialog", { name: /What changed/ }));
   expect(sheet.getByText("Only the beginning of this diff was retained.")).toBeTruthy();
   const region = sheet.getByRole("region", { name: "Recorded file changes" });
   const lines = [...region.querySelectorAll(".diff__line")].map(l => [l.className.replace("diff__line diff__line--", ""),

@@ -626,3 +626,37 @@ async fn a_thread_whose_tail_cannot_be_classified_is_held() {
     assert!(r.spec(run).sandbox.is_some());
     r.f.close().await;
 }
+
+#[tokio::test]
+async fn a_long_pull_request_is_trusted_as_its_author_is_however_many_files_it_changes() {
+    let files = json!(vec![
+        json!({"filename":"art/a.bin","status":"added","additions":0,"deletions":0});
+        100
+    ]);
+    for author in ["me", "outsider"] {
+        let r = repo(true).await;
+        r.set(drafts()).await.unwrap();
+        r.gh.answer("GET /repos/octo/app/pulls/7", pull(7, "octo/app", author));
+        for number in 1..=crate::github_access::MAX_CONTENT_PAGES {
+            r.gh.answer(
+                &format!("GET /repos/octo/app/pulls/7/files?per_page=100&page={number}"),
+                files.clone(),
+            );
+        }
+        let (id, run) = r.start(GithubLink::Check { number: 7 }, "Check it").await;
+        let spec = r.spec(run);
+        // The files past the last page read are still owned up to.
+        assert!(
+            spec.prompt
+                .text
+                .contains("changes more than the 300 files read here")
+        );
+        let held = author == "outsider";
+        let marked = (r.f.hub)
+            .read(|r| r.get::<bool>(crate::github_access::UNTRUSTED, id))
+            .unwrap();
+        assert_eq!(marked.unwrap_or(false), held, "{author}");
+        assert_eq!(r.get(id).access.is_some(), held, "{author}");
+        r.f.close().await;
+    }
+}

@@ -18,7 +18,9 @@
 // anything else a CSS selector) or with one role; ["nav", tab] opens a main
 // navigation tab; ["clickSel", css]; ["fill", label, value]; ["type", text];
 // ["press", key]; ["wait", ms]; ["eval", js]; ["log", js] prints its result;
+// ["swipe", css, "left" | "right"] drags one finger across a visible surface;
 // ["height", px] shrinks the viewport as an on-screen keyboard would;
+// ["motion", "no-preference" | "reduce"] changes the system motion setting;
 // ["shot", suffix] takes an extra screenshot mid-sequence; ["aria", css]
 // prints an accessibility snapshot, for writing plans.
 //
@@ -169,6 +171,21 @@ for (const shot of plan) {
           await scope(page, "nav").getByRole("button", { name }).click({ timeout: WAIT });
         } else if (kind === "clickSel") {
           await page.locator(a).filter({ visible: true }).first().click({ timeout: WAIT });
+        } else if (kind === "swipe") {
+          const surface = page.locator(a).filter({ visible: true }).first();
+          await surface.waitFor({ timeout: WAIT });
+          const box = await surface.boundingBox();
+          if (!box || !["left", "right"].includes(b)) throw Error("Need a visible surface and swipe direction");
+          // Trusted touch events exercise browser gesture arbitration and pointer capture.
+          const client = await ctx.newCDPSession(page);
+          try {
+            for (let i = 0; i <= 6; i++) {
+              const x = box.x + box.width * (b === "left" ? .8 - i / 10 : .2 + i / 10);
+              await client.send("Input.dispatchTouchEvent", { type: i ? "touchMove" : "touchStart",
+                touchPoints: [{ x, y: box.y + box.height * .4 }] });
+            }
+            await client.send("Input.dispatchTouchEvent", { type: "touchEnd", touchPoints: [] });
+          } finally { await client.detach(); }
         } else if (kind === "fill") {
           await page.getByLabel(a).filter({ visible: true }).first().fill(b, { timeout: WAIT });
         } else if (kind === "type") {
@@ -183,6 +200,8 @@ for (const shot of plan) {
           console.log(`     ${shot.name}: ${JSON.stringify(await page.evaluate(a))}`);
         } else if (kind === "aria") {
           console.log(await page.locator(a ?? "body").first().ariaSnapshot());
+        } else if (kind === "motion") {
+          await page.emulateMedia({ reducedMotion: a });
         } else if (kind === "height") {
           await page.setViewportSize({ width: page.viewportSize().width, height: a });
         } else if (kind === "shot") {

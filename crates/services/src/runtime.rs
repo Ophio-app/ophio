@@ -120,6 +120,12 @@ impl CompanionHub {
                 // Agents can be told not to ask questions; every run says
                 // which system blocks it.
                 "agent_preferences_v1".into(),
+                // A hello with the upgrade, Resume, brief steps and compressed
+                // frames, together (docs/ARCHITECTURE.md, "Loading fast").
+                protocol::fast_load::FEATURE.into(),
+                // A conversation read without its steps, so a long goal's
+                // messages, pictures and videos can be looked back over.
+                protocol::fast_load::MESSAGES_FEATURE.into(),
                 protocol::star_prompt::FEATURE.into(),
                 protocol::agent_preferences::REPEAT_OFFERS_FEATURE.into(),
                 protocol::agent_preferences::CHAT_REPORTS_FEATURE.into(),
@@ -152,6 +158,7 @@ impl CompanionHub {
                 // Messages can carry files of any kind, which the agent reads
                 // from a read-only folder of the conversation's own.
                 "chat_files_v1".into(),
+                "recorded_feedback_v1".into(),
                 // Work started for the person, such as by an agent, starts
                 // with the launch flags their phone set as defaults.
                 "launch_defaults_v1".into(),
@@ -169,6 +176,9 @@ impl CompanionHub {
                 // started have stopped (Run::nothing_running), carries on when the
                 // person writes (ResumeTask), without Mark failed first.
                 "chat_carry_on_v1".into(),
+                // So does a task a restart cut off, straight away
+                // (ResumeTask) or from the front of Next up
+                // (QueueContinuation).
                 // A new chat can be started as a goal (CreateTask::goal): its
                 // agent works on its own until it says it is done, Ophio asking
                 // it whether it is whenever a turn ends (Task::goal).
@@ -177,7 +187,11 @@ impl CompanionHub {
                 // takes the person's next message (SendMessage, next_turn) and
                 // holds it until they end, instead of refusing ResumeTask.
                 "chat_reply_held_v1".into(),
+                // Claude Code takes that message at once instead, while its
+                // helpers go on, unless it changes the agent, model or effort.
+                "chat_reply_beside_helpers_v1".into(),
                 "chat_reply_recovery_v1".into(),
+                "live_turns_v1".into(),
                 // Computer corrections are bound to the active native turn;
                 // older computers can carry the same message into a new one.
                 "computer_correction_v1".into(),
@@ -210,6 +224,8 @@ impl CompanionHub {
                 protocol::work_cards::FEATURE.into(),
                 protocol::work_cards::HEARS_BACK.into(),
                 protocol::work_cards::SETS.into(),
+                protocol::work_cards::START_IN_ORDER.into(),
+                protocol::work_cards::WAITS_FOR_RESUME.into(),
                 protocol::work_cards::REVIEWED.into(),
                 protocol::work_cards::CROSS_PROJECT.into(),
                 // A task can be made a review: it is given the project's
@@ -231,6 +247,7 @@ impl CompanionHub {
                 cfg!(target_os = "linux")
                     .then(|| protocol::health_facts::CLEANUP_ACTIONS_FEATURE.into()),
             )
+            .chain(self.project_home().map(|_| "create_project".into()))
             .chain(self.inner.accounts.is_some().then(|| "accounts_v1".into()))
             .chain(
                 self.inner
@@ -546,8 +563,12 @@ impl CompanionHub {
             ));
         }
         let mut db = self.inner.db.lock().map_err(internal)?;
-        let replacement = store::Store::open(self.inner.data.join("companion.sqlite"), retention)
-            .map_err(stored)?;
+        // The new store would not know of a write this one has yet to keep.
+        db.settle_earlier().map_err(stored)?;
+        let mut replacement =
+            store::Store::open(self.inner.data.join("companion.sqlite"), retention)
+                .map_err(stored)?;
+        replacement.share_flushes().map_err(stored)?;
         *db = replacement;
         db.write(self.inner.clock.now(), |_| Ok(()))
             .map_err(stored)?;

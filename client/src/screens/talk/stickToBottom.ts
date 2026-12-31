@@ -10,11 +10,14 @@
 // than the layout could have moved the view, such as a screen reader revealing
 // an earlier line. Moving focus into the conversation with the keyboard holds
 // the view as scrolling does, so new lines do not carry the focused control
-// away, until a finger takes over. Latest's own smooth scroll passes through
+// away, until a finger takes over. Opening something there, such as an agent's
+// steps, holds it too: what was tapped stays under the finger, and what it
+// opened is read from its top. Latest's own smooth scroll passes through
 // positions far from the end on its way down, and does not count as leaving
 // either.
 
-import { useLayoutEffect, useRef, useState } from "react";
+import { useContext, useLayoutEffect, useRef, useState } from "react";
+import { TalkPosition } from "./talkPosition";
 import { motionReduced } from "../../app/prefs";
 
 /** Within this many pixels of the end, the view is at the newest line. */
@@ -22,6 +25,9 @@ const NEAR = 72;
 /** How long after the person's last touch, wheel or key a scroll is theirs;
     a fling keeps going after the finger lifts. */
 const HELD_MS = 1000;
+/** How long after a tap that opens something the region grows because of it. */
+const OPENING_MS = 500;
+const OPENERS = '[aria-expanded="false"]:not([aria-haspopup]), details:not([open]) > summary';
 /** Keys that move focus on through a group, as arrows do through options. */
 const STEPS = new Set(["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight", "Home", "End"]);
 /** Inputs that are one of a group, whose arrows move focus on rather than a caret or a value. */
@@ -61,11 +67,22 @@ function measure(el: HTMLElement) {
   };
 }
 
+/** The newest summary starts at the reply, not the bottom of its last
+ * picture. Reading further down that reply is not leaving it. */
+function replyTop(el: HTMLElement, summary: boolean) {
+  if (!summary) return null;
+  // The local send can follow a tall answer before the timeline catches up.
+  const starts = el.querySelectorAll<HTMLElement>("[data-summary-start]");
+  const first = starts[starts.length - 1];
+  return first ? Math.max(0, el.scrollTop + first.getBoundingClientRect().top - el.getBoundingClientRect().top - 8) : null;
+}
+
 /**
  * Keep the newest line in view unless the person has scrolled up to read.
  * With no task (the new-task page) the body reads from the top instead.
  */
-export function useStickToBottom(key: string | null) {
+export function useStickToBottom(key: string | null, readFromTop: string | null = null, summary = false) {
+  const position = useContext(TalkPosition);
   const ref = useRef<HTMLDivElement>(null);
   const pinned = useRef(true);
   const jumping = useRef(false);
@@ -87,13 +104,16 @@ export function useStickToBottom(key: string | null) {
     heldAt.current = -Infinity;
     keyed.current = false;
     took.current = null;
-    if (key === null) {
+    if (key === null || readFromTop !== null) {
       pinned.current = false;
       el.scrollTop = 0;
       return;
     }
-    pinned.current = true;
-    el.scrollTop = el.scrollHeight;
+    const saved = position?.scroll?.key === key ? position.scroll.top : undefined;
+    pinned.current = saved === undefined;
+    const newest = () => replyTop(el, summary) ?? el.scrollHeight;
+    el.scrollTop = saved ?? newest();
+    if (saved !== undefined) setAway(!summary || newest() - saved >= NEAR);
     const doc = el.ownerDocument;
     seen.current = measure(el);
     const held = () => performance.now() - heldAt.current < HELD_MS;
@@ -104,12 +124,14 @@ export function useStickToBottom(key: string | null) {
       seen.current = look();
     };
     const follow = () => {
-      if (pinned.current) el.scrollTop = el.scrollHeight;
+      if (pinned.current) el.scrollTop = newest();
+      else if (summary && !keyed.current && el.clientHeight) setAway(newest() - el.scrollTop >= NEAR && look().gap >= NEAR);
       note();
     };
     const onScroll = () => {
       const now = look();
-      const near = now.gap < NEAR;
+      const anchor = replyTop(el, summary);
+      const near = now.gap < NEAR || (anchor !== null && anchor - el.scrollTop < NEAR);
       if (jumping.current) {
         if (!near) return;
         jumping.current = false;
@@ -136,8 +158,9 @@ export function useStickToBottom(key: string | null) {
         }
       }
       seen.current = now;
-      pinned.current = near && !kept();
-      setAway(!pinned.current);
+      const reading = anchor !== null && el.scrollTop > anchor + ROUNDING;
+      pinned.current = near && !reading && !kept();
+      setAway(anchor === null ? !pinned.current : !near);
     };
     // The person moving the view takes over from Latest's scroll too.
     const onInput = (e: Event) => {
@@ -217,8 +240,30 @@ export function useStickToBottom(key: string | null) {
     // Removing the focused line takes focus away without saying so, sometimes
     // as the next line arrives; the view was among the newest lines if it was
     // just before.
-    const resized = () =>
-      keyed.current && !el.contains(doc.activeElement) ? release(Math.min(seen.current.gap, look().gap)) : follow();
+    const resized = () => {
+      if (keyed.current && !el.contains(doc.activeElement)) return release(Math.min(seen.current.gap, look().gap));
+      const now = look();
+      if (performance.now() - openedAt < OPENING_MS) {
+        if (pinned.current && now.height > seen.current.height) {
+          pinned.current = false;
+          opened = true;
+        }
+        if (opened && !pinned.current) setAway(now.gap >= NEAR);
+      } else if (opened) {
+        // It turned out to end among the newest lines.
+        opened = false;
+        if (seen.current.gap < NEAR) pinned.current = true;
+        else if (!pinned.current) setAway(true);
+      }
+      follow();
+    };
+    /** When something in the region was last tapped open, and whether the view stays put for it. */
+    let openedAt = -Infinity;
+    let opened = false;
+    const onOpen = (e: Event) => {
+      const opener = (e.target as Element | null)?.closest?.(OPENERS);
+      if (opener && el.contains(opener)) openedAt = performance.now();
+    };
     // A smooth scroll the browser gave up on short of the end ends the jump too.
     const landed = () => {
       if (!jumping.current) return;
@@ -230,6 +275,8 @@ export function useStickToBottom(key: string | null) {
     for (const t of INPUTS) el.addEventListener(t, onInput, { passive: true });
     doc.addEventListener("keydown", onKey, { capture: true, passive: true });
     doc.addEventListener("pointerdown", onPress, { capture: true, passive: true });
+    // Before the tap opens it, while it still says it is closed.
+    doc.addEventListener("click", onOpen, { capture: true, passive: true });
     doc.addEventListener("click", tapped, { passive: true });
     el.addEventListener("focusin", onFocus);
     el.addEventListener("focusout", onBlur);
@@ -237,17 +284,24 @@ export function useStickToBottom(key: string | null) {
     ro.observe(el);
     if (el.firstElementChild) ro.observe(el.firstElementChild);
     return () => {
+      // The next thread may already have replaced the contents. Read the
+      // last measured position, not a scrollTop clamped by the new layout.
+      if (position) {
+        const { height, gap, view } = seen.current;
+        position.scroll = pinned.current ? undefined : { key, top: Math.max(0, height - gap - view) };
+      }
       el.removeEventListener("scroll", onScroll);
       el.removeEventListener("scrollend", landed);
       for (const t of INPUTS) el.removeEventListener(t, onInput);
       doc.removeEventListener("keydown", onKey, { capture: true });
       doc.removeEventListener("pointerdown", onPress, { capture: true });
+      doc.removeEventListener("click", onOpen, { capture: true });
       doc.removeEventListener("click", tapped);
       el.removeEventListener("focusin", onFocus);
       el.removeEventListener("focusout", onBlur);
       ro.disconnect();
     };
-  }, [key]);
+  }, [key, readFromTop, summary, position]);
 
   const jump = () => {
     const el = ref.current;
@@ -259,7 +313,7 @@ export function useStickToBottom(key: string | null) {
     const smooth = !motionReduced();
     jumping.current = smooth;
     // Latest stays until the view arrives: taking its row away now would cut the scroll short.
-    el.scrollTo({ top: el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
+    el.scrollTo({ top: replyTop(el, summary) ?? el.scrollHeight, behavior: smooth ? "smooth" : "auto" });
     seen.current = measure(el);
   };
   const sent = () => {
@@ -271,7 +325,7 @@ export function useStickToBottom(key: string | null) {
     setAway(false);
     const el = ref.current;
     if (!el) return;
-    el.scrollTop = el.scrollHeight;
+    el.scrollTop = readFromTop === null ? el.scrollHeight : 0;
     seen.current = measure(el);
   };
   return { ref, away, jump, sent };

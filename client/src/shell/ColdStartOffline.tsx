@@ -8,8 +8,12 @@ import { Age } from "../design/Age";
 import { Notice } from "../design/Notice";
 import { localNetworkBlocked } from "../platform/localNetwork";
 import { LocalNetworkRecovery } from "../platform/LocalNetworkAccess";
+import { useConnectionWarning } from "./connectionWarning";
 import { Screen } from "./Screen";
 import "./offline.css";
+
+/** How long a first try has before this says the computer can't be reached. */
+const FIRST_TRY_MS = 4000;
 
 export function lastReached(profileId: string): number | null {
   try { const value = Number(localStorage.getItem(`last-reached.${profileId}`)); return Number.isFinite(value) && value > 0 ? value : null; } catch { return null; }
@@ -21,6 +25,7 @@ export function ColdStartOffline({ route, children }: { route: Route; children: 
   const heard = useHeardInBackground(shown)?.[profile.profileId];
   const attempts = useRef(0);
   if (link.state === "connecting") attempts.current = link.attempt;
+  const trouble = useConnectionWarning(link, shown, FIRST_TRY_MS);
   // Read from the store rather than rendered: it moves with every streamed
   // word, and every mounted screen has this wrapper recording the same value.
   useEffect(() => {
@@ -33,6 +38,7 @@ export function ColdStartOffline({ route, children }: { route: Route; children: 
     return session.state.subscribe(remember);
   }, [session, profile.profileId]);
   if (!shown) return children;
+  if (!trouble) return <Screen title="Connection"><div className="offline-card"><p role="status">Connecting to {profile.name}…</p></div></Screen>;
   const last = later(lastReached(profile.profileId), heard);
   const incompatible = link.state === "failed" && link.reason === "incompatible_version";
   const networkBlocked = localNetworkBlocked(link);

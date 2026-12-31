@@ -211,7 +211,7 @@ export default function ComputerReview({ route }: RouteProps<"computer_use_revie
       <p className="fine">Account: {selectedAgent.account.state === "signed_in" ? selectedAgent.account.account_label ?? "Signed in on the computer; account name not reported" : "Not ready"}</p>
       <p>Pictures of {selectedTarget?.label ?? "the chosen target"} go to {selectedAgent.display_name}{itself ? "" : "’s computer specialist"}{model ? ` using ${model.label}` : ""}. Earlier pictures stay in the conversation.</p>
     </Section>}
-    <Section title="What the agent can do"><ul className="computer-tools">{COMPUTER_TOOLS.map((tool) => <li key={tool}>{tool}</li>)}</ul><p className="fine">{itself ? `${selectedAgent.display_name} works on this target with these tools only. It can’t run commands or change files.` : "The agent’s computer specialist works on this target. It cannot run shell commands or write files through these controls."}</p></Section>
+    <Section title="What the agent can do"><ul className="computer-tools">{COMPUTER_TOOLS.map((tool) => <li key={tool}>{tool}</li>)}</ul><p className="fine">{itself ? `${selectedAgent.display_name} works on this target with these tools only. Through the apps there, it can still run commands and change files, as you could.` : "The agent’s computer specialist works on this target with these tools only. Through the apps there, it can still run commands and change files, as you could."}</p></Section>
     <div className="computer-goal">
       <div className="control-row">
         <label htmlFor={goalId} className="field__label">Goal</label>

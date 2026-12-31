@@ -100,10 +100,15 @@ export default function RecentlyDeleted(
       setBusy(false);
     }
   };
-  const canRestore =
-    online &&
-    writable &&
-    roots.some((r) => r.root_id === selected?.root_id && r.writable);
+  const blocked = !online
+    ? `Connect to ${profile.name} to restore this file.`
+    : !writable
+      ? "This device isn’t allowed to change Library files."
+      : !roots.some((r) => r.root_id === selected?.root_id && r.writable)
+        ? `${profile.name} doesn’t allow changes in this file’s folder.`
+        : null;
+  const canRestore = !blocked,
+    sameName = !!selected && name === basename(selected.path);
   return (
     <Screen title="Recently deleted" className="library-screen">
       <div className="lib-stack">
@@ -189,6 +194,7 @@ export default function RecentlyDeleted(
               <InlineCode>{selected.revision.slice(0, 12)}</InlineCode>
             </p>
           )}
+          {blocked && <Notice>{blocked}</Notice>}
           {error && (
             <Notice tone="warn">
               {error} If the original path is taken, choose a different name
@@ -199,7 +205,7 @@ export default function RecentlyDeleted(
             label="Restore as copy name"
             value={name}
             onChange={(v) => store.form(key, v)}
-            error={name ? validName(name) : null}
+            error={name ? (validName(name) ?? (sameName ? "That’s the original name. Choose another for the copy." : null)) : null}
             hint="The copy stays in the original folder. The deleted copy remains in trash."
           />
           <Button
@@ -208,7 +214,7 @@ export default function RecentlyDeleted(
               !canRestore ||
               !name ||
               !!validName(name) ||
-              name === basename(selected?.path ?? "")
+              sameName
             }
             onClick={() => void restore(true)}
           >

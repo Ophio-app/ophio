@@ -141,6 +141,65 @@ pub enum Status {
     NotAllowed,
 }
 
+#[cfg(test)]
+#[test]
+fn parking_coverage_includes_a_retry_but_not_a_refused_watcher() {
+    for status in [Status::Connecting, Status::Watching, Status::Unreachable] {
+        assert!(status.can_deliver());
+    }
+    for status in [
+        Status::UpdateNeeded,
+        Status::LocalNetworkPermission,
+        Status::NotAllowed,
+    ] {
+        assert!(!status.can_deliver());
+    }
+}
+
+impl Status {
+    fn can_deliver(self) -> bool {
+        matches!(self, Self::Connecting | Self::Watching | Self::Unreachable)
+    }
+}
+
+/// Whether the activity may leave delivery to Android's independent service.
+/// The app can start a watcher of its own even when that service is off.
+#[derive(Default)]
+pub(crate) struct ParkingCoverage {
+    pub(crate) enabled: bool,
+    pub(crate) service: bool,
+    pub(crate) computers: BTreeSet<String>,
+}
+impl ParkingCoverage {
+    pub(crate) fn covers(&self, id: &str) -> bool {
+        self.enabled && self.service && self.computers.contains(id)
+    }
+
+    pub(crate) fn update(&mut self, id: &str, status: Status) -> bool {
+        if status.can_deliver() {
+            self.computers.insert(id.to_owned())
+        } else {
+            self.computers.remove(id)
+        }
+    }
+}
+static PARKING: std::sync::LazyLock<watch::Sender<ParkingCoverage>> =
+    std::sync::LazyLock::new(|| watch::Sender::new(ParkingCoverage::default()));
+
+pub(crate) fn parking_coverage() -> watch::Receiver<ParkingCoverage> {
+    PARKING.subscribe()
+}
+
+pub(crate) fn background_service_running() -> bool {
+    PARKING.borrow().service
+}
+
+#[cfg(target_os = "android")]
+fn service_running(running: bool) {
+    PARKING
+        .send_if_modified(|coverage| std::mem::replace(&mut coverage.service, running) != running);
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum Category {
@@ -1071,6 +1130,15 @@ fn category(alert: &Alert) -> Option<Category> {
     heading(alert.kind).map(|(c, _)| c)
 }
 
+/// Whether an alert is for a problem report in the owner's inbox. They are in
+/// no project, and always show as one note, which this phone titles itself.
+fn inbox_report(alert: &Alert) -> bool {
+    alert.project_id.as_uuid().is_nil()
+        && alert.kind == AttentionKind::WaitingForYou
+        && alert.topic == Some(AlertTopic::Reports)
+        && alert.report.is_none()
+}
+
 /// A paired computer as its alerts name it.
 #[derive(Debug, Clone, PartialEq)]
 struct Computer {
@@ -1107,7 +1175,7 @@ impl Fold {
         if other > 0 {
             parts.push(format!("{other} to look at"));
         }
-        if !parts.is_empty() {
+        if !parts.is_empty() && !project_id.as_uuid().is_nil() {
             body.push_str(" · ");
             body.push_str(&parts.join(", "));
         }
@@ -1119,6 +1187,9 @@ impl Fold {
                 Category::Finished
             },
             title: match self.members.len() {
+                // The reports in the owner's inbox, which are in no project.
+                1 if project_id.as_uuid().is_nil() => "1 new problem report".into(),
+                n if project_id.as_uuid().is_nil() => format!("{n} new problem reports"),
                 1 => format!("{} has 1 notification", self.project),
                 n => format!("{} has {n} notifications", self.project),
             },
@@ -1170,7 +1241,7 @@ struct Raise {
 }
 impl Raise {
     fn bundles(&self) -> bool {
-        self.alert.bundle && self.alert.schedule_digest.is_none()
+        (self.alert.bundle && self.alert.schedule_digest.is_none()) || inbox_report(&self.alert)
     }
     fn tag(&self) -> String {
         tag(&self.computer.profile_id, &self.alert.attention_id)
@@ -1878,6 +1949,7 @@ pub fn init(data: &Path) {
             b
         })
         .unwrap_or_default();
+    PARKING.send_modify(|coverage| coverage.enabled = book.settings.is_some_and(|s| s.enabled));
     *ledger = Some(Ledger { path, book, saved });
 }
 
@@ -1939,6 +2011,9 @@ pub fn configure(settings: Settings) -> Result<()> {
     let turned = with_book(|book| {
         let was = book.settings.is_some_and(|s| s.enabled);
         book.configure(settings);
+        if was != settings.enabled {
+            PARKING.send_modify(|coverage| coverage.enabled = settings.enabled);
+        }
         was != settings.enabled
     })?;
     paused::poke();
@@ -2538,6 +2613,11 @@ pub fn stop() {
         running.stop.cancel();
     }
     status.clear();
+    PARKING.send_if_modified(|coverage| {
+        let changed = !coverage.computers.is_empty();
+        coverage.computers.clear();
+        changed
+    });
 }
 
 pub fn running() -> bool {
@@ -2574,6 +2654,7 @@ fn set_status(stop: &CancellationToken, profile_id: &str, status: Status) {
     let mut statuses = lock(&STATUS);
     if !stop.is_cancelled() {
         statuses.insert(profile_id.to_owned(), status);
+        PARKING.send_if_modified(|coverage| coverage.update(profile_id, status));
     }
 }
 
@@ -2620,6 +2701,11 @@ async fn supervise(
             let mut statuses = lock(&STATUS);
             if !stop.is_cancelled() {
                 statuses.retain(|id, _| ids.contains(id));
+                PARKING.send_if_modified(|coverage| {
+                    let before = coverage.computers.len();
+                    coverage.computers.retain(|id| ids.contains(id));
+                    before != coverage.computers.len()
+                });
             }
         }
         let round = stop.child_token();
@@ -4604,6 +4690,62 @@ mod tests {
             true,
         );
         assert!(seen().waiting.is_empty());
+        lock(&LEDGER).take();
+    }
+
+    #[test]
+    fn new_problem_reports_show_as_one_note_whatever_the_computer_folds() {
+        let dir = tempfile::tempdir().unwrap();
+        let _one = ledger(dir.path());
+        configure(ON).unwrap();
+        let shade = FakeShade::default();
+        let raise = |a: &Alert| {
+            update(
+                current_watcher(),
+                &shade,
+                |book, shown| {
+                    let frame = AlertServerFrame::Raised {
+                        alert: Box::new(a.clone()),
+                    };
+                    rx(book, frame, false, shown)
+                },
+                |_| (),
+            )
+            .unwrap();
+        };
+        let nowhere: ProjectId = "00000000-0000-0000-0000-000000000000".parse().unwrap();
+        let report = |at| Alert {
+            project_id: nowhere,
+            project: "Problem reports".into(),
+            topic: Some(AlertTopic::Reports),
+            alert_type: Some(AlertType::Reports),
+            headline: Some("New problem report ABC123".into()),
+            bundle: false,
+            ..alert(AttentionKind::WaitingForYou, at)
+        };
+        let (first, second) = (report(2), report(3));
+        raise(&first);
+        assert_eq!(shade.shown(), vec![tag("p1", &first.attention_id)]);
+        raise(&second);
+        assert_eq!(shade.shown(), vec![folded_tag("p1", &nowhere)]);
+        let note = lock(&shade.posted).last().unwrap().clone();
+        assert_eq!(note.title, "2 new problem reports");
+        assert_eq!(note.body, "Studio");
+        assert_eq!(
+            note.route,
+            serde_json::json!({ "kind": "needs_you", "profileId": "p1", "projectId": nowhere })
+        );
+        // The computer's own notice, also in no project, stays on its own.
+        let billing = Alert {
+            topic: Some(AlertTopic::NeedsYou),
+            alert_type: Some(AlertType::PrNeedsYou),
+            ..report(4)
+        };
+        raise(&billing);
+        assert_eq!(
+            shade.shown(),
+            vec![folded_tag("p1", &nowhere), tag("p1", &billing.attention_id)]
+        );
         lock(&LEDGER).take();
     }
 

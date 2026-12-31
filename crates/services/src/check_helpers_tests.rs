@@ -246,3 +246,63 @@ async fn failed_bypass_completion_keeps_prepared_end_until_retry_commits() {
     assert!(!journal.exists());
     f.close().await;
 }
+
+/// The checks wait for the helpers. What the agent says meanwhile, in a turn
+/// of its own, is the end they go by, and nothing it suggested is lost.
+#[tokio::test]
+async fn a_late_turn_s_report_counts_while_checks_wait_for_helpers() {
+    let says = |said: &str| HarnessEvent::Results {
+        outcome: RunOutcome {
+            summary: Some(said.into()),
+            changed_files: vec![],
+            checks: vec![],
+            still_active: vec![],
+            unknowns: vec![],
+            usage: None,
+            report: None,
+            verification: None,
+            struggle: None,
+        },
+    };
+    for (late, questions) in [
+        ("The helper is done.", &[][..]),
+        (
+            "Stuck.\n\n```ophio-outcome\n{\"status\":\"needs_you\",\"questions\":[\"Which one?\"]}\n```",
+            &["Which one?"][..],
+        ),
+    ] {
+        let (f, task_id, id, root) = fixture(true).await;
+        for event in [
+            says(
+                "Built it.\n\n```ophio-outcome\n{\"status\":\"done\",\"new_work\":[\"Tidy\"]}\n```",
+            ),
+            HarnessEvent::ParentEnded {
+                exit: RunExit::Completed,
+            },
+            HarnessEvent::LateTurnStarted,
+            says(late),
+        ] {
+            f.hub.harness_event(id, event).await.unwrap();
+        }
+        std::fs::write(root.join("app.txt"), "helper finished").unwrap();
+        f.hub
+            .harness_event(
+                id,
+                HarnessEvent::Exited {
+                    exit: RunExit::Completed,
+                    outcome: None,
+                },
+            )
+            .await
+            .unwrap();
+        let task: Task = f.hub.read(|r| r.require("task", task_id)).unwrap();
+        // A question waits for the person before anything is checked.
+        assert_eq!(task.checking.is_some(), questions.is_empty(), "{late}");
+        let run: Run = f.hub.read(|r| r.require("run", id)).unwrap();
+        let report = run.outcome.unwrap().report.unwrap();
+        assert_eq!(report.questions, questions, "{late}");
+        assert_eq!(report.new_work.len(), 1, "{late}");
+        assert_eq!(report.new_work[0].title, "Tidy");
+        f.close().await;
+    }
+}

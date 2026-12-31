@@ -12,6 +12,7 @@ use crate::github_watch::as_creator;
 use crate::work_tools::Allowance;
 use crate::{CompanionHub, error};
 use ports::bridge::AgentChoice;
+use protocol::capability::HarnessInfo;
 use protocol::command::{Command, CommandEnvelope, CommandResult, TaskPlacement};
 use protocol::model::{
     Run, RunState, Task, TaskKind, TaskMode, TaskState, TaskWake, TimelineBody, TimelineItem,
@@ -172,6 +173,11 @@ fn belongs_to_current_agent(r: &store::Read<'_>, consult: &Consult) -> store::Re
     Ok(crate::carry_on::agent_generation(r, consult.caller)? == consult.generation)
 }
 
+/// Whether another task's agent still waits for what `helper` answers.
+pub(crate) fn is_consulted(r: &store::Read<'_>, helper: TaskId) -> store::Result<bool> {
+    Ok(r.get::<Consult>(CONSULT, helper)?.is_some())
+}
+
 /// Tasks whose helper has not answered yet, or whose answer is still to
 /// be delivered. The consultation becomes a reply in the same transaction,
 /// so a finished helper never leaves a gap in this hold on automatic merging.
@@ -208,8 +214,9 @@ impl CompanionHub {
         agent: AgentChoice,
         prompt: String,
         title: Option<String>,
+        files: Vec<String>,
     ) -> Result<String, ProtocolError> {
-        if self.run_stopped(run_id)? {
+        if self.run_tools_closed(run_id)? {
             return Err(error(ErrorCode::Expired, "Run is no longer active"));
         }
         if self
@@ -238,11 +245,20 @@ impl CompanionHub {
             }
             crate::carry_on::agent_generation(r, task.task_id)
         })?;
+        let mut sending = self.open_to_send(task, files).await?;
         let title = title.unwrap_or_else(|| cut(&format!("Question from “{}”", task.title), 79));
         let prompt = format!(
             "{asker} is working on “{}” in this project and asks for your help. It can't see this conversation and you can't see its; Ophio passes your last message back to it as your answer.\n\n{prompt}\n\nYou're read-only here: read the project, don't change it. End with your whole answer in your last message.",
             task.title
         );
+        self.take_planned(run_id, Allowance::Ask)?;
+        let sent = match self.keep_sent(task, &mut sending).await {
+            Ok(sent) => sent,
+            Err(e) => {
+                self.give_back_planned(run_id, Allowance::Ask);
+                return Err(e);
+            }
+        };
         let envelope = CommandEnvelope::new(Command::CreateTask {
             goal: false,
             origin: None,
@@ -252,7 +268,7 @@ impl CompanionHub {
             mode: Some(TaskMode::Ask),
             title: Some(title.clone()),
             prompt,
-            bundle: None,
+            bundle: crate::ask_files::bundle(sent.clone()),
             harness: choice.harness,
             model: choice.model.clone(),
             effort: choice.effort.clone(),
@@ -280,7 +296,6 @@ impl CompanionHub {
             title: title.clone(),
             by: by.clone(),
         };
-        self.take_planned(run_id, Allowance::Ask)?;
         // The link to the asking agent is saved with the helper itself, so a
         // helper never runs with nobody waiting for its answer.
         let receipt = self
@@ -301,13 +316,29 @@ impl CompanionHub {
             (None, Some(CommandResult::TaskCreated { .. }))
         ) {
             self.give_back_planned(run_id, Allowance::Ask);
+            self.forget_sent(&sent);
             return Err(receipt
                 .error
                 .unwrap_or_else(|| error(ErrorCode::Internal, "Nobody was asked")));
         }
         self.wake_guard();
+        let catalog: Vec<HarnessInfo> = self
+            .read(|r| r.get("meta", crate::CATALOG))?
+            .unwrap_or_default();
+        let files = match sent.len() {
+            0 => String::new(),
+            n => format!(
+                " It has your {}.{}",
+                if n == 1 { "file" } else { "files" },
+                crate::ask_files::untaken(
+                    &catalog,
+                    (choice.harness, choice.model.as_deref()),
+                    &sending
+                )
+            ),
+        };
         Ok(format!(
-            "Asked {by} in “{title}”. It reads the project and changes nothing. Its answer comes to you as a message from Ophio once it's done: keep working meanwhile, or end your turn if you have nothing else to do, and Ophio starts your next turn with it. Don't wait, sleep or poll for it."
+            "Asked {by} in “{title}”.{files} It reads the project and changes nothing. Its answer comes to you as a message from Ophio once it's done: keep working meanwhile, or end your turn if you have nothing else to do, and Ophio starts your next turn with it. Don't wait, sleep or poll for it."
         ))
     }
 }

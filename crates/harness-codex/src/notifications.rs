@@ -4,12 +4,31 @@ use crate::{
     wire::{Id, Turn, Usage},
 };
 use ports::{ActivityEvidence, HarnessError, HarnessEvent, RunExit};
-use protocol::model::{ActivityStatus, ChildState, UsageSummary};
+use protocol::model::{ActivityStatus, ChildState, ProgressState, ProgressStep, UsageSummary};
 use serde_json::Value;
 
 fn text(value: &Value, key: &str) -> String {
     value[key].as_str().unwrap_or_default().into()
 }
+
+/// Only the structured turn plan, not a plan-mode reply or its explanation.
+fn plan_step(entry: &Value) -> Option<ProgressStep> {
+    let state = match entry["status"].as_str()? {
+        "pending" => ProgressState::Pending,
+        "inProgress" => ProgressState::Working,
+        "completed" => ProgressState::Done,
+        _ => return None,
+    };
+    let text: String = entry["step"]
+        .as_str()?
+        .trim()
+        .chars()
+        .take(160)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    (!text.trim().is_empty()).then_some(ProgressStep { text, state })
+}
+
 /// A Codex warning as the person reads it. The one about the code-mode
 /// helper names its consequence and what to do.
 fn plain_warning(message: &str) -> String {
@@ -136,6 +155,11 @@ impl Actor {
                     self.emit(HarnessEvent::Warning { text: text.into() })?;
                 }
                 return Ok(true);
+            }
+            "turn/plan/updated" => {
+                if let Some(steps) = self.turn_plan(params) {
+                    self.emit(HarnessEvent::PlanUpdated { steps })?;
+                }
             }
             "thread/tokenUsage/updated" => {
                 let usage: Usage = serde_json::from_value(params["tokenUsage"]["last"].clone())
@@ -321,7 +345,6 @@ impl Actor {
             | "item/fileChange/patchUpdated"
             | "item/commandExecution/terminalInteraction"
             | "turn/diff/updated"
-            | "turn/plan/updated"
             | "hook/started"
             | "hook/completed"
             | "account/updated"
@@ -345,6 +368,21 @@ impl Actor {
         }
         Ok(false)
     }
+    /// A helper, a replay or a late update must not replace this turn's plan.
+    fn turn_plan(&self, params: &Value) -> Option<Vec<ProgressStep>> {
+        let turn = self.turn.as_ref()?;
+        if params["threadId"].as_str()? != self.thread.as_deref()?
+            || params["turnId"].as_str()? != turn
+            || self.finished_turns.contains(turn)
+        {
+            return None;
+        }
+        let plan = params["plan"].as_array()?;
+        let steps: Vec<_> = plan.iter().filter_map(plan_step).take(20).collect();
+        // An empty plan is one it dropped; one Ophio can't read says nothing.
+        (plan.is_empty() || !steps.is_empty()).then_some(steps)
+    }
+
     /// What a helper's thread reports: only what its approvals need.
     fn child_notification(&mut self, method: &str, params: &Value) -> Result<(), HarnessError> {
         match method {
@@ -505,7 +543,24 @@ fn activity_status(item: &Value, kind: &str, completed: bool) -> ActivityStatus 
 /// its name while it runs, and "… finished" once it has. Codex's own names for
 /// its kinds of step, such as `commandExecution`, mean nothing to the person;
 /// a tool keeps the name it was given.
+/// What the step does, the same words while it runs and when it is over. One
+/// with nothing to say but its kind says when it finished.
 fn step_summary(item: &Value, kind: &str, completed: bool) -> String {
+    use ports::step_words::{command_words, file_words, step_words};
+    match kind {
+        "commandExecution" => {
+            if let Some(command) = item["command"].as_str() {
+                return command_words(command);
+            }
+        }
+        "fileChange" => {
+            if let Some(changes) = item["changes"].as_array().filter(|c| !c.is_empty()) {
+                return file_words(changes.iter().filter_map(|c| c["path"].as_str()));
+            }
+        }
+        "webSearch" => return step_words("WebSearch", item).unwrap_or_default(),
+        _ => {}
+    }
     let name = match kind {
         "commandExecution" => "Command",
         "fileChange" => "File change",

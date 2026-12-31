@@ -202,7 +202,7 @@ impl HarnessAdapter for AntigravityAdapter {
         let (models, catalog, listed_modes) = match (&found, &binary) {
             (Some(found), Some(binary)) if found.session.is_some() => {
                 let session = found.session.as_ref().expect("checked");
-                let listed = catalog::listed(session, &found.per_model);
+                let listed = catalog::listed(session, &found.per_model, found.takes);
                 let observation = CatalogObservation {
                     checked_at: protocol::time::Timestamp::now(),
                     source: format!(
@@ -284,6 +284,12 @@ impl HarnessAdapter for AntigravityAdapter {
         }
     }
 
+    async fn start_live_run(&self, spec: RunSpec) -> Result<RunStarted, HarnessError> {
+        // The account may have switched between the catalog check and launch.
+        // Never drop the key and continue as a different user: refuse the run.
+        spec.require_live_route()?;
+        self.start_run(spec).await
+    }
     async fn start_run(&self, spec: RunSpec) -> Result<RunStarted, HarnessError> {
         let binary = self
             .program()
@@ -541,6 +547,7 @@ fn instructions(spec: &RunSpec, disabled: Option<&str>) -> Result<Option<String>
         ports::harness::conduct_instruction(spec),
         scratch.as_deref(),
         checks.as_deref(),
+        ports::harness::added_instruction(spec),
     ]
     .into_iter()
     .flatten()
@@ -562,10 +569,23 @@ fn leaves_read_only(spec: &RunSpec) -> bool {
         && matches!(spec.resume_from_mode, Some(TaskMode::Plan | TaskMode::Ask))
 }
 
-/// A message as ACP content blocks: its text, then its images.
+/// The type of an ACP content block holding sound.
+pub(crate) const SOUND_BLOCK: &str = "audio";
+
+/// A message as ordered ACP content blocks. Sound it brings comes last, as
+/// far as it fits, for a run whose agy takes sound ([`catalog::Takes`]): the
+/// text names the file too, so one left out is still there to read. ACP has
+/// no block for video.
 pub(crate) async fn prepare(input: &PromptInput, cwd: &Path) -> Result<Vec<Value>, HarnessError> {
     let mut blocks = vec![json!({"type": "text", "text": input.text})];
-    for image in &input.images {
+    for part in input.attachments(24)? {
+        let image = match part {
+            PromptPart::Image(image) => image,
+            PromptPart::Text(text) => {
+                blocks.push(json!({"type":"text", "text":text}));
+                continue;
+            }
+        };
         if !matches!(
             image.media_type.as_str(),
             "image/png" | "image/jpeg" | "image/webp" | "image/gif"
@@ -594,10 +614,32 @@ pub(crate) async fn prepare(input: &PromptInput, cwd: &Path) -> Result<Vec<Value
             "data": base64::engine::general_purpose::STANDARD.encode(bytes),
         }));
     }
-    if serde_json::to_vec(&blocks).map_or(true, |b| b.len() >= crate::io::MAX_MESSAGE) {
-        return Err(HarnessError::Unsupported(
-            "The images in this message are too large to send together. Send fewer or smaller images.".into(),
-        ));
+    let mut size = match serde_json::to_vec(&blocks) {
+        Ok(b) if b.len() < crate::io::MAX_MESSAGE => b.len(),
+        _ => {
+            return Err(HarnessError::Unsupported(
+                "The images in this message are too large to send together. Send fewer or smaller images.".into(),
+            ));
+        }
+    };
+    // A sound file's Base64 text, with room for the block around it.
+    let whole = |bytes: usize| bytes.div_ceil(3) * 4 + 256;
+    for sound in (input.media.iter()).filter(|m| m.kind == ports::MediaKind::Sound) {
+        if sound.size > MAX_IMAGE as u64 {
+            continue;
+        }
+        let Ok(bytes) = tokio::fs::read(cwd.join(&sound.path)).await else {
+            continue;
+        };
+        if size + whole(bytes.len()) >= crate::io::MAX_MESSAGE {
+            continue;
+        }
+        size += whole(bytes.len());
+        blocks.push(json!({
+            "type": SOUND_BLOCK,
+            "mimeType": sound.media_type,
+            "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+        }));
     }
     Ok(blocks)
 }

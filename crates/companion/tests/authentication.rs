@@ -25,7 +25,7 @@ async fn pinned_tls_authentication_and_attributed_command() {
             device_id: fixture.hub.device
         }
     );
-    assert_eq!(fixture.hub.seen.load(Ordering::SeqCst), 1);
+    seen(&fixture, 1).await;
     drop(client);
     fixture.stop().await;
 }
@@ -118,6 +118,7 @@ async fn rejected_unknown_revoked_and_wrong_channel_hello() {
                 } else {
                     ConnectionKind::Control
                 },
+                deflate: false,
             }))
             .await;
         assert!(
@@ -194,11 +195,24 @@ async fn auth_deadline_heartbeat_and_active_revocation() {
     fixture.stop().await;
 }
 
+/// Waits until the device was marked as seen `times` times.
+async fn seen(fixture: &Fixture, times: usize) {
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    while fixture.hub.seen.load(Ordering::SeqCst) < times {
+        assert!(
+            std::time::Instant::now() < deadline,
+            "last seen was not refreshed"
+        );
+        tokio::time::sleep(Duration::from_millis(20)).await;
+    }
+    assert_eq!(fixture.hub.seen.load(Ordering::SeqCst), times);
+}
+
 #[tokio::test]
 async fn a_long_connection_keeps_its_device_last_seen_current() {
     let fixture = Fixture::new().await;
     let mut active = fixture.authenticated(ConnectionKind::Control).await;
-    assert_eq!(fixture.hub.seen.load(Ordering::SeqCst), 1);
+    seen(&fixture, 1).await;
     // 75 seconds connected, never silent long enough to hit the heartbeat.
     for nonce in 0..3 {
         fixture.clock.advance(Duration::from_secs(25));
@@ -208,15 +222,7 @@ async fn a_long_connection_keeps_its_device_last_seen_current() {
             ServerFrame::Pong { nonce }
         );
     }
-    let deadline = std::time::Instant::now() + Duration::from_secs(5);
-    while fixture.hub.seen.load(Ordering::SeqCst) < 2 {
-        assert!(
-            std::time::Instant::now() < deadline,
-            "last seen was not refreshed"
-        );
-        tokio::time::sleep(Duration::from_millis(20)).await;
-    }
-    assert_eq!(fixture.hub.seen.load(Ordering::SeqCst), 2);
+    seen(&fixture, 2).await;
     drop(active);
     fixture.stop().await;
 }
@@ -417,6 +423,7 @@ async fn incompatible_hello_and_browser_origin_are_rejected() {
             client_nonce: URL_SAFE_NO_PAD.encode([3u8; 32]),
             client_version: "test".into(),
             channel: ConnectionKind::Control,
+            deflate: false,
         }))
         .await;
     assert!(

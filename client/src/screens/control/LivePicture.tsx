@@ -706,8 +706,7 @@ export function LivePicture({
         />
         {enabled && (
           <Button
-            icon={locked ? Lock : Unlock}
-            aria-pressed={locked}
+            icon={locked ? Unlock : Lock}
             onClick={() => {
               cancelLongPress();
               release();
@@ -715,7 +714,7 @@ export function LivePicture({
               setLocked((v) => !v);
             }}
           >
-            {locked ? "View locked" : "Lock view"}
+            {locked ? "Unlock view" : "Lock view"}
           </Button>
         )}
       </div>}
@@ -781,10 +780,9 @@ export function LivePicture({
             {mode === "touch" ? (
               <Button
                 disabled={!locked}
-                aria-pressed={rightNext}
                 onClick={() => setRightNext((v) => !v)}
               >
-                Right click
+                {rightNext ? "Cancel right click" : "Right-click next tap"}
               </Button>
             ) : (
               <>
@@ -803,13 +801,12 @@ export function LivePicture({
                 </Button>
                 <Button
                   disabled={!locked}
-                  aria-pressed={drag}
                   onClick={() => {
                     release();
                     setDrag((v) => !v);
                   }}
                 >
-                  {drag ? "End drag mode" : "Remote drag"}
+                  {drag ? "End drag mode" : "Start drag mode"}
                 </Button>
               </>
             )}

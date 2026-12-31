@@ -65,16 +65,18 @@ export function useImmersive(on: boolean): void {
   }, [shown, on]);
 }
 
+/** `starting`: its first message is on its way, so it has no task yet. */
+export type ShownChat = { taskId: string | null; starting?: boolean };
 /** Whether Talk's chat header is up, and which task it shows. While it is, its
  * activity row sums up the rail, and an open task is the whole screen. A Talk
  * still loading, or without a project, keeps the full shell. */
-export const ChatShown = createContext<Store<{ taskId: string | null } | null> | null>(null);
+export const ChatShown = createContext<Store<ShownChat | null> | null>(null);
 
-export function useChatShown(taskId: string | null): void {
+export function useChatShown(taskId: string | null, starting = false): void {
   const shown = useContext(ChatShown);
   useLayoutEffect(() => {
     if (!shown) return;
-    shown.set({ taskId });
+    shown.set({ taskId, starting });
     return () => shown.set(null);
-  }, [shown, taskId]);
+  }, [shown, taskId, starting]);
 }

@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! What an agent made goes a week after the person last looked at it; what
-//! the person kept or sent, and the pages they added, stay.
+//! the person kept or sent, what a chat was shown, and the pages they added,
+//! stay.
 use super::shown::{PNG, bound, person};
 use super::*;
 use crate::expiry::SHOWN_FOR;
@@ -215,6 +216,81 @@ async fn what_the_agent_made_goes_a_week_after_it_was_last_looked_at() {
     let seen: Vec<(String, protocol::time::Timestamp)> =
         f.hub.read(|r| r.entries("artifact_seen")).unwrap();
     assert!(seen.is_empty(), "{seen:?}");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn what_a_chat_was_shown_stays_until_a_week_after_it_is_archived() {
+    let f = Fixture::new().await;
+    let (chat, run, _) = bound(&f).await;
+    let put = |bytes: &'static [u8], task, role| {
+        let link = linked(task, run, role);
+        (f.hub).store_artifact(bytes, "image/png", link, Principal::System, None, None)
+    };
+    finished(&f, chat, run).await;
+    let began: Task = f.hub.read(|r| r.require("task", chat)).unwrap();
+    // One it started, whose pictures show in the chat too, and one of its own.
+    let started = Task {
+        task_id: TaskId::new(),
+        current_run: None,
+        from_chat: Some(chat),
+        ..began.clone()
+    };
+    let other = Task {
+        task_id: TaskId::new(),
+        from_chat: None,
+        ..started.clone()
+    };
+    f.hub
+        .write(|tx| {
+            let conversation = Task {
+                conversation: true,
+                ..began.clone()
+            };
+            tx.put("task", chat, &conversation)?;
+            tx.put("task", started.task_id, &started)?;
+            tx.put("task", other.task_id, &other)
+        })
+        .unwrap();
+    let shown = put(b"in the chat", chat, ArtifactRole::Shown)
+        .await
+        .unwrap();
+    let copied = put(b"by its task", started.task_id, ArtifactRole::Shown)
+        .await
+        .unwrap();
+    let elsewhere = put(b"elsewhere", other.task_id, ArtifactRole::Shown)
+        .await
+        .unwrap();
+    // The agent only looked at this one itself.
+    let screenshot = put(b"screenshot", chat, ArtifactRole::Observation)
+        .await
+        .unwrap();
+    let left = || {
+        [&shown, &copied, &elsewhere, &screenshot].map(|meta| {
+            (f.hub
+                .read(|r| r.get::<ArtifactMeta>("artifact", meta.artifact_id)))
+            .unwrap()
+            .is_some()
+        })
+    };
+    // Nobody opens them, for months.
+    f.clock.advance(SHOWN_FOR * 12);
+    assert_eq!(f.hub.expire_shown().await.unwrap(), 2);
+    assert_eq!(left(), [true, true, false, false]);
+
+    f.hub
+        .write(|tx| {
+            let mut task: Task = tx.read().require("task", chat)?;
+            task.state = TaskState::Archived;
+            task.updated_at = ports::Clock::now(&*f.clock);
+            tx.put("task", chat, &task)
+        })
+        .unwrap();
+    f.clock.advance(SHOWN_FOR - DAY);
+    assert_eq!(f.hub.expire_shown().await.unwrap(), 0);
+    f.clock.advance(DAY);
+    assert_eq!(f.hub.expire_shown().await.unwrap(), 2);
+    assert_eq!(left(), [false; 4]);
     f.close().await;
 }
 
@@ -582,6 +658,7 @@ async fn expiry_scans_prompt_and_queue_collections_at_most_once() {
     let bundle = |artifact_id| {
         use protocol::annotation::{AnnotationBundle, AnnotationSource, SourceOrigin};
         Some(Box::new(AnnotationBundle {
+            feedback: None,
             bundle_id: AnnotationBundleId::new(),
             revision: 1,
             sources: vec![AnnotationSource {

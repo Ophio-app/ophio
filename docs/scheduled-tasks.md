@@ -260,8 +260,12 @@ it), and the next time runs as usual. The button is Next up's own resume:
 it needs the same tasks permission and starts whatever else is waiting in
 Next up too.
 
-Next up starts paused in a project you have just added, so a schedule there
-runs only once you have resumed it.
+In a project you have just added, Next up isn't paused, so a schedule there
+can run at its first time. On a computer that hasn't been updated yet, a new
+project's Next up starts paused, and its times are skipped until you resume it.
+Updating that computer to 0.5.0 resumes it too, so
+[pause any schedule you don't want to run](upgrading.md#work-that-may-start-after-updating)
+before you update.
 
 ## What a run is given
 

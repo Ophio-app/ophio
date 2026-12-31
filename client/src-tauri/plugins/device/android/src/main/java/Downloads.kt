@@ -12,10 +12,14 @@ import java.io.OutputStream
 import java.util.UUID
 
 internal class Downloads(private val context: Context) {
+    /** A file in the phone's Downloads, under the name Android gave it. */
+    class Saved(val uri: Uri, val name: String)
+
     private data class Pending(
         val uri: Uri,
         val stream: OutputStream,
-        val size: Long,
+        /** Null while the sender hasn't said how large the file is. */
+        val size: Long?,
         var written: Long = 0,
     )
 
@@ -60,14 +64,17 @@ internal class Downloads(private val context: Context) {
         if (Build.VERSION.SDK_INT < Build.VERSION_CODES.R) MediaStore.setIncludePending(uri)
         else uri
 
+    fun begin(name: String, mime: String, size: Long): String = start(name, mime, size)
+
+    /** Begins a file whose size may only be known once all of it has come. */
     @Synchronized
-    fun begin(name: String, mime: String, size: Long): String {
+    fun start(name: String, mime: String, size: Long?): String {
         require(
             name.isNotBlank() &&
                 name.length <= 255 &&
                 name.none { it == '/' || it == '\\' || it.code < 32 }
         )
-        require(size in 0..1024L * 1024 * 1024 && active.size < 4)
+        require((size == null || size in 0..MAX_SIZE) && active.size < 4)
         val id = UUID.randomUUID().toString()
         val values =
             ContentValues().apply {
@@ -100,7 +107,7 @@ internal class Downloads(private val context: Context) {
     @Synchronized
     fun write(id: String, bytes: ByteArray) {
         val p = active[id] ?: error("The download is no longer open.")
-        require(bytes.size <= 256 * 1024 && p.written + bytes.size <= p.size)
+        require(bytes.size <= MAX_CHUNK && p.written + bytes.size <= (p.size ?: MAX_SIZE))
         try {
             p.stream.write(bytes)
             p.written += bytes.size
@@ -110,10 +117,13 @@ internal class Downloads(private val context: Context) {
         }
     }
 
+    fun finish(id: String): String = "Downloads/${publish(id).name}"
+
+    /** Puts a whole file in Downloads, where other apps can see it. */
     @Synchronized
-    fun finish(id: String): String {
+    fun publish(id: String): Saved {
         val p = active[id] ?: error("The download is no longer open.")
-        check(p.written == p.size) { "The download is incomplete." }
+        check(p.size == null || p.written == p.size) { "The download is incomplete." }
         p.stream.flush()
         p.stream.close()
         val update = ContentValues().apply { put(MediaStore.Downloads.IS_PENDING, 0) }
@@ -124,7 +134,7 @@ internal class Downloads(private val context: Context) {
             context.contentResolver
                 .query(p.uri, arrayOf(MediaStore.Downloads.DISPLAY_NAME), null, null, null)
                 ?.use { if (it.moveToFirst()) it.getString(0) else null } ?: "Downloaded file"
-        return "Downloads/$name"
+        return Saved(p.uri, name)
     }
 
     @Synchronized
@@ -137,5 +147,10 @@ internal class Downloads(private val context: Context) {
             }
         }
         journal.edit().remove(id).commit()
+    }
+
+    companion object {
+        const val MAX_SIZE = 1024L * 1024 * 1024
+        const val MAX_CHUNK = 256 * 1024
     }
 }

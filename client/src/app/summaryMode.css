@@ -1,0 +1,36 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.summary-toggle {
+  display: inline-flex;
+  flex: none;
+  align-items: center;
+  justify-content: center;
+  min-height: var(--target);
+  gap: var(--s2);
+  padding-inline: var(--s1);
+  border-radius: var(--r-sm);
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  line-height: 1.25;
+  font-weight: 600;
+}
+.summary-toggle > span {
+  display: flex;
+  width: 2rem;
+  padding: 3px;
+  border-radius: 99px;
+  background: var(--ink-3);
+}
+.summary-toggle > span::after {
+  content: "";
+  width: 0.875rem;
+  height: 0.875rem;
+  border-radius: 50%;
+  background: var(--bg);
+}
+.summary-toggle[aria-checked="true"] > span {
+  background: var(--accent);
+  justify-content: flex-end;
+}
+.summary-toggle[aria-checked="true"] > span::after {
+  background: var(--on-accent);
+}

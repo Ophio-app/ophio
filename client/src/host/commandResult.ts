@@ -17,7 +17,8 @@ export async function commandResult(
 ): Promise<CommandResult | null> {
   if (receipt.error) throw new CommandError(receipt.error, null);
   if (receipt.result) return receipt.result;
-  return new Promise((resolve, reject) => {
+  const release = session.holdOpen();
+  return new Promise<CommandResult | null>((resolve, reject) => {
     let done = false;
     const unknown = () =>
       finish(undefined, {
@@ -78,7 +79,7 @@ export async function commandResult(
             if (!session.online) unknown();
           },
         );
-  });
+  }).finally(release);
 }
 
 /** Revoking this device ends its own connection, and the computer then refuses

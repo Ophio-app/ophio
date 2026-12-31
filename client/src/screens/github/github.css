@@ -181,10 +181,12 @@
 .github-pick > p {
   overflow-wrap: anywhere;
 }
+.chat-pr__text .status-mark { margin-inline-start: var(--s2); }
 .github-item__pills {
   display: flex;
-  flex-direction: column;
-  align-items: flex-end;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: flex-end;
   gap: var(--s1);
 }
 .github-focus {

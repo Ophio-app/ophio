@@ -35,6 +35,23 @@ pub struct AnnotationBundle {
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     #[ts(as = "Option<Vec<AttachedFile>>", optional)]
     pub files: Vec<AttachedFile>,
+    // A recording explicitly reviewed on the phone. Its sources are timed
+    // JPEGs, its speech is optional, and the movie follows the message.
+    // Omitted for ordinary annotations. Requires `recorded_feedback_v1`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub feedback: Option<RecordedFeedback>,
+}
+
+/// Reviewed recording metadata. The computer receives the movie separately.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[ts(export)]
+pub struct RecordedFeedback {
+    // A hash-checked MP4 upload declared by the sending device, not a path.
+    pub video_transfer: crate::ids::TransferId,
+    pub duration_ms: u32,
+    // Distinguishes a silent movie from speech the agent could not receive.
+    pub has_voice: bool,
 }
 
 /// Most files one message carries.

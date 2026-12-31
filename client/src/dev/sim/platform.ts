@@ -26,12 +26,14 @@ import type {
 } from "../../protocol/types";
 import { buildTileFrame } from "../../protocol/binary";
 import { base64UrlEncode, parsePairingLink } from "../../protocol/pairing";
+import { uuidv7 } from "../../protocol/ids";
 import { PAIRING_SCHEME } from "../../brand";
 import type {
   ControlLink,
   HostProfile,
   LinkEvent,
   LinkState,
+  Opening,
   MediaEvent,
   MediaLink,
   PairingResult,
@@ -44,6 +46,7 @@ import type {
   TerminalLink,
 } from "../../host/link";
 import { SimHost, allGrants } from "./host";
+import { briefItem } from "./brief";
 import { templateActionAllowed } from "./scheduleTemplates";
 import { readableCleanupRun } from "./cleanup";
 import { fixtureHandoff } from "./contribution";
@@ -53,10 +56,13 @@ import { controlDrills, SimControlTerminal, simulatedPreview } from "./control";
 import { refusedSide, type SideKind, type SideRefusal } from "./refuseSide";
 import { reportPhone } from "./reportPhone";
 import { simulatedDevice } from "./device";
+import { SimLive } from "./live";
 import { paintDesktop } from "./annotate";
 
+import { FEATURE, type Batch, type Line } from "../../diagnostics/trouble/delivery";
 import { simulatedLifecycle, secondProfile, thirdProfile } from "./lifecycle";
 import { otherProjects, otherWork, type OtherWork } from "./computers";
+import { seedWaiting } from "./waiting";
 
 type Sendable = Exclude<ClientFrame, { type: "hello" } | { type: "authenticate" }>;
 
@@ -72,6 +78,8 @@ const PROFILE: HostProfile = {
 
 /** Controls exposed on `window.__sim` for tests and hands-on failure drills. */
 export interface SimControls {
+  live?: SimLive;
+  trouble?: (Line & { device: string; received_at: number })[];
   reports: typeof reportPhone;
   lifecycle: ReturnType<typeof simulatedLifecycle>["controls"];
   device: ReturnType<typeof simulatedDevice>["controls"];
@@ -125,9 +133,18 @@ class SimControlLink implements ControlLink {
   #detach: (() => void) | null = null;
   #timers: ReturnType<typeof setTimeout>[] = [];
   #attempt = 0;
+  #opening: Opening | null = null;
 
   constructor(private readonly env: SimEnv) {
     env.links.add(this);
+  }
+
+  setOpening(opening: Opening | null): void {
+    this.#opening = opening;
+  }
+
+  check(): void {
+    if (this.#state.state === "offline" && !this.env.forcedOffline) this.connect();
   }
 
   connect(): void {
@@ -159,6 +176,9 @@ class SimControlLink implements ControlLink {
       this.#later(250, () => {
         this.#attempt = 0;
         const host = this.env.host;
+        // As the native link: only for the computer still in the same boot.
+        const opening = this.#opening?.bootEpoch === host.bootEpoch ? this.#opening : null;
+        this.#opening = null;
         // Online before announcing, so the session's first query can be sent.
         this.#state = { state: "online", since: Date.now() };
         this.#emit({
@@ -173,11 +193,16 @@ class SimControlLink implements ControlLink {
             host_id: host.host.host_id,
             device_id: fx.ids.device,
             grants: { ...this.env.grants },
-            capabilities: host.host.capabilities,
+            capabilities: __PERSONAL_BUILD__
+              ? { ...host.host.capabilities, features: [...host.host.capabilities.features, FEATURE] }
+              : host.host.capabilities,
             companion_version: "0.1.0-sim",
             journal_head: host.seq,
           },
+          opened: !!opening,
         });
+        // These left with the sign-in, so their way there costs nothing more.
+        for (const frame of opening?.frames ?? []) this.#handle(frame, 0);
       });
     });
   }
@@ -206,8 +231,21 @@ class SimControlLink implements ControlLink {
   }
 
   send(frame: Sendable): boolean {
+    return this.#handle(frame, this.env.latencyMs);
+  }
+
+  #handle(frame: Sendable, latencyMs: number): boolean {
     if (this.#state.state !== "online") return false;
     const host = this.env.host;
+    if (__PERSONAL_BUILD__ && (frame as { type: string }).type === "trouble_batch" && window.__sim) {
+      const { id, lines } = frame as unknown as Batch;
+      const received_at = Date.now();
+      const log = window.__sim.trouble ??= [];
+      for (const line of lines) log.push({ ...line, received_at, device: fx.ids.device });
+      if (log.length > 512) log.splice(0, log.length - 512);
+      this.#later(10, () => this.#frame({ type: "trouble_saved", id } as unknown as ServerFrame));
+      return true;
+    }
     switch (frame.type) {
       case "ping":
         this.#later(40, () => this.#frame({ type: "pong", nonce: frame.nonce }));
@@ -221,6 +259,7 @@ class SimControlLink implements ControlLink {
           if (f.type === "event" && f.event.type === "schedule_changed" && !this.env.grants.tasks) return;
           if (f.type === "event" && f.event.type === "attention_upserted" &&
             ((!accountItems && f.event.item.account_id) || (!digest && f.event.item.schedule_digest))) return;
+          if (frame.brief && f.type === "event" && f.event.type === "timeline_appended") f = { ...f, event: { ...f.event, item: briefItem(f.event.item) } };
           this.#frame(f.type === "event" && f.event.type === "run_upserted" && !this.env.grants.admin
             ? { ...f, event: { ...f.event, run: readableCleanupRun(f.event.run, this.env.grants) } }
             : f);
@@ -237,12 +276,12 @@ class SimControlLink implements ControlLink {
           ? null
           : Promise.reject({ code: "permission_denied", message: "This device or chat wasn’t given permission for that" });
         // When a phone cannot manage the computer, no run read gives it Clean-up item names.
-        const readsRun = query.kind === "snapshot" || query.kind === "run" || query.kind === "task" || query.kind === "task_history";
-        const read = () => query.kind === "schedule_templates" || query.kind === "star_prompt" || query.kind === "snapshot" || (readsRun && !this.env.grants.admin)
+        const readsRun = query.kind === "snapshot" || query.kind === "resume" || query.kind === "run" || query.kind === "task" || query.kind === "task_history";
+        const read = () => query.kind === "schedule_templates" || query.kind === "star_prompt" || query.kind === "snapshot" || query.kind === "resume" || (readsRun && !this.env.grants.admin)
           ? host.query(query, this.env.grants) : host.query(query);
         void (refused ?? read()).then(
-          (data) => this.#later(this.env.latencyMs + 60, () => this.#frame({ type: "query_result", query_id, result: { Ok: data } })),
-          (e) => this.#later(this.env.latencyMs + 60, () => this.#frame({ type: "query_result", query_id, result: { Err: e } })),
+          (data) => this.#later(latencyMs + 60, () => this.#frame({ type: "query_result", query_id, result: { Ok: data } })),
+          (e) => this.#later(latencyMs + 60, () => this.#frame({ type: "query_result", query_id, result: { Err: e } })),
         );
         return true;
       }
@@ -257,7 +296,7 @@ class SimControlLink implements ControlLink {
           this.#detach = null;
         }
         const body = frame.body;
-        const refusal = ["set_project_stage", "add_project", "remove_project", "update_project_defaults", "promote_one_off", "delete_one_off"].includes(body.command) && !this.env.grants.admin
+        const refusal = ["set_project_stage", "add_project", "create_project", "remove_project", "update_project_defaults", "promote_one_off", "delete_one_off"].includes(body.command) && !this.env.grants.admin
           ? "Project settings permission is required."
           : ["review_contribution", "prepare_contribution", "cancel_contribution"].includes(body.command) && !this.env.grants.admin
             ? "contribution_manage_required"
@@ -306,6 +345,7 @@ class SimControlLink implements ControlLink {
               // The computer closes this device's connections so it reconnects
               // under the new grants.
               this.env.grants = { ...host.devices.find((d) => d.device_id === PROFILE.deviceId)!.grants };
+              host.accessChangedAt = host.seq;
               this.env.loseAll("device grants changed; reconnect");
             }
           });
@@ -635,6 +675,7 @@ class SimTransferLink implements TransferLink {
     if (this.env.forcedOffline) return false;
     const host = this.env.host;
     switch (frame.type) {
+      case "feedback_part":
       case "upload": {
         const tr = host.transfers.find((t) => t.transfer_id === frame.transfer_id);
         if (!tr) {
@@ -774,10 +815,10 @@ class SimEnv {
   incompatible = false;
   grants: Grants = { ...allGrants };
   host: SimHost;
-  constructor(scheduleDigest = false) {
+  constructor(scheduleDigest = false, live = false) {
     const params = new URLSearchParams(location.search);
     this.host = new SimHost({ variant: parseHostVariant(params.get("host")), indicator: params.get("indicator") !== "missing",
-      cards: params.get("cards") === "1", checks: params.get("checks") === "1", scheduleDigest });
+      cards: params.get("cards") === "1", checks: params.get("checks") === "1", scheduleDigest, live });
   }
   links = new Set<SimControlLink>();
   forcedOffline = false;
@@ -810,7 +851,10 @@ function localNames(): Record<string, string> {
 
 export function createSimPlatform(): Platform {
   const params = new URLSearchParams(location.search);
-  const env = new SimEnv(params.get("schedule-digest") === "1");
+  const live = params.has("live") ? new SimLive() : undefined;
+  const env = new SimEnv(params.get("schedule-digest") === "1", !!live);
+  if (params.has("github-billing")) env.host.github.seedBillingPause();
+  if (params.has("waiting")) seedWaiting(env.host);
   reportPhone.detection = params.has("report-phone");
   reportPhone.capture = params.has("report-picture");
   if (params.has("report-crash")) env.host.reports.crash();
@@ -882,6 +926,7 @@ export function createSimPlatform(): Platform {
   const drills = controlDrills(() => env.host);
   const owner = simulatedOwner();
   const controls: SimControls = {
+    live,
     reports: reportPhone,
     pairing: owner.controls,
     stops: {
@@ -927,6 +972,7 @@ export function createSimPlatform(): Platform {
     },
     permissions(grants) {
       env.grants = { ...env.grants, ...grants };
+      env.host.accessChangedAt = env.host.seq;
       env.loseAll("Access grants changed");
       for (const l of env.links) l.connect();
     },
@@ -956,7 +1002,7 @@ export function createSimPlatform(): Platform {
       return handoffs().receive(packetJson, handoffJson)?.id ?? null;
     },
     restart() {
-      const next = new SimHost({ variant: env.host.variant, indicator: env.host.indicator, cards: env.host.cards, checks: env.host.checksDemo, scheduleDigest: env.host.scheduleDigestDemo });
+      const next = new SimHost({ variant: env.host.variant, indicator: env.host.indicator, cards: env.host.cards, checks: env.host.checksDemo, scheduleDigest: env.host.scheduleDigestDemo, live: !!live, bootEpoch: uuidv7(Date.now()) });
       next.terminals = [];
       env.host.dispose();
       env.host = next;
@@ -977,6 +1023,7 @@ export function createSimPlatform(): Platform {
     preview: (id, preview, _sourceUrl, changed) => simulatedPreview(environment(id), preview, changed),
     ...device.capabilities,
     ...lifecycle.capabilities,
+    liveMedia: live?.media,
     notify(notification) {
       // The demo shade already posts this alert, so don't post it again from
       // the app's live subscription to the same attention item.
@@ -1136,9 +1183,13 @@ function queryAllowed(g: Grants, q: Query): boolean {
     case "project_stages":
       return g.tasks || g.admin;
     case "snapshot":
+    case "resume":
     case "command_status":
       return true;
     case "task_timeline":
+    case "timeline_brief":
+    case "timeline_details":
+    case "timeline_messages":
     case "task_history":
     case "task":
     case "run":

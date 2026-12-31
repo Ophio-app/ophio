@@ -156,3 +156,67 @@ async fn revoke_and_idle_close_blocked_streams() {
         f.stop().await;
     }
 }
+/// A phone that changed networks opens its new control connection before the
+/// old one closes, and the old one may close late.
+#[tokio::test]
+async fn overlapping_controls_end_only_their_own_previews() {
+    for newer_closes_first in [false, true] {
+        let f = Fixture::new().await;
+        let mut links = Vec::new();
+        for _ in 0..2 {
+            let (link, id) = control(&f).await;
+            let (stream, server) = tokio::io::duplex(MAX_PREVIEW_CHUNK);
+            *f.hub.preview.lock().unwrap() = Some(stream);
+            let mut side = open(&f, &id).await;
+            assert!(matches!(
+                side.receive::<PreviewServerFrame>().await,
+                PreviewServerFrame::Opened { .. }
+            ));
+            links.push((link, side, server));
+        }
+        if newer_closes_first {
+            links.reverse();
+        }
+        let (mut last, mut last_side, mut last_server) = links.pop().unwrap();
+        let (first, mut first_side, mut first_server) = links.pop().unwrap();
+        drop(first);
+        assert!(matches!(
+            first_side.receive::<PreviewServerFrame>().await,
+            PreviewServerFrame::Closed {
+                reason: Some(PreviewCloseReason::ControlLost),
+                ..
+            }
+        ));
+        let mut bytes = [0; 4];
+        assert_eq!(first_server.read(&mut bytes).await.unwrap(), 0);
+        // Well past the first one's end, the other still carries both ways.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert_eq!(f.hub.disconnected.load(Ordering::SeqCst), 0);
+        last_side.binary(b"ping").await;
+        last_server.read_exact(&mut bytes).await.unwrap();
+        assert_eq!(&bytes, b"ping");
+        last_server.write_all(b"pong").await.unwrap();
+        assert!(last_side.message().await.is_binary());
+        last.send(&ClientFrame::Ping { nonce: 7 }).await;
+        assert!(matches!(
+            last.receive::<ServerFrame>().await,
+            ServerFrame::Pong { nonce: 7, .. }
+        ));
+        drop(last);
+        assert!(matches!(
+            last_side.receive::<PreviewServerFrame>().await,
+            PreviewServerFrame::Closed {
+                reason: Some(PreviewCloseReason::ControlLost),
+                ..
+            }
+        ));
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while f.hub.disconnected.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .unwrap();
+        f.stop().await;
+    }
+}

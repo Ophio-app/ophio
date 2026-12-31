@@ -62,6 +62,7 @@ function ReportDetails({ report }: { report: ReportSummary }) {
     void session.query({ kind: "report", report_id: report.report_id }).then(r => { if (alive) setDetail(r.detail ?? null); }).catch(e => { if (alive) setProblem(describeError(e, profile.name)); });
     return () => { alive = false; };
   }, [session, report.report_id, remote, bundle, status.state, profile.name]);
+  const waiting = local.queued.some(q => q.bundle.report_id === report.report_id) || status.state === "queued";
   const gone = withdrawn || status.state === "withdrawn";
   return <div className="report-stack">
     <h2>Report {report.reference}</h2><p>{reportAbout(report)}</p>
@@ -69,8 +70,8 @@ function ReportDetails({ report }: { report: ReportSummary }) {
       <p>{progressWords(status)}</p>
       {fixed && fixed !== build && <div className="settings-card report-stack">{offered?.offer?.version === fixed && <><p>Fixed in this update</p><AppUpdate found={offered} /></>}<p className="settings-meta">If the phone’s update isn’t offered yet, update Ophio on the computer with ophio update, then check Versions here.</p></div>}
       {report.questions.filter(q => !q.answer).map(q => <ReportQuestionCard key={q.question_id} reportId={report.report_id} question={q} />)}
-      <Button variant="quiet" aria-expanded={see} onClick={() => setSee(v => !v)}>See what was sent</Button>
-      {see && (bundle ? <BundleDescription bundle={bundle} /> : <p>The sent bundle isn’t available on this phone.</p>)}
+      <Button variant="quiet" aria-expanded={see} onClick={() => setSee(v => !v)}>{waiting ? "See what will be sent" : "See what was sent"}</Button>
+      {see && (bundle ? <BundleDescription bundle={bundle} /> : <p>{waiting ? "What will be sent isn’t available on this phone." : "What was sent isn’t available on this phone."}</p>)}
       <Button variant="quiet" onClick={() => setConfirm(true)}>Withdraw</Button>
     </>}
     <details><summary>Status history</summary><ol>{report.history.map((h, i) => <li key={`${h.at}-${i}`}><p>{progressWords(h.status)}</p><time dateTime={new Date(h.at).toISOString()}>{new Date(h.at).toLocaleString()}</time></li>)}</ol></details>
@@ -78,6 +79,6 @@ function ReportDetails({ report }: { report: ReportSummary }) {
     <Sheet open={confirm} title={`Withdraw report ${report.reference}?`} onClose={() => setConfirm(false)} footer={<Button variant="primary" onClick={() => {
       setConfirm(false);
       void reports.withdraw(report.report_id).then(() => { setWithdrawn(true); void remote.refresh(); }).catch(e => setProblem(describeError(e, profile.name)));
-    }}>Withdraw report</Button>}><p>Any copy sent to the project is deleted with its attachments. Its reference stays here.</p></Sheet>
+    }}>Withdraw report</Button>}><p>{waiting ? "It hasn’t been sent yet, so it won’t be. " : "The copy that was sent is deleted, with its attachments. "}Its reference stays here.</p></Sheet>
   </div>;
 }

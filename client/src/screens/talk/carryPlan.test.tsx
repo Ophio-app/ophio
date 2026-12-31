@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { openHow, showFull } from "../../dev/sim/showFull";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../../app/context";
@@ -63,7 +64,7 @@ it("offers and carries run 1's proposal after a textless follow-up, naming its s
   append(proposal);
   view(<Composer project={project} task={task} run={latest} harness={harness} agent={null} />);
   await tick();
-  fireEvent.click(screen.getByRole("button", { name: "Continue this task" }));
+  openHow();
   fireEvent.click(screen.getByRole("button", { name: /^Carry out this plan/ }));
   await tick();
   const route = app.ui.route();
@@ -193,6 +194,7 @@ it("quotes a carried plan in the receipt as Chat does, and never markers a perso
   const route: Route = { screen: "receipt", taskId: task.task_id };
   view(<Receipt route={route} />, route);
   await tick(900);
+  showFull();
   const [recorded, earlier, markers, ...more] = [...document.querySelectorAll<HTMLElement>(".receipt-request")];
   expect(more).toHaveLength(0);
   for (const [row, message] of [[recorded!, words], [earlier!, "Go ahead."]] as const) {
@@ -209,7 +211,7 @@ it("does not offer carry-out when no run supplied plan text", async () => {
   const { task, project, latest, harness } = setup();
   view(<Composer project={project} task={task} run={latest} harness={harness} agent={null} />);
   await tick();
-  fireEvent.click(screen.getByRole("button", { name: "Continue this task" }));
+  openHow();
   expect(screen.queryByRole("button", { name: /^Carry out this plan/ })).toBeNull();
   expect(findCarryPlan(task, app.session.state.get())).toBeNull();
 });
@@ -222,7 +224,7 @@ it("does not offer carry-out for a finished Find, whose findings become issues a
   view(<><Transcript task={task} agent="Codex" /><Composer project={project} task={task} run={latest} harness={harness} agent={null} /></>);
   await tick();
   expect(screen.queryByRole("group", { name: "Plan next steps" })).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: "Continue this task" }));
+  openHow();
   expect(screen.queryByRole("button", { name: /^Carry out this plan/ })).toBeNull();
   expect(findCarryPlan(task, app.session.state.get())).toBeNull();
 });
@@ -268,12 +270,12 @@ it.each(["intent", "draft", "task"])("clears a carry-out notice when the %s chan
   const mounted = view(<Composer project={project} task={task} run={latest} harness={harness} agent={null} />);
   await tick();
   vi.spyOn(app.session, "loadTimeline").mockRejectedValue(new Error("Couldn’t load this plan."));
-  fireEvent.click(screen.getByRole("button", { name: "Continue this task" }));
+  openHow();
   fireEvent.click(screen.getByRole("button", { name: /^Carry out this plan/ }));
   await tick();
   expect(screen.getByText("Couldn’t load this plan.")).toBeTruthy();
   if (change === "intent") {
-    fireEvent.click(screen.getByRole("button", { name: "Continue this task" }));
+    openHow();
     fireEvent.click(screen.getByRole("radio", { name: /^Start a new task/ }));
   } else if (change === "draft") {
     fireEvent.change(screen.getByRole("textbox"), { target: { value: "Different request" } });
@@ -291,7 +293,7 @@ it.each(["resolve", "reject"])("ignores a late plan load %s after the draft chan
   let resolve!: () => void;
   let reject!: (error: Error) => void;
   vi.spyOn(app.session, "loadTimeline").mockImplementation(() => new Promise<void>((yes, no) => { resolve = yes; reject = no; }));
-  fireEvent.click(screen.getByRole("button", { name: "Continue this task" }));
+  openHow();
   fireEvent.click(screen.getByRole("button", { name: /^Carry out this plan/ }));
   fireEvent.change(screen.getByRole("textbox"), { target: { value: "Different request" } });
   await act(async () => { if (result === "resolve") resolve(); else reject(new Error("Late error")); });
@@ -306,11 +308,13 @@ it("puts carry-out beside the finished plan and asks for changes in Continue", a
   view(<><Transcript task={task} agent="Codex" /><Composer project={project} task={task} run={latest} harness={harness} agent={null} /></>);
   await tick();
   expect(screen.getByRole("group", { name: "Plan next steps" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "Continue this task" }));
+  openHow();
   fireEvent.click(screen.getByRole("radio", { name: /^Start a new task/ }));
   fireEvent.click(screen.getByRole("button", { name: "Ask for changes" }));
   expect(screen.getByRole("textbox")).toBe(document.activeElement);
-  expect(screen.getByRole("button", { name: "Continue this task" })).toBeTruthy();
+  openHow();
+  expect(screen.getByRole("radio", { name: /^Continue this task/ }).getAttribute("aria-checked")).toBe("true");
+  fireEvent.click(within(screen.getByRole("dialog", { name: "How to send" })).getByRole("button", { name: "Close" }));
   fireEvent.click(screen.getByRole("button", { name: "Carry out this plan" }));
   await tick();
   expect(app.ui.route()).toMatchObject({ screen: "review", intent: "carry_out_plan" });
@@ -355,11 +359,11 @@ it("does not revive an old error after switching intent away and back", async ()
   await tick();
   let reject!: (error: Error) => void;
   vi.spyOn(app.session, "loadTimeline").mockImplementation(() => new Promise<void>((_, no) => { reject = no; }));
-  fireEvent.click(screen.getByRole("button", { name: "Continue this task" }));
+  openHow();
   fireEvent.click(screen.getByRole("button", { name: /^Carry out this plan/ }));
-  fireEvent.click(screen.getByRole("button", { name: "Continue this task" }));
+  openHow();
   fireEvent.click(screen.getByRole("radio", { name: /^Start a new task/ }));
-  fireEvent.click(screen.getByRole("button", { name: /^Start a new task/ }));
+  openHow();
   fireEvent.click(screen.getByRole("radio", { name: /^Continue this task/ }));
   await act(async () => reject(new Error("Old error")));
   expect(screen.queryByText("Old error")).toBeNull();

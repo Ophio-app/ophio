@@ -2106,6 +2106,7 @@ fn write_cleanup_review(f: &Fixture, run_id: RunId) -> u64 {
         .write(|tx| {
             let mut run: Run = tx.read().require("run", run_id)?;
             run.outcome.as_mut().unwrap().report = Some(RunReport {
+                question_options: Vec::new(),
                 status: ReportStatus::NeedsYou,
                 questions: vec![],
                 remaining: vec![],

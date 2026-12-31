@@ -1154,3 +1154,6 @@ async fn an_agent_event_that_changes_a_chat_takes_a_new_revision() {
     f.finish();
     f.close().await;
 }
+
+#[path = "chat_resume_tests.rs"]
+mod resume;

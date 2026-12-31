@@ -32,8 +32,9 @@ export function switchLabel(task: Task): string {
   return task.conversation ? "Turn into a task" : "Switch to Work";
 }
 
-/** The chip beside the composer's other choices. */
-export function SwitchToWorkChip({ task, className = "composer__chip composer__opt composer__switch" }: { task: Task; className?: string }) {
+/** The switch for `task`: whether it is offered now, whether a tap would go
+ * through, and the tap. */
+export function useSwitchToWork(task: Task) {
   const { session, profile } = useApp();
   const switches = useHost((s) => switchesToWork(s.capabilities));
   const canWork = useHost((s) => s.grants?.tasks === true);
@@ -41,7 +42,6 @@ export function SwitchToWorkChip({ task, className = "composer__chip composer__o
   const project = useHost((s) => s.projects[task.project_id]?.name ?? "the project");
   const online = useLink().state === "online";
   const [busy, setBusy] = useState(false);
-  if (!offersSwitch(task, switches)) return null;
   const go = async () => {
     setBusy(true);
     try {
@@ -55,8 +55,16 @@ export function SwitchToWorkChip({ task, className = "composer__chip composer__o
       setBusy(false);
     }
   };
+  return { offered: offersSwitch(task, switches), can: !busy && online && canWork, go };
+}
+
+/** The chip beside the composer's other choices, for a task. A chat's is in
+ * its ⋯, so the message box keeps to the message. */
+export function SwitchToWorkChip({ task, className = "composer__chip composer__opt composer__switch" }: { task: Task; className?: string }) {
+  const { offered, can, go } = useSwitchToWork(task);
+  if (!offered) return null;
   return (
-    <Chip icon={Hammer} className={className} disabled={busy || !online || !canWork} onClick={() => void go()}
+    <Chip icon={Hammer} className={className} disabled={!can} onClick={() => void go()}
       title={task.conversation ? "Becomes a task in Work mode, in the same session" : "Carries on in Work mode, in the same session"}>
       {switchLabel(task)}
     </Chip>

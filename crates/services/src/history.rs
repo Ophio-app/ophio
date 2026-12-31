@@ -354,6 +354,13 @@ pub(crate) fn fill(
     }
     // Every approval carried so far is pending.
     let pending = std::mem::take(&mut carried.approvals);
+    // A burst of plans must never crowd a live task or an approval out
+    // of the frame. Fit them after both, before adding older records.
+    let progress: Vec<_> = carried
+        .tasks
+        .iter_mut()
+        .map(|t| t.progress.take())
+        .collect();
     let mut used = size(snapshot).saturating_add(weight(&carried));
     if reads_withheld {
         (carried.approvals, snapshot.withheld_approvals) =
@@ -373,6 +380,15 @@ pub(crate) fn fill(
             .into());
         }
         carried.approvals = pending;
+    }
+    for (task, progress) in carried.tasks.iter_mut().zip(progress) {
+        if let Some(progress) = progress {
+            let bytes = size(&progress).saturating_add(r#","progress":"#.len());
+            if used.saturating_add(bytes) <= SNAPSHOT_BYTES {
+                task.progress = Some(progress);
+                used += bytes;
+            }
+        }
     }
     let mut before = None;
     while let Some(task) = r.history_snapshot_task(before)? {
@@ -439,6 +455,16 @@ pub(crate) fn always(r: &store::Read<'_>, g: &Grants) -> store::Result<Snapshot>
         older_tasks: None,
         withheld_approvals: Vec::new(),
     })
+}
+
+/// A library root as a phone resuming holds it. The files a limited root
+/// reaches, hundreds of paths for an agent's folder, are this computer's to
+/// check. A phone asks only whether the root is limited, which an empty list
+/// still says.
+pub(crate) fn limited(root: &mut library::LibraryRoot) {
+    if let Some(only) = &mut root.only {
+        only.clear();
+    }
 }
 
 /// Refuses what a person just asked for when it leaves live tasks or any
@@ -535,6 +561,10 @@ pub(crate) fn live_weight(r: &store::Read<'_>) -> store::Result<usize> {
             .map(|a| size(&a).saturating_add(1))
             .max()
             .map_or(room, |bytes| room.saturating_add(bytes));
+    }
+    // Progress is optional in fill(), so it must not refuse a new task.
+    for task in &mut live.tasks {
+        task.progress = None;
     }
     Ok(weight(&live).saturating_add(room))
 }

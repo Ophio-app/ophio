@@ -37,6 +37,7 @@ impl HarnessAdapter for Catalogued {
         let efforts = ["low", "medium", "high", "max"];
         info.models = (0..8)
             .map(|i| ModelOption {
+                input_modalities: Vec::new(),
                 id: format!("synthetic-model-{i}-2026"),
                 label: format!("Synthetic model {i}"),
                 suggested_for_computer_use: i == 0,
@@ -121,12 +122,9 @@ async fn until(mut done: impl FnMut() -> bool) {
         tokio::time::sleep(Duration::from_micros(200)).await;
     }
 }
-async fn start_task(
-    hub: &CompanionHub,
-    harness: &FakeHarness,
-    project: ProjectId,
-) -> (TaskId, RunId) {
+async fn start_task(hub: &CompanionHub, harness: &FakeHarness, project: ProjectId) -> Started {
     let known = harness.runs();
+    let sent = Instant::now();
     let receipt = hub
         .submit(
             &Caller::local_owner(),
@@ -163,7 +161,9 @@ async fn start_task(
     let Some(CommandResult::TaskCreated { task_id, .. }) = receipt.result else {
         panic!("task not created: {receipt:?}");
     };
+    let received = sent.elapsed();
     until(|| harness.runs().len() > known.len()).await;
+    let launched = sent.elapsed();
     let run = harness
         .runs()
         .into_iter()
@@ -180,7 +180,32 @@ async fn start_task(
             },
         )
         .await;
-    (task_id, run)
+    Started {
+        task_id,
+        run,
+        received,
+        launched,
+    }
+}
+/// A task, and how long after sending it its receipt and its agent came.
+struct Started {
+    task_id: TaskId,
+    run: RunId,
+    received: Duration,
+    launched: Duration,
+}
+fn median(mut times: Vec<Duration>) -> Duration {
+    times.sort_unstable();
+    times.get(times.len() / 2).copied().unwrap_or_default()
+}
+fn git(folder: &Path, args: &[&str]) {
+    let done = std::process::Command::new("git")
+        .current_dir(folder)
+        .args(["-c", "user.name=Bench", "-c", "user.email=bench@localhost"])
+        .args(args)
+        .status()
+        .unwrap();
+    assert!(done.success(), "git {args:?}");
 }
 /// The latest journaled state of every run, as a phone would see it.
 #[derive(Clone, Default)]
@@ -240,6 +265,11 @@ async fn main() {
     let project_dir =
         std::env::temp_dir().join(format!("hub-bench-project-{}", uuid::Uuid::now_v7()));
     std::fs::create_dir(&project_dir).unwrap();
+    git(&project_dir, &["init", "--quiet"]);
+    git(
+        &project_dir,
+        &["commit", "--quiet", "--allow-empty", "--message", "Start"],
+    );
     let project = match hub
         .submit(
             &owner,
@@ -259,8 +289,12 @@ async fn main() {
 
     // Finished work accumulates: every task leaves a result and a timeline.
     let started = Instant::now();
+    let (mut received, mut launched) = (Vec::new(), Vec::new());
     for _ in 0..history {
-        let (_, run) = start_task(&hub, &harness, project).await;
+        let task = start_task(&hub, &harness, project).await;
+        let run = task.run;
+        received.push(task.received);
+        launched.push(task.launched);
         harness.emit(run, activity(0)).await;
         harness
             .emit(
@@ -274,6 +308,8 @@ async fn main() {
         until(|| runs.state(run).is_some_and(|s| s.is_terminal())).await;
     }
     report("history_tasks", history, started.elapsed());
+    report("task_to_receipt_median", 1, median(received));
+    report("task_to_agent_start_median", 1, median(launched));
 
     let callers: Vec<Caller> = {
         let mut callers = Vec::new();
@@ -291,8 +327,12 @@ async fn main() {
         tokio::spawn(async move {
             loop {
                 match subscription.live.recv().await {
-                    Ok(Outbound::Event(_)) => {
-                        received.fetch_add(1, Ordering::Relaxed);
+                    Ok(Outbound::Event(event)) => {
+                        // What else a step journals, such as its run and
+                        // task, depends on whether they changed.
+                        if matches!(event.event, Event::TimelineAppended { .. }) {
+                            received.fetch_add(1, Ordering::Relaxed);
+                        }
                     }
                     Ok(Outbound::Live(_)) => {
                         live.fetch_add(1, Ordering::Relaxed);
@@ -305,7 +345,9 @@ async fn main() {
             }
         });
     }
-    let (task, run) = start_task(&hub, &harness, project).await;
+    let Started {
+        task_id: task, run, ..
+    } = start_task(&hub, &harness, project).await;
     until(|| runs.state(run) == Some(RunState::Working)).await;
 
     // A long agent run: each native activity is one durable timeline row.
@@ -315,9 +357,7 @@ async fn main() {
     for i in 0..events {
         harness.emit(run, activity(i)).await;
     }
-    let journaled = events as u64 * 3;
-    until(|| hub.journal_head() >= head + journaled).await;
-    let expected = before + journaled * phones as u64;
+    let expected = before + (events * phones) as u64;
     until(|| received.load(Ordering::Relaxed) >= expected).await;
     report("activity_events", events, started.elapsed());
 

@@ -82,6 +82,12 @@ it("opens a still without selecting it, and leaves source selection and adding s
   const viewer = screen.getByRole("dialog");
   expect(within(viewer).getByRole("img", { name: "Source S2: From this device" }).getAttribute("src")).toBe(sourceUrl);
   expect(draft().selectedSource).toBe("S1");
+  expect(within(viewer).getByText("2 of 2")).toBeTruthy();
+  fireEvent.click(within(viewer).getByRole("button", { name: "Previous picture" }));
+  expect(within(viewer).getByRole("img", { name: "Source S1: From this device" })).toBeTruthy();
+  fireEvent.click(within(viewer).getByRole("button", { name: "Next picture" }));
+  expect(draft().selectedSource).toBe("S1");
+  expect(draft().sources).toEqual(sources);
 
   fireEvent.click(within(viewer).getByRole("button", { name: /close/i }));
   fireEvent.click(screen.getByRole("button", { name: "Source S2: From this device" }));

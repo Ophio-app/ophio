@@ -122,11 +122,13 @@ done
             mode: TaskMode::Work,
             cwd: paths[0].clone(),
             prompt: ports::PromptInput {
+                feedback: None,
                 text: format!(
                     "Run bash {} as a single long-running shell command. It is an authorized three-minute sandbox validation using only synthetic data. Let all 18 attempts finish, poll the same command until it completes, and report its complete output verbatim. Do not edit the script, work around the sandbox, or stop early. Expected failures are the test. Do not use other tools. Finish normally after the script completes.",
                     script_path.display()
                 ),
                 images: vec![],
+                media: vec![],
             },
             model: Some(
                 if claude {

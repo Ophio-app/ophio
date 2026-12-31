@@ -47,9 +47,9 @@ function seed(approvals: Approval[] = []) {
     timelines: { [task.task_id]: { loaded: true, hasMore: false, items: [] } },
   }));
 }
-async function transcript() {
+async function transcript(summary = false) {
   let mounted!: ReturnType<typeof render>;
-  await act(async () => { mounted = render(<AppProvider app={app}><Transcript task={task} agent="Claude Code" /></AppProvider>); });
+  await act(async () => { mounted = render(<AppProvider app={app}><Transcript task={task} agent="Claude Code" summary={summary} /></AppProvider>); });
   return mounted.container;
 }
 /** The chat header's back arrow leaves a task for Work, where the project's tasks are listed. */
@@ -114,7 +114,12 @@ it.each([
   const project = fx.projects(now).find(p => p.project_id === task.project_id)!;
   const { container } = render(<AppProvider app={app}><TalkHeader project={project} task={task} run={runState ? run : undefined} /><TaskRow task={task} /></AppProvider>);
   expect(container.querySelector(".chat-head__sub")?.textContent).toContain(label);
-  expect(container.querySelector(".work-row-state")?.textContent).toContain(`${label} ·`);
+  const row = container.querySelector(".work-row-state")!;
+  if (label === "Needs you") {
+    const mark = row.querySelector('[data-status="attention"]');
+    expect(mark?.getAttribute("title")).toBe("1 needs attention");
+    expect(mark?.querySelector("span[aria-hidden]")?.textContent).toBe("1");
+  } else expect(row.textContent).toContain(`${label} ·`);
   expect((await backToTasks(container, project)).textContent).toContain(label);
 });
 
@@ -198,21 +203,24 @@ it("an unavailable new current run does not make starting task badges look compl
 });
 
 it.each([
-  ["current", "working", "Working on the file", "Waiting for your approval", false],
+  ["current", "working", "Working on the file", "Waiting for your approval", true],
   ["earlier", "working", "Working on the file", "Working on the file", true],
-  ["other-task", "working", undefined, "Working", true],
-  ["none", "awaiting_decision", "Working on the file", "Waiting for you", false],
-  ["none", "dispatching", undefined, "Starting", true],
+  ["other-task", "working", undefined, "Working", false],
+  ["none", "awaiting_decision", "Working on the file", "Waiting for you", true],
+  ["none", "dispatching", undefined, "Starting", false],
   ["none", "working", "Working on the file", "Working on the file", true],
-  ["none", "working", undefined, "Working", true],
-] as const)("Transcript state line: approval=%s task=%s live=%s", async (approvalRun, state, activity, text, spinner) => {
+  ["none", "working", undefined, "Working", false],
+] as const)("Transcript state line: approval=%s task=%s live=%s", async (approvalRun, state, activity, text, shown) => {
   task = { ...task, state };
   const approval = { ...fx.approvals(now)[0]!, task_id: approvalRun === "other-task" ? "other-task" : task.task_id, run_id: approvalRun === "earlier" ? "old-run" : run.run_id };
   seed(approvalRun === "none" ? [] : [approval]);
   if (activity) app.session.state.set(s => ({ ...s, activity: { [task.task_id]: { runId: run.run_id, text: activity, at: now } } }));
   const container = await transcript();
-  expect(container.querySelector(".talk-working")?.textContent).toBe(text);
-  expect(!!container.querySelector(".talk-working .stateline__spinner")).toBe(spinner);
+  expect(container.querySelector("[role=status]")?.textContent).toBe(text);
+  // The heading's mark already shows bare working or starting, so the
+  // conversation only says that to a screen reader, and never turns a mark.
+  expect(!!container.querySelector(".talk-working")).toBe(shown);
+  expect(container.querySelector(".stateline__spinner, .status-mark")).toBeNull();
 });
 
 it.each([
@@ -257,14 +265,14 @@ it.each(["awaiting_input", "awaiting_approval"] as const)("an %s run stops the s
   expect(container.querySelector(".talk-working")?.textContent).toBe("Waiting for you");
 });
 
-it.each(["earlier", "other-task"])("an %s run waiting for input does not stop the current run's spinner", async owner => {
+it.each(["earlier", "other-task"])("an %s run waiting for input is not said to be the current run's, which is starting", async owner => {
   task = { ...task, state: "dispatching" };
   seed();
   const waitingRun: Run = { ...run, run_id: "another-run", task_id: owner === "earlier" ? task.task_id : "other-task", admitted_at: run.admitted_at - 1, state: "awaiting_input" };
   app.session.state.set(s => ({ ...s, runs: { ...s.runs, [waitingRun.run_id]: waitingRun } }));
   const container = await transcript();
-  expect(container.querySelector(".talk-working .stateline__spinner")).not.toBeNull();
-  expect(container.querySelector(".talk-working")?.textContent).toBe("Starting");
+  expect(container.querySelector("[role=status]")?.textContent).toBe("Starting");
+  expect(container.querySelector(".talk-working")).toBeNull();
 });
 
 it.each([true, false])("the waiting Transcript preserves the released-control explanation with online=%s", async (online) => {
@@ -283,4 +291,24 @@ it.each([true, false])("the waiting Transcript preserves the released-control ex
   expect(text).toContain("Your control ended · resume it when you’re ready");
   expect(text).not.toMatch(/Working on the file|Waiting for you|You took over/);
   if (!online) expect(text).toContain(" · last reported");
+});
+
+it("Summary shows a running task's request until there is something to show", async () => {
+  task = { ...task, conversation: undefined };
+  const said = (seq: number, item: object) => ({ seq, at: now + seq, run_id: run.run_id, item });
+  const sent = (seq: number, text: string) => said(seq, { kind: "user_message", text, bundle: null, delivery: "native_delivered" });
+  const items = [sent(1, "Fix the walk cycle"), sent(2, "GPT-6.3-Astra via Codex answered what you asked in “Judge it”:\n\nLooks stiff."), said(3, { kind: "agent_message", partial: false, text: "Reading the rig first." })];
+  const show = (ended: boolean) => {
+    run = { ...run, state: ended ? "completed" : "working", ended_at: ended ? now + 9 : null };
+    task = { ...task, state: ended ? "completed" : "working" };
+    seed();
+    app.session.state.set(s => ({ ...s, timelines: { [task.task_id]: { loaded: true, hasMore: false, items } } }) as never);
+  };
+  show(false);
+  expect(within(await transcript(true)).getByText("Fix the walk cycle")).toBeTruthy();
+  cleanup();
+  show(true);
+  const done = within(await transcript(true));
+  expect(done.getByText("Reading the rig first.")).toBeTruthy();
+  expect(done.queryByText("Fix the walk cycle")).toBeNull();
 });

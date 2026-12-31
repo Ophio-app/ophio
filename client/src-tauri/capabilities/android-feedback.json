@@ -1,0 +1,14 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "android-feedback",
+  "description": "Only the packaged main interface on Android may request recording or review its private files.",
+  "platforms": ["android"],
+  "windows": ["main"],
+  "permissions": [
+    "allow-feedback-record",
+    "allow-feedback-stop",
+    "allow-feedback-play",
+    "allow-feedback-read",
+    "allow-feedback-discard"
+  ]
+}

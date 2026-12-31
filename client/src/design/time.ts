@@ -29,12 +29,21 @@ export function spokenAge(ms: number): string {
   return unit(Math.floor(ms / DAY), "day");
 }
 
+/** Making a formatter takes far longer than using one, and a list shows a time
+ * on every row. Made again when the phone's own time zone moves. */
+let formats: { offset: number; time: Intl.DateTimeFormat; day: Intl.DateTimeFormat } | undefined;
+
 /** Wall-clock time, e.g. "14:07", with the date when it is not today. */
 export function clockTime(at: number, now = Date.now()): string {
-  const d = new Date(at);
-  const sameDay = new Date(now).toDateString() === d.toDateString();
-  const time = d.toLocaleTimeString(undefined, { hour: "2-digit", minute: "2-digit" });
-  return sameDay ? time : `${d.toLocaleDateString(undefined, { month: "short", day: "numeric" })}, ${time}`;
+  const d = new Date(at), today = new Date(now);
+  const offset = today.getTimezoneOffset();
+  if (formats?.offset !== offset) formats = {
+    offset,
+    time: new Intl.DateTimeFormat(undefined, { hour: "2-digit", minute: "2-digit" }),
+    day: new Intl.DateTimeFormat(undefined, { month: "short", day: "numeric" }),
+  };
+  const time = formats.time.format(d);
+  return today.toDateString() === d.toDateString() ? time : `${formats.day.format(d)}, ${time}`;
 }
 
 export function duration(ms: number): string {
@@ -87,4 +96,11 @@ function subscribe(l: () => void): () => void {
 /** Current time, refreshed every second while any component is watching and the app is shown. */
 export function useNow(): number {
   return useSyncExternalStore(subscribe, () => now, () => now);
+}
+
+/** What `words` makes of the current time. The component renders again only
+ * when that changes, not every second. */
+export function useNowWords(words: (now: number) => string): string {
+  const get = () => words(now);
+  return useSyncExternalStore(subscribe, get, get);
 }

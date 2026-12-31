@@ -15,4 +15,11 @@ account_items?: boolean,
 /**
  * The client can open a morning schedule digest.
  */
-schedule_digest?: boolean, };
+schedule_digest?: boolean, 
+/**
+ * Steps arrive as `Query::TimelineBrief` carries them, and what the
+ * client missed is caught up without the states in between: of each task
+ * and run, the first and the latest record. Every other event still
+ * arrives, in order. Part of `fast_load_v1`.
+ */
+brief?: boolean, };

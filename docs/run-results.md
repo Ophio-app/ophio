@@ -1,5 +1,63 @@
 # What a run's result records
 
+## Summary mode
+
+**Summary** is on by default. In a chat, it keeps the conversation and
+leaves out the running commentary. In a task, it opens on the current work
+instead of making you read through previous attempts. A pending approval
+comes first, with the request and the same **Allow** and **Reject** controls.
+If the agent needs an answer, reply where you see the question.
+
+You can still open pictures, videos, private previews and file links. For
+changed files and earlier runs, open **⋯** and tap **What happened in this
+conversation** in a chat, or **What happened in this task** in a task. Tap **Full reply** to read one long message, or switch **Summary** off
+in the same menu to see the full history, including tool calls. Until a
+running task has something to show, the page keeps what you asked. The phone remembers your choice separately
+for chats and tasks. A task and its results share the same switch.
+
+When a chat needs you, Summary shows one thing at a time with how many there
+are, such as "Question, 1 of 3": permissions first, then questions, work that
+didn't finish, and tasks the agent suggests. Each one leaves as you deal with
+it. **Skip** puts it off on this phone. A permission can't be skipped, because
+the agent is waiting for your answer, but **Later** shows you the others
+first. The one on screen stays there while it's open, even if something
+newer comes up. Work that failed stays until it's tried again, you write in
+the chat, or three days pass. Something only a task's own screen can settle
+gets a button that opens it.
+
+A task cut off because the computer restarted has one button, **Continue**,
+wherever you meet it: in Tasks, on its own screen, in Next up and in the chat
+it came from. The files it changed are still there. The agent goes back to its
+saved session, checks what is already done and carries on; writing it a message
+does the same. If that session can't be opened again, a new one starts with your
+original request. The button appears once Øphio knows the old run has stopped. Nothing continues until you say so. Meanwhile other work in that
+project that was going to start by itself waits in Next up, and you can still
+start any of it yourself.
+
+When other agents judge a goal's work, a card after the latest message shows
+their most recent round: each judge's score, whether it's satisfied, and what
+it said. Tap a judge to read all of it, with the scores behind the total.
+
+The phone uses the agent's report and excerpts from its own words. It doesn't
+send anything to another model, change the original conversation or shorten
+what the agent can read. Excerpts can miss context, especially in an unusual
+format. Open the original reply whenever the short version isn't enough.
+
+### Saving a file from a preview
+
+A download button on a private preview's page saves to the phone's
+**Downloads**. On iPhone it saves to the app's own folder in Files. A bar
+under the page shows how far along it is, with **Cancel**, then **Open** once
+it's saved. If the file can't be fetched, the bar says why and offers **Try
+again**. Closing the preview stops a download, so it asks first. If the page
+starts a download you didn't tap for, or a second one from the same tap, it
+asks before saving anything. One file can be up to 1 GB.
+
+On Android, a file the page makes only after you send it a form can't be
+saved yet. The bar says so.
+
+## What counts as finished
+
 When an agent's turn ends, Ophio keeps what came of it on the run: its
 summary, the files it changed, the checks it ran, what is still running or
 unknown, and the report the agent ends its last message with. Three facts are

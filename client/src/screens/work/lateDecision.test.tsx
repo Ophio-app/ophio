@@ -58,7 +58,7 @@ it("does not keep Accepted beside a request whose run ended before the decision 
   fireEvent.click(screen.getAllByRole("button", { name: "Allow" }).at(-1)!);
   await advance();
   act(() => window.__sim!.host.emit({ type: "approval_upserted", approval: { ...cancelled(), delivery: undefined, resolved_by: null } }));
-  const line = screen.getByText("Outcome unknown").closest(".stateline")!;
+  const line = screen.getByText("Outcome unknown", { selector: ".stateline *" }).closest(".stateline")!;
   expect(line.textContent).toContain("The run ended as this arrived; check what the agent did");
   expect(screen.queryByText("Arrived after the run ended; not applied")).toBeNull();
   expect(screen.queryByText(/Accepted by/)).toBeNull();
@@ -80,13 +80,13 @@ async function overtaken(stage: "failed" | "reconciliation_required", error: { c
 it("says a decision the computer could not hand on before the run ended was not applied", async () => {
   await overtaken("failed", { code: "expired", message: "Arrived after the run ended; not applied" });
   expect(screen.getByText("Arrived after the run ended; not applied").closest(".stateline")!.classList.contains("stateline--neutral")).toBe(true);
-  expect(screen.queryByText("Outcome unknown")).toBeNull();
+  expect(screen.queryByText("Outcome unknown", { selector: ".stateline *" })).toBeNull();
   expect(screen.queryByText(/Accepted by/)).toBeNull();
 });
 
 it("says a decision the agent took as its run ended may have been applied, not that it was not", async () => {
   await overtaken("reconciliation_required", { code: "outcome_unknown", message: "Reached the agent as its run ended; check what it did" });
-  const line = screen.getByText("Outcome unknown").closest(".stateline")!;
+  const line = screen.getByText("Outcome unknown", { selector: ".stateline *" }).closest(".stateline")!;
   expect(line.classList.contains("stateline--warn")).toBe(true);
   expect(line.textContent).toContain("Reached the agent as its run ended; check what it did");
   expect(screen.queryByText("Arrived after the run ended; not applied")).toBeNull();

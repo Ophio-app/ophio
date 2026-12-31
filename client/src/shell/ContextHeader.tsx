@@ -3,15 +3,17 @@
 // The compact context at the top of every destination root: which project,
 // which computer, and how current the picture is, and how many tasks run
 // while the safety rail steps aside. Pushed screens use ScreenBar instead,
-// which keeps the freshness dot and the count.
+// which keeps the connection mark and the count.
 
 import { SplitControl } from "../app/SplitControl";
 import { ArrowLeft, ChevronDown, KeyboardOff, Settings, X } from "lucide-react";
 import { useId, useState, type ReactNode } from "react";
 import { useApp, useHost, useLink, useUi } from "../app/context";
+import { useNeeds } from "../screens/work/needsYou";
 import { useStore } from "../state/store";
 import { IconButton } from "../design/Button";
-import { freshness } from "./freshness";
+import { connectionKind, freshness } from "./freshness";
+import { StatusMark } from "../design/StatusMark";
 import { hideKeyboard, useKeyboardOpen, useNarrowLayout } from "./keyboard";
 import { elsewhere, ProjectSheet } from "./ProjectSheet";
 import { StatusSheet } from "./StatusSheet";
@@ -25,7 +27,7 @@ import { useOnScreen, useRouteTab } from "./Screen";
 /** `heading` makes the project's name the screen's heading, for a root whose
  * subject is the project itself, so its body need not name it again.
  * `actions` go before Settings. A narrow bar (a small phone, or large text)
- * shows the status as its dot alone while the link is live, keeping the
+ * shows only the connection mark for a single computer, keeping the
  * project's name whole. `inert` shows it without taking taps, as while its
  * screen loads. */
 export function ContextHeader({ heading = false, actions, inert = false, conversations = false }: { heading?: boolean; actions?: ReactNode; inert?: boolean; conversations?: boolean }) {
@@ -48,7 +50,7 @@ export function ContextHeader({ heading = false, actions, inert = false, convers
   const project = useHost((s) => (projectId ? s.projects[projectId] : undefined));
   const [sheet, setSheet] = useState<"project" | null>(null);
   const kb = useKeyboardOpen();
-  const waiting = useHost((s) => elsewhere(s, projectId));
+  const waiting = useNeeds((s) => elsewhere(s, projectId));
   const narrow = useNarrowLayout();
 
   return (
@@ -100,17 +102,18 @@ export function StatusButton({ onOpen, compact, quiet }: { onOpen: () => void; c
   // detail it does not show says when that was.
   const f = freshness(link, caughtUp, null, 0, profile.name, unanswered);
   if (quiet && f.live) return null;
+  const kind = connectionKind(f.label);
   return (
     <button
       type="button"
-      className={`status status--${f.tone}${compact && f.live && !named ? " status--compact" : ""}${named ? " status--named" : ""}`}
+      className={`status${compact && !named ? " status--compact" : ""}${named ? " status--named" : ""}`}
       onClick={onOpen}
       aria-haspopup="dialog"
       aria-label={`${profile.name}: ${f.label}. Connection details`}
     >
-      <span className="status__dot" aria-hidden />
+      <StatusMark kind={kind ?? "failed"} label={f.label} />
       {named && <bdi className="status__name">{profile.name}</bdi>}
-      {(!compact || !f.live) && (!named || !f.live) && <span className="status__label">{f.label}</span>}
+      {!kind && !named && <span className="status__fault" aria-hidden>{f.label}</span>}
     </button>
   );
 }
@@ -122,8 +125,8 @@ export function StatusButton({ onOpen, compact, quiet }: { onOpen: () => void; c
  * screen opened from another still goes Back to it. The title is the
  * screen's h1 unless `heading` is off, for a body that has its own.
  */
-export function ScreenBar({ title, heading = true, subtitle, actions, onBack, backLabel, close = false, rail = false }: {
-  backLabel?: string; title: ReactNode; heading?: boolean; subtitle?: ReactNode; actions?: ReactNode; onBack?: () => void;
+export function ScreenBar({ title, heading = true, subtitle, actions, toolbar, onBack, backLabel, close = false, rail = false }: {
+  backLabel?: string; title: ReactNode; heading?: boolean; subtitle?: ReactNode; actions?: ReactNode; toolbar?: ReactNode; onBack?: () => void;
   close?: boolean;
   /** Show the running-tasks count while the rail is tucked. */
   rail?: boolean;
@@ -133,7 +136,7 @@ export function ScreenBar({ title, heading = true, subtitle, actions, onBack, ba
   const kb = useKeyboardOpen();
   const open = useRailOpen();
   return (
-    <header className={`bar${close ? " bar--close" : ""}`}>
+    <header className={`bar${close ? " bar--close" : ""}${toolbar ? " bar--toolbar" : ""}`}>
       <IconButton icon={close ? X : ArrowLeft} label={backLabel ?? (close ? "Close" : "Back")} onClick={onBack ?? (() => ui.back())} />
       <div className="bar__titles">
         {heading ? <h1 className="bar__title">{title}</h1> : <p className="bar__title">{title}</p>}
@@ -146,6 +149,7 @@ export function ScreenBar({ title, heading = true, subtitle, actions, onBack, ba
         {rail && <RailCount open={open} />}
         <StatusButton compact onOpen={() => setStatus(true)} />
       </div>
+      {toolbar && <div className="bar__tools">{toolbar}</div>}
       <StatusSheet open={status} onClose={() => setStatus(false)} />
     </header>
   );

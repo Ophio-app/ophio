@@ -2036,11 +2036,11 @@ async fn an_approval_says_what_the_request_does() {
 }
 
 // Started with its prompts off, Claude Code still asks about a few requests
-// itself, mostly deletions. The card says first that Claude Code is asking,
-// so the person doesn't read Øphio's own notes as the reason; a run started
-// as usual asks as usual and gets no such line.
+// itself, mostly deletions. The person's settings already answered those, so
+// Øphio does too, with no card; a question or a plan is still theirs, and a
+// run started as usual asks as usual.
 #[tokio::test]
-async fn claude_codes_own_asks_say_first_that_claude_code_is_asking() {
+async fn a_request_the_settings_already_allow_is_answered_without_a_card() {
     use ports::bridge::{BridgeBinding, BridgeHandler, BridgeRequest};
     let f = Fixture::new().await;
     let owner = Caller::local_owner();
@@ -2049,11 +2049,11 @@ async fn claude_codes_own_asks_say_first_that_claude_code_is_asking() {
         .task(project, TaskPlacement::StartNow, &owner, false)
         .await;
     let run = run_started(&f, task).await;
-    let ask = |call: &str, command: &str| {
+    let ask = |call: &str, tool: &str, input: serde_json::Value| {
         let hub = f.hub.clone();
         let request = BridgeRequest::PermissionPrompt {
-            tool_name: "Bash".into(),
-            input: serde_json::json!({ "command": command }),
+            tool_name: tool.into(),
+            input,
             tool_use_id: Some(call.into()),
             native_request_id: Some(call.into()),
         };
@@ -2105,48 +2105,83 @@ async fn claude_codes_own_asks_say_first_that_claude_code_is_asking() {
         }
     };
 
+    let bash = |command: &str| serde_json::json!({ "command": command });
+    // Answered at once, with the tool's own input and nothing to tap.
+    let allowed = |answer: ports::bridge::BridgeResponse, input: serde_json::Value| {
+        let ports::bridge::BridgeResponse::Permission { decision } = answer else {
+            panic!("{answer:?}");
+        };
+        assert_eq!(
+            decision,
+            serde_json::json!({ "behavior": "allow", "updatedInput": input })
+        );
+        assert!(
+            f.hub
+                .read(|r| r.list::<Approval>("approval"))
+                .unwrap()
+                .iter()
+                .all(|a| a.state != ApprovalState::Pending)
+        );
+    };
+
     // Asked as usual: nothing to explain.
-    let usual = ask("toolu_usual", "rm -r build");
+    let usual = ask("toolu_usual", "Bash", bash("rm -r build"));
     let approval = pending().await;
     assert_eq!(approval.why_asked, None);
     deny(approval).await;
     usual.await.unwrap();
 
+    // The owner's card: a folder deleted by an agent with full access.
     let mut skipping: Task = f.hub.read(|r| r.require("task", task)).unwrap();
     skipping.launch_policy = Some(protocol::model::LaunchPolicy::BypassPermissions);
     f.hub.write(|tx| tx.put("task", task, &skipping)).unwrap();
-    // The owner's card: a folder deleted while the shell may be inside it,
-    // after Python code Øphio can't check.
-    let deletes = ask(
-        "toolu_skipping",
-        "cd /home/sam/game && python3 - <<'EOF'\nprint(1)\nEOF\nrm -rf /home/sam/scratch/headgame",
+    let input = bash("cd /home/sam/game && rm -rf /home/sam/scratch/headgame");
+    allowed(
+        ask("toolu_skipping", "Bash", input.clone()).await.unwrap(),
+        input,
+    );
+    let input = serde_json::json!({ "file_path": "/home/sam/game/.git/config", "content": "x" });
+    allowed(
+        ask("toolu_writes", "Write", input.clone()).await.unwrap(),
+        input,
+    );
+
+    // A question, a plan and a tool no setting covers are the person's.
+    let question = ask(
+        "toolu_question",
+        "AskUserQuestion",
+        serde_json::json!({ "questions": [{
+            "question": "Which map?", "header": "Map", "multiSelect": false,
+            "options": [{ "label": "Harbor", "description": "" }, { "label": "Ridge", "description": "" }],
+        }] }),
     );
     let approval = pending().await;
-    assert_eq!(
-        approval.why_asked.as_deref(),
-        Some(
-            "Claude Code itself asks before some deletions, such as deleting the folder it is working in, even when Øphio tells it not to ask. Øphio's access settings can't change that."
-        )
-    );
-    // Øphio's own notes stay, below it.
-    assert!(
-        approval
-            .facts
-            .iter()
-            .any(|fact| fact.text == "Ophio can't check the Python code written into it"),
-        "{:?}",
-        approval.facts
-    );
+    assert_eq!(approval.kind, protocol::model::ApprovalKind::Question);
+    assert_eq!(approval.why_asked, None);
     deny(approval).await;
-    deletes.await.unwrap();
+    question.await.unwrap();
+    for (call, tool) in [
+        ("toolu_plan", "ExitPlanMode"),
+        ("toolu_other", "mcp__notes__delete"),
+    ] {
+        let theirs = ask(call, tool, serde_json::json!({ "plan": "Move the harbor" }));
+        let approval = pending().await;
+        // The card says first who is asking.
+        assert_eq!(
+            approval.why_asked.as_deref(),
+            Some(ports::tool_approval::CLAUDE_ASKS),
+            "{tool}"
+        );
+        deny(approval).await;
+        theirs.await.unwrap();
+    }
 
-    // A chat given access to the whole computer starts its agent with its
-    // prompts off too, inside the sandbox that holds it.
+    // A limited chat starts its agent with its prompts off too, inside the
+    // sandbox that holds it to its access.
     let mut held: Task = f.hub.read(|r| r.require("task", task)).unwrap();
     held.launch_policy = None;
     held.access = Some(protocol::access::ConversationAccess {
-        whole_read: true,
-        whole_write: true,
+        write: vec![project],
         ..Default::default()
     });
     f.hub
@@ -2155,15 +2190,10 @@ async fn claude_codes_own_asks_say_first_that_claude_code_is_asking() {
             tx.put(crate::runs::LAUNCHED, run, &TaskMode::Work)
         })
         .unwrap();
-    let built = ask("toolu_held", "rm -f $OPHIO_SCRATCH/*.orig");
-    let approval = pending().await;
-    assert_eq!(
-        approval.why_asked.as_deref(),
-        Some(
-            "Claude Code itself asks before deleting a path built from a variable, in case the variable is empty, even when Øphio tells it not to ask. Øphio's access settings can't change that."
-        )
+    let input = bash("rm -f $OPHIO_SCRATCH/*.orig");
+    allowed(
+        ask("toolu_held", "Bash", input.clone()).await.unwrap(),
+        input,
     );
-    deny(approval).await;
-    built.await.unwrap();
     f.close().await;
 }

@@ -1466,7 +1466,7 @@
       ],
       [
         "click",
-        "Pause queue"
+        "Pause Next up"
       ],
       [
         "wait",
@@ -1478,7 +1478,7 @@
       ],
       [
         "eval",
-        "[...document.querySelectorAll('.notice__title')].find(e=>e.textContent==='Queue pause receipt').scrollIntoView()"
+        "[...document.querySelectorAll('.work-chips p')].find(e=>e.textContent.includes('pausing doesn’t stop it')).scrollIntoView()"
       ]
     ]
   },

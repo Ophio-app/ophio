@@ -4,21 +4,27 @@
 // reached through the app's own loopback port. Its web view never receives
 // Tauri scripts, page-accessible native message handlers or device credentials,
 // keeps nothing once closed, and loads nothing but that one port. Pictures the
-// person takes wait in the app's own files until the app has sent them.
+// person takes wait in the app's own files until the app has sent them, and
+// files the person saves go to the app's folder in Files (PreviewDownload).
 
 import Foundation
 import Tauri
 import UIKit
+import UIKit.UIGestureRecognizerSubclass
 import WebKit
 
 final class PreviewBrowser {
+  private let downloads: Downloads
   private let root: URL
   private let files = NSLock()
   private weak var open: PreviewController?
   private var active: String?
   private var opening = false
+  /// What was said of the connection before there was a screen to say it.
+  private var link = "open"
 
-  init() {
+  init(_ downloads: Downloads) {
+    self.downloads = downloads
     let support = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask)[0]
     var folder = support.appendingPathComponent("preview-pictures", isDirectory: true)
     try? FileManager.default.createDirectory(at: folder, withIntermediateDirectories: true)
@@ -46,6 +52,7 @@ final class PreviewBrowser {
       given: args.array("answers"))
     opening = true
     active = id
+    link = "open"
     // Everything but the preview's own port is refused before it's asked for.
     let rules = """
       [{"trigger":{"url-filter":".*"},"action":{"type":"block"}},
@@ -64,12 +71,16 @@ final class PreviewBrowser {
           if self.active == id { self.active = nil }
           return invoke.reject(failed)
         }
-        let controller = PreviewController(setup, rules: list, root: self.root, files: self.files) {
-          result in
+        let controller = PreviewController(
+          setup, rules: list, root: self.root, files: self.files, downloads: self.downloads
+        ) { result in
           if self.active == id { self.active = nil }
+          // It's gone from the screen, though an opened file may hold it a moment longer.
+          self.open = nil
           invoke.resolve(result)
         }
         self.open = controller
+        controller.linked(self.link)
         host.present(controller, animated: true)
       }
     }
@@ -81,6 +92,16 @@ final class PreviewBrowser {
       guard id == nil || id == self.active else { return }
       if self.opening { self.active = nil }
       self.open?.close()
+    }
+  }
+
+  /// Whether preview `id` reaches its page's server: "open", "reconnecting"
+  /// or "server_stopped".
+  func link(_ id: String, _ state: String) {
+    onMain {
+      guard id == self.active else { return }
+      self.link = state
+      self.open?.linked(state)
     }
   }
 
@@ -147,6 +168,43 @@ private final class PreviewLinkHandler: NSObject, WKScriptMessageHandler {
   }
 }
 
+/// Notices each touch on the page without taking part in it.
+private final class TouchWatch: UIGestureRecognizer {
+  private let began: () -> Void
+  private let ended: () -> Void
+  private var down: Set<UITouch> = []
+  /// Whether a finger is on the page.
+  var held: Bool { !down.isEmpty }
+
+  init(began: @escaping () -> Void, ended: @escaping () -> Void) {
+    self.began = began
+    self.ended = ended
+    super.init(target: nil, action: nil)
+    cancelsTouchesInView = false
+    delaysTouchesEnded = false
+  }
+
+  override func touchesBegan(_ touches: Set<UITouch>, with event: UIEvent) {
+    down.formUnion(touches)
+    began()
+  }
+
+  override func touchesEnded(_ touches: Set<UITouch>, with event: UIEvent) { lifted(touches) }
+
+  override func touchesCancelled(_ touches: Set<UITouch>, with event: UIEvent) { lifted(touches) }
+
+  private func lifted(_ touches: Set<UITouch>) {
+    down.subtract(touches)
+    ended()
+    if down.isEmpty { state = .failed }
+  }
+
+  override func reset() { down = [] }
+
+  /// The page's own scrolling and zooming must not hide the finger's lifting.
+  override func canBePrevented(by other: UIGestureRecognizer) -> Bool { false }
+}
+
 final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDelegate,
   UITextFieldDelegate
 {
@@ -179,12 +237,14 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
   }
 
   private static let leaves = "This link can’t open from the private preview."
+  private static let again = "Tap Close again to close the preview."
   private static let lost = "The preview connection was lost. Close and open it again."
 
   private let setup: Setup
   private let rules: WKContentRuleList
   private let root: URL
   private let files: NSLock
+  private let store: Downloads
   private let done: (JsonObject) -> Void
   private let palette = Palette.current
   private let questions: [Question]
@@ -195,10 +255,31 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
   private var finished = false
   private var appeared = false
   private var waiting = false
+  /// When the person last touched the page or pressed a key in it.
+  private var beganAt: UInt64?
+  /// The same, until a download has used it up.
+  private var touchedAt: UInt64?
+  /// Whether the person set off the main page's load, and the last inside it.
+  private var ledMain = false
+  private var ledInside = false
+  /// When a finger last left the page, and Close last asked for a second tap.
+  private var playedAt: UInt64?
+  private var warnedAt: UInt64?
+  /// Whether the page reaches its server, as `PreviewBrowser.link` has it.
+  private var link = "open"
+  private var rename: DispatchWorkItem?
+  /// What the page itself last asked for, and the same once it didn't load,
+  /// if asking again repeats nothing.
+  private var asked: URLRequest?
+  private var unloaded: URLRequest?
 
   private var web: WKWebView!
+  private var watch: TouchWatch!
+  private var saving: PreviewDownload!
+  private weak var stopping: UIAlertController?
   private let heading = UILabel()
   private let notice = UILabel()
+  private let hint = UIView()
   private let annotation = UIButton(type: .system)
   private let submit = UIButton(type: .system)
   private let asks = UILabel()
@@ -211,13 +292,14 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
   private var fields: [Int: UITextField] = [:]
 
   init(
-    _ setup: Setup, rules: WKContentRuleList, root: URL, files: NSLock,
+    _ setup: Setup, rules: WKContentRuleList, root: URL, files: NSLock, downloads: Downloads,
     done: @escaping (JsonObject) -> Void
   ) {
     self.setup = setup
     self.rules = rules
     self.root = root
     self.files = files
+    self.store = downloads
     self.done = done
     var questions: [Question] = []
     var answers: [Answer] = []
@@ -261,11 +343,20 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     config.allowsInlineMediaPlayback = true
     config.userContentController.add(rules)
     watchOutsideLinks(config.userContentController)
+    watchKeys(config.userContentController)
     web = WKWebView(frame: .zero, configuration: config)
     web.navigationDelegate = self
     web.uiDelegate = self
     web.allowsLinkPreview = false
     web.backgroundColor = palette.surface
+    watch = TouchWatch(began: { [weak self] in self?.touched() }, ended: { [weak self] in self?.played() })
+    web.addGestureRecognizer(watch)
+    saving = PreviewDownload(store, palette: palette, web: web, host: self) { [weak self] in
+      self?.allowed($0) == true
+    }
+    saving.tell = { [weak self] in self?.briefly($0) }
+    // Nothing is left to stop, and how it ended is worth seeing.
+    saving.ended = { [weak self] in self?.stopping?.dismiss(animated: true) }
 
     heading.text = "Opening preview…"
     heading.font = .preferredFont(forTextStyle: .body)
@@ -279,7 +370,7 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     notice.backgroundColor = palette.line
     notice.numberOfLines = 0
     notice.isHidden = true
-    let close = icon("xmark", "Close preview") { [weak self] in self?.close() }
+    let close = icon("xmark", "Close preview") { [weak self] in self?.closing() }
     var annotating = UIButton.Configuration.plain()
     annotating.title = "Annotate"
     annotating.baseForegroundColor = palette.accent
@@ -287,9 +378,7 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     annotation.isHidden = true
     annotation.addAction(
       UIAction { [weak self] _ in
-        guard let self = self else { return }
-        self.annotate = self.pictures.last?["id"] as? String
-        self.close()
+        self?.leave { self?.annotate = self?.pictures.last?["id"] as? String }
       }, for: .primaryActionTriggered)
     let picture = icon("camera", "Take picture") { [weak self] in self?.takePicture() }
     let options = icon("ellipsis.circle", "More preview options")
@@ -326,7 +415,7 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     stage.setContentCompressionResistancePriority(.init(1), for: .vertical)
     web.translatesAutoresizingMaskIntoConstraints = false
     stage.addSubview(web)
-    let content = UIStackView(arrangedSubviews: [bar, rule(), noticeBox, stage, asking()])
+    let content = UIStackView(arrangedSubviews: [bar, rule(), noticeBox, stage, saving.strip, asking()])
     content.axis = .vertical
     content.translatesAutoresizingMaskIntoConstraints = false
     view.addSubview(content)
@@ -346,6 +435,7 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
       web.trailingAnchor.constraint(equalTo: stage.trailingAnchor),
     ])
     if !questions.isEmpty { place(on: stage) }
+    guide(on: stage)
     refresh()
     web.load(URLRequest(url: setup.url))
   }
@@ -361,10 +451,74 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     if waiting { finish() }
   }
 
+  /// Close is easy to hit in the middle of a game, and closing one loses it.
+  private func closing() {
+    guard saving.running == nil, watch.held || Self.recent(playedAt, 0.6), !Self.recent(warnedAt, 3)
+    else { return leave() }
+    let warned = monotonicNanos()
+    warnedAt = warned
+    hint.isHidden = false
+    UIAccessibility.post(notification: .announcement, argument: Self.again)
+    DispatchQueue.main.asyncAfter(deadline: .now() + 3) { [weak self] in
+      if self?.warnedAt == warned { self?.hint.isHidden = true }
+    }
+  }
+
+  /// Says to tap Close again, over the page so that nothing under the
+  /// person's fingers moves.
+  private func guide(on stage: UIView) {
+    let words = UILabel()
+    words.text = Self.again
+    words.font = .preferredFont(forTextStyle: .subheadline)
+    words.adjustsFontForContentSizeCategory = true
+    words.textColor = palette.surface
+    words.numberOfLines = 0
+    words.textAlignment = .center
+    hint.backgroundColor = palette.ink
+    hint.layer.cornerRadius = 12
+    hint.isHidden = true
+    hint.isUserInteractionEnabled = false
+    hint.addSubview(words)
+    stage.addSubview(hint)
+    for view in [hint, words] { view.translatesAutoresizingMaskIntoConstraints = false }
+    NSLayoutConstraint.activate([
+      hint.topAnchor.constraint(equalTo: stage.topAnchor, constant: Self.inset),
+      hint.centerXAnchor.constraint(equalTo: stage.centerXAnchor),
+      hint.widthAnchor.constraint(lessThanOrEqualTo: stage.widthAnchor, constant: -2 * Self.inset),
+      words.topAnchor.constraint(equalTo: hint.topAnchor, constant: 10),
+      words.bottomAnchor.constraint(equalTo: hint.bottomAnchor, constant: -10),
+      words.leadingAnchor.constraint(equalTo: hint.leadingAnchor, constant: 16),
+      words.trailingAnchor.constraint(equalTo: hint.trailingAnchor, constant: -16),
+    ])
+  }
+
+  /// The person closes the preview, which stops a download: say so first.
+  /// `then` runs only if it does close.
+  private func leave(_ then: @escaping () -> Void = {}) {
+    guard !finished else { return }
+    guard let name = saving.running else {
+      then()
+      return close()
+    }
+    let alert = UIAlertController(
+      title: "Stop this download?",
+      message: "\(name) is still downloading. Closing the preview stops it.", preferredStyle: .alert)
+    alert.addAction(UIAlertAction(title: "Keep downloading", style: .cancel))
+    alert.addAction(
+      UIAlertAction(title: "Close and stop", style: .destructive) { [weak self] _ in
+        guard let self = self, !self.finished else { return }
+        then()
+        self.close()
+      })
+    stopping = alert
+    present(alert, animated: true)
+  }
+
   /// Closes the preview and answers the app; only the first call counts.
   func close() {
     guard !finished else { return }
     finished = true
+    saving?.drop()
     web?.stopLoading()
     web?.navigationDelegate = nil
     view.endEditing(true)
@@ -382,8 +536,9 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     WKContentRuleListStore.default().removeContentRuleList(forIdentifier: "preview-\(setup.port)") {
       _ in
     }
-    if presentingViewController != nil {
-      dismiss(animated: true) { self.done(result) }
+    if let host = presentingViewController {
+      // From the host, so a question or an opened file over the preview goes too.
+      host.dismiss(animated: true) { self.done(result) }
     } else {
       done(result)
     }
@@ -401,6 +556,55 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     case 0: return "Private preview"
     case 1: return "Picture saved"
     default: return "\(pictures.count) pictures saved"
+    }
+  }
+
+  /// Said in the bar, so the page under the person's fingers never moves for it.
+  private func named() -> String {
+    switch link {
+    case "reconnecting": return "Reconnecting…"
+    case "server_stopped": return "Server stopped"
+    default: return saved()
+    }
+  }
+
+  /// The page's connection changed. A page that loaded stays as it is; one
+  /// that didn't loads once it can.
+  func linked(_ state: String) {
+    guard link != state, !finished else { return }
+    link = state
+    rename?.cancel()
+    let rename = DispatchWorkItem { [weak self] in
+      guard let self = self, self.heading.text != self.named() else { return }
+      self.heading.text = self.named()
+      UIAccessibility.post(notification: .announcement, argument: self.named())
+    }
+    self.rename = rename
+    // Most breaks are over before anyone would notice them.
+    if state == "reconnecting" {
+      DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: rename)
+    } else {
+      rename.perform()
+    }
+    guard let request = unloaded else { return }
+    if state == "open" { web.load(request) } else { sayUnloaded(nil) }
+  }
+
+  /// The page itself didn't load.
+  private func missing(_ otherwise: String) {
+    unloaded = asked.flatMap { $0.httpMethod ?? "GET" == "GET" ? $0 : nil }
+    sayUnloaded(otherwise)
+  }
+
+  private func sayUnloaded(_ otherwise: String?) {
+    switch link {
+    case "reconnecting":
+      // A form isn't sent a second time.
+      say("The phone lost the computer. "
+        + (unloaded == nil ? "Close the preview and open it again." : "This page loads when it’s back."))
+    case "server_stopped":
+      say("This page’s server has stopped. Close the preview and tap Open to start it again.")
+    default: say(otherwise)
     }
   }
 
@@ -450,6 +654,57 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
       source: script, injectionTime: .atDocumentEnd, forMainFrameOnly: true, in: world))
   }
 
+  /// Keys never reach the app's own views, and VoiceOver's taps aren't touches,
+  /// so the page's frames report both, from the same world the page can't
+  /// reach. A click a script makes isn't trusted, so it doesn't count.
+  private func watchKeys(_ controller: WKUserContentController) {
+    let world = WKContentWorld.world(name: "OphioPreviewLinks")
+    controller.add(
+      PreviewLinkHandler { [weak self] message in
+        guard let self = self, message.webView === self.web else { return }
+        if message.body as? String == "click" { self.clicked() } else { self.touched() }
+      }, contentWorld: world, name: "touched")
+    let script = """
+      for (const kind of ['keydown', 'click']) window.addEventListener(kind, event => {
+        if (event.isTrusted && !event.repeat) window.webkit.messageHandlers.touched.postMessage(kind);
+      }, { capture: true, passive: true });
+      """
+    controller.addUserScript(WKUserScript(
+      source: script, injectionTime: .atDocumentStart, forMainFrameOnly: false, in: world))
+  }
+
+  /// A touch or a key press begins, and may start one download.
+  func touched() {
+    beganAt = monotonicNanos()
+    touchedAt = beganAt
+  }
+
+  /// A finger left the page.
+  func played() { playedAt = monotonicNanos() }
+
+  /// A click is the end of the touch or key that made it, not another one.
+  /// VoiceOver's comes without either.
+  func clicked() {
+    if !Self.recent(beganAt) { touchedAt = monotonicNanos() }
+  }
+
+  private static func recent(_ time: UInt64?, _ seconds: Double = 10) -> Bool {
+    time.map { Double(monotonicNanos() - $0) <= seconds * 1_000_000_000 } ?? false
+  }
+
+  /// A page may do as it's told; anything later it started by itself.
+  private var byPerson: Bool { Self.recent(touchedAt) }
+
+  /// One touch starts one download; anything more is the page's own doing.
+  private func spend(_ led: Bool) -> Bool {
+    if saving.running == nil {
+      touchedAt = nil
+      ledMain = false
+      ledInside = false
+    }
+    return led
+  }
+
   private func openOutsideLink(_ message: WKScriptMessage) {
     let origin = message.frameInfo.securityOrigin
     guard !finished, message.webView === web, message.frameInfo.isMainFrame,
@@ -491,7 +746,19 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
   ) {
     guard let url = action.request.url else { return decisionHandler(.cancel) }
     let main = action.targetFrame?.isMainFrame ?? true
-    if allowed(url, main: main) { return decisionHandler(.allow) }
+    if action.shouldPerformDownload {
+      // The file must be the preview's own, or one its page made.
+      guard allowed(url) || ["blob", "data"].contains(url.scheme ?? "") else {
+        briefly("This file isn’t part of the private preview, so it can’t be saved from here.")
+        return decisionHandler(.cancel)
+      }
+      return decisionHandler(saving.take(action.request, byPerson: spend(byPerson)) ? .download : .cancel)
+    }
+    if allowed(url, main: main) {
+      if main { asked = action.request }
+      if main { ledMain = byPerson } else { ledInside = byPerson }
+      return decisionHandler(.allow)
+    }
     if main { leaving() }
     decisionHandler(.cancel)
   }
@@ -504,21 +771,48 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
       if response.isForMainFrame { leaving() }
       return decisionHandler(.cancel)
     }
-    if response.isForMainFrame, let http = response.response as? HTTPURLResponse,
-      http.statusCode >= 400
-    {
-      say("The computer could not open this preview.")
+    let http = response.response as? HTTPURLResponse
+    let attached = http?.value(forHTTPHeaderField: "Content-Disposition")?
+      .trimmingCharacters(in: .whitespaces).lowercased().hasPrefix("attachment") == true
+    if attached || !response.canShowMIMEType {
+      let request = URLRequest(url: url)
+      // A slow answer to the person's own tap is still theirs.
+      let led = spend(byPerson || (response.isForMainFrame ? ledMain : ledInside))
+      if let http = http, http.statusCode >= 400 {
+        if led { saving.refused(request, http) }
+        return decisionHandler(.cancel)
+      }
+      return decisionHandler(saving.take(request, byPerson: led) ? .download : .cancel)
+    }
+    // The relay's own failure. Any other answer is the page's own server's,
+    // and shown as it is.
+    if response.isForMainFrame, http?.statusCode == 502 {
+      missing("The computer could not open this preview.")
     }
     decisionHandler(.allow)
   }
 
+  func webView(
+    _ webView: WKWebView, navigationAction action: WKNavigationAction, didBecome download: WKDownload
+  ) {
+    saving.began(download, from: action.request.url)
+  }
+
+  func webView(
+    _ webView: WKWebView, navigationResponse response: WKNavigationResponse,
+    didBecome download: WKDownload
+  ) {
+    saving.began(download, from: response.response.url)
+  }
+
   func webView(_ webView: WKWebView, didStartProvisionalNavigation navigation: WKNavigation!) {
     heading.text = "Opening preview…"
+    unloaded = nil
     say(nil)
   }
 
   func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
-    heading.text = saved()
+    heading.text = named()
   }
 
   func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
@@ -533,11 +827,11 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
   }
 
   private func failed(_ error: Error) {
-    heading.text = saved()
+    heading.text = named()
     let code = (error as NSError).code
     // A link the preview refused stops its load; that's said already.
     guard code != NSURLErrorCancelled, code != 102 else { return }
-    say(PreviewController.lost)
+    missing(PreviewController.lost)
   }
 
   /// A same-preview popup can reuse this view. Outside links never open here.
@@ -565,7 +859,7 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
         return self.say(cannot)
       }
       self.pictures.append(picture)
-      self.heading.text = self.saved()
+      self.heading.text = self.named()
       self.say(nil)
       self.annotation.isHidden = false
     }
@@ -630,10 +924,7 @@ final class PreviewController: UIViewController, WKNavigationDelegate, WKUIDeleg
     sending.baseForegroundColor = palette.surface
     submit.configuration = sending
     submit.addAction(
-      UIAction { [weak self] _ in
-        self?.submitted = true
-        self?.close()
-      }, for: .primaryActionTriggered)
+      UIAction { [weak self] _ in self?.leave { self?.submitted = true } }, for: .primaryActionTriggered)
     let top = UIStackView(arrangedSubviews: [minimize, asks, submit])
     top.alignment = .center
     top.spacing = 4

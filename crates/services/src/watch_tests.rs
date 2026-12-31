@@ -310,6 +310,36 @@ async fn an_unanswered_question_goes_back_to_the_agent_and_a_late_answer_follows
     f.close().await;
 }
 
+/// An answer the project had no room for all weekend still reaches the
+/// agent. One nobody could take in a week goes, and the task says so.
+#[tokio::test]
+async fn an_answer_is_kept_for_a_week() {
+    for (days, kept) in [(6, true), (8, false)] {
+        let f = Fixture::new().await;
+        let (_, task_id, _, approval_id) = asked(&f).await;
+        f.clock.advance(CARRY_ON_AFTER);
+        f.hub.carry_on_unanswered().await.unwrap();
+        let answer = Followup::answer(task_id, approval_id, "Use main.".into(), f.clock.now());
+        f.hub.write(|tx| answer.put(tx)).unwrap();
+        f.clock.advance(Duration::from_secs(days * 24 * 60 * 60));
+        f.hub.pass_on_followups().await.unwrap();
+        if kept {
+            until("the answer was passed on", || {
+                texts(&f).iter().any(|text| text.contains("Use main."))
+            })
+            .await;
+        }
+        let dropped = notes(&f, task_id)
+            .await
+            .iter()
+            .any(|n| n.contains("within a week, so it stopped trying"));
+        assert_eq!(dropped, !kept, "{days} days");
+        let left = f.hub.read(|r| r.entries::<Followup>(FOLLOWUP)).unwrap();
+        assert!(left.is_empty(), "{days} days");
+        f.close().await;
+    }
+}
+
 #[tokio::test]
 async fn delayed_repeated_questions_keep_each_answers_identity_and_header() {
     let f = Fixture::new().await;

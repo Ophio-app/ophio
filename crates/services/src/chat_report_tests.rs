@@ -23,6 +23,7 @@ async fn chat(f: &Fixture, work: Vec<NewWork>) -> (ProjectId, TaskId, RunId) {
 fn asking(summary: &str, asks: &str) -> RunOutcome {
     RunOutcome {
         report: Some(RunReport {
+            question_options: Vec::new(),
             scheduled: None,
             status: ReportStatus::NeedsYou,
             questions: vec![asks.into()],
@@ -168,12 +169,19 @@ async fn finished_work_is_reported_back_in_the_chat_in_a_read_only_turn_needs_yo
 
     // Its reply raises nothing of its own: the person was told as the work
     // ended. The chat is as it was.
-    f.hub.finish_run(report, RunState::Completed, None).unwrap();
+    f.hub
+        .finish_run(
+            report,
+            RunState::Completed,
+            Some(outcome(Some("The trial is ready."), vec![])),
+        )
+        .unwrap();
     let reply = attention(&f)
         .into_iter()
         .find(|a| a.run_id == Some(report))
         .expect("the reply is listed");
     assert!(reply.quiet, "{reply:?}");
+    assert_eq!(reply.body.as_deref(), Some("The trial is ready."));
     assert_eq!(current(&f, chat).state, TaskState::Completed);
     // The person's next turn doesn't hear it all again.
     let next = say(&f, chat, "Thanks").await;
@@ -423,6 +431,125 @@ async fn a_report_waits_for_work_still_going_unless_something_failed() {
         }
         f.close().await;
     }
+}
+
+/// One question has already prompted a report; two tasks are still going.
+async fn after_first_report(f: &Fixture) -> (TaskId, RunId, RunId, RunId) {
+    let work = vec![plan("First"), plan("Second"), plan("Last")];
+    let (project, chat, turn) = chat(f, work.clone()).await;
+    let (_, first) = started(f, card_start(project, chat, turn, 0, &work[0])).await;
+    let (_, second) = started(f, card_start(project, chat, turn, 1, &work[1])).await;
+    let (_, last) = started(f, card_start(project, chat, turn, 2, &work[2])).await;
+    f.hub
+        .finish_run(
+            first,
+            RunState::Completed,
+            Some(asking("Trial paused.", "Start the trial?")),
+        )
+        .unwrap();
+    due(f).await;
+    let report = current(f, chat).current_run.unwrap();
+    assert_ne!(report, turn);
+    assert!(prompt_of(f, report).await.contains("Start the trial?"));
+    launched(f, report).await;
+    event(f, report, ports::HarnessEvent::TurnStarted).await;
+    f.hub.finish_run(report, RunState::Completed, None).unwrap();
+    (chat, report, second, last)
+}
+
+#[tokio::test]
+async fn after_a_report_a_failure_waits_only_until_the_other_work_ends() {
+    let f = Fixture::new().await;
+    let (chat, report, second, last) = after_first_report(&f).await;
+    f.hub.finish_run(second, RunState::Failed, None).unwrap();
+    due(&f).await;
+    assert_eq!(current(&f, chat).current_run, Some(report));
+    assert!(waiting_report(&f, chat));
+
+    f.hub.finish_run(last, RunState::Completed, None).unwrap();
+    due(&f).await;
+    let next = current(&f, chat).current_run.unwrap();
+    assert_ne!(next, report);
+    let prompt = prompt_of(&f, next).await;
+    assert!(prompt.contains("“Second” failed."), "{prompt}");
+    assert!(prompt.contains("“Last” finished."), "{prompt}");
+    assert!(!prompt.contains("Start the trial?"), "{prompt}");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn after_a_report_another_question_waits_at_most_half_an_hour() {
+    let f = Fixture::new().await;
+    let (chat, report, second, _) = after_first_report(&f).await;
+    f.hub
+        .finish_run(
+            second,
+            RunState::Completed,
+            Some(asking("Limit needed.", "Which limit?")),
+        )
+        .unwrap();
+    f.clock.advance(Duration::from_secs(30 * 60 - 1));
+    f.hub.pass_on_followups().await.unwrap();
+    assert_eq!(current(&f, chat).current_run, Some(report));
+    assert!(waiting_report(&f, chat));
+    f.clock.advance(Duration::from_secs(1));
+    f.hub.pass_on_followups().await.unwrap();
+    let next = current(&f, chat).current_run.unwrap();
+    assert_ne!(next, report);
+    assert!(prompt_of(&f, next).await.contains("Which limit?"));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_turn_of_the_persons_after_a_report_makes_failures_urgent_again() {
+    let f = Fixture::new().await;
+    let (chat, _, second, _) = after_first_report(&f).await;
+    let turn = say(&f, chat, "Thanks").await;
+    launched(&f, turn).await;
+    event(&f, turn, ports::HarnessEvent::TurnStarted).await;
+    f.hub.finish_run(turn, RunState::Completed, None).unwrap();
+    f.hub.finish_run(second, RunState::Failed, None).unwrap();
+    due(&f).await;
+    let report = current(&f, chat).current_run.unwrap();
+    assert_ne!(report, turn);
+    assert!(prompt_of(&f, report).await.contains("“Second” failed."));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn both_report_prompts_avoid_repeating_news_and_duplicating_task_questions() {
+    let f = Fixture::new().await;
+    let w = plan("Pick a limit");
+    let (project, chat, turn) = chat(&f, vec![w.clone()]).await;
+    let (_, run) = started(&f, card_start(project, chat, turn, 0, &w)).await;
+    f.hub
+        .finish_run(
+            run,
+            RunState::Completed,
+            Some(asking("Limit needed.", "Which limit?")),
+        )
+        .unwrap();
+    let task = current(&f, chat);
+    let news = f.hub.read(|r| crate::chat_news::pending(r, chat)).unwrap();
+    for (report, budget) in [(true, 1102), (false, 727)] {
+        let (prompt, _) = f
+            .hub
+            .read(|r| crate::chat_report::told(r, &task, &news, report))
+            .unwrap()
+            .unwrap();
+        let (instructions, facts) = prompt.split_once("\n- ").unwrap();
+        assert!(instructions.chars().count() <= budget, "{instructions}");
+        assert!(facts.contains("«Which limit?»"), "{facts}");
+        for rule in [
+            "Report only changes",
+            "Never repeat earlier news or questions",
+            "Keep task questions out of ophio-outcome; list only your own",
+            "Ophio shows task questions with reply boxes below the report",
+        ] {
+            assert!(instructions.contains(rule), "{instructions}");
+        }
+    }
+    f.close().await;
 }
 
 #[tokio::test]

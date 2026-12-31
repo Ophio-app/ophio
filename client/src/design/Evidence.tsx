@@ -1,20 +1,16 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { ChevronRight, CircleCheck, CircleDashed, CircleHelp, CircleMinus, CircleX, Minus, type LucideIcon } from "lucide-react";
+import { ChevronRight } from "lucide-react";
+import { StatusMark, type StatusKind } from "./StatusMark";
 import type { ReactNode } from "react";
 import { Age } from "./Age";
 
 /** `unavailable`: out for now, as input while the computer is locked; nothing failed. */
 export type EvidenceStatus = "passed" | "failed" | "pending" | "not_run" | "unknown" | "unavailable" | "info";
 
-const ICON: Record<EvidenceStatus, LucideIcon> = {
-  passed: CircleCheck,
-  failed: CircleX,
-  pending: CircleDashed,
-  not_run: Minus,
-  unknown: CircleHelp,
-  unavailable: CircleMinus,
-  info: Minus,
+const MARK: Record<Exclude<EvidenceStatus, "info">, StatusKind> = {
+  passed: "done", failed: "failed", pending: "working", not_run: "skipped",
+  unknown: "unknown", unavailable: "inactive",
 };
 
 const WORD: Record<EvidenceStatus, string> = {
@@ -48,15 +44,11 @@ export function EvidenceRow({
   onOpen?: () => void;
   openLabel?: string;
 }) {
-  const Icon = ICON[status];
   const inner = (
     <>
-      <Icon className={`evidence__icon evidence__icon--${status}`} aria-hidden strokeWidth={2.1} />
+      {status !== "info" && <StatusMark kind={MARK[status]} label={WORD[status]} className={`evidence__icon evidence__icon--${status}`} />}
       <span className="evidence__text">
-        <span className="evidence__claim">
-          {WORD[status] && <span className="visually-hidden">{WORD[status]}: </span>}
-          {claim}
-        </span>
+        <span className="evidence__claim">{claim}</span>
         {(detail || source || at != null) && (
           <span className="evidence__meta">
             {detail && <span>{detail}</span>}
@@ -71,7 +63,6 @@ export function EvidenceRow({
           </details>
         )}
       </span>
-      {status !== "info" && <span className={`evidence__word evidence__word--${status}`}>{WORD[status]}</span>}
       {onOpen && <ChevronRight className="evidence__chevron" aria-hidden />}
     </>
   );

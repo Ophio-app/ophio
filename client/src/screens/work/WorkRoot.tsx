@@ -20,18 +20,24 @@ import { TextField } from "../../design/Field";
 import { ListRow, Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
 import type { Project, Task } from "../../protocol/types";
+import { leftRunning, reviewAttention, type HostState } from "../../state/projection";
 import { ChecklistRow, useShortScreen } from "../checklist/RequestChecklist";
 import { WaitingHandoffs } from "../contribute/Waiting";
 import { GithubDoors } from "../github/GithubDoors";
 import { NewWork } from "./NewWork";
 import { useArchive } from "./archive";
-import { attentionGroups } from "./attention";
-import { taskMatches } from "./logic";
+import { firstLine, HOLDER_TITLE, leftWords } from "../talk/intent";
+import { isPrNeed, prsNeedYou } from "./attention";
+import { helpersWorking, latestRun, taskMatches } from "./logic";
+import { NeedsYouSection } from "./NeedsYouSection";
+import { needsCount, needsYou, needsYouIn, useNeeds } from "./needsYou";
+import { ProblemReportsLine } from "./ProblemReports";
+import { QuestionsForYou } from "./QuestionsForYou";
 import { AttentionList, EarlierTasks, listedAttention, SeenRow, TaskRow } from "./shared";
 import { StageRow } from "./StageRow";
 import { ScheduledRow } from "./ScheduledRow";
 import { SetupChecksOffer } from "./SetupChecksOffer";
-import { SignInNeedsYou } from "../settings/SignInAgain";
+import { BillingNotices, ComputerNotices } from "./ComputerNotices";
 
 export interface WorkView {
   project: Project;
@@ -41,8 +47,10 @@ export interface WorkView {
   older: boolean;
   /** Running now, queued ones and ones listed under Needs you aside. */
   running: Task[];
-  /** Running ones listed under Needs you instead. */
-  runningNeedsYou: number;
+  /** The names of running ones listed under Needs you instead. */
+  waitingAbove: string[];
+  /** What a finished task left running, as a sentence. */
+  leftRunning: string | null;
   /** Tasks that haven't ended: running, waiting in Next up or on the person. */
   open: number;
   /** Tasks whose run ended without a known result, to check. */
@@ -72,14 +80,27 @@ export interface WorkView {
 
 type Part = "open" | "finished" | "archived";
 
-/** What Running says while it lists nothing. */
-function runningElsewhere(needsYou: number): string {
-  if (!needsYou) return "No task is running in this project.";
-  return needsYou === 1 ? "The task running here needs you, so it’s under Needs you." : `${needsYou} tasks running here need you, so they’re under Needs you.`;
+/** What an ended task listed elsewhere still has running, as a sentence. */
+export function stillLeft(s: Pick<HostState, "runs">, tasks: readonly Task[]): string | null {
+  const going = tasks.filter((t) => helpersWorking(t, latestRun(t, s.runs)) > 0);
+  if (!going.length) return null;
+  if (going.length > 1) return `Helpers from ${going.length} tasks are still running.`;
+  const words = leftWords(leftRunning(latestRun(going[0]!, s.runs)!), `“${firstLine(going[0]!.title, HOLDER_TITLE)}”`);
+  return `${words.Who} ${words.still}.`;
+}
+
+/** What Running says while it lists nothing: which tasks wait for the person
+ * instead, above, and what an ended one left going. One project's list names
+ * the project, since work in another can be going at the same time. */
+export function runningElsewhere(waiting: readonly string[], left: string | null = null, project?: string): string {
+  const first = left ?? `Nothing is running${project ? ` in ${project}` : ""} right now.`;
+  if (!waiting.length) return first;
+  return `${first} ${waiting.length === 1 ? `“${firstLine(waiting[0]!, HOLDER_TITLE)}” waits` : `${waiting.length} tasks wait`} for you above.`;
 }
 
 export function WorkRoot({ v }: { v: WorkView }) {
-  const { needs } = useCounts(v);
+  const id = v.project.project_id;
+  const needs = useNeeds((s) => needsCount(needsYouIn(s, id)) + needsYou(s).billing.length);
   // Opens on Open while anything is, here or waiting in another project.
   const [part, setPart] = useState<Part>(() => (needs || v.others.length || v.open || !v.finished.length ? "open" : "finished"));
   // A short screen has room for little above the fold: what agents ask right
@@ -87,8 +108,7 @@ export function WorkRoot({ v }: { v: WorkView }) {
   const short = useShortScreen();
   const checklist = short && <div className="group"><ChecklistRow project={v.project} /></div>;
   // A project with nothing yet still points to what waits in another.
-  if (!v.any) return <><NewWork project={v.project} checklist={!short} /><WaitingHandoffs /><SignInNeedsYou /><ReportNeedsYou /><OtherProjects v={v} />{checklist}{v.empty}<ProjectDoors v={v} bare /></>;
-  const id = v.project.project_id;
+  if (!v.any) return <><NewWork project={v.project} checklist={!short} /><WaitingHandoffs /><ComputerNotices /><ReportNeedsYou /><NeedsYouSection projectId={id} /><OtherProjects v={v} />{checklist}{v.empty}<ProjectDoors v={v} bare /></>;
   return (
     <>
       <NewWork project={v.project} checklist={!short} />
@@ -106,14 +126,15 @@ export function WorkRoot({ v }: { v: WorkView }) {
       {part === "open" ? (
         <div className="work-part">
           <WaitingHandoffs />
-          <SignInNeedsYou />
+          <ComputerNotices />
           <ReportNeedsYou />
-          {needs > 0 && <Section title="Needs you"><AttentionList projectId={id} lead /></Section>}
+          <NeedsYouSection projectId={id} />
           <OtherProjects v={v} />
+          <ProblemReportsLine />
           {checklist}
           <Section title="Running">
             {v.held}
-            {!v.running.length && !v.held && <p className="work-muted">{runningElsewhere(v.runningNeedsYou)}</p>}
+            {!v.running.length && !v.held && <p className="work-muted">{runningElsewhere(v.waitingAbove, v.leftRunning, v.project.name)}</p>}
             <div className="group">
               {v.running.map((t) => <TaskRow key={t.task_id} task={t} />)}
               <LiveAgents />
@@ -140,19 +161,31 @@ export function WorkRoot({ v }: { v: WorkView }) {
  * then Read. Each task has Archive, and each part its own Archive all. */
 function Finished({ v }: { v: WorkView }) {
   const id = v.project.project_id;
-  const unread = useHost((s) => [...new Set(listedAttention(s, id, true).flatMap((a) => a.task_id ?? []))].sort(), shallowEqual);
   // Each Unread task's results, which count as seen once its row has been
   // looked at: their notifications have done their job.
   const results = useHost((s) => {
     const by: Record<string, string> = {};
-    for (const a of listedAttention(s, id, true)) if (a.task_id) by[a.task_id] = by[a.task_id] ? `${by[a.task_id]} ${a.attention_id}` : a.attention_id;
+    for (const a of reviewAttention(s)) if (a.task_id && s.tasks[a.task_id]?.project_id === id) by[a.task_id] = by[a.task_id] ? `${by[a.task_id]} ${a.attention_id}` : a.attention_id;
     return by;
   }, shallowEqual);
   const archive = useArchive();
   const parts = [
-    { title: "Unread", tasks: v.finished.filter((t) => unread.includes(t.task_id)) },
-    { title: "Read", tasks: v.finished.filter((t) => !unread.includes(t.task_id)) },
+    { title: "Unread", tasks: v.finished.filter((t) => !!results[t.task_id]) },
+    { title: "Read", tasks: v.finished.filter((t) => !results[t.task_id]) },
   ];
+  // Several pull requests that need the person are one line that opens.
+  const waiting = useHost((s) => Object.fromEntries(reviewAttention(s)
+    .filter((a) => isPrNeed(a) && s.tasks[a.task_id!]?.project_id === id).map((a) => [a.task_id!, a.body ?? ""])), shallowEqual);
+  const stuck = v.finished.filter((t) => t.task_id in waiting);
+  const pulled = (t: Task) => stuck.length > 1 && t.task_id in waiting;
+  const row = (t: Task) => (
+    <SeenRow as="li" key={t.task_id} className="work-task-row" ids={results[t.task_id]?.split(" ") ?? NONE}>
+      <TaskRow task={t} why={waiting[t.task_id]} />
+      <IconButton icon={Archive} label={`Archive ${t.title}`} disabled={!archive.can}
+        onClick={() => archive.ask([t])} />
+      <SetupChecksOffer task={t} />
+    </SeenRow>
+  );
   return (
     <div className="work-part">
       <BriefRow brief={v.brief} />
@@ -163,14 +196,13 @@ function Finished({ v }: { v: WorkView }) {
             onClick={() => archive.ask(tasks)}>Archive all {tasks.length}</Button>
         )}>
           <ul className="group" role="list">
-            {tasks.map((t) => (
-              <SeenRow as="li" key={t.task_id} className="work-task-row" ids={results[t.task_id]?.split(" ") ?? NONE}>
-                <TaskRow task={t} />
-                <IconButton icon={Archive} label={`Archive ${t.title}`} disabled={!archive.can}
-                  onClick={() => archive.ask([t])} />
-                <SetupChecksOffer task={t} />
-              </SeenRow>
-            ))}
+            {tasks.some(pulled) && <li>
+              <details className="work-attention-group">
+                <summary>{prsNeedYou(tasks.filter(pulled).length)}</summary>
+                <ul role="list">{tasks.filter(pulled).map(row)}</ul>
+              </details>
+            </li>}
+            {tasks.filter((t) => !pulled(t)).map(row)}
           </ul>
         </Section>
       ))}
@@ -201,19 +233,16 @@ function Archived({ v }: { v: WorkView }) {
 /** Everything the project alerted about and nobody has looked at yet: what
  * waits for the person first, then, unless `results` is false, results to look at. */
 export function NeedsYouList({ projectId, results: withResults = true }: { projectId: string; results?: boolean }) {
-  const results = useHost((s) => withResults && listedAttention(s, projectId, true).length > 0);
+  const results = useNeeds((s) => withResults && listedAttention(s, projectId, true).length > 0);
+  const needs = useNeeds((s) => { const n = needsYouIn(s, projectId); return needsCount(n) + n.older.length + needsYou(s).billing.length; });
   return <>
+    <BillingNotices />
     <ReportNeedsYou />
-    <AttentionList projectId={projectId} lead />
-    {results && <Section title="To look at"><AttentionList projectId={projectId} review quiet /></Section>}
+    <AttentionList projectId={projectId} lead quiet />
+    <QuestionsForYou projectId={projectId} first />
+    {!needs && <p className="work-muted">Nothing needs you right now.</p>}
+    {results && <Section title="To look at"><AttentionList projectId={projectId} review quiet unfold={!needs} /></Section>}
   </>;
-}
-
-/** How many things need the person, as the list below groups them. */
-function useCounts(v: WorkView) {
-  const id = v.project.project_id;
-  const open = useHost((s) => listedAttention(s, id), shallowEqual);
-  return { needs: attentionGroups(open).length };
 }
 
 /** What happened since the person last looked, in a line that opens. */
@@ -226,7 +255,7 @@ function BriefRow({ brief }: { brief: WorkView["brief"] }) {
       {brief.since > 0 && <p className="work-caption">Last looked <Age at={brief.since} suffix=" ago" /></p>}
       {brief.gap && (
         <Notice tone="unknown">
-          Some events are no longer available. This brief covers the records the computer supplied.
+          You were away longer than the computer keeps every step, so this may leave something out. Each task still shows where it stands.
         </Notice>
       )}
     </details>
@@ -257,7 +286,7 @@ function inboxNote(v: WorkView) {
 /** Every agent at work on the computer, in any project, after this one's. */
 function LiveAgents() {
   const { ui } = useApp();
-  return <ListRow icon={Bot} title="Live agents" subtitle="Every agent working on this computer" chevron onClick={() => ui.push({ screen: "agents" })} />;
+  return <ListRow icon={Bot} title="Live agents" chevron onClick={() => ui.push({ screen: "agents" })} />;
 }
 
 /** Everything about the project that isn't today's work, behind one door

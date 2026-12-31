@@ -255,6 +255,15 @@ pub fn gh(args: Vec<OsString>) -> ExitCode {
         eprintln!("Øphio: {refusal}");
         return ExitCode::FAILURE;
     }
+    // Keep structured output and exit status exactly as gh produced them.
+    if std::env::var_os(ports::github::BILLING_ENV).as_deref() == Some("1".as_ref())
+        && matches!(
+            words.first().map(String::as_str),
+            Some("pr" | "run" | "api" | "status")
+        )
+    {
+        eprintln!("Øphio: {}", ports::github::BILLING_ADVICE);
+    }
     let Some(real) = std::env::var_os(REAL_GH_ENV).filter(|r| !r.is_empty()) else {
         eprintln!("Øphio: gh isn't installed on this computer.");
         return ExitCode::from(127);

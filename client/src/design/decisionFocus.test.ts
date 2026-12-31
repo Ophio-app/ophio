@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { afterEach, expect, it } from "vitest";
+import { afterEach, expect, it, vi } from "vitest";
 import { focusAfterDecision, OPEN_DECISION } from "./decisionFocus";
 
 afterEach(() => { document.body.replaceChildren(); });
@@ -64,4 +64,18 @@ it("leaves focus the person moved elsewhere while the decision was on its way", 
   elsewhere.focus();
   refocus();
   expect(document.activeElement).toBe(elsewhere);
+});
+
+it("keeps the list where it is for a tap, and shows a keyboard where it went", () => {
+  const el = screenWith("a", "b");
+  const focus = vi.spyOn(el("b"), "focus"), scroll = vi.fn();
+  el("b").scrollIntoView = scroll;
+  const visible = vi.spyOn(el("b"), "matches").mockReturnValue(false);
+  focusAfterDecision(el("a"))();
+  expect(focus).toHaveBeenCalledWith({ preventScroll: true });
+  expect(scroll).not.toHaveBeenCalled();
+  visible.mockReturnValue(true);
+  el("b").blur();
+  focusAfterDecision(el("a"))();
+  expect(scroll).toHaveBeenCalledWith({ block: "nearest" });
 });

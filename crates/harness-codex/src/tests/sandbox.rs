@@ -502,7 +502,7 @@ fn sandboxed_codex_disables_analytics_and_update_checks_only_for_that_run() {
         for sandboxed in [false, true] {
             spec.mode = mode;
             spec.sandbox = sandboxed.then(|| Arc::new(Tracked::default()) as Arc<dyn Sandbox>);
-            let args = arguments(&spec, None, false, None, &[]).unwrap();
+            let args = arguments(&spec, None, false, None, &[], false).unwrap();
             for value in [
                 "analytics.enabled=false",
                 "check_for_update_on_startup=false",

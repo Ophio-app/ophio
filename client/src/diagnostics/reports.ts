@@ -14,6 +14,7 @@ import { MAX_STATUS_IDS, REPORTS_FEATURE } from "./constants";
 import { pseudonym, reportSalt } from "./pseudonym";
 import { reportReference } from "./reference";
 import { SavedDiagnostics } from "./storage";
+import { observe } from "./trouble";
 import { trail, type PhoneTrail } from "./trail";
 
 export interface ReportDraft {
@@ -130,6 +131,7 @@ export class ReportService extends Store<ReportsState> {
       os: android ? `Android ${android[1]}` : ios ? `iOS ${ios[1]!.replace(/_/g, ".")}` : "", model: "", protocol: info?.protocol ?? { major: 1, minor: 0 } };
     // deviceName may be a person's chosen name; it is never used as a model.
     this.#crashes.build = this.#phone.build;
+    if (__PERSONAL_BUILD__ && info) observe(log => log.build(info.version, info.build));
   }
   #supported(session = this.#session): boolean { return !!session?.state.get().capabilities?.features.includes(REPORTS_FEATURE); }
   #reachable(session = this.#session): boolean { return this.#supported(session) && session?.link.get().state === "online"; }

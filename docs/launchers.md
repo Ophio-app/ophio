@@ -39,8 +39,8 @@ apart, below the others, and never started from. See
 
 ## Where the list comes from
 
-The computer's own files are the list. It is read when Library asks for it,
-and nothing of it is kept on the phone.
+The computer's own files are the list. It is read when Library or Chat asks for
+it, and the phone doesn't save it.
 
 | Kind | Source | Folder |
 | --- | --- | --- |

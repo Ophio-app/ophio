@@ -1,4 +1,10 @@
 /* SPDX-License-Identifier: Apache-2.0 */
+.settings-agent-heading {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: var(--s2);
+}
 .settings-agent-mark {
   display: inline-block;
   width: 1em;
@@ -117,7 +123,7 @@
 .settings-capabilities strong {
   font-weight: 550;
 }
-.settings-capabilities span {
+.settings-capabilities li > span {
   color: var(--ink-3);
 }
 /* Positioned so its screen-reader-only words sit, and scroll, with it. Without

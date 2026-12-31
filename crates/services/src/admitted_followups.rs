@@ -21,7 +21,7 @@ impl CompanionHub {
         task: &Task,
         text: &str,
         bundle: Option<&AnnotationBundle>,
-    ) -> store::Result<()> {
+    ) -> store::Result<u64> {
         let RunTrigger {
             command_id,
             started_by,
@@ -72,7 +72,8 @@ impl CompanionHub {
             state: DeliveryState::HostAccepted,
             undispatched: true,
         });
-        tx.put("message_delivery", id, &messages)
+        tx.put("message_delivery", id, &messages)?;
+        Ok(seq)
     }
 }
 

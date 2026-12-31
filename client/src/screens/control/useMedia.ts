@@ -83,7 +83,7 @@ const initial: Picture = {
 };
 
 export function useMedia(target: ControlTarget | undefined, visible: boolean) {
-  const { platform, profile } = useApp();
+  const { platform, profile, session } = useApp();
   const online = useLink().state === "online";
   const latest = useRef<Picture>(initial);
   const canvas = useMemo(carried, []);
@@ -115,6 +115,7 @@ export function useMedia(target: ControlTarget | undefined, visible: boolean) {
     if (!id || !visible || !online || !captureAllowed) return;
     update({ at: null, revision: null, error: null });
     const link = platform.media(profile.profileId);
+    const allowPark = session.holdOpen();
     const model = new TileModel();
     let disposed = false,
       busy = false,
@@ -379,6 +380,7 @@ export function useMedia(target: ControlTarget | undefined, visible: boolean) {
       unlisten();
       link.send({ type: "close" });
       link.close();
+      allowPark();
     };
   }, [
     id,
@@ -387,6 +389,7 @@ export function useMedia(target: ControlTarget | undefined, visible: boolean) {
     captureAllowed,
     platform,
     profile.profileId,
+    session,
     attempt,
   ]);
   useEffect(() => () => clearTimeout(settle.current), []);

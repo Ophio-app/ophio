@@ -57,7 +57,8 @@ it("pins what the task is watching, and Stop watching drops the wake without sta
   </RouteProvider></AppProvider>);
   const pins = view();
   const pin = screen.getByRole("group", { name: "Watching" });
-  expect(pin.textContent).toMatch(/^Watching · wakes it in 20 min/);
+  expect(pin.querySelector(".chat-watch__icon")).toBeTruthy();
+  expect(pin.textContent).toMatch(/^wakes it in 20 min/);
   expect(pin.textContent).not.toContain("the checks on PR #214");
   const runs = Object.keys(app.session.state.get().runs).length;
   await act(async () => fireEvent.click(screen.getByRole("button", { name: "Stop watching" })));
@@ -114,7 +115,7 @@ it("pins the agent's plain sentence for the person, never its own reminder", asy
   await tick();
   const pins = view();
   const pin = screen.getByRole("group", { name: "Watching" });
-  expect(pin.textContent).toMatch(/^Watching · It's waiting for the project update to finish · wakes it in \d+ min/);
+  expect(pin.textContent).toMatch(/^It's waiting for the project update to finish · wakes it in \d+ min/);
   expect(pin.textContent).not.toContain("job 731");
   pins.unmount();
 
@@ -124,7 +125,7 @@ it("pins the agent's plain sentence for the person, never its own reminder", asy
   await tick();
   view();
   const bare = screen.getByRole("group", { name: "Watching" });
-  expect(bare.textContent).toMatch(/^Watching · wakes it in \d+ min/);
+  expect(bare.textContent).toMatch(/^wakes it in \d+ min/);
   expect(bare.textContent).not.toContain("job 731");
 });
 

@@ -4,6 +4,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../../app/context";
 import { UiStore, type Route } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
+import { openHow } from "../../dev/sim/showFull";
 import { ids } from "../../dev/sim/scenario";
 import { HostSession } from "../../host/session";
 import { RouteProvider } from "../../shell/Screen";
@@ -124,7 +125,7 @@ it("labels a new task from a finished Codex conversation with its receiving agen
   const project = state.projects[task.project_id]!;
   freeWriter();
   view(<Composer project={project} task={task} run={state.runs[ids.rHeaders]!} harness={state.harnesses.find(h => h.kind === "codex")!} agent={null} />);
-  fireEvent.click(screen.getByRole("button", { name: "Continue this task" }));
+  openHow();
   fireEvent.click(screen.getByRole("radio", { name: /Start a new task/ }));
   expect(screen.getByRole("textbox", { name: "What should Claude Code do in tidewater-api?" })).toBeTruthy();
 });
@@ -134,13 +135,13 @@ it("lists the ways to send as radios that say which one is chosen", async () => 
   const task = { ...state.tasks[ids.tHeaders]!, harness: "codex" as const };
   freeWriter();
   view(<Composer project={state.projects[task.project_id]!} task={task} run={state.runs[ids.rHeaders]!} harness={state.harnesses.find(h => h.kind === "codex")!} agent={null} />);
-  fireEvent.click(screen.getByRole("button", { name: "Continue this task" }));
+  openHow();
   const group = screen.getByRole("radiogroup", { name: "How to send" });
   const checked = () => within(screen.getByRole("radiogroup", { name: "How to send" })).getAllByRole("radio").filter(r => r.getAttribute("aria-checked") === "true").map(r => r.textContent);
   expect(within(group).getAllByRole("radio")).toHaveLength(2);
   expect(checked()).toEqual([expect.stringMatching(/^Continue this task/)]);
   fireEvent.click(within(group).getByRole("radio", { name: /^Start a new task/ }));
-  fireEvent.click(screen.getByRole("button", { name: "Start a new task" }));
+  openHow();
   expect(checked()).toEqual([expect.stringMatching(/^Start a new task/)]);
 });
 

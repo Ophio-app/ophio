@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { RecordVideo } from "../feedback/RecordVideo";
 import { useEffect, useRef, useState } from "react";
 import { flushSync } from "react-dom";
 import { AppWindow, Hand, Hourglass, Keyboard as KeyboardIcon, Lock, Mic, MoreHorizontal, Pencil, ScanSearch, Square } from "lucide-react";
@@ -362,6 +363,8 @@ export default function Desktop({ route }: RouteProps<"desktop">) {
   useEffect(() => { if (!eligible || !visible) setGuiding(false); }, [eligible, visible]);
   // A sibling in both layouts: rotating the phone keeps the reviewed picture
   // and the identity of any pending request, not a new capture or a new send.
+  const record = !!target && visible && !typing && !voiceOn && !accessUnavailable && !locked && !displayChanged &&
+    !!grants?.view && !waiting && !control.view?.private_step && !requesting && target.capture.state !== "revoked";
   const guide = guiding && eligible && visible && target && <ScreenGuide
     key={`${profile.profileId}:${projectId}:${target.target_id}:${target.geometry.revision}`} target={target} close={() => setGuiding(false)} />;
   const sessionError = voice.error ?? voice.queryError;
@@ -469,6 +472,7 @@ export default function Desktop({ route }: RouteProps<"desktop">) {
             keyboard={typing && <LiveKeyboard bridge={liveKeyboard} targetId={target.target_id} enabled={control.enabled} pasteSupported={control.pasteSupported} send={control.sendLive} onClose={() => setKeyboard(false)} />}
             onJev={voiceOffered ? openVoice : undefined}
             onGuide={showGuide}
+            record={record && <RecordVideo variant="overlay" projectId={task?.project_id ?? projectId} taskId={task?.task_id} />}
             voice={voiceOn && <button type="button" className={`full-tool${talk.listening ? " is-pressed" : ""}`} {...talk.props}>
               <Mic aria-hidden /><span className="full-tool__label" aria-hidden>{talk.listening ? "Listening" : talk.finishing ? talk.label : "Talk"}</span>
             </button>}
@@ -562,6 +566,7 @@ export default function Desktop({ route }: RouteProps<"desktop">) {
               retry={media.retry}
             />
           )}
+          {record && <RecordVideo projectId={task?.project_id ?? projectId} taskId={task?.task_id} />}
           {showGuide && <Button icon={ScanSearch} size="sm" variant="quiet" onClick={showGuide}>Show me</Button>}
           {voicePanel(false)}
           {textFeedback}

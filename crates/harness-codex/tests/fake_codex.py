@@ -6,6 +6,7 @@ import os
 import socket
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 
@@ -58,6 +59,14 @@ if sys.argv[1:3] == ["app-server", "generate-json-schema"]:
                 {"properties": {"type": {"enum": ["text"]}, "text": {"type": "string"}}},
                 {"properties": {"type": {"enum": ["skill"]}, "name": {"type": "string"}, "path": {"type": "string"}}},
             ]}
+        if turn:
+            inputs = definitions.setdefault("UserInput", {"oneOf": []})["oneOf"]
+            inputs.append({"properties": {"type": {"enum": ["image"]}}, "anyOf": [
+                {"properties": {"url": {"type": "string"}}},
+                {"properties": {"fileId": {"type": "string"}}},
+            ]})
+            if Path(__file__).with_name("audio-input").exists():
+                inputs.append({"properties": {"type": {"enum": ["localAudio"]}, "path": {"type": "string"}}})
         (directory / (name + ".json")).write_text(json.dumps({"properties": properties, "definitions": definitions}))
     sys.exit(0)
 if "--version" in sys.argv:
@@ -117,6 +126,12 @@ for line in sys.stdin:
             send({"method": "configWarning", "params": {"summary": Path(__file__).with_name("sandbox-warning").read_text()}})
         send({"id": value["id"], "result": {"userAgent": "fixture"}})
     elif method == "model/list":
+        while Path(__file__).with_name("model-list-waits").exists():
+            time.sleep(0.02)
+        catalog = Path(__file__).with_name("model-list.json")
+        if catalog.exists():
+            send({"id": value["id"], "result": {"data": json.loads(catalog.read_text()), "nextCursor": None}})
+            continue
         send({"id": value["id"], "result": {"data": [
             {"id": "picker-a", "model": "gpt-6-astra", "displayName": "GPT-6-Astra", "hidden": False, "isDefault": True, "defaultReasoningEffort": "medium", "supportedReasoningEfforts": [{"reasoningEffort": e, "description": e} for e in ["low", "medium", "high", "xhigh"]]},
             {"id": "picker-b", "model": "gpt-6-sol", "displayName": "GPT-6-Sol", "hidden": False, "isDefault": False, "defaultReasoningEffort": "low", "supportedReasoningEfforts": [{"reasoningEffort": "low", "description": "Low"}]}], "nextCursor": None}})
@@ -125,6 +140,18 @@ for line in sys.stdin:
         if Path("fork-config.json").exists():
             config.update(json.loads(Path("fork-config.json").read_text()))
         send({"id": value["id"], "result": {"config": config}})
+    elif method == "mcpServerStatus/list":
+        # Without naming one server, Codex would start all of the person's own.
+        assert params["serverName"] == "codex_apps"
+        assert params["connectorId"] == "connector_openai_video_tool"
+        if Path(__file__).with_name("viewer-check-hangs").exists():
+            continue
+        if Path(__file__).with_name("viewer-check-fails").exists():
+            send({"id": value["id"], "error": {"code": -32603, "message": "unavailable"}})
+            continue
+        viewer = {"video_view": {"_meta": {"connector_id": params["connectorId"]}}}
+        servers = [{"name": params["serverName"], "tools": viewer}] if Path(__file__).with_name("video-viewer").exists() else []
+        send({"id": value["id"], "result": {"data": servers, "nextCursor": None}})
     elif method == "account/read":
         send({"id": value["id"], "result": {"account": {"type": "apiKey" if Path("api-auth").exists() else "chatgpt", "email": None, "planType": "fixture"}}})
     elif method == "thread/resume" and Path("resume-missing").exists():
@@ -177,6 +204,27 @@ for line in sys.stdin:
             notification("error", {"turnId": turn_id, "error": error, "willRetry": False})
             notification("turn/completed", {"turn": {"id": turn_id, "status": "failed", "error": error}})
             after_turn()
+            continue
+        if params["input"][0]["text"] == "progress":
+            send({"id": value["id"], "result": {"turn": {"id": turn_id, "status": "inProgress"}}})
+            notification("turn/started", {"turn": {"id": turn_id, "status": "inProgress"}})
+            update = "turn/plan/updated"
+            done = {"step": "Read the file", "status": "completed"}
+            for ids in [{"threadId": "helper", "turnId": turn_id}, {"turnId": "old"},
+                        {"threadId": None, "turnId": turn_id}, {}]:
+                notification(update, {**ids, "plan": [done]})
+            invalid = [None, {"step": True, "status": "pending"}, {"step": "  ", "status": "pending"},
+                       {"step": "Unknown", "status": "other"}]
+            notification(update, {"turnId": turn_id, "plan": invalid})
+            notification(update, {"turnId": turn_id, "plan": "not a list"})
+            notification(update, {"turnId": turn_id, "explanation": "An explanation", "plan": [
+                done, *invalid, {"step": "  Fix the\ntypo  ", "status": "inProgress"},
+                {"step": "é" * 161, "status": "pending"},
+                *[{"step": str(n), "status": "pending"} for n in range(20)]]})
+            notification(update, {"turnId": turn_id, "plan": [done]})
+            notification(update, {"turnId": turn_id, "plan": []})
+            complete("completed")
+            notification(update, {"turnId": turn_id, "plan": [done]})
             continue
         if params["input"][0]["text"] == "turn-error":
             send({"id": value["id"], "result": {"turn": {"id": turn_id, "status": "inProgress"}}})

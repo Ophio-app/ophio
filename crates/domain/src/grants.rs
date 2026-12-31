@@ -13,6 +13,7 @@ pub fn command(g: &Grants, c: &Command) -> bool {
         | ChecksRunNow { .. } | ChecksStopJob { .. } => g.library_write,
         ChecksAsk { .. } => g.library_write && g.tasks,
         AddProject { .. }
+        | CreateProject { .. }
         | ReviewContribution { .. }
         | CancelContribution { .. }
         | UpdateProjectDefaults { .. }
@@ -59,6 +60,15 @@ pub fn command(g: &Grants, c: &Command) -> bool {
         // It starts a task, so it also needs what starting one does.
         StartReportTask { .. } => g.admin && g.tasks,
         PrepareContribution { .. } | SetContributionRoot { .. } => g.admin && g.library_write,
+        // A recording is a device's reviewed follow-up, never a queued
+        // instruction or a new task. Its movie follows on the transfer link.
+        CreateTask { bundle: Some(b), .. } | QueueContinuation { bundle: Some(b), .. }
+            if b.feedback.is_some() => false,
+        ResumeTask { bundle: Some(b), .. } | SendMessage { bundle: Some(b), .. }
+            if b.feedback.is_some() => g.tasks && g.transfers,
+        LiveTurn { bundle: Some(_), .. }
+        | LiveTurn { playback_text: Some(_), .. }
+        | RetryFeedbackVideo { .. } => g.tasks && g.transfers,
         // A task whose pull request is to merge by itself is merged without
         // the person later, so asking for it is a sign-off, as merging is.
         CreateTask { kind, github, .. } => {
@@ -67,6 +77,7 @@ pub fn command(g: &Grants, c: &Command) -> bool {
                 && (!merges_by_itself(github.as_deref()) || g.approvals)
         }
         SendMessage { .. }
+        | LiveTurn { .. }
         | ReplyToScheduledRun { .. }
         | StopTask { .. }
         | ResumeTask { .. }
@@ -275,9 +286,12 @@ pub fn query(g: &Grants, q: &Query) -> bool {
         | Query::ContributionCapabilities
         | Query::ContributionOperation { .. }
         | Query::ContributionPolicy { .. } => g.admin,
-        Query::Snapshot { .. } | Query::CommandStatus { .. } => true,
+        Query::Snapshot { .. } | Query::Resume { .. } | Query::CommandStatus { .. } => true,
         Query::Harnesses => g.tasks || g.admin,
         Query::TaskTimeline { .. }
+        | Query::TimelineBrief { .. }
+        | Query::TimelineDetails { .. }
+        | Query::TimelineMessages { .. }
         | Query::Previews { .. }
         | Query::ProjectBranches { .. }
         | Query::Findings { .. }
@@ -926,6 +940,7 @@ mod tests {
                 host_path: "x".into(),
                 name: None,
             },
+            Command::CreateProject { name: "x".into() },
             Command::UpdateProjectDefaults {
                 project_id: p,
                 harness: None,
@@ -962,6 +977,15 @@ mod tests {
                 continue_outside: None,
                 access: None,
                 review: None,
+            },
+            Command::LiveTurn {
+                harness: protocol::capability::HarnessKind::Codex,
+                model: "selected".into(),
+                task_id: t,
+                text: "x".into(),
+                bundle: None,
+                playback_text: None,
+                extras_disabled: true,
             },
             Command::SendMessage {
                 harness: None,
@@ -1157,6 +1181,11 @@ mod tests {
                 source: DownloadSource::Artifact {
                     artifact_id: ArtifactId::new(),
                 },
+            },
+            Command::RetryFeedbackVideo {
+                video_transfer: TransferId::new(),
+                size: 1,
+                sha256: "x".into(),
             },
             Command::CancelTransfer {
                 transfer_id: TransferId::new(),
@@ -1438,10 +1467,50 @@ mod tests {
         };
         assert!(command(&tasks_only, &switch(None)));
         assert!(!command(&tasks_only, &switch(Some(a))));
+        for c in &commands {
+            let mut sent = c.clone();
+            if let Command::LiveTurn { playback_text, .. } = &mut sent {
+                *playback_text = Some("Audio from the phone".into());
+                assert!(!command(&tasks_only, &sent));
+                assert!(command(&Grants::owner(), &sent));
+                sent = c.clone();
+            }
+            match &mut sent {
+                Command::LiveTurn { bundle, .. }
+                | Command::SendMessage { bundle, .. }
+                | Command::ResumeTask { bundle, .. } => {
+                    *bundle = Some(Box::new(serde_json::from_value(serde_json::json!({
+                        "bundle_id": protocol::AnnotationBundleId::new(), "revision": 1,
+                        "sources": [], "marks": [], "comments": [], "steps": [],
+                        "feedback": { "video_transfer": protocol::TransferId::new(), "duration_ms": 1000, "has_voice": false }
+                    })).unwrap()));
+                }
+                Command::RetryFeedbackVideo { .. } => {}
+                _ => continue,
+            }
+            assert!(!command(&tasks_only, &sent));
+            assert!(!command(
+                &Grants {
+                    transfers: true,
+                    ..Grants::default()
+                },
+                &sent
+            ));
+            assert!(command(
+                &Grants {
+                    transfers: true,
+                    ..tasks_only
+                },
+                &sent
+            ));
+        }
         for c in commands {
             assert!(!command(&Grants::default(), &c), "{c:?}");
             assert!(command(&Grants::owner(), &c), "{c:?}");
-            if matches!(c, Command::ReplyToScheduledRun { .. }) {
+            if matches!(
+                c,
+                Command::ReplyToScheduledRun { .. } | Command::LiveTurn { .. }
+            ) {
                 assert!(command(&tasks_only, &c));
                 assert!(!command(
                     &Grants {
@@ -1533,7 +1602,27 @@ mod tests {
             Query::CommandStatus {
                 command_id: CommandId::new(),
             },
+            Query::Resume {
+                boot_epoch: protocol::BootEpoch::new(),
+                seq: 1,
+                account_items: false,
+                schedule_digest: false,
+            },
             Query::TaskTimeline {
+                task_id: t,
+                before_seq: None,
+                limit: 1,
+            },
+            Query::TimelineBrief {
+                task_id: t,
+                before_seq: None,
+                limit: 1,
+            },
+            Query::TimelineDetails {
+                task_id: t,
+                seqs: vec![1],
+            },
+            Query::TimelineMessages {
                 task_id: t,
                 before_seq: None,
                 limit: 1,
@@ -1685,7 +1774,10 @@ mod tests {
         assert_eq!(qs.len(), schema["oneOf"].as_array().unwrap().len());
         for q in qs {
             assert!(query(&Grants::owner(), &q));
-            if !matches!(q, Query::Snapshot { .. } | Query::CommandStatus { .. }) {
+            if !matches!(
+                q,
+                Query::Snapshot { .. } | Query::Resume { .. } | Query::CommandStatus { .. }
+            ) {
                 assert!(!query(&Grants::default(), &q), "{q:?}");
             }
         }

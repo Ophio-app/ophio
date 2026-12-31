@@ -276,7 +276,13 @@ async fn a_due_time_starts_one_ordinary_task_with_the_saved_work_and_tells_nobod
     assert_eq!(detail(&f, id).runs[0].outcome, ScheduleOutcome::Running);
 
     let run = started(&f, task.task_id).await;
-    f.hub.finish_run(run, RunState::Completed, None).unwrap();
+    f.hub
+        .finish_run(
+            run,
+            RunState::Completed,
+            Some(report_outcome("Everything checked out.")),
+        )
+        .unwrap();
     let last = settled(&f, id).await;
     assert_eq!(last.outcome, ScheduleOutcome::Succeeded);
     assert_eq!(last.task_id, Some(task.task_id));
@@ -287,6 +293,7 @@ async fn a_due_time_starts_one_ordinary_task_with_the_saved_work_and_tells_nobod
         .collect();
     assert_eq!(done.len(), 1);
     assert!(done[0].quiet, "a scheduled run that went fine is quiet");
+    assert_eq!(done[0].body.as_deref(), Some("Everything checked out."));
 
     // The next day's run knows the one before it.
     advance_to(&f, "2023-11-16T08:00:10Z");
@@ -3504,7 +3511,8 @@ async fn a_whole_computer_schedule_runs_in_home_and_its_run_gets_the_facts_as_da
     assert_eq!(kept.target, ScheduleTarget::Computer);
     assert_eq!(kept.work.facts, Some(RunFacts::HealthCheck));
     assert_eq!(kept.template.unwrap().template_id, "health-check");
-    // It follows Home's Next up, which a new computer starts paused.
+    // It follows Home's Next up, so a pause there holds it.
+    set_next_up(&f, home_project, true).await;
     let refused = act(&f, &owner, ScheduleAction::RunNow { schedule_id: id })
         .await
         .unwrap_err();

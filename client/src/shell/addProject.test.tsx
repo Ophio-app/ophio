@@ -38,7 +38,8 @@ afterEach(() => {
 it("adds a project from the header's project switcher", async () => {
   const { container } = render(<AppProvider app={app}><ContextHeader /></AppProvider>);
   fireEvent.click(container.querySelector(".ctx__context")!);
-  fireEvent.click(screen.getByRole("button", { name: /^Add project/ }));
+  fireEvent.click(screen.getByRole("button", { name: "New project" }));
+  fireEvent.click(screen.getByRole("button", { name: "Use existing folder" }));
   await advance();
   fireEvent.click(screen.getByRole("button", { name: "Enter a path instead" }));
   fireEvent.change(screen.getByLabelText("Folder on computer"), { target: { value: "/home/you/Projects/garden" } });
@@ -54,7 +55,7 @@ it("explains an empty project switcher and still offers to add one", async () =>
   const { container } = render(<AppProvider app={app}><ContextHeader /></AppProvider>);
   fireEvent.click(container.querySelector(".ctx__context")!);
   expect(screen.getByText(/No projects yet/)).toBeTruthy();
-  expect(screen.getByRole("button", { name: /^Add project/ })).toBeTruthy();
+  expect(screen.getByRole("button", { name: "New project" })).toBeTruthy();
 });
 
 it("checks the path on Talk's first-run form and keeps what was typed", async () => {
@@ -89,7 +90,8 @@ it("keeps the mounted first-run form in sync with edits in the header form", asy
   fireEvent.change(screen.getByLabelText("Folder on computer"), { target: { value: "/home/you/Projects/garden" } });
   fireEvent.change(screen.getByLabelText("Project name (optional)"), { target: { value: "Garden" } });
   fireEvent.click(container.querySelector(".ctx__context")!);
-  fireEvent.click(within(screen.getByRole("dialog", { name: "Projects" })).getByRole("button", { name: /^Add project/ }));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "Projects" })).getByRole("button", { name: "New project" }));
+  fireEvent.click(screen.getByRole("button", { name: "Use existing folder" }));
   await advance();
   const sheet = within(screen.getByRole("dialog", { name: "Add project" }));
   fireEvent.click(sheet.getByRole("button", { name: "Enter a path instead" }));
@@ -117,8 +119,11 @@ it("keeps first-run entry disabled offline and without Manage permission", async
   fireEvent.change(screen.getByLabelText("Folder on computer"), { target: { value: "/home/you/Projects/garden" } });
   window.__sim!.offline(); await advance();
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "Add project" }).disabled).toBe(true);
+  expect(screen.queryByText("Offline", { selector: ".notice__title" })).toBeNull();
+  await advance(1500);
   expect(screen.getByText("Offline", { selector: ".notice__title" })).toBeTruthy();
   window.__sim!.online(); await advance(900);
+  expect(screen.queryByText("Offline", { selector: ".notice__title" })).toBeNull();
   window.__sim!.permissions({ admin: false }); await advance(900);
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "Add project" }).disabled).toBe(true);
   expect(screen.getByText(/Adding projects needs this device’s Manage permission/)).toBeTruthy();

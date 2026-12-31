@@ -50,9 +50,14 @@ const openConversation = async () => {
 it.each(["header", "Android Back"])("%s closes a finished task to the Tasks list, not its entry receipt", async path => {
   act(() => app.ui.selectTab("work")); await ready();
   fireEvent.click(screen.getByRole("radio", { name: /^Finished/ }));
+  const body = document.querySelector<HTMLElement>(".work-root .screen__body")!;
+  Object.defineProperties(body, { clientHeight: { value: 500 }, scrollHeight: { value: 1500 } });
+  body.scrollTop = 358; fireEvent.scroll(body);
   fireEvent.click(screen.getByRole("button", { name: new RegExp(`^${taskTitle}`) }));
   await openConversation();
+  body.scrollTop = 0; // A hidden WebView region can lose its scroll offset.
   back(path);
+  expect(body.scrollTop).toBe(358);
   expect(app.ui.get().tab).toBe("work");
   expect(app.ui.route()).toEqual({ screen: "work" });
   expect(screen.getByRole("button", { name: new RegExp(`^${taskTitle}`) })).toBeTruthy();

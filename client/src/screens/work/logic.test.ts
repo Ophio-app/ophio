@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { describe, expect, it } from "vitest";
-import { buildBrief, digestSentences, stopChecks } from "./brief";
+import { buildBrief, digestSentences } from "./brief";
 import {
   modelLabel,
   dependencyError,
@@ -12,14 +12,13 @@ import {
   verificationLine,
   followUpLine,
 } from "./logic";
-import { queueMoveError } from "./useQueue";
+import { queueMoveError, queueOrder } from "./useQueue";
 import { tasks, runs, queue } from "../../dev/sim/scenario";
-import { emptyHostState } from "../../state/projection";
 import type {
   AnnotationBundle,
   ArtifactMeta,
-  AttentionItem,
   QueueItem,
+  Run,
 } from "../../protocol/types";
 const now = 100_000_000;
 const task = { ...tasks(now)[1]!, current_run: null };
@@ -90,64 +89,67 @@ const artifact = (
   ...patch,
 });
 describe("return brief", () => {
-  it("is deterministic, interval-bound and preserves incomplete children and provenance", () => {
-    const result = buildBrief(task.project_id, 0, [task], [run], []);
-    expect(result).toEqual(buildBrief(task.project_id, 0, [task], [run], []));
-    expect(result.finished).toEqual([task.task_id]);
-    expect(result.changedFiles).toBe(3);
-    expect(result.checks.passed).toBe(0);
-    expect(result.checks.reported).toBe(2);
-    expect(result.checks.inferred).toBe(1);
-    expect(result.unknowns).toContain(`Review from “${task.title}” is still running.`);
-    expect(result.unknowns).toContain(
-      `“${task.title}”: Whether the gateway strips unknown headers in production`,
-    );
-    expect(
-      buildBrief(task.project_id, run.ended_at ?? now, [task], [run], [])
-        .finished,
-    ).toEqual([]);
-    expect(
-      buildBrief("another-project", 0, [task], [run], []).changedFiles,
-    ).toBe(0);
+  it("looks up results and queued tasks without scanning the history for every task", () => {
+    const count = 160;
+    let reads = 0;
+    const work = Array.from({ length: count }, (_, i) => ({ ...task, get task_id() { reads++; return String(i); }, state: "accepted" as const }));
+    const history = work.slice(0, count / 2).map((_, i) => ({ ...run, task_id: String(i), run_id: String(i) }));
+    const view = queue(now);
+    view.items = work.map((_, i) => ({ ...view.items[0]!, task_id: String(i), position: i, state: { state: "waiting" as const } }));
+    const brief = buildBrief(task.project_id, 0, work, history, view);
+    expect(brief.finished).toHaveLength(count / 2);
+    expect(brief.queued).toHaveLength(count / 2);
+    expect(brief.remaining).toEqual([]);
+    expect(reads).toBeLessThan(count * 8);
   });
-  it("does not infer completion or checks when a run has no result", () => {
-    const result = buildBrief(
-      task.project_id,
-      0,
-      [task],
-      [{ ...run, state: "reconciliation_required", outcome: null }],
-      [],
-    );
-    expect(result.finished).toEqual([]);
-    expect(result.unknowns).toContain(`The result of “${task.title}” hasn’t been reported.`);
+  it("counts only what ended since the person last looked, in this project", () => {
+    const result = buildBrief(task.project_id, 0, [task], [run]);
+    expect(result).toEqual(buildBrief(task.project_id, 0, [task], [run]));
+    expect(result).toMatchObject({ finished: [task.task_id], helpers: [task.task_id], changedFiles: 3 });
+    expect(buildBrief(task.project_id, run.ended_at ?? now, [task], [run]).finished).toEqual([]);
+    expect(buildBrief("another-project", 0, [task], [run]).changedFiles).toBe(0);
   });
-  it("words a stopped run's missing result as the Stop, not as an unreported update", () => {
-    const brief = buildBrief(task.project_id, 0, [task], [{ ...run, state: "interrupted", outcome: null, children: [] }], []);
-    expect(brief.unknowns).toEqual([`“${task.title}” was stopped before it reported a result.`]);
-    expect(digestSentences(brief, 0).lead).toBe(`“${task.title}” was stopped before it reported a result.`);
+  it("says each ended task once, most pressing first, and leaves the evidence to the task", () => {
+    const said = (patch: Partial<Run>) => {
+      const { lead, details } = digestSentences(buildBrief(task.project_id, 0, [task], [{ ...run, children: [], ...patch }]));
+      return [lead, ...details];
+    };
+    const outcome = run.outcome!;
+    // Checks and doubts are read in the task, not counted here.
+    expect(said({})).toEqual([`“${task.title}” finished.`, "3 files changed."]);
+    expect(said({ children: run.children })).toContain(`“${task.title}” still has a helper working.`);
+    expect(said({ state: "failed", outcome: null })).toEqual([`“${task.title}” didn’t finish.`]);
+    expect(said({ state: "interrupted", outcome: null })).toEqual([`“${task.title}” was stopped.`]);
+    // Silence is never read as a finish.
+    expect(said({ state: "reconciliation_required", outcome: null })).toEqual([`“${task.title}” stopped without saying whether it finished.`]);
+    const check = { name: "Tests", command: null, status: "failed" as const, detail: null, provenance: "native" as const };
+    expect(said({ outcome: { ...outcome, changed_files: [], checks: [check] } })).toEqual([`“${task.title}” finished with a failing check.`]);
+    // A guess about a check is not a failure to report.
+    expect(said({ outcome: { ...outcome, changed_files: [], checks: [{ ...check, provenance: "inferred" }] } })).toEqual([`“${task.title}” finished.`]);
+    expect(said({ outcome: { ...outcome, changed_files: [], checks: [], report: { status: "unfinished", questions: [], remaining: ["The rest"], new_work: [] } } }))
+      .toEqual([`“${task.title}” has more left to do.`]);
+    // One that a later run of the same check passed is settled.
+    const rerun = { ...outcome, changed_files: [], checks: [check, { ...check, status: "passed" as const }], verification: { failed: 0, failed_not_rerun: 0 } as unknown as NonNullable<typeof outcome.verification> };
+    expect(said({ outcome: rerun })).toEqual([`“${task.title}” finished.`]);
   });
-  it("words the check a Stop leaves as that check, not as a task update", () => {
-    const check: AttentionItem = { attention_id: "a1", kind: "reconciliation_required", title: task.title, body: null, task_id: task.task_id,
-      run_id: run.run_id, approval_id: null, created_at: now, resolved_at: null, priority: 5 };
-    const receipt = { kind: "stop_task" as const, requested_at: now, facts: [], summary: "The agent confirmed Stop." };
-    const state = { ...emptyHostState, tasks: { [task.task_id]: task },
-      timelines: { [task.task_id]: { hasMore: false, loaded: true, items: [{ seq: 1, at: now, run_id: run.run_id, item: { kind: "receipt" as const, receipt } }] } } };
-    const brief = buildBrief(task.project_id, 0, [task], [{ ...run, state: "reconciliation_required" }], [check]);
-    expect(digestSentences(brief, 1, stopChecks(state, [check])).lead).toBe(`Check that “${task.title}” stopped.`);
-    // Beside another update, the count leads and the check comes first after it.
-    const mixed = digestSentences(brief, 2, stopChecks(state, [check]));
-    expect(mixed.lead).toBe("2 task updates need attention.");
-    expect(mixed.details[0]).toBe(`Check that “${task.title}” stopped.`);
-    // A reconciliation no Stop of this run ended stays a task update.
-    const other = { ...state, timelines: { [task.task_id]: { ...state.timelines[task.task_id]!, items: [{ ...state.timelines[task.task_id]!.items[0]!, run_id: "earlier-run" }] } } };
-    expect(stopChecks(other, [check])).toEqual([]);
-    expect(digestSentences(brief, 1, stopChecks(other, [check])).lead).toBe("1 task update needs attention.");
+  it("says what a task asks before what it finished, and an answer on its way as waiting", () => {
+    const asked = { ...task, state: "completed" as const, current_run: run.run_id };
+    const asks = { ...run, children: [], state: "completed" as const, human_resolution: undefined, outcome: { ...run.outcome!, changed_files: [], checks: [], report: { status: "needs_you" as const, questions: ["Shall I publish it?"], remaining: [], new_work: [] } } } as Run;
+    expect(digestSentences(buildBrief(task.project_id, 0, [asked], [asks])).lead).toBe(`“${task.title}” needs your answer.`);
+    const view = queue(now);
+    view.items = [{ ...view.items[0]!, task_id: task.task_id, state: { state: "waiting" as const } }];
+    expect(digestSentences(buildBrief(task.project_id, 0, [asked], [asks], view)).lead).toBe(`“${task.title}” is waiting in Next up.`);
+  });
+  it("says a task that was started again is going, not how it ended before", () => {
+    const again = { ...run, run_id: "again", state: "working" as const, admitted_at: run.admitted_at + 1, ended_at: null, outcome: null, children: [] };
+    const brief = buildBrief(task.project_id, 0, [{ ...task, state: "working", current_run: "again" }], [{ ...run, state: "failed", outcome: null }, again]);
+    expect(digestSentences(brief)).toEqual({ lead: `“${task.title}” is still going.`, details: [] });
   });
 });
 describe("receipt truth", () => {
   it("never calls a parent all done while children or unknowns remain", () => {
-    expect(receiptHeadline(task, run)).toContain("1 helper still running");
-    expect(receiptHeadline(task, run)).toContain("unknowns remain");
+    expect(receiptHeadline(task, run)).toContain("1 helper is still running");
+    expect(receiptHeadline(task, run)).toContain("something it did couldn’t be confirmed");
     expect(receiptHeadline(task, run)).not.toContain("Done");
     expect(
       receiptHeadline(task, {
@@ -155,7 +157,7 @@ describe("receipt truth", () => {
         children: [{ ...run.children[0]!, state: "unknown" }],
         outcome: null,
       }),
-    ).toContain("unknowns remain");
+    ).toContain("something it did couldn’t be confirmed");
     expect(receiptHeadline(task)).toContain("not reported");
   });
   it("finds a completed run when current_run is null", () =>
@@ -207,6 +209,35 @@ describe("queue edits", () => {
     expect(dependencyError(items, "a", ["a"])).toContain("itself");
     expect(dependencyError(items, "a", ["missing"])).toContain("left");
     expect(dependencyError(items, "c", ["a"])).toBeNull();
+  });
+  it("checks both buttons in a long chain with one index of the queue", () => {
+    const count = 160;
+    let reads = 0;
+    const chain = Array.from({ length: count }, (_, i) => ({
+      ...base, get item_id() { reads++; return String(i); }, position: i,
+      state: { state: "waiting" as const }, depends_on: i ? [String(i - 1)] : [],
+    }));
+    const { moveError } = queueOrder(chain);
+    for (const item of chain) {
+      expect(moveError(item.item_id, item.position - 1)).not.toBeNull();
+      expect(moveError(item.item_id, item.position + 1)).not.toBeNull();
+    }
+    expect(reads).toBeLessThan(count * 8);
+  });
+  it("matches checking the final order for every move, including existing broken links", () => {
+    // All 512 possible sets of links among three items, plus a foreign link.
+    for (let bits = 0; bits < 512; bits++) {
+      const linked = items.map((item, i) => ({
+        ...item, depends_on: ["foreign", ...items.filter((_, j) => bits & (1 << (3 * i + j))).map((t) => t.item_id)],
+      }));
+      const { moveError } = queueOrder(linked);
+      for (const item of linked) for (const target of linked) {
+        const result = linked.filter((i) => i !== item);
+        result.splice(target.position, 0, item);
+        const valid = result.every((i, at) => i.depends_on.every((id) => result.findIndex((other) => other.item_id === id) < at));
+        expect(moveError(item.item_id, target.position) === null).toBe(valid);
+      }
+    }
   });
   it("bounds moves, protects started positions and keeps dependencies in order", () => {
     const view = { ...queue(now), items };

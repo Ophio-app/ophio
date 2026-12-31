@@ -78,10 +78,10 @@ it("says a finished Plan task proposed a plan in its badge, divider, review row,
   const row = within(review.container).getByText(task.title).closest("button")!;
   expect(row.textContent).toContain("Plan proposed ·");
   expect(row.textContent).not.toContain("Finished");
-  const brief = buildBrief(ids.pTide, 0, Object.values(state.tasks), Object.values(state.runs), []);
+  const brief = buildBrief(ids.pTide, 0, Object.values(state.tasks), Object.values(state.runs));
   expect(brief.proposed).toEqual([task.task_id]);
   expect(brief.finished).not.toContain(task.task_id);
-  expect(digestSentences(brief, 0).details).toContain("1 plan was proposed.");
+  expect(Object.values(digestSentences(brief)).flat()).toContain(`“${task.title}” has a plan for you to read.`);
 });
 
 it("keeps an earlier Plan run named Plan proposed after the plan is carried out", async () => {
@@ -109,12 +109,13 @@ it("names each run by number, mode and ending with its start, and says the same 
   inRoute(<RunPicker task={{ ...task, mode: "work", current_run: stopped.run_id }} runs={runs} latest={stopped} selectedId={null} onChange={() => {}} />);
   const at = (r: Run) => new Date(r.admitted_at).toLocaleString([], { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
   const collapsed = screen.getByRole("button", { name: `Choose a run: showing Run 3, Work, Stopped, started ${at(stopped)}, latest` });
-  expect(collapsed.textContent).toContain("Run 3 · Work · Stopped");
+  expect(collapsed.querySelector(".row__title [data-status='stopped']")?.textContent).toBe("Stopped");
   fireEvent.click(collapsed);
-  const lines = [["Run 3 · Work · Stopped", stopped, ", latest"], ["Run 2 · Work · Finished", work, ""], ["Run 1 · Plan · Plan proposed", plan, ""]] as const;
-  for (const [title, r, latest] of lines) {
-    const row = screen.getByRole("button", { name: `${title.replaceAll(" · ", ", ")}, started ${at(r)}${latest}` });
-    expect(row.querySelector(".row__title")?.textContent).toBe(title);
+  const lines = [["Run 3 · Work", "Stopped", stopped, ", latest"], ["Run 2 · Work", "Finished", work, ""], ["Run 1 · Plan", "Plan proposed", plan, ""]] as const;
+  for (const [title, label, r, latest] of lines) {
+    const row = screen.getByRole("button", { name: `${title.replaceAll(" · ", ", ")}, ${label}, started ${at(r)}${latest}` });
+    expect(row.querySelector(".row__title")?.textContent).toBe(`${title} ${label}`);
+    expect(row.querySelector(".row__title .status-mark")?.textContent).toBe(label);
     expect(row.querySelector(".row__subtitle")?.textContent).toBe(`Started ${at(r)}${latest ? " · Latest" : ""}`);
     expect(row.getAttribute("aria-current")).toBe(r === stopped ? "true" : null);
   }

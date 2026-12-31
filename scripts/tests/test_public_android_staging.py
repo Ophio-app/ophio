@@ -9,10 +9,12 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import package_android
 from release_common import ReleaseError
+from tests.apk_fixture import STANDARD_WEB, add_phone_shell
 
 
 class AndroidPackageIdentityTests(unittest.TestCase):
@@ -53,8 +55,10 @@ class PublicAndroidStagingTests(unittest.TestCase):
             (self.licences / name).write_text("synthetic " + name, encoding="utf-8")
         self.apk = self.root / "unsigned.apk"
         self.aab = self.root / "unsigned.aab"
-        self.apk.write_bytes(b"synthetic unsigned APK")
-        self.aab.write_bytes(b"synthetic unsigned AAB")
+        with zipfile.ZipFile(self.apk, "w") as apk:
+            add_phone_shell(apk)
+        with zipfile.ZipFile(self.aab, "w") as bundle:
+            add_phone_shell(bundle, bundle=True)
         self.paths = [(self.apk, "unsigned.apk"), (self.aab, "unsigned.aab")]
         self.dist = self.root / "dist"
         self.output = self.dist / "android-public-unsigned"
@@ -63,7 +67,7 @@ class PublicAndroidStagingTests(unittest.TestCase):
         self.addCleanup(patch.stop)
 
     def publish(self):
-        package_android.publish_candidates(self.paths, self.licences, "UNSIGNED ONLY\n", public=True)
+        package_android.publish_candidates(self.paths, self.licences, "UNSIGNED ONLY\n", web=STANDARD_WEB, public=True)
 
     def test_stale_personal_test_signed_apk_fails_before_public_build(self):
         personal = self.dist / "android"
@@ -88,10 +92,28 @@ class PublicAndroidStagingTests(unittest.TestCase):
         self.assertEqual(self.apk.read_bytes(), (self.output / "unsigned.apk").read_bytes())
         self.assertEqual(sorted(path.name for path in self.dist.iterdir()), ["MANIFEST.txt", "android-public-unsigned"])
 
+    def test_mismatched_staged_bytes_never_reach_the_public_directory(self):
+        copy = shutil.copyfile
+
+        def replace(source, destination):
+            if source == self.apk:
+                with zipfile.ZipFile(destination, "w") as apk:
+                    add_phone_shell(apk, personal=True)
+            else:
+                copy(source, destination)
+
+        with mock.patch.object(package_android.shutil, "copyfile", side_effect=replace):
+            with self.assertRaisesRegex(ReleaseError, "Personal build content"):
+                self.publish()
+        self.assertFalse(self.output.exists())
+        self.assertFalse((self.dist / "MANIFEST.txt").exists())
+
     def test_play_staging_publishes_only_bundle(self):
+        with zipfile.ZipFile(self.aab, "w") as bundle:
+            add_phone_shell(bundle, bundle=True, play=True)
         package_android.publish_candidates(
             [(self.aab, "play-unsigned.aab")], self.licences,
-            "UNSIGNED ONLY\n", public=True, play=True,
+            "UNSIGNED ONLY\n", web=STANDARD_WEB, public=True, play=True,
         )
         manifest = (self.dist / "MANIFEST.txt").read_text(encoding="utf-8")
         self.assertIn("android-play-public-unsigned/play-unsigned.aab\t", manifest)

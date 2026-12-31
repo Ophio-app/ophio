@@ -209,6 +209,67 @@ pub struct ChatGoal {
     #[serde(default)]
     pub checks: u32,
     pub started_at: Timestamp,
+    /// When it was done, or stopped for good.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub ended_at: Option<Timestamp>,
+    /// The latest round of judging its agent reported, kept once the goal
+    /// ends. Absent when nothing judged the work.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub judged: Option<GoalRound>,
+}
+
+/// Most judges one round of a goal keeps.
+pub const MAX_GOAL_JUDGES: usize = 8;
+/// Most separate marks one judge gives.
+pub const MAX_JUDGE_SCORES: usize = 16;
+/// Longest judge's name, and longest name of what one mark is for.
+pub const MAX_JUDGE_NAME: usize = 60;
+/// Longest score, as text: "8.3 vs 8.9", "17 of 20".
+pub const MAX_JUDGE_SCORE: usize = 32;
+/// Longest feedback from one judge.
+pub const MAX_JUDGE_FEEDBACK: usize = 2000;
+
+/// One round of judging a goal's work: what each judge made of it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[ts(export)]
+pub struct GoalRound {
+    /// Which round it was, when the agent counts them.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub round: Option<u32>,
+    pub judges: Vec<JudgeVerdict>,
+    /// When the agent last reported on this round.
+    pub at: Timestamp,
+}
+
+/// What one judge said about a goal's work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[ts(export)]
+pub struct JudgeVerdict {
+    pub name: String,
+    /// The overall score in the judge's own terms, compared or out of
+    /// whatever it used. Absent from a judge that only says yes or no.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub score: Option<String>,
+    /// Whether the work is good enough for this judge.
+    pub satisfied: bool,
+    /// What it said, the most important first.
+    pub feedback: String,
+    /// The marks behind the overall score, if it gave any.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<JudgeScore>>", optional)]
+    pub scores: Vec<JudgeScore>,
+}
+
+/// One mark of a judge's, for one part of the work.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[ts(export)]
+pub struct JudgeScore {
+    pub name: String,
+    pub score: String,
 }
 
 impl ChatGoal {
@@ -346,6 +407,41 @@ pub enum TaskState {
     Archived,
 }
 
+/// The current turn's last update. Not a change to the person's task.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[ts(export)]
+pub struct TaskProgress {
+    pub run_id: RunId,
+    pub at: Timestamp,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub saying: Option<String>,
+    /// The step a working agent is on, for one that says little. Up to half
+    /// a minute old, so that following it costs nothing extra.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub doing: Option<String>,
+    pub steps: Vec<ProgressStep>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
+#[ts(export)]
+pub struct ProgressStep {
+    pub text: String,
+    pub state: ProgressState,
+}
+
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS,
+)]
+#[serde(rename_all = "snake_case")]
+#[ts(export)]
+pub enum ProgressState {
+    Pending,
+    Working,
+    Done,
+}
+
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
 #[ts(export)]
 pub struct Task {
@@ -464,11 +560,14 @@ pub struct Task {
     /// Target for computer-use tasks.
     pub target_id: Option<TargetId>,
     /// Mission bounds, when set.
-    pub mission: Option<Mission>,
+    pub mission: Option<Box<Mission>>,
     /// Unresolved attention count for badges.
     pub attention_count: u32,
     /// Most recent human-readable status line from the harness.
     pub status_line: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub progress: Option<Box<TaskProgress>>,
     /// "Tell me when it's done": the task's finish, failure or reply alerts
     /// on every phone, whatever their choice for those types. Advertised
     /// as `alert_types_v1`.
@@ -594,8 +693,9 @@ pub struct Run {
     /// something outside that containment, such as a service started
     /// through the user's service manager, which may still be running. A
     /// chat in this state carries on when the person writes, on a computer
-    /// that advertises `chat_carry_on_v1`; the old turn's result stays
-    /// unknown.
+    /// that advertises `chat_carry_on_v1`. A task, whose run is only marked
+    /// so by a computer that can do it, carries on when the person taps
+    /// Continue or writes. The old turn's result stays unknown.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub nothing_running: bool,
@@ -629,6 +729,11 @@ pub struct Run {
     #[ts(optional)]
     pub earlier_children: Option<u32>,
     pub outcome: Option<RunOutcome>,
+    /// Why the run failed, in one or two plain sentences for the person.
+    /// Absent on older computers and on runs that did not fail.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub failure: Option<String>,
     /// Whether this run holds the project's managed writer slot.
     pub holds_writer: bool,
     /// Mode the run was admitted in. Carrying out a Plan switches the task to
@@ -658,6 +763,14 @@ pub struct Run {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub chat_report: bool,
+    /// Where on the timeline the person's latest message is that this run's
+    /// agent took up after its turn had ended, on a computer that advertises
+    /// `chat_reply_beside_helpers_v1`. It answers what the run asked before
+    /// it, so only what comes after can still wait for the person.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    #[schemars(range(max = crate::MAX_SAFE_INTEGER))]
+    pub answered_by: Option<u64>,
 }
 
 /// A task's run that ended, as a chat's turn was told of it.
@@ -808,6 +921,18 @@ pub struct RunFailure {
     pub excerpt: Option<String>,
 }
 
+#[derive(
+    Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS,
+)]
+#[ts(export)]
+pub struct QuestionOptions {
+    pub options: Vec<String>,
+    /// The agent's recommendation, counted from zero.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub pick: Option<u32>,
+}
+
 /// What an agent says its turn came to, from the `ophio-outcome` block it
 /// ends its last message with. The agent's own word: it decides what Ophio
 /// offers next, never what is verified.
@@ -818,6 +943,10 @@ pub struct RunReport {
     /// What the agent needs the person to answer or do before it can go on.
     #[serde(default)]
     pub questions: Vec<String>,
+    /// When present, one entry per question, including those without choices.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<QuestionOptions>>", optional)]
+    pub question_options: Vec<QuestionOptions>,
     /// What it left undone.
     #[serde(default)]
     pub remaining: Vec<String>,
@@ -831,8 +960,6 @@ pub struct RunReport {
     pub scheduled: Option<ScheduledRunSummary>,
 }
 
-/// SPDX-License-Identifier: Apache-2.0
-///
 /// What a scheduled run found and did, as reported by its agent.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
 #[ts(export)]
@@ -1528,6 +1655,11 @@ pub enum TimelineBody {
         #[serde(default)]
         status: ActivityStatus,
         detail: Option<String>,
+        /// The step has a `detail` this long, which a brief timeline left
+        /// out; `Query::TimelineDetails` reads it. Never recorded.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        detail_bytes: Option<u32>,
         /// The native tool call this reports on; later reports with the same
         /// key update the same call.
         #[serde(default, skip_serializing_if = "Option::is_none")]

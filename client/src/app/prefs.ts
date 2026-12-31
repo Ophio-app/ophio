@@ -24,6 +24,9 @@ export interface Prefs {
   /** The agent new work goes to where a project has no default of its own;
    * null for the first one that's ready. */
   defaultAgent?: HarnessKind | null;
+  /** Short view unless explicitly turned off. Tasks share this with their receipts. */
+  chatSummary?: boolean;
+  taskSummary?: boolean;
   /** Tilting the phone pans a zoomed display. */
   tiltPan?: boolean;
   /** Every warning is off: actions go ahead without asking first. */

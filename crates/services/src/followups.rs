@@ -20,9 +20,14 @@ use std::time::Duration;
 
 /// Still to pass on, by key: one answer per request, one wake per task.
 pub(crate) const FOLLOWUP: &str = "task_followup";
-/// Answers not passed on in this long after they were due are dropped, and
-/// the task says so. A wake stays pending until delivered or cancelled.
-const KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
+/// What the person answered or ticked is kept this long after it was due, so
+/// a busy project or a computer that was off a few days doesn't lose it. Then
+/// it is dropped, and the task says so. A wake stays pending until delivered
+/// or cancelled.
+const KEPT_FOR: Duration = Duration::from_secs(7 * 24 * 60 * 60);
+/// Another agent's answer is kept for less: it holds back the task's merge,
+/// so the person hears of it sooner.
+const REPLY_KEPT_FOR: Duration = Duration::from_secs(24 * 60 * 60);
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
@@ -66,6 +71,10 @@ pub(crate) struct Followup {
     /// Missing on reminders written before we kept their origin.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub wake_from_goal: Option<bool>,
+    /// A wake sent once more after its turn failed before doing anything
+    /// (`crate::wake_retry`). It isn't tried a third time.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub retried: bool,
 }
 
 impl Followup {
@@ -85,6 +94,7 @@ impl Followup {
             made_at: now,
             kind: FollowupKind::Answer,
             wake_from_goal: None,
+            retried: false,
         }
     }
 
@@ -100,6 +110,7 @@ impl Followup {
             made_at: now,
             kind: FollowupKind::Wake,
             wake_from_goal: Some(false),
+            retried: false,
         }
     }
 
@@ -115,6 +126,7 @@ impl Followup {
             made_at: now,
             kind: FollowupKind::Reply,
             wake_from_goal: None,
+            retried: false,
         }
     }
 
@@ -130,6 +142,7 @@ impl Followup {
             made_at: now,
             kind: FollowupKind::Checklist,
             wake_from_goal: None,
+            retried: false,
         }
     }
 
@@ -146,6 +159,7 @@ impl Followup {
             made_at: now,
             kind: FollowupKind::ChatReport,
             wake_from_goal: None,
+            retried: false,
         }
     }
 
@@ -445,19 +459,23 @@ impl CompanionHub {
             self.drop_followup(&f, None)?;
             return Ok(false);
         };
-        if !f.kind.waits() && now.0.saturating_sub(f.due_at.0) > KEPT_FOR.as_millis() as i64 {
+        let kept_for = match f.kind {
+            FollowupKind::Reply => REPLY_KEPT_FOR,
+            _ => KEPT_FOR,
+        };
+        if !f.kind.waits() && now.0.saturating_sub(f.due_at.0) > kept_for.as_millis() as i64 {
             let why = match f.kind {
                 FollowupKind::Answer => {
-                    "Ophio couldn't pass the answer on to the agent within a day, so it stopped trying."
+                    "Ophio couldn't pass the answer on to the agent within a week, so it stopped trying."
                 }
                 FollowupKind::Wake | FollowupKind::Goal | FollowupKind::ChatReport => {
-                    "Ophio couldn't wake the agent within a day, so it stopped trying."
+                    "Ophio couldn't wake the agent within a week, so it stopped trying."
                 }
                 FollowupKind::Reply => {
                     "Ophio couldn't pass the other agent's answer on within a day, so it stopped trying."
                 }
                 FollowupKind::Checklist => {
-                    "Ophio couldn't pass what you did on the checklist on to the agent within a day, so it stopped trying. Ask it in Chat, or tick the item again."
+                    "Ophio couldn't pass what you did on the checklist on to the agent within a week, so it stopped trying. Ask it in Chat, or tick the item again."
                 }
             };
             self.drop_followup(&f, Some(why))?;
@@ -503,6 +521,7 @@ impl CompanionHub {
                         None,
                         MessageDelivery::Steer,
                         Some(&f),
+                        None,
                     )
                     .await;
                 match sent {

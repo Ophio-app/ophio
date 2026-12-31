@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { cleanup, fireEvent, render, screen } from "@testing-library/react";
+import { cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import type { CheckJob } from "../../protocol/generated/CheckJob";
 import type { CheckOutcome } from "../../protocol/generated/CheckOutcome";
@@ -29,12 +29,13 @@ it("groups compact result rows in one surface and expands output by tapping the 
   const row = screen.getByText("Unit tests").closest("summary")!;
   const details = row.parentElement as HTMLDetailsElement;
   expect(details.open).toBe(false);
-  expect(row.textContent).toBe("Unit testsPassed");
-  expect(row.querySelector(".lucide-check")).toBeTruthy();
+  expect(row.querySelector('[data-status="done"] .visually-hidden')?.textContent).toBe("Passed");
+  expect(row.querySelector(".row__subtitle")).toBeNull();
   fireEvent.click(row);
   expect(details.open).toBe(true);
   expect(screen.getByText("Unit tests output").closest("details")).toBe(details);
-  expect(screen.getByText("Passed · 2 seconds")).toBeTruthy();
+  expect(within(details).getByText("2 seconds")).toBeTruthy();
+  expect(details.textContent?.match(/Passed/g)).toHaveLength(1);
   fireEvent.click(row);
   expect(details.open).toBe(false);
 });
@@ -50,7 +51,8 @@ it("distinguishes warning outcomes from passed and intentionally unrun checks", 
     const row = screen.getByText(outcome.kind).closest("summary")!;
     const warning = ["failed", "timed_out", "could_not_run", "stopped"].includes(outcome.kind);
     expect(row.parentElement?.classList.contains("receipt-checks__result--warning")).toBe(warning);
-    expect(Boolean(row.querySelector(".lucide-circle-alert"))).toBe(outcome.kind !== "passed");
+    if (outcome.kind === "failed") expect(row.querySelector('[data-status="failed"] .visually-hidden')?.textContent).toBe("Failed");
+    else if (outcome.kind !== "passed") expect(row.querySelector(".row__subtitle")).toBeTruthy();
   }
   fireEvent.click(screen.getByText("could_not_run"));
   expect(screen.getByText("The tool is missing.").closest("details")?.open).toBe(true);

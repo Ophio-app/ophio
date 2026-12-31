@@ -308,6 +308,42 @@ async fn closes_on_unregister_revoke_disconnect_and_idle() {
         f.finish().await;
     }
 }
+/// A download with no length is whole only if its server ended it, so one that
+/// broke off must not be told to the phone as ended.
+#[tokio::test]
+async fn a_server_that_breaks_off_is_not_told_as_one_that_ended() {
+    for (breaks, reason) in [
+        (false, PreviewCloseReason::ServerClosed),
+        (true, PreviewCloseReason::Closed),
+    ] {
+        let f = Fixture::new().await;
+        let listener = TcpListener::bind((Ipv4Addr::LOCALHOST, 0)).await.unwrap();
+        let id = f
+            .preview(format!("http://{}", listener.local_addr().unwrap()), true)
+            .await;
+        let mut connection = f.hub.open_preview_connection(&f.caller, id).await.unwrap();
+        let mut server = accept_preview(&listener, &mut connection.stream).await;
+        server.write_all(b"half").await.unwrap();
+        let mut received = [0; 4];
+        connection.stream.read_exact(&mut received).await.unwrap();
+        assert_eq!(&received, b"half");
+        if breaks {
+            // Closing with something sent and never read resets a connection.
+            connection.stream.write_all(b"unread").await.unwrap();
+            assert!(server.peek(&mut received).await.unwrap() > 0);
+        }
+        drop(server);
+        tokio::time::timeout(Duration::from_secs(2), connection.closed.changed())
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(*connection.closed.borrow(), Some(reason));
+        drop(connection);
+        drop(listener);
+        f.finish().await;
+    }
+}
+
 #[tokio::test]
 async fn connection_limit_is_bounded() {
     let f = Fixture::new().await;

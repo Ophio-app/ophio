@@ -43,7 +43,7 @@ beforeEach(() => {
 describe("what a suggestion starts as", () => {
   it("starts a question read-only, with exactly what it names to reach", () => {
     const plan = planCard(input(work({ title: "Why is the build slow?", mode: "ask", needs: { read: ["tidewater-api"], changes: null, internet: true, local_network: false, whole_computer: false, desktop: false } })));
-    expect(plan.line).toBe("Find out · read-only · uses the internet · starts now");
+    expect(plan.line).toBe("Looks into it and changes nothing. Can use the internet.");
     expect(plan.beyond).toEqual(["reads tidewater-api"]);
     const c = sent(plan);
     expect(c.mode).toBe("ask");
@@ -53,9 +53,9 @@ describe("what a suggestion starts as", () => {
   });
 
   it("says when a question stays in its project and whether it uses the internet", () => {
-    expect(planCard(input(work({ mode: "ask" }))).line).toBe("Find out · read-only · this project and the AI service only · starts now");
+    expect(planCard(input(work({ mode: "ask" }))).line).toBe("Reads only this project and changes nothing. No internet access.");
     const online = work({ mode: "ask", needs: { read: [], changes: null, internet: true, local_network: false, whole_computer: false, desktop: false } });
-    expect(planCard(input(online)).line).toBe("Find out · read-only · this project only, uses the internet · starts now");
+    expect(planCard(input(online)).line).toBe("Reads only this project and changes nothing. Can use the internet.");
     expect(sent(planCard(input(online))).access!.internet).toBe(true);
     expect(sent(planCard(input(work({ mode: "ask" })))).access!.internet).toBe(false);
   });
@@ -63,7 +63,7 @@ describe("what a suggestion starts as", () => {
   it("says a question that reaches your own network uses the internet too, as Start grants both", () => {
     const lan = work({ mode: "ask", needs: { read: [], changes: null, internet: false, local_network: true, whole_computer: false, desktop: false } });
     const plan = planCard(input(lan));
-    expect(plan.line).toBe("Find out · read-only · this project only, uses the internet · starts now");
+    expect(plan.line).toBe("Reads only this project and changes nothing. Can use the internet.");
     expect(plan.beyond).toEqual(["reaches your own network"]);
     expect(sent(plan).access).toMatchObject({ internet: true, local_network: true });
   });
@@ -78,7 +78,7 @@ describe("what a suggestion starts as", () => {
 
   it("plans read-only, held to its mode, with no access of its own", () => {
     const plan = planCard(input(work({ mode: "plan" })));
-    expect(plan.line).toBe("Plan · read-only, then you decide · this project · starts now");
+    expect(plan.line).toBe("Writes a plan and changes nothing until you decide.");
     expect(sent(plan).mode).toBe("plan");
     expect(sent(plan).access).toBeUndefined();
     expect(sent(plan).github ?? null).toBeNull();
@@ -86,7 +86,7 @@ describe("what a suggestion starts as", () => {
 
   it("makes a change on its own branch and pull request where GitHub is on", () => {
     const plan = planCard(input(work({})));
-    expect(plan.line).toBe("Change · own branch and pull request · asks before risky steps · starts now");
+    expect(plan.line).toBe("Makes the change on its own branch and opens a pull request. Asks before risky steps.");
     expect(sent(plan)).toMatchObject({ mode: "work", github: { type: "new_pr" }, prompt: "Retry the upload twice.", title: "Add a retry" });
     expect(sent(plan).access).toBeUndefined();
   });
@@ -94,14 +94,14 @@ describe("what a suggestion starts as", () => {
   it("changes the folder when GitHub is off or the person turned pull requests off", () => {
     for (const over of [{ github: null }, { habits: { ...input(work({})).habits!, pr: false } }]) {
       const plan = planCard(input(work({}), over));
-      expect(plan.line).toBe("Change · changes the project folder · asks before risky steps · starts now");
+      expect(plan.line).toBe("Changes files in this project. Asks before risky steps.");
       expect(sent(plan).github ?? null).toBeNull();
     }
   });
 
   it("says a change waits for the project's writer, and queues it", () => {
     const plan = planCard(input(work({}), { writer: { title: "Fix the flaky test" } }));
-    expect(plan.line).toBe("Change · own branch and pull request · asks before risky steps · starts after “Fix the flaky test”");
+    expect(plan.line).toBe("Makes the change on its own branch and opens a pull request. Asks before risky steps. Starts after “Fix the flaky test”.");
     expect(sent(plan).placement).toEqual({ mode: "queue", position: null, authorization: "auto_start" });
     expect(plan.queued).toBe(true);
     // A question reads beside the writer, so it starts now.
@@ -112,7 +112,7 @@ describe("what a suggestion starts as", () => {
     // Starting by itself from Next up resumes all of it on the computer.
     const plan = planCard(input(work({}), { writer: { title: "Fix the flaky test" }, paused: true }));
     expect(sent(plan).placement).toEqual({ mode: "queue", position: null, authorization: "ask_before_start" });
-    expect(plan.line).toBe("Change · own branch and pull request · asks before risky steps · waits in Next up, which is paused, until you start it");
+    expect(plan.line).toBe("Makes the change on its own branch and opens a pull request. Asks before risky steps. Waits in Next up, which is paused, until you start it.");
     // A pause matters only to what would wait in Next up.
     expect(sent(planCard(input(work({}), { paused: true }))).placement).toEqual({ mode: "start_now" });
   });
@@ -135,10 +135,10 @@ describe("what a suggestion starts as", () => {
   it("fixes an issue through the issue route, with the project's reviewer", () => {
     const reviewer = { harness: "claude_code" as const, model: "claude-opus-5-5", effort: "high" };
     const plan = planCard(input(work({ issue: 42 }), { reviewer }));
-    expect(plan.line).toBe("Fix issue #42 · own branch and pull request, reviewed · asks before risky steps · starts now");
+    expect(plan.line).toBe("Fixes issue #42 on its own branch and opens a pull request. The project’s reviewer checks it. Asks before risky steps.");
     expect(sent(plan).github).toEqual({ type: "issue", number: 42, review_with: reviewer });
     const planned = planCard(input(work({ issue: 42, mode: "plan" })));
-    expect(planned.line).toBe("Plan a fix for issue #42 · read-only, then you decide · this project · starts now");
+    expect(planned.line).toBe("Plans a fix for issue #42 and changes nothing until you decide.");
     expect(sent(planned).mode).toBe("plan");
   });
 
@@ -146,8 +146,8 @@ describe("what a suggestion starts as", () => {
     const w = work({});
     const i = input(w);
     const plan = planCard({ ...i, habits: { agent: { ...i.habits!.agent, launchPolicy: "bypass_permissions" }, pr: true } });
-    expect(plan.line).toContain("no permission prompts");
-    expect(plan.beyond).toEqual(["no permission prompts"]);
+    expect(plan.line).toContain("Never stops to ask permission.");
+    expect(plan.beyond).toEqual(["never stops to ask permission"]);
   });
 });
 
@@ -156,7 +156,7 @@ describe("what goes through Review instead", () => {
     const other = planCard(input(work({ needs: { read: [], changes: "tidewater-api", internet: false, local_network: false, whole_computer: false, desktop: false } })));
     expect(other.start).toBeNull();
     expect(other.place).toBe("In tidewater-api");
-    expect(other.line.startsWith("In tidewater-api · Change")).toBe(true);
+    expect(other.line).toMatch(/^Makes the change in tidewater-api on its own branch/);
     expect(other.beyond).toEqual([]);
     expect(asksMore(other)).toBe(true);
     const desk = planCard(input(work({ needs: { read: [], changes: null, internet: false, local_network: false, whole_computer: false, desktop: true } })));
@@ -193,7 +193,7 @@ describe("the agent chip", () => {
     const change = planCard(input(work({})));
     expect(change.chip).toBe("Claude Code · Opus 5.5 · High");
     expect(sent(change)).toMatchObject({ harness: "claude_code", model: "claude-opus-5-5", effort: "high", launch_policy: "accept_edits", agent_chosen: true });
-    expect(change.line).toContain("edits without asking");
+    expect(change.line).toContain("Edits files without asking.");
     // A plan, never chosen for, is the defaults: the app's agent at the highest effort.
     const plan = planCard(input(work({ mode: "plan" })));
     expect(plan.chip).toBe("Claude Code · Opus 5.5 · High");

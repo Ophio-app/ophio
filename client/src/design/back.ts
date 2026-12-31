@@ -9,6 +9,7 @@
 // and would then leave the app from a screen that has somewhere to go back to.
 
 import { useContext, useEffect, useRef } from "react";
+import { observe } from "../diagnostics/trouble";
 import { flushSync } from "react-dom";
 import { usePane } from "../shell/pane";
 import { SurfaceActive } from "./surface";
@@ -72,7 +73,10 @@ function goBack(): boolean {
   const top = topLayer();
   const nav = activeNav();
   if (top) flushSync(top.onBack);
-  else if (nav?.canGoBack()) nav.back();
+  else if (nav?.canGoBack()) {
+    if (__PERSONAL_BUILD__) observe(log => log.via("back"));
+    nav.back();
+  }
   else return false;
   return true;
 }

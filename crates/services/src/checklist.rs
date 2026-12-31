@@ -99,7 +99,7 @@ impl CompanionHub {
         run_id: RunId,
         task: &Task,
     ) -> Result<String, ProtocolError> {
-        if self.run_stopped(run_id)? {
+        if self.run_tools_closed(run_id)? {
             return Err(error(ErrorCode::Expired, "Run is no longer active"));
         }
         let list = self.read(|r| r.get::<Checklist>(CHECKLIST, task.project_id))?;
@@ -220,7 +220,7 @@ impl CompanionHub {
     ) -> Result<Put, ProtocolError> {
         let stopped = || -> Result<bool, ProtocolError> {
             Ok(match by {
-                Some((run_id, _)) => self.run_stopped(run_id)?,
+                Some((run_id, _)) => self.run_tools_closed(run_id)?,
                 None => false,
             })
         };
@@ -267,7 +267,7 @@ impl CompanionHub {
         self.write(|tx| {
             // A Stop that commits first wins.
             if let Some((run_id, _)) = by
-                && crate::runs::stopped(&tx.read(), run_id)?
+                && crate::runs::tools_closed(&tx.read(), run_id)?
             {
                 return Err(error(ErrorCode::Expired, "Run is no longer active").into());
             }
@@ -345,7 +345,7 @@ impl CompanionHub {
         task: &Task,
         items: Vec<String>,
     ) -> Result<String, ProtocolError> {
-        if self.run_stopped(run_id)? {
+        if self.run_tools_closed(run_id)? {
             return Err(error(ErrorCode::Expired, "Run is no longer active"));
         }
         let by = Some((run_id, task.task_id));
@@ -365,7 +365,7 @@ impl CompanionHub {
         let now = self.inner.clock.now();
         self.write(|tx| {
             if let Some((run_id, _)) = by
-                && crate::runs::stopped(&tx.read(), run_id)?
+                && crate::runs::tools_closed(&tx.read(), run_id)?
             {
                 return Err(error(ErrorCode::Expired, "Run is no longer active").into());
             }
@@ -428,14 +428,14 @@ impl CompanionHub {
         mut text: String,
         hide: impl Fn(&mut String),
     ) -> Result<String, ProtocolError> {
-        if self.run_stopped(run_id)? {
+        if self.run_tools_closed(run_id)? {
             return Err(error(ErrorCode::Expired, "Run is no longer active"));
         }
         hide(&mut text);
         let text = words(&text, MAX_TEXT, "the answer")?;
         let now = self.inner.clock.now();
         self.write(|tx| {
-            if crate::runs::stopped(&tx.read(), run_id)? {
+            if crate::runs::tools_closed(&tx.read(), run_id)? {
                 return Err(error(ErrorCode::Expired, "Run is no longer active").into());
             }
             let mut list = require(&tx.read(), task.project_id)?;

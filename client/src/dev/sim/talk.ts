@@ -8,9 +8,9 @@ import { queueMoveError, waitingOn } from "../../screens/work/useQueue";
 import type { SimHost } from "./host";
 
 const fail = (code: string, message: string): never => { throw { code, message }; };
-const PERMIT_MS = 24 * 3_600_000;
-const emptyQueue = (project_id: string): QueueView => ({ project_id, revision: 1, paused: true,
-  pause_reason: "Next up starts paused. Resume it to let tasks start.", writer: null, items: [] });
+const PERMIT_MS = 7 * 24 * 3_600_000;
+// As on the host: Next up runs until someone pauses it.
+const emptyQueue = (project_id: string): QueueView => ({ project_id, revision: 1, paused: false, writer: null, items: [] });
 const prerequisiteMet = (run: Run | undefined) => run?.state === "completed" && !stillFinishing(run)
   && !run.outcome?.unknowns.length && !run.outcome?.still_active.length
   && !run.children.some((c) => c.state === "active" || c.state === "unknown");
@@ -160,9 +160,9 @@ export class TalkSim {
       for (const id of item.depends_on) {
         const parent = this.#dependency(queue, id);
         const run = this.#startedRun(parent);
-        if (!parent) reason = "A task this depends on was removed";
-        else if (!run || !["completed", "failed", "interrupted", "reconciliation_required"].includes(run.state)) reason = "Waiting for an earlier task";
-        else if (!prerequisiteMet(run)) reason = "An earlier task did not finish successfully";
+        if (!parent) reason = "A prerequisite was removed";
+        else if (!run || !["completed", "failed", "interrupted", "reconciliation_required"].includes(run.state)) reason = "Waiting for a prerequisite";
+        else if (!prerequisiteMet(run)) reason = "A prerequisite did not succeed";
       }
       item.state = reason ? { state: "blocked", reason } : { state: item.authorization === "ask_before_start" ? "awaiting_start" : "waiting" };
     }
@@ -170,6 +170,13 @@ export class TalkSim {
   bump(queue: QueueView) {
     const before = queue.revision++;
     for (const item of queue.items) { const p = this.#permits.get(item.item_id); if (p?.queue === before) p.queue = queue.revision; }
+  }
+  /** As on the host: a record of `task` that moved on by itself keeps the
+   * go-ahead of its place in Next up. */
+  carry(task: Task) {
+    const item = this.queue(task.project_id).items.find((i) => i.task_id === task.task_id && i.state.state !== "started");
+    const p = item && this.#permits.get(item.item_id);
+    if (p?.task === task.revision - 1) p.task = task.revision;
   }
   invalidate(queue: QueueView) {
     queue.revision++;
@@ -241,9 +248,10 @@ export class TalkSim {
   }
   enqueue(task: Task, prompt: string, bundle: AnnotationBundle | null, placement: Extract<TaskPlacement, { mode: "queue" }>, dependsOn: string[] = []): string {
     const queue = this.queue(task.project_id);
-    // As on the host: adding keeps what may start by itself, and one to start by itself resumes Next up.
+    // As on the host: adding keeps what may start by itself, and one to start
+    // by itself resumes Next up, except a new task from a chat's card.
     this.bump(queue);
-    if (placement.authorization === "auto_start") { queue.paused = false; queue.pause_reason = undefined; }
+    if (placement.authorization === "auto_start" && !(task.origin && !task.current_run)) { queue.paused = false; queue.pause_reason = undefined; }
     const item: QueueItem = { item_id: uuidv7(Date.now()), task_id: task.task_id, position: placement.position ?? queue.items.length,
       authorization: placement.authorization, state: { state: "waiting" }, depends_on: [...dependsOn], added_by: task.created_by, added_at: Date.now(), request: { prompt, bundle } };
     queue.items.splice(item.position, 0, item); queue.items.forEach((i, p) => i.position = p);
@@ -251,12 +259,13 @@ export class TalkSim {
     this.refresh(queue); this.put(queue);
     return item.item_id;
   }
-  /** As on the host: a stopped task's next message waits its turn in Next up. */
-  continueLater(task: Task, prompt: string, bundle: AnnotationBundle | null, authorization: QueueAuthorization) {
+  /** As on the host: a stopped task's next message waits its turn in Next up,
+   * ahead of the rest for one that was cut off. */
+  continueLater(task: Task, prompt: string, bundle: AnnotationBundle | null, authorization: QueueAuthorization, first = false) {
     const queue = this.queue(task.project_id);
     if (queue.items.some((i) => i.task_id === task.task_id && i.state.state !== "started"))
       fail("conflict", "This task is already waiting in Next up. Edit its message there.");
-    this.#continuations.add(this.enqueue(task, prompt, bundle, { mode: "queue", position: null, authorization }));
+    this.#continuations.add(this.enqueue(task, prompt, bundle, { mode: "queue", position: first ? queue.items.filter((i) => i.state.state === "started").length : null, authorization }));
   }
   started(task: Task, runId: string) {
     const queue = this.queue(task.project_id); this.bump(queue);

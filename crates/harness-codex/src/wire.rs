@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Deliberately small subset of the 0.153.2 generated v2 protocol.
+//! Deliberately small subset of the generated Codex app-server v2 protocol.
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::path::PathBuf;
@@ -35,6 +35,9 @@ pub(crate) enum Input {
     },
     #[serde(rename = "image")]
     Image { url: String },
+    /// Present in the 0.179.0 turn schema; older installations may lack it.
+    #[serde(rename = "localAudio")]
+    LocalAudio { path: PathBuf },
     /// A skill the turn uses, as Codex's own `$name` mention sends it.
     #[serde(rename = "skill")]
     Skill { name: String, path: PathBuf },

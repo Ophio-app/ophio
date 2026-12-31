@@ -261,11 +261,21 @@ async fn transfer(
     caller: &Caller,
     shutdown: &CancellationToken,
 ) -> Result<()> {
-    let request = first::<TransferClientFrame>(wire, deps, caller, shutdown).await?;
-    tokio::select! {
-        result = transfer_body(wire, deps, caller, request) => result,
-        result = guard(deps, caller, shutdown) => result,
+    // A separate TLS and device handshake for each JPEG would dominate a
+    // short recording. Reuse this link only when requested; each file still
+    // has its own grant check, offset, hash, cancellation and receipt.
+    for _ in 0..25 {
+        let request = first::<TransferClientFrame>(wire, deps, caller, shutdown).await?;
+        let more = matches!(request, TransferClientFrame::FeedbackPart { .. });
+        tokio::select! {
+            result = transfer_body(wire, deps, caller, request) => result?,
+            result = guard(deps, caller, shutdown) => return result,
+        }
+        if !more {
+            break;
+        }
     }
+    Ok(())
 }
 async fn transfer_body(
     wire: &mut Wire,
@@ -275,7 +285,8 @@ async fn transfer_body(
 ) -> Result<()> {
     let current = checked_caller(deps, caller).await?;
     match request {
-        TransferClientFrame::Upload { transfer_id } => {
+        TransferClientFrame::Upload { transfer_id }
+        | TransferClientFrame::FeedbackPart { transfer_id } => {
             let mut sink = deps.hub.upload(&current, transfer_id).await?;
             wire::send_json(
                 &mut wire.writer,

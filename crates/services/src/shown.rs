@@ -78,7 +78,7 @@ impl CompanionHub {
                         "invite \"talk\" is for a video; to have them point at a picture, invite \"draw\"",
                     ));
                 }
-                if self.run_stopped(run_id)? {
+                if self.run_tools_closed(run_id)? {
                     return Err(error(ErrorCode::Expired, "Run is no longer active"));
                 }
                 let link = ArtifactLink {
@@ -149,7 +149,7 @@ impl CompanionHub {
                     }
                 }
                 let asked = questions.len();
-                if self.run_stopped(run_id)? {
+                if self.run_tools_closed(run_id)? {
                     return Err(error(ErrorCode::Expired, "Run is no longer active"));
                 }
                 let now = self.inner.clock.now();
@@ -246,7 +246,7 @@ impl CompanionHub {
                     }
                     let reply = match preview.start {
                         Some(start) => format!(
-                            "{shown} Your server stops when your turn ends; when they open the preview and nothing answers, Ophio offers to start it again with `{start}` in the project's folder."
+                            "{shown} Your server stops when your turn ends; when they open the preview and nothing answers, Ophio starts it again with `{start}` in the project's folder."
                         ),
                         None => format!(
                             "{shown} Your server stops when your turn ends, so it won't answer once you're done: show it again with start, the command that starts it from the project's folder, so Ophio can start it again for them."
@@ -266,7 +266,7 @@ impl CompanionHub {
                 mut note,
                 mut goal,
             } => {
-                if self.run_stopped(run_id)? {
+                if self.run_tools_closed(run_id)? {
                     return Err(error(ErrorCode::Expired, "Run is no longer active"));
                 }
                 hide(&mut note);
@@ -287,6 +287,18 @@ impl CompanionHub {
             PersonCall::Goal { done, mut note } => {
                 hide(&mut note);
                 self.goal_report(run_id, done, note)
+            }
+            PersonCall::GoalJudged { round, mut judges } => {
+                for judge in &mut judges {
+                    hide(&mut judge.name);
+                    judge.score.iter_mut().for_each(&hide);
+                    hide(&mut judge.feedback);
+                    for mark in &mut judge.scores {
+                        hide(&mut mark.name);
+                        hide(&mut mark.score);
+                    }
+                }
+                self.goal_judged(run_id, round, judges)
             }
             PersonCall::ChecklistRead => self.checklist_read(run_id, task),
             PersonCall::ChecklistAdd {

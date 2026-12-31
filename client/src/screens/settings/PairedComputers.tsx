@@ -24,7 +24,9 @@ import { deviceKind } from "../../design/formFactor";
 import { Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
-import { cachedState } from "../../platform/offline";
+import { StatusMark } from "../../design/StatusMark";
+import { connectionKind } from "../../shell/freshness";
+import { cachedHeardAt } from "../../platform/offline";
 import { fingerprintWords } from "../../protocol/pairing";
 
 /** The longest name this device keeps for a computer. */
@@ -42,7 +44,7 @@ export function PairedComputers() {
   const heard = useHeardInBackground(shared.size > 0);
   // A computer let go of while the app was away is known from what this device kept.
   const reached = useMemo(
-    () => new Map(profiles.filter((p) => shared.has(p.profileId)).map((p) => [p.profileId, cachedState(p)?.lastHeardAt ?? null])),
+    () => new Map(profiles.filter((p) => shared.has(p.profileId)).map((p) => [p.profileId, cachedHeardAt(p)])),
     [profiles, shared],
   );
   return (
@@ -80,10 +82,13 @@ function Computer({ entry, lastReached, heard, distinguish, onSwitch, onRename }
   const own = useStore(entry.session?.state ?? EMPTY, (s) => s.lastHeardAt);
   const reached = later(own ?? lastReached, heard);
   const live = f.live;
+  const kind = connectionKind(f.label);
   return (
     <div className="settings-card settings-stack">
-      <h3>{computer.name}</h3>
-      <p className="settings-meta">{current ? "Current computer · " : ""}{live ? "Connected" : f.label}</p>
+      <h3>{computer.name}{kind && <> <StatusMark kind={kind} label={live ? "Connected" : f.label} /></>}</h3>
+      {(current || !kind) && <p className="settings-meta">
+        {[current && "Current computer", !kind && f.label].filter(Boolean).join(" · ")}
+      </p>}
       {distinguish && (
         <dl className="settings-facts" id={facts}>
           <div>

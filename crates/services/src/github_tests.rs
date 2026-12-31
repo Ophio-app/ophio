@@ -474,6 +474,7 @@ fn handover(task_id: TaskId, revision: u64, now: Timestamp) -> Handover {
             conflict: None,
             polled_at: Timestamp(0),
             progress_at: now,
+            billing_pause: None,
             pending: false,
             updated: None,
         },
@@ -1561,6 +1562,9 @@ async fn report_fixes_refuse_automation_merge_together_and_system_callers() {
 #[path = "github_after_tests.rs"]
 mod github_after_tests;
 
+#[path = "pr_notices_tests.rs"]
+mod pr_notices_tests;
+
 #[path = "github_busy_wake_tests.rs"]
 mod github_busy_wake_tests;
 
@@ -1729,3 +1733,9 @@ async fn a_chat_cannot_choose_automatic_merging_at_creation_or_later() {
     assert_eq!(receipt.error.unwrap().code, ErrorCode::PermissionDenied);
     r.f.close().await;
 }
+
+#[path = "github_billing_tests.rs"]
+mod github_billing_tests;
+
+#[path = "github_notice_regression_tests.rs"]
+mod github_notice_regression_tests;

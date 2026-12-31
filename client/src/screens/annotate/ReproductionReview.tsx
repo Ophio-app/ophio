@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
+import { RecordVideo } from "../feedback/RecordVideo";
 import { Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
-import { PicturePreview } from "../../design/PictureViewer";
+import { PictureGroup, PicturePreview } from "../../design/PictureViewer";
 import {
   outgoingSources,
   type AnnotationDraft,
@@ -29,8 +30,9 @@ function ReviewedImage({
     <figure className="an-reviewed-image">
       {url ? (
         <PicturePreview
-          src={url}
+          pictureKey={source.key} src={url}
           alt={`Outgoing image ${source.key}`}
+          action={<RecordVideo variant="icon" projectId={draft.projectId} taskId={draft.taskId} />}
           buttonClassName="an-reviewed-image__preview"
           imageClassName="an-reviewed-image__still"
         />
@@ -109,9 +111,11 @@ export function ReproductionReview({ draft }: { draft: AnnotationDraft }) {
       </p>
       {problem && <Notice tone="warn">{problem}</Notice>}
       <div className="an-stack">
-        {outgoingSources(draft).map((s) => (
-          <ReviewedImage key={s.key} draft={draft} source={s} />
-        ))}
+        <PictureGroup order={outgoingSources(draft).map(s => s.key)}>
+          {outgoingSources(draft).map((s) => (
+            <ReviewedImage key={s.key} draft={draft} source={s} />
+          ))}
+        </PictureGroup>
       </div>
       <div className="an-reviewed-ranges">
         {[

@@ -3,6 +3,8 @@
 // What an agent asked about a preview it showed. The person answers beside
 // the page as they try it, then, back in Ophio, puts the answers in Next up
 // for the task's next turn or leaves them here, in Needs you, for later.
+// A turn that ends still asking says so where it ends, so the page only
+// points there; once the task has gone on, what it asked is only a record.
 
 import { useEffect, useState } from "react";
 import { describeError, useApp, useHost, useLink } from "../../app/context";
@@ -13,7 +15,8 @@ import { Notice } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
 import { clockTime } from "../../design/time";
 import { commandResult } from "../../host/commandResult";
-import type { ApprovalQuestion } from "../../protocol/types";
+import type { ApprovalQuestion, Run } from "../../protocol/types";
+import type { HostState } from "../../state/projection";
 import type { PreviewQuestions } from "../control/Previews";
 import { answerMessage, answerRoute, anyAnswered, readAnswers, writeAnswers, type PreviewAnswers } from "./previewAnswers";
 
@@ -23,11 +26,23 @@ export interface Asked {
   save(update: (answers: PreviewAnswers) => PreviewAnswers): void;
   reviewing: boolean;
   setReviewing(open: boolean): void;
+  /** The task has started another turn since. */
+  wentOn: boolean;
+  /** The same, with nothing left here to send. */
+  past: boolean;
+  /** Where the turn ended it asks the same, to be answered there. */
+  below: boolean;
   /** What the preview carries for answering beside the page. */
   ask: PreviewQuestions | undefined;
 }
 
-export function usePreviewAsked(taskId: string, at: number, questions: ApprovalQuestion[]): Asked {
+/** The turn that showed the page asked these where it ended, too. */
+const asksBelow = (run: Run | undefined, questions: ApprovalQuestion[]): boolean => {
+  const report = run?.outcome?.report;
+  return report?.status === "needs_you" && questions.some(q => report.questions.some(said => said.startsWith(q.question)));
+};
+
+export function usePreviewAsked(taskId: string, at: number, questions: ApprovalQuestion[], fromChat = false): Asked {
   const [answers, setAnswers] = useState(() => readAnswers(taskId, at, questions));
   const [reviewing, setReviewing] = useState(false);
   // Every change is kept on this device at once, so a closed app loses nothing.
@@ -36,7 +51,11 @@ export function usePreviewAsked(taskId: string, at: number, questions: ApprovalQ
     writeAnswers(taskId, at, next);
     return next;
   });
-  const ask = questions.length && answers.sentAt == null ? {
+  const latest = (s: HostState) => questions.length ? s.runs[s.tasks[taskId]?.current_run ?? ""] : undefined;
+  const wentOn = useHost(s => (latest(s)?.admitted_at ?? 0) > at);
+  const past = wentOn && answers.sentAt == null && !answers.submitted;
+  const below = useHost(s => !fromChat && asksBelow(latest(s), questions)) && !wentOn;
+  const ask = questions.length && answers.sentAt == null && !past ? {
     questions,
     picked: answers.picked,
     onPicked: (picked: typeof answers.picked) => save(a => ({ ...a, picked })),
@@ -45,7 +64,7 @@ export function usePreviewAsked(taskId: string, at: number, questions: ApprovalQ
       setReviewing(true);
     },
   } : undefined;
-  return { questions, answers, save, reviewing, setReviewing, ask };
+  return { questions, answers, save, reviewing, setReviewing, wentOn, past, below, ask };
 }
 
 /** What the person answered, one line per question they answered. */
@@ -62,7 +81,7 @@ export function PreviewAsked({ asked, taskId, label, fromChat }: { asked: Asked;
   const taskTitle = useHost(s => fromChat ? s.tasks[taskId]?.title : undefined);
   const { session, profile } = useApp();
   const online = useLink().state === "online";
-  const { questions, answers, save, reviewing, setReviewing } = asked;
+  const { questions, answers, save, reviewing, setReviewing, wentOn, past, below } = asked;
   const [sending, setSending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const route = useHost(s => answerRoute(s.tasks[taskId]));
@@ -122,17 +141,22 @@ export function PreviewAsked({ asked, taskId, label, fromChat }: { asked: Asked;
         </>
       ) : answers.submitted && ready ? (
         <Notice
-          title="Your answers aren’t sent yet"
+          title={wentOn ? "You didn’t send these answers" : "Your answers aren’t sent yet"}
           action={
             <div className="preview-actions">
-              <Button variant="primary" size="sm" pending={sending} disabled={!online || sending || !route} onClick={() => void send()}>{sendLabel}</Button>
+              <Button variant={wentOn ? "secondary" : "primary"} size="sm" pending={sending} disabled={!online || sending || !route} onClick={() => void send()}>{wentOn ? "Send them anyway" : sendLabel}</Button>
               <Button size="sm" disabled={sending} onClick={() => setReviewing(true)}>Edit answers</Button>
             </div>
           }
         >
+          {wentOn && <p className="fine">The work has gone on since.</p>}
           <AnswerLines questions={questions} picked={answers.picked} />
           {error && !reviewing && <p className="fine">{error}</p>}
         </Notice>
+      ) : past ? (
+        <p className="fine">{`${fromChat ? "The task" : "It"} asked ${questions.length === 1 ? "a question" : `${questions.length} questions`} about this page earlier. The work has gone on since.`}</p>
+      ) : below && !ready ? (
+        <p className="fine">{questions.length === 1 ? "Answer its question beside the page as you try it, or below." : `Answer its ${questions.length} questions beside the page as you try it, or below.`}</p>
       ) : (
         <p className="fine talk-shown__asks">
           {fromChat ? (questions.length === 1 ? "1 question from the task" : `${questions.length} questions from the task`) : `${asks}. Answer beside it when you open it, or here.`}{" "}

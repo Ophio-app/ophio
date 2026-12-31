@@ -316,6 +316,7 @@ impl Hub for FakeHub {
                     access_blocked: None,
                     mission: None,
                     attention_count: 0,
+                    progress: None,
                     status_line: Some("PRIVATE STATUS".into()),
                     wake: None,
                     asked_by: None,

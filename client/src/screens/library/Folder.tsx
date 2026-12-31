@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { commandResult } from "../../host/commandResult";
-import { useState } from "react";
+import { useCallback, useMemo, useState } from "react";
 import {
   FileText,
   Folder as FolderIcon,
@@ -16,6 +16,7 @@ import { TextField } from "../../design/Field";
 import { Empty, ListRow } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
+import { StatusMark } from "../../design/StatusMark";
 import { Age } from "../../design/Age";
 import { announce } from "../../design/Announcer";
 import { toast } from "../../design/Toast";
@@ -43,7 +44,7 @@ const RESERVED = [".ophio-save-", ".companion-save-"];
 type Operation =
   | { kind: "new" }
   | { kind: "actions"; entry: DirEntry }
-  | { kind: "rename" | "delete" | "move"; entry: DirEntry; base: FileContent };
+  | { kind: "rename" | "delete" | "move"; entry: DirEntry; base: FileContent | null; readError?: string };
 export default function Folder({ route }: RouteProps<"folder">) {
   const bodyRef = useScreenBody();
   const { tab: originTab } = useRoute();
@@ -62,14 +63,19 @@ export default function Folder({ route }: RouteProps<"folder">) {
     [error, setError] = useState<string | null>(null),
     [result, setResult] = useState<string | null>(null);
   const warn = useWarning("file.delete");
-  const nameKey = `name:${route.rootId}:${route.path}:${op?.kind ?? "new"}`,
-    name = useStore(store, (s) => s.forms[nameKey] ?? "");
+  // New file names survive closing the sheet. Rename always starts from the
+  // file's name; don't serialize the entire Library cache on each keystroke.
+  const nameKey = `name:${route.rootId}:${route.path}:new`,
+    newName = useStore(store, (s) => s.forms[nameKey] ?? ""),
+    [rename, setRename] = useState(""),
+    name = op?.kind === "rename" ? rename : newName;
+  const checking = op && "base" in op && !op.base && !op.readError;
+  const problem = (op && "base" in op && op.readError) || error;
   const nativeSettings = q.cached?.value.read_only;
   const online = link.state === "online",
     writable = !!root?.writable && !!grants?.library_write && !nativeSettings;
-  const entries = (q.cached?.value.entries ?? [])
-    .filter((e) => !RESERVED.some((prefix) => e.name.startsWith(prefix)))
-    .filter((e) => !e.hidden || hidden)
+  const entries = useMemo(() => (q.cached?.value.entries ?? [])
+    .filter((e) => (hidden || !e.hidden) && !RESERVED.some((prefix) => e.name.startsWith(prefix)))
     .sort((a, b) =>
       a.kind === "directory" && b.kind !== "directory"
         ? -1
@@ -78,42 +84,48 @@ export default function Folder({ route }: RouteProps<"folder">) {
           : sort === "modified"
             ? (b.modified_at ?? 0) - (a.modified_at ?? 0)
             : a.name.localeCompare(b.name),
-    );
-  const start = (next: Operation) => {
+    ), [q.cached, hidden, sort]);
+  const start = useCallback((next: Operation) => {
     setOp(next);
     setDestination(null);
     setError(null);
-  };
+  }, []);
   const prepare = async (
     kind: "rename" | "delete" | "move",
     entry: DirEntry,
     /** Go ahead without showing the step's page: a delete without its warning. */
     now = false,
   ) => {
-    setBusy(true);
-    setError(null);
+    // Let the person type or browse immediately. Only the very same open
+    // sheet may use this read, and nothing is sent without a writable base.
+    const pending = { kind, entry, base: null };
+    if (now) {
+      setBusy(true);
+      setError(null);
+    } else {
+      if (kind === "rename") setRename(entry.name);
+      start(pending);
+    }
+    const fail = (readError: string) => {
+      if (now) setError(readError);
+      else setOp(current => current === pending ? { ...pending, readError } : current);
+    };
     try {
       const { file } = await session.query({
         kind: "library_read",
         root_id: route.rootId,
         path: entry.path,
       });
-      if (file.read_only) {
-        setError(RUNS_COMMANDS);
-        return;
-      }
-      store.form(`name:${route.rootId}:${route.path}:${kind}`, entry.name);
+      if (file.read_only) return fail(RUNS_COMMANDS);
       if (now) await run({ kind, entry, base: file });
-      else start({ kind, entry, base: file });
+      else setOp(current => current === pending ? { ...pending, base: file } : current);
     } catch (e) {
-      setError(describeError(e, profile.name));
+      fail(describeError(e, profile.name));
     } finally {
-      setBusy(false);
+      if (now) setBusy(false);
     }
   };
-  const execute = () => run(op);
-  const run = async (op: Operation | null) => {
-    if (!op || op.kind === "actions") return;
+  const run = async (op: { kind: "new" } | { kind: "rename" | "move" | "delete"; entry: DirEntry; base: FileContent }) => {
     setBusy(true);
     setError(null);
     setResult(null);
@@ -275,17 +287,15 @@ export default function Folder({ route }: RouteProps<"folder">) {
         </details>
         {q.loading && !q.cached && <p role="status">Loading folder…</p>}
         <div className="group">
-          {entries.map((e) => (
+          {useMemo(() => entries.map((e) => (
             <div className="lib-entry" key={e.path}>
               <ListRow
                 icon={e.kind === "directory" ? FolderIcon : FileText}
                 title={e.name}
-                subtitle={
-                  (e.read_only ? "Read only" : e.description) ??
-                  (e.kind === "directory"
-                    ? "Folder"
-                    : `${bytes(e.size)}${e.hidden ? " · Hidden" : ""}`)
-                }
+                subtitle={e.read_only ? undefined : e.description ?? (e.kind === "directory" ? "Folder" : bytes(e.size))}
+                meta={e.read_only
+                  ? <StatusMark kind="readOnly" label="Read only" />
+                  : e.hidden && e.description == null && e.kind !== "directory" && <StatusMark kind="hidden" label="Hidden" />}
                 onClick={() =>
                   ui.push({
                     screen: e.kind === "directory" ? "folder" : "file",
@@ -303,7 +313,7 @@ export default function Folder({ route }: RouteProps<"folder">) {
                 />
               )}
             </div>
-          ))}
+          )), [entries, nativeSettings, ui, route.rootId, start])}
         </div>
         {q.cached && !entries.length && (
           <Empty icon={FolderIcon} title="No files here">
@@ -362,17 +372,23 @@ export default function Folder({ route }: RouteProps<"folder">) {
             <Button
               block
               variant={op.kind === "delete" ? "warn" : "primary"}
-              pending={busy}
+              pending={busy || !!checking}
               disabled={
                 !online ||
                 !writable ||
+                (op.kind !== "new" && !op.base) ||
                 (op.kind === "move"
                   ? destination === null || destination === route.path
                   : op.kind !== "delete" && !!validName(name))
               }
-              onClick={() => { if (op.kind === "delete") warn.agreed(); void execute(); }}
+              onClick={() => {
+                if (op.kind === "new") return void run(op);
+                if (!op.base) return;
+                if (op.kind === "delete") warn.agreed();
+                void run({ ...op, base: op.base });
+              }}
             >
-              {busy
+              {checking ? "Checking file…" : busy
                 ? "Waiting for the computer…"
                 : op.kind === "new"
                   ? "Create file"
@@ -458,7 +474,7 @@ export default function Folder({ route }: RouteProps<"folder">) {
               <TextField
                 label="File name"
                 value={name}
-                onChange={(v) => store.form(nameKey, v)}
+                onChange={(v) => op?.kind === "rename" ? setRename(v) : store.form(nameKey, v)}
                 error={name ? validName(name) : null}
                 hint="Use .md for Markdown. Existing files are never replaced."
               />
@@ -470,7 +486,7 @@ export default function Folder({ route }: RouteProps<"folder">) {
               )}
             </>
           )}
-          {error && <Notice tone="stop">{error}</Notice>}
+          {problem && <Notice tone="stop">{problem}</Notice>}
         </div>
       </Sheet>
     </Screen>

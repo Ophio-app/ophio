@@ -1,19 +1,15 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // What Talk's chat header (TalkHeader.tsx) shares with the rest of the app:
-// a task's one state word and the sheet of what else there is about the
-// task itself. Talk's list of conversations is Conversations.tsx.
+// a task's one state word. The ⋯ sheet is TaskMore.tsx, and Talk's list of
+// conversations Conversations.tsx.
 
-import { FileText, Hammer, Images, Pencil, ReceiptText } from "lucide-react";
-import { useApp } from "../../app/context";
 import { checkingLabel } from "../../app/checksFeature";
 import type { UiStore } from "../../app/ui";
 import { Store } from "../../state/store";
 import type { Tone } from "../../design/Chip";
-import { ListRow } from "../../design/ListRow";
-import { Sheet } from "../../design/Sheet";
 import type { QueueView, Run, Task, TaskState } from "../../protocol/types";
-import { decisionLabel, planProposed, reportLabel, runDoubts } from "../work/logic";
+import { decisionLabel, helpersLabel, helpersWorking, planProposed, reportLabel, runDoubts } from "../work/logic";
 import { acceptedLabel, unstartedQueueItem } from "../work/queueStatus";
 
 const TASK_STATE: Record<TaskState, { label: string; tone: Tone }> = {
@@ -54,26 +50,6 @@ export function taskHeadingFocus(ui: UiStore): Store<string | null> {
   return request;
 }
 
-/** What else there is about the open task, from the ⋯ in its header: its
- * title to change, what it showed and was sent, the instructions it was
- * given, and its record. */
-export function TaskMoreSheet({ open, onClose, task, onMedia, onRename, onIntoTask }: { open: boolean; onClose: () => void; task: Task; onMedia?: () => void; onRename: () => void; onIntoTask?: () => void }) {
-  const { ui } = useApp();
-  const go = (route: Parameters<UiStore["push"]>[0]) => { onClose(); ui.push(route); };
-  const noun = task.conversation ? "conversation" : "task";
-  return (
-    <Sheet open={open} onClose={onClose} title={`This ${noun}`} subtitle={task.title}>
-      <div className="group">
-        {onIntoTask && <ListRow icon={Hammer} title="Turn into a task" subtitle="Carry this on as a task that can change files" chevron onClick={onIntoTask} />}
-        <ListRow icon={Pencil} title="Rename" subtitle={`Give this ${noun} a title you’ll recognize`} chevron onClick={onRename} />
-        {onMedia && <ListRow icon={Images} title="Pictures and videos" subtitle={`Everything shown and sent in this ${noun}`} chevron onClick={onMedia} />}
-        <ListRow icon={FileText} title="Instructions" subtitle={`Discovered files and revisions for this ${noun}`} chevron onClick={() => go({ screen: "instructions", taskId: task.task_id })} />
-        <ListRow icon={ReceiptText} title={`What happened in this ${noun}`} subtitle="Runs, changes, checks and stops" chevron onClick={() => go({ screen: "receipt", taskId: task.task_id })} />
-      </div>
-    </Sheet>
-  );
-}
-
 /**
  * A task's one state word beside what it needs from the person. The computer
  * keeps reporting a task working while it waits on the person, such as for
@@ -83,8 +59,14 @@ export function TaskMoreSheet({ open, onClose, task, onMedia, onRename, onIntoTa
 export function taskRowBadge(task: Task, run: Run | undefined, queue: QueueView | undefined, reason: string | null): { label: string; tone: Tone } {
   const badge = taskBadge(task, run, queue);
   if (!reason) return badge;
-  if (badge === TASK_STATE.working || badge === WATCHING || badge === WAITING) return TASK_STATE.awaiting_decision;
+  if (badge === TASK_STATE.working || badge === WATCHING || badge === WAITING || badge.label === helpersBadge(task, run)?.label) return TASK_STATE.awaiting_decision;
   return unstartedQueueItem(task, run ? [run] : [], queue)?.state.state === "awaiting_start" ? TASK_STATE.awaiting_decision : badge;
+}
+
+/** Its helpers still work: said by their own mark, with how many. */
+export function helpersBadge(task: Task, run: Run | undefined): { label: string; tone: Tone } | null {
+  const n = helpersWorking(task, run);
+  return n ? { label: helpersLabel(n), tone: "accent" } : null;
 }
 
 const NEEDS_A_LOOK = { label: "Finished, needs a look", tone: "warn" } as const;
@@ -105,7 +87,10 @@ export function taskBadge(task: Task, run?: Run, queue?: QueueView): { label: st
   // Between turns, an agent waiting on something it was asked to watch is
   // watching, or waiting for another agent's answer, and the project is free.
   if (task.wake && !["accepted", "dispatching", "working", "awaiting_decision"].includes(task.state)) return task.wake.answer ? WAITING : WATCHING;
-  // Finished with a failed check, a helper running or an unknown is not done.
+  // Its own turn ended, but the work goes on in its helpers.
+  const helpers = task.state === "completed" ? helpersBadge(task, run) : null;
+  if (helpers) return helpers;
+  // Finished with a failed check, something still running or an unknown is not done.
   if (task.state === "completed" && run && runDoubts(run).length) return NEEDS_A_LOOK;
   return task.state === "accepted" ? { ...TASK_STATE.accepted, label: acceptedLabel(task, run ? [run] : [], queue) } : TASK_STATE[task.state] ?? UNKNOWN_STATE;
 }

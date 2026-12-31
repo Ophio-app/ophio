@@ -1,27 +1,32 @@
 # Platform support and qualification
 
-The 0.4.0 beta targets Android ARM64 phones and Linux x86_64 computers, as
-0.3.0 did. The
-[v0.4.0 release](https://github.com/ophio-app/ophio/releases/tag/v0.4.0)
+The 0.5.0 beta targets Android ARM64 phones and Linux x86_64 computers, as
+0.4.0 did. The
+[v0.5.0 release](https://github.com/ophio-app/ophio/releases/tag/v0.5.0)
 carries the official files: the Linux archive
-`ophio-0.4.0-x86_64-linux.tar.gz`, the source `ophio-0.4.0-source.tar.gz`,
-the Android app `ophio-0.4.0-arm64.apk` and `SHA256SUMS`. The 0.4.0 release
+`ophio-0.5.0-x86_64-linux.tar.gz`, the source `ophio-0.5.0-source.tar.gz`,
+the Android app `ophio-0.5.0-arm64.apk` and `SHA256SUMS`. The 0.5.0 release
 also includes an experimental, unsigned Windows 11 x86_64 ZIP, not a beta
 support promise;
 paid signing is optional and is not required for that download. Before
 installing Øphio on Windows, read
 [Windows warnings and how to continue](packaging/windows/INSTALL.md#windows-warnings-and-how-to-continue)
-for the **Windows protected your PC** and Smart App Control choices. 0.4.0 also
+for the **Windows protected your PC** and Smart App Control choices. 0.5.0 also
 has an experimental Mac archive for Apple silicon,
-`ophio-0.4.0-aarch64-macos.tar.gz`, which is not a beta support promise either;
+`ophio-0.5.0-aarch64-macos.tar.gz`, which is not a beta support promise either;
 its limits are in the table. iPhone is not a supported release target and has
 no download; experimental
 implementations do not establish support.
 
-See the [0.4.0 Linux and Android checks](docs/qualification/linux.md#040-checks)
-and the [Windows and Mac checks](docs/qualification/windows-macos.md#040-checks).
-A test of an older release does not cover the new files. The 0.4.0 tests
-do not establish that a physical phone works with any particular computer.
+See the [0.5.0 Linux and Android checks](docs/qualification/linux.md#050-checks)
+and the [Windows and Mac checks](docs/qualification/windows-macos.md#050-checks).
+A test of an older release does not cover the new files, and the results in
+the table below are from earlier releases. No test here establishes that a
+physical phone works with any particular computer.
+
+[Live](docs/live.md) and [Record feedback](docs/recorded-feedback.md) are new
+in 0.5.0. No result is recorded here yet for either one on a physical phone or
+with a real agent account. Live has also not run on a real iPhone.
 Start with the [beta walkthrough](docs/beta.md); Linux route
 details and limits are in `docs/qualification/linux.md`. Current Windows and
 Mac feature differences and the work needed to close them are described in
@@ -29,7 +34,7 @@ Mac feature differences and the work needed to close them are described in
 
 | Platform | Implemented scope | Qualification status |
 | --- | --- | --- |
-| Android ARM64 phone | Tauri native shell, pinned transport, device keys and Kotlin integration; configured minimum API 29, target/compile API 37 | The 0.3.0 results: the final signed 0.3.0 app was checked on Android 15 emulators with ARM translation: installation, pairing, release-key update from 0.2.0, core Chat and Task use with both mixed versions, attachments, permissions and interrupted replies. Agents were synthetic programs, not real providers. Foldable checks covered independent panes, drafts, restart, closing either side, keyboard/Back and large text; the tablet run stopped after emulator crashes. Full focus/selection, reply-sound, locked-screen tap and dismissal/reconnection checks remain incomplete. No physical-phone result is claimed for that file. Earlier builds were hand-tested on an Android 14 tablet; that is not a 0.3.0 pass. The local network permission request 0.4.0 adds for Android 17 has not been checked on a physical phone. API 29 is a build minimum, not a tested support floor. |
+| Android ARM64 phone | Tauri native shell, pinned transport, device keys and Kotlin integration; configured minimum API 29, target/compile API 37 | The 0.3.0 results: the final signed 0.3.0 app was checked on Android 15 emulators with ARM translation: installation, pairing, release-key update from 0.2.0, core Chat and Task use with both mixed versions, attachments, permissions and interrupted replies. Agents were synthetic programs, not real providers. Foldable checks covered independent panes, drafts, restart, closing either side, keyboard/Back and large text; the tablet run stopped after emulator crashes. Full focus/selection, reply-sound, locked-screen tap and dismissal/reconnection checks remain incomplete. No physical-phone result is claimed for that file. Earlier builds were hand-tested on an Android 14 tablet; that is not a 0.3.0 pass. The local network permission request 0.4.0 added for Android 17 has not been checked on a physical phone. API 29 is a build minimum, not a tested support floor. |
 | Linux x86_64, Wayland native protocols | wlroots screencopy or ext-image-copy-capture, SHM frames, virtual pointer/keyboard | Earlier builds: Hyprland 0.56 qualified in a disposable KVM guest with software rendering: capture, input, geometry, lock fencing, disconnect/reconnect and phone Stop during computer use. Sway, other wlroots compositors and physical GPUs remain unqualified. |
 | Linux x86_64, desktop portals | ScreenCast + RemoteDesktop with PipeWire and explicit session consent | Earlier builds: GNOME 46 (Ubuntu 24.04) and KDE Plasma 6.7 qualified independently in KVM guests: consent and restore, lock fencing, input, disconnect/reconnect and phone Stop. GNOME 46 ends capture when the display is rescaled; sharing must be reopened explicitly and may ask for consent again. Characters outside the portal keymap are refused as a whole; explicit paste works. |
 | Linux x86_64, X11 | GetImage, RandR, XFixes cursor composition and XTest input | Implemented fallback; native interoperability remains unqualified. MIT-SHM acceleration is not implemented. |
@@ -55,7 +60,7 @@ other compositor combinations are not currently qualified distribution targets.
 
 Claude Code, Codex and Antigravity integration capabilities are reported
 independently by Øphio on the computer, using the installed native tool and
-the owner's account. Antigravity is new in 0.4.0, and some of its features
+the owner's account. Some of Antigravity's features
 need Linux and a Google sign-in; see [Accounts](docs/accounts.md#antigravity).
 No test claim implies arbitrary harness-version compatibility or successful paid
 inference. Øphio supports Codex 0.153.2 and later. Readiness and `ophio doctor`

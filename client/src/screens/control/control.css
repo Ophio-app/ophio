@@ -215,7 +215,7 @@
   border-top: 1px solid var(--line);
   font-size: var(--text-sm);
 }
-.control-fact > svg {
+.control-fact > .status-mark {
   flex: none;
   margin-top: 2px;
 }
@@ -225,13 +225,6 @@
 .control-fact p {
   color: var(--ink-2);
   margin-top: var(--s1);
-}
-.control-fact--unknown > svg,
-.control-fact--still_active > svg {
-  color: var(--warn-text);
-}
-.control-fact--failed > svg {
-  color: var(--stop-text);
 }
 .control-lock {
   display: flex;
@@ -382,9 +375,6 @@
 .terminal-composer .stateline {
   flex-basis: 100%;
 }
-.terminal-composer .field__label {
-  font-size: var(--text-sm);
-}
 .terminal-composer > .fine {
   margin-bottom: var(--s2);
 }
@@ -516,13 +506,18 @@
   background: var(--surface);
   border-top: 1px solid var(--line);
 }
+/* Positioned so the hidden caption stays with the toggle; in a sheet it would
+   otherwise be placed against the dialog, outside the scrolling panel. */
 .safety-rail__toggle {
+  position: relative;
   display: flex;
+  flex-direction: column;
   align-items: center;
   justify-content: center;
   gap: var(--s1);
-  flex: 0 1 auto;
+  flex: 0 0 auto;
   min-width: var(--target);
+  max-width: 4.5rem;
   min-height: var(--target);
   padding: var(--s1);
   font-size: var(--text-xs);
@@ -537,8 +532,6 @@
   flex-shrink: 0;
 }
 .safety-rail__stops {
-  flex: 1;
-  min-width: 0;
   display: flex;
   flex-direction: column;
   gap: var(--s2);
@@ -603,10 +596,6 @@
 .safety-rail {
   flex-wrap: wrap;
 }
-.safety-rail__stops {
-  flex: 1 1 0;
-  min-width: min(calc(100% - var(--target) - var(--s2)), 11rem);
-}
 .safety-rail__content > .intervention {
   flex: 1 0 auto;
   max-width: 100%;
@@ -668,12 +657,6 @@
   min-height: var(--target);
   white-space: normal;
 }
-@container pane (max-width: 430px) {
-  .safety-rail__toggle {
-  flex-direction: column;
-  max-width: 5rem;
-}
-}
 
 .named-stop .named-stop__button {
   border-radius: var(--r-md);
@@ -685,15 +668,6 @@
 }
 .named-stop__button .btn__icon {
   flex: none;
-}
-/* Positioned so the hidden caption stays with the toggle; in a sheet it would
-   otherwise be placed against the dialog, outside the scrolling panel. */
-.safety-rail__toggle {
-  position: relative;
-  flex: 0 0 auto;
-  min-width: var(--target);
-  max-width: 4.5rem;
-  flex-direction: column;
 }
 .safety-rail__caption {
   position: absolute;
@@ -820,9 +794,6 @@
   padding-bottom: max(var(--s2), var(--safe-bottom));
 }
 @container pane (max-height: 480px) and (min-width: 700px) {
-  .safety-rail:not(.safety-rail--expanded) {
-    padding-block: var(--s1);
-  }
   .safety-rail:not(.safety-rail--expanded) .safety-rail__toggle {
     flex-direction: row;
   }

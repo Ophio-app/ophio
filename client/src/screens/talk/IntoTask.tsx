@@ -99,7 +99,7 @@ export function IntoTaskSheet({
       <div className="into-task">
         {keeps ? <>
           <p className="fine">A new task starts from what was said here, and this chat stays. When the task ends, the chat hears how.</p>
-          <p className="fine">{keeps.line}.</p>
+          <p className="fine">{keeps.line}</p>
           {picked ? <AgentChip label={agentLabel(harnesses, picked)} lead="Agent for this task:" onClick={() => setPicking(true)} />
             : <p className="fine">{keeps.agent}</p>}
           {keeps.review && <p className="fine">{keeps.review}</p>}

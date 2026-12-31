@@ -17,8 +17,10 @@ use crate::github::{
 };
 use crate::github_tools::{DUPLICATE_WINDOW_MS, Filed, listed};
 use crate::github_watch::{
-    FOUND_AT, as_creator, change_link, headline_item, hold, raise_item, reported, speaking,
+    DECIDING, Deciding, FOUND_AT, as_creator, change_link, deciding_key, headline_item, raise_item,
+    reported, speaking,
 };
+use crate::pr_notices::hold_by_check;
 use crate::review_loop::{Batch, Candidate};
 use crate::runs::{QueuePermit, bump_queue_revision, sync_queue_attention};
 use crate::{CompanionHub, error};
@@ -42,8 +44,8 @@ pub(crate) const AFTER: &str = "github_after";
 /// What a finder run has filed so far, by run, so a restart finishes it.
 pub(crate) const FILING: &str = "github_filing";
 /// How long a fix the finder queued may start by itself: Next up runs them
-/// one after another, so the last may wait for hours.
-const FIX_PERMIT_MS: i64 = 24 * 3_600_000;
+/// one after another, so the last may wait for days.
+const FIX_PERMIT_MS: i64 = crate::runs::QUEUE_PERMIT_MS;
 /// The most of a run's reply read for its block.
 const MAX_REPLY: usize = 400_000;
 /// Timeline pages read back to the run's start.
@@ -922,7 +924,17 @@ impl CompanionHub {
             };
             self.write(|tx| raise_item(tx, item))
         };
-        match self.not_now(&task).await? {
+        let not_now = self.not_now(&task).await?;
+        // A check's pull request is told, so it never waits for a check
+        // that has already said what it will.
+        if let GithubLink::Check { number } = link
+            && self
+                .after_check(&run, &task, number, &reply, not_now.as_ref())
+                .await?
+        {
+            return Ok(());
+        }
+        match not_now {
             Some((false, e)) => {
                 let headline = match link {
                     GithubLink::Find { .. } => "The finder's findings weren't filed",
@@ -949,7 +961,6 @@ impl CompanionHub {
                     fail(AlertType::Failed, "How it sorted the issues wasn't kept", e)?;
                 }
             }
-            GithubLink::Check { number } => self.after_check(&run, &task, number, &reply).await?,
             _ => {}
         }
         Ok(())
@@ -985,36 +996,7 @@ impl CompanionHub {
 
     /// What the agent said in a run, message by message, oldest first.
     pub(crate) fn reply(&self, task: &Task, run_id: RunId) -> Result<Vec<String>, ProtocolError> {
-        let mut said: Vec<String> = Vec::new();
-        let mut size = 0;
-        self.read(|r| {
-            let mut before = None;
-            for _ in 0..MAX_PAGES {
-                let (page, more) = r.timeline(task.task_id, before, 200)?;
-                before = page.first().map(|i| i.seq);
-                for item in page.into_iter().rev() {
-                    match item.item {
-                        TimelineBody::RunStarted { run_id: started } if started == run_id => {
-                            return Ok(());
-                        }
-                        TimelineBody::AgentMessage { text, .. } if item.run_id == Some(run_id) => {
-                            size += text.len();
-                            said.push(text);
-                            if size >= MAX_REPLY {
-                                return Ok(());
-                            }
-                        }
-                        _ => {}
-                    }
-                }
-                if !more {
-                    break;
-                }
-            }
-            Ok(())
-        })?;
-        said.reverse();
-        Ok(said)
+        self.read(|r| said_in(r, task.task_id, run_id))
     }
 
     /// Puts a finder's findings to a verifier, most serious first and each
@@ -1365,7 +1347,7 @@ impl CompanionHub {
         }
         let now = self.inner.clock.now();
         let principal = finder.created_by;
-        // A day from when the finder ended, however late this is acted on.
+        // A week from when the finder ended, however late this is acted on.
         let end = Timestamp(run.ended_at.unwrap_or(now).0 + FIX_PERMIT_MS);
         self.write(|tx| {
             // As the run chose, or the project says now: one turned to Ask
@@ -1513,20 +1495,24 @@ impl CompanionHub {
     /// fixer, as a round the watcher starts, and posted on the pull
     /// request. Nothing found, the round is over at once and the watcher
     /// takes it on from green. A check that didn't finish, or whose report
-    /// doesn't read in full, holds the pull request for the person.
+    /// doesn't read in full, holds the pull request for the person, and so
+    /// does one that can't be acted on, for `not_now`: what it says is told
+    /// there and goes no further. False when that has no pull request to be
+    /// told on.
     async fn after_check(
         &self,
         run: &Run,
         check: &Task,
         number: u64,
         reply: &[String],
-    ) -> Result<(), ProtocolError> {
+        not_now: Option<&(bool, ProtocolError)>,
+    ) -> Result<bool, ProtocolError> {
         // The pull request it checked is the one numbered so on the
         // repository it was made on, whatever `origin` names now.
         // What it finds is for the task that speaks for that pull request
         // as it is handed over: each write below asks again which that is.
         let Some(repo) = check.github.as_deref().and_then(|g| g.repo.clone()) else {
-            return Ok(());
+            return Ok(not_now.is_none());
         };
         let speaker = |r: &store::Read<'_>| {
             let tasks = project_tasks(r, check.project_id)?;
@@ -1534,7 +1520,8 @@ impl CompanionHub {
         };
         // With no task on it now, it has still reported.
         if self.read(speaker)?.is_none() {
-            return self.write(|tx| reported(tx, check, number, run.run_id).map(drop));
+            self.write(|tx| reported(tx, check, number, run.run_id).map(drop))?;
+            return Ok(not_now.is_none());
         }
         let checked_by = choice(run, check);
         let now = self.inner.clock.now();
@@ -1551,19 +1538,37 @@ impl CompanionHub {
                 let Some(fixer) = speaker(&tx.read())? else {
                     return reported(tx, check, number, run.run_id).map(drop);
                 };
-                hold(
-                    tx,
-                    fixer.task_id,
-                    number,
-                    why,
-                    now,
-                    crate::review_loop::unchecked,
-                )
-            })
+                hold_by_check(tx, fixer.task_id, number, why, now)
+            })?;
+            Ok(true)
         };
+        // One asked for since decides, and says for itself what it finds.
+        if not_now.is_some() {
+            let key = deciding_key(check.project_id, &repo, number);
+            let deciding: Option<Deciding> = self.read(|r| r.get(DECIDING, &key))?;
+            if deciding.is_some_and(|d| d.check != check.task_id || d.run != Some(run.run_id)) {
+                self.write(done)?;
+                return Ok(true);
+            }
+        }
         if run.state != RunState::Completed {
             let why = "The check before merging didn't finish, so it won't merge by itself.";
             return hold(why.to_owned());
+        }
+        match not_now {
+            Some((true, _)) => {
+                return hold(crate::pr_notices::read_outside(
+                    crate::pr_notices::problems(reply),
+                ));
+            }
+            Some((false, e)) => {
+                let why = format!(
+                    "The check before merging finished but couldn't be used, so it won't merge by itself. {}",
+                    e.message
+                );
+                return hold(why);
+            }
+            None => {}
         }
         let said = report(reply, "ophio-review").and_then(|b| crate::review_loop::check_report(&b));
         let Some((found, said)) = said else {
@@ -1587,10 +1592,11 @@ impl CompanionHub {
                 report: said,
                 checked_by,
             };
-            return self.write(|tx| {
+            self.write(|tx| {
                 done(tx)?;
                 self.finish_check(tx, check, number, run.run_id, outcome, now)
-            });
+            })?;
+            return Ok(true);
         }
         // Checked first: nothing of it goes on until then, and the pull
         // request waits in Checking meanwhile.
@@ -1606,7 +1612,8 @@ impl CompanionHub {
             let aside = Vec::new();
             crate::review_loop::begin_verifying(tx, check, run.run_id, batch, aside, (epoch, now))
         })?;
-        self.start_verifier(check.task_id).await
+        self.start_verifier(check.task_id).await?;
+        Ok(true)
     }
 
     /// Posts on pull request `number` what its check found and the verifier
@@ -1652,6 +1659,42 @@ impl CompanionHub {
             }
         }
     }
+}
+
+/// What the agent said in a run of `task_id`, message by message, oldest
+/// first.
+pub(crate) fn said_in(
+    r: &store::Read<'_>,
+    task_id: TaskId,
+    run_id: RunId,
+) -> store::Result<Vec<String>> {
+    let mut said: Vec<String> = Vec::new();
+    let mut size = 0;
+    let mut before = None;
+    'pages: for _ in 0..MAX_PAGES {
+        let (page, more) = r.timeline(task_id, before, 200)?;
+        before = page.first().map(|i| i.seq);
+        for item in page.into_iter().rev() {
+            match item.item {
+                TimelineBody::RunStarted { run_id: started } if started == run_id => {
+                    break 'pages;
+                }
+                TimelineBody::AgentMessage { text, .. } if item.run_id == Some(run_id) => {
+                    size += text.len();
+                    said.push(text);
+                    if size >= MAX_REPLY {
+                        break 'pages;
+                    }
+                }
+                _ => {}
+            }
+        }
+        if !more {
+            break;
+        }
+    }
+    said.reverse();
+    Ok(said)
 }
 
 /// The commits since the finder last ran, and the files they changed.

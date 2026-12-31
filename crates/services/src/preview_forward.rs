@@ -220,10 +220,17 @@ impl CompanionHub {
                 Ok(())
             };
             let activity = || { if let Ok(mut at) = last_activity.lock() { *at = hub.inner.clock.monotonic(); } };
+            // A server that ends its connection has sent everything; one that
+            // breaks it has not, and the phone must not keep part of a file as
+            // the whole.
             let traffic = async {
-                tokio::select! {
+                let ended = tokio::select! {
                     result = relay_bytes(&mut phone_read, &mut server_write, &check, &activity) => result,
                     result = relay_bytes(&mut server_read, &mut phone_write, &check, &activity) => result,
+                };
+                match ended {
+                    Ok(()) => PreviewCloseReason::ServerClosed,
+                    Err(_) => PreviewCloseReason::Closed,
                 }
             };
             let monitor = async {
@@ -239,7 +246,7 @@ impl CompanionHub {
                 _ = cancelled.changed() => PreviewCloseReason::ControlLost,
                 _ = shutdown.changed() => PreviewCloseReason::HostShutdown,
                 reason = monitor => reason,
-                _ = traffic => PreviewCloseReason::ServerClosed,
+                reason = traffic => reason,
             };
             closed_tx.send_replace(Some(reason));
             // Dropping both halves also cancels blocked writes and upgrades.

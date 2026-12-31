@@ -16,6 +16,8 @@
 //                                         refused for a page since left
 //   link_connect({ linkId })              starts a control link; once
 //                                         started, tries again now
+//   link_check({ linkId })                the app or its network came back
+//   link_opening({ linkId, number, opening }) the next connection's first reads
 //   link_send({ linkId, text }) -> bool   one JSON frame
 //   link_send_binary(bytes, header "x-link-id") -> bool
 //   link_sent({ linkId }) -> number       messages it has handed this page
@@ -59,6 +61,7 @@ import type {
   PairingResult,
   Platform,
   NotificationPermission,
+  Opening,
   SharedItem,
   SpeechEvent,
   AppPresence,
@@ -93,7 +96,8 @@ type LinkKind = "control" | "media" | "terminal" | "speech" | "transfer";
 
 type NativeLinkEvent =
   | { type: "state"; state: LinkState }
-  | { type: "authenticated"; challenge: Challenge; auth: Authenticated }
+  /** `opened`: the number of the opening this connection sent, if any. */
+  | { type: "authenticated"; challenge: Challenge; auth: Authenticated; opened?: number }
   | { type: "text"; text: string }
   /** Speech only: microphone level measured on the phone. */
   | { type: "level"; rms: number }
@@ -102,6 +106,39 @@ type NativeLinkEvent =
 
 // A replacement side link must wait for the previous native slot to be freed.
 const closingLinks = new Map<string, Promise<unknown>>();
+
+/** File links the native side holds open to one computer at once
+ * (`links_per_computer` in links.rs). It refuses any more. */
+export const TRANSFER_LINKS = 4;
+
+/** Files past that limit wait here, oldest first. A chat with more pictures
+ * than links once showed "The connection is busy" in place of the rest. */
+class Turns {
+  #taken = 0;
+  #waiting: (() => void)[] = [];
+
+  /** Calls `start` when there is a link to use: now, if one is free. Returns
+   * what gives the place back, or leaves the line if it never came. */
+  take(start: () => void): () => void {
+    let state: "waiting" | "started" | "over" = "waiting";
+    const begin = () => { state = "started"; start(); };
+    if (this.#taken < TRANSFER_LINKS) {
+      this.#taken += 1;
+      begin();
+    } else this.#waiting.push(begin);
+    return () => {
+      if (state === "waiting") this.#waiting = this.#waiting.filter((w) => w !== begin);
+      if (state === "started") {
+        // The place passes straight to the next in line.
+        const next = this.#waiting.shift();
+        if (next) next();
+        else this.#taken -= 1;
+      }
+      state = "over";
+    };
+  }
+}
+const transferTurns = new Map<string, Turns>();
 
 // The native side numbers each page it loads and refuses a link for any
 // other, so a reload never leaves one of this page's behind. A page is asked
@@ -127,12 +164,16 @@ class NativeLink<E> {
   #closed = false;
   #key: string;
   #started = false;
+  #parking?: { revision: number; allowed: boolean };
   /** The channel this link's messages arrive on now, and how many have. */
   #events: Channel<NativeLinkEvent | ArrayBuffer> | undefined;
   #received = 0;
   /** At the last check: what the native side had sent, and what had arrived. */
   #checked: { sent: number; received: number } | null = null;
   #watch: ReturnType<typeof setInterval> | undefined;
+  /** A file link that waits for its turn, and what ends that turn. */
+  #queued = false;
+  #endTurn: (() => void) | undefined;
 
   constructor(
     profileId: string,
@@ -148,8 +189,38 @@ class NativeLink<E> {
       const events = this.#channel();
       return currentPage().then((page) => invoke<number>("link_open", { page, profileId, kind, events }));
     };
-    this.#id = this.#opening();
-    if (watch) this.#watch = setInterval(() => void this.#check(), LINK_CHECK_MS);
+    this.#id = this.#opening(kind === "transfer" ? this.#turn(profileId) : undefined);
+    if (watch) this.#watch = setInterval(() => void this.#missed(), LINK_CHECK_MS);
+  }
+
+  /** Resolves when this file link may open; undefined if that is now. */
+  #turn(profileId: string): Promise<void> | undefined {
+    let turns = transferTurns.get(profileId);
+    if (!turns) transferTurns.set(profileId, (turns = new Turns()));
+    let begin: (() => void) | undefined;
+    this.#queued = true;
+    this.#endTurn = turns.take(() => {
+      this.#queued = false;
+      begin?.();
+    });
+    if (!this.#queued) return undefined;
+    return new Promise<void>((resolve) => {
+      begin = () => {
+        // Whoever waits for this link starts counting from here.
+        this.#show({ state: "connecting", attempt: 1 });
+        resolve();
+      };
+    });
+  }
+
+  get queued(): boolean {
+    return this.#queued;
+  }
+
+  #show(state: LinkState): void {
+    this.#state = state;
+    const event = this.map({ type: "state", state }, this);
+    if (event) for (const listener of this.#listeners) listener(event);
   }
 
   /** A new channel for the native side's messages; an earlier one's are
@@ -179,7 +250,7 @@ class NativeLink<E> {
    * received: Connecting, say, while the computer answers. A page that has
    * gone a whole check without receiving what was already sent opens the
    * link again on a new channel. */
-  async #check(): Promise<void> {
+  async #missed(): Promise<void> {
     if (this.#closed || !this.#started) return;
     // A hidden page's webview may hold messages back until it is shown.
     if (document.visibilityState === "hidden") {
@@ -206,16 +277,16 @@ class NativeLink<E> {
       .then((linkId) => invoke("link_close", { linkId }))
       .catch(() => undefined);
     this.#id = this.#opening(ended);
-    this.#state = { state: "connecting", attempt: 1 };
-    const event = this.map({ type: "state", state: this.#state }, this);
-    if (event) for (const listener of this.#listeners) listener(event);
+    this.#show({ state: "connecting", attempt: 1 });
     this.#start();
   }
 
   /** Open the native link, once `after` (or a replaced link's close) is done. */
   #opening(after = closingLinks.get(this.#key)): Promise<number> {
     const id = after ? after.then(this.#open) : this.#open();
-    void id.catch((error: unknown) => this.#refuse(id, error));
+    void id.then(linkId => {
+      if (this.#parking && !this.#closed) return invoke("link_parkable", { linkId, ...this.#parking });
+    }, (error: unknown) => this.#refuse(id, error)).catch(() => undefined);
     return id;
   }
 
@@ -231,14 +302,7 @@ class NativeLink<E> {
     if (this.#closed) return;
     const reason =
       error instanceof Error ? error.message : "The native connection failed.";
-    this.#state = {
-      state: "offline",
-      since: Date.now(),
-      reason,
-      retryAt: null,
-    };
-    const event = this.map({ type: "state", state: this.#state }, this);
-    if (event) for (const listener of this.#listeners) listener(event);
+    this.#show({ state: "offline", since: Date.now(), reason, retryAt: null });
   }
 
   get online(): boolean {
@@ -263,6 +327,25 @@ class NativeLink<E> {
     void id
       .then((linkId) => invoke("link_connect", { linkId, ...(ask ? { ask } : {}) }))
       .catch((error: unknown) => this.#refuse(id, error));
+  }
+
+  check(): void {
+    // The native side has nothing to check until it has a link.
+    if (this.#refused) this.connect("event");
+    else this.tell("link_check");
+  }
+
+  setParkable(allowed: boolean): void {
+    if (this.#parking?.allowed === allowed) return;
+    this.#parking = { revision: (this.#parking?.revision ?? 0) + 1, allowed };
+    this.tell("link_parkable", this.#parking);
+  }
+
+  /** Tell the native link something it needs no answer to. */
+  tell(command: string, args: Record<string, unknown> = {}): void {
+    void this.#id
+      .then((linkId) => (this.#closed ? undefined : invoke(command, { linkId, ...args })))
+      .catch(() => undefined);
   }
 
   sendText(frame: unknown): boolean {
@@ -312,9 +395,18 @@ class NativeLink<E> {
     this.#closed = true;
     clearInterval(this.#watch);
     this.#state = { state: "idle" };
+    if (this.#queued) {
+      // It never opened, so there is nothing for the native side to close.
+      this.#endTurn?.();
+      return;
+    }
     const closing = this.#id
       .then((linkId) => invoke("link_close", { linkId }))
       .catch(() => undefined);
+    if (this.#endTurn) {
+      void closing.then(this.#endTurn);
+      return;
+    }
     closingLinks.set(this.#key, closing);
     void closing.then(() => {
       if (closingLinks.get(this.#key) === closing) closingLinks.delete(this.#key);
@@ -337,6 +429,9 @@ function parse<T>(text: string): T | null {
 
 class NativeControlLink implements ControlLink {
   #link: NativeLink<LinkEvent>;
+  /** Counts the openings set, so that a connection that left with an earlier
+   * one is not taken to have sent the last. */
+  #opening = 0;
   constructor(profileId: string) {
     this.#link = new NativeLink<LinkEvent>(profileId, "control", (m) => {
       if (m instanceof ArrayBuffer) return null;
@@ -348,6 +443,7 @@ class NativeControlLink implements ControlLink {
             type: "authenticated",
             challenge: m.challenge,
             auth: m.auth,
+            opened: m.opened !== undefined && m.opened === this.#opening,
           };
         case "text": {
           const frame = parse<ServerFrame>(m.text);
@@ -362,12 +458,29 @@ class NativeControlLink implements ControlLink {
   connect(ask?: ConnectAsk): void {
     this.#link.connect(ask);
   }
+  setOpening(opening: Opening | null): void {
+    this.#opening += 1;
+    this.#link.tell("link_opening", { number: this.#opening, opening });
+  }
+  check(): void {
+    this.#link.check();
+  }
+  setParkable(allowed: boolean): void {
+    this.#link.setParkable(allowed);
+  }
   disconnect(): void {
     this.#link.close();
   }
   send(
     frame: Exclude<ClientFrame, { type: "hello" } | { type: "authenticate" }>,
   ): boolean {
+    if (__PERSONAL_BUILD__ && (frame.type as string) === "trouble_batch") {
+      if (!this.#link.online) return false;
+      // No application request depends on this write. A missing receipt
+      // means retry later, not that the user's connection has gone away.
+      this.#link.tell("link_send", { text: JSON.stringify(frame) });
+      return true;
+    }
     return this.#link.sendText(frame);
   }
   listen(listener: (e: LinkEvent) => void): () => void {
@@ -413,6 +526,36 @@ function sideLink<E, C>(
 }
 
 import { nativePreview, pendingPreviews } from "./preview";
+import type { FeedbackDevice, FeedbackRecording } from "./feedback";
+
+const feedback: FeedbackDevice = {
+  async record() {
+    const recording = await invoke<FeedbackRecording | null>("feedback_record");
+    if (!recording) throw new DOMException("Recording cancelled.", "AbortError");
+    return recording;
+  },
+  stop: () => invoke<void>("feedback_stop"),
+  play: (id) => invoke<void>("feedback_play", { id }),
+  async read(id, part, offset, length) {
+    if (!Number.isSafeInteger(length) || length < 1 || length > 256 * 1024 ||
+        !Number.isSafeInteger(offset) || offset < 0) throw new Error("Invalid recording range.");
+    const bytes = await invoke<ArrayBuffer>("feedback_read", { id, part, offset, length });
+    if (!bytes.byteLength || bytes.byteLength > length) throw new Error("The recording could not be read.");
+    return new Uint8Array(bytes);
+  },
+  discard: (id) => invoke<void>("feedback_discard", { id }),
+};
+
+function speechLink(profileId: string) {
+  return sideLink<SpeechEvent, SpeechClientFrame>(
+    profileId,
+    "speech",
+    () => ({ type: "level", rms: 0 }),
+    (frame) => ({ type: "text", frame }) as SpeechEvent,
+    (rms) => ({ type: "level", rms }),
+    () => ({ type: "capturing" }),
+  );
+}
 
 export function createNativePlatform(): Platform {
   const integrations = nativeIntegrations();
@@ -422,7 +565,21 @@ export function createNativePlatform(): Platform {
     preview: nativePreview,
     pendingPreviews,
     profiles: () => invoke<HostProfile[]>("profiles"),
+    ...(/Android/i.test(navigator.userAgent) || onIPhone() ? {
+      liveMedia: async (request) => invoke<import("./liveMedia").LiveSample>("live_media", { page: await currentPage(), request }),
+      recordedSpeech(profileId: string) {
+        const speech = speechLink(profileId);
+        return {
+          ...speech,
+          send: (frame: SpeechClientFrame) => speech.link.sendText(
+            frame.type === "start" ? { ...frame, recorded: true } : frame,
+          ),
+          chunk: (bytes: Uint8Array) => speech.link.sendBinaryPaced(bytes),
+        };
+      },
+    } : {}),
     ...(/Android/i.test(navigator.userAgent) ? {
+      feedback,
       localNetworkNeeded: (addresses: string[]) => invoke<boolean>("local_network_needed", { addresses }),
       localNetworkPromptState: () => invoke<LocalNetworkPromptState>("local_network_prompt_state"),
       requestLocalNetwork: () => invoke<LocalNetworkPromptResult>("request_local_network"),
@@ -466,14 +623,7 @@ export function createNativePlatform(): Platform {
       return (await invoke<{ granted: boolean }>("mic_request")).granted;
     },
     speech(profileId): SpeechLink {
-      return sideLink<SpeechEvent, SpeechClientFrame>(
-        profileId,
-        "speech",
-        () => ({ type: "level", rms: 0 }),
-        (frame) => ({ type: "text", frame }) as SpeechEvent,
-        (rms) => ({ type: "level", rms }),
-        () => ({ type: "capturing" }),
-      );
+      return speechLink(profileId);
     },
     transfer(profileId): TransferLink {
       const s = sideLink<TransferEvent, TransferClientFrame>(
@@ -482,7 +632,7 @@ export function createNativePlatform(): Platform {
         (data) => ({ type: "chunk", data }),
         (frame) => ({ type: "text", frame }) as TransferEvent,
       );
-      return { ...s, chunk: (bytes) => s.link.sendBinaryPaced(bytes) };
+      return { ...s, chunk: (bytes) => s.link.sendBinaryPaced(bytes), queued: () => s.link.queued };
     },
     async shareText(text) {
       if (await invoke<boolean>("share_text", { text })) return "shared";

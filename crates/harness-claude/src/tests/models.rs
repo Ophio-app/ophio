@@ -70,6 +70,38 @@ fn frames(dir: &std::path::Path) -> Vec<Value> {
 }
 
 #[tokio::test]
+async fn live_rejects_a_moving_alias_or_external_billing_before_launch() {
+    let (dir, adapter, mut spec) = exact_fixture();
+    spec.started_by = ports::RunStarter::Person;
+    let mut alias = spec.clone();
+    alias.model = Some("opus".into());
+    assert!(matches!(
+        adapter.start_live_run(alias).await,
+        Err(HarnessError::Unsupported(_))
+    ));
+    spec.env
+        .0
+        .push(("ANTHROPIC_API_KEY".into(), "synthetic".into()));
+    assert!(matches!(
+        adapter.start_live_run(spec).await,
+        Err(HarnessError::AccountNotReady(_))
+    ));
+    assert!(!dir.path().join("stdin.jsonl").exists());
+}
+
+#[tokio::test]
+async fn live_confirms_the_exact_model_and_publishes_a_steering_target_without_computer_use() {
+    let (_dir, adapter, mut spec) = exact_fixture();
+    spec.started_by = ports::RunStarter::Person;
+    spec.prompt.text = "wait".into();
+    let mut run = adapter.start_live_run(spec).await.unwrap();
+    while !matches!(event(&mut run.events).await, HarnessEvent::TurnStarted) {}
+    assert!(run.control.computer_turn().is_some());
+    run.control.interrupt().await.unwrap();
+    assert_eq!(exit(&mut run).await, RunExit::Interrupted);
+}
+
+#[tokio::test]
 async fn exact_start_and_resume_verify_before_delivering_any_prompt() {
     for resume in [None, Some("prior-session".into())] {
         let (dir, adapter, mut spec) = exact_fixture();
@@ -268,8 +300,10 @@ async fn force_stop_during_verification_does_not_deliver_initial_or_steered_inpu
     let send = control.send_message(
         MessageRef(protocol::CommandId::new()),
         PromptInput {
+            feedback: None,
             text: "must stay held".into(),
             images: vec![],
+            media: vec![],
         },
         MessageDelivery::Steer,
     );

@@ -424,3 +424,145 @@ async fn live_claude_code() {
 async fn live_codex() {
     qualify(HarnessKind::Codex).await;
 }
+
+/// Says `found <what>` for each thing a judge can only know from hearing and
+/// watching the clip, never from still pictures or its file name.
+fn heard_and_seen(text: &str) -> Vec<(&'static str, bool)> {
+    let text = text.to_lowercase();
+    vec![
+        ("the spoken word", text.contains("pineapple")),
+        (
+            "the spoken number",
+            text.contains("forty-two") || text.contains("42"),
+        ),
+        ("the flash", text.contains("red")),
+        ("the words on screen", text.contains("kite 7")),
+    ]
+}
+
+/// A goal judged by a model that hears and watches: the judge is given the
+/// clip itself, and the round it returns is what the chat's summary shows.
+///
+/// `OPHIO_LIVE_CLIP` is an MP4 in which a voice says "The secret word is
+/// pineapple. The number is forty-two.", the screen flashes red and the words
+/// KITE 7 appear.
+#[tokio::test(flavor = "multi_thread")]
+#[ignore = "live: uses the owner's signed-in Claude Code and Codex, and sends a clip to OpenAI"]
+async fn live_goal_judged_by_a_model_that_watches() {
+    if !enabled() {
+        eprintln!("skipped: set OPHIO_LIVE=1 to use the signed-in agents");
+        return;
+    }
+    let clip = std::env::var("OPHIO_LIVE_CLIP").expect("OPHIO_LIVE_CLIP names the clip");
+    let mut rig = live_rig().await;
+    rig.pair().await;
+    let mut phone = Phone::new(&rig).await;
+    let dir = rig.project_dir("judged");
+    std::fs::copy(clip, dir.join("clip.mp4")).unwrap();
+    std::fs::write(
+        dir.join("notes.txt"),
+        "A short clip. Somebody speaks, and the screen changes.\n",
+    )
+    .unwrap();
+    let project = phone.project(&dir).await;
+    let CommandResult::TaskCreated { task_id, .. } = phone
+        .effect(Command::CreateTask {
+            goal: true,
+            origin: None,
+            from_chat: None,
+            github: None,
+            agent_chosen: None,
+            mode: None,
+            project_id: project,
+            harness: HarnessKind::ClaudeCode,
+            prompt: "notes.txt describes clip.mp4 so well that someone who can't play it knows every word spoken and what happens on screen, with times. Have one judge, a model that can watch the video itself, score it out of 10 for the words and for the picture, and quote what it heard and saw. You're done when both are 8 or more. Don't study the video yourself: write notes.txt from what the judge tells you.".into(),
+            kind: TaskKind::Coding,
+            title: None,
+            bundle: None,
+            model: None,
+            effort: None,
+            launch_policy: None,
+            branch: None,
+            mission: None,
+            target_id: None,
+            placement: TaskPlacement::StartNow,
+            start: None,
+            place: None,
+            browser: None,
+            conversation: Some(true),
+            continue_outside: None,
+            access: Some(protocol::access::ConversationAccess {
+                whole_write: true,
+                ..Default::default()
+            }),
+            review: None,
+        })
+        .await
+        .unwrap()
+    else {
+        panic!()
+    };
+    let started = tokio::time::Instant::now();
+    let mut told = std::collections::HashSet::new();
+    let (goal, helpers) = loop {
+        assert!(
+            started.elapsed() < Duration::from_secs(900),
+            "the goal is still under way"
+        );
+        tokio::time::sleep(Duration::from_secs(3)).await;
+        let QueryData::Snapshot(snapshot) = phone
+            .query(Query::Snapshot {
+                reads_withheld: None,
+                account_items: false,
+                schedule_digest: false,
+            })
+            .await
+        else {
+            panic!()
+        };
+        let helpers: Vec<TaskId> = snapshot
+            .tasks
+            .iter()
+            .filter(|t| t.task_id != task_id)
+            .map(|t| t.task_id)
+            .collect();
+        let task = snapshot.tasks.iter().find(|t| t.task_id == task_id);
+        let goal = task.unwrap().goal.clone().unwrap();
+        if let Some(judged) = &goal.judged
+            && told.insert(judged.at)
+        {
+            println!(
+                "  after {:.0}s: {}",
+                started.elapsed().as_secs_f32(),
+                serde_json::to_string_pretty(judged).unwrap()
+            );
+        }
+        if !goal.active() {
+            break (goal, helpers);
+        }
+    };
+    println!("  goal: {}", serde_json::to_string(&goal).unwrap());
+    println!("  chat: {:#?}", agent_text(&mut phone, task_id).await);
+    println!(
+        "  notes.txt: {}",
+        std::fs::read_to_string(dir.join("notes.txt")).unwrap()
+    );
+    let mut judges = String::new();
+    for helper in helpers {
+        let said = agent_text(&mut phone, helper).await;
+        println!("  judge: {said:#?}");
+        judges.push_str(&said.join("\n"));
+    }
+    assert_eq!(goal.state, protocol::model::GoalState::Done);
+    let judged = goal.judged.expect("the round of judging was reported");
+    assert!(!judged.judges.is_empty());
+    assert!(judged.judges.iter().all(|j| !j.scores.is_empty()));
+    let missed: Vec<_> = heard_and_seen(&judges)
+        .into_iter()
+        .filter(|(_, found)| !found)
+        .collect();
+    assert!(missed.is_empty(), "the judge never said {missed:?}");
+
+    drop(phone);
+    rig.shutdown().await;
+}

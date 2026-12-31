@@ -31,6 +31,7 @@ import {
   type ControlQueries,
 } from "./Control";
 import { ConnectionNote } from "./Feedback";
+import { RecordVideo } from "../feedback/RecordVideo";
 import { LivePicture } from "./LivePicture";
 import { ownership } from "./ownership";
 import Previews from "./Previews";
@@ -39,7 +40,7 @@ import { useStore } from "../../state/store";
 import { controlPart, type ControlPart } from "./parts";
 import { PrivateStepWarning } from "./PrivateStepWarning";
 import { ReadinessNote } from "./ReadinessNote";
-import { canUnlockHere, inputBlocker } from "./readiness";
+import { canUnlockHere, desktopBlocker, inputBlocker } from "./readiness";
 import { SafetyActions } from "./SafetyStrip";
 import { Unlock } from "./Unlock";
 import { useVisible } from "./useControl";
@@ -283,6 +284,7 @@ function LiveScreens() {
 }
 
 function LiveDisplay({ target }: { target: ControlTarget }) {
+  const task = useHost(s => s.tasks[leaseTask(s, s.control[target.target_id]) ?? ""]);
   const { ui, profile } = useApp();
   const visible = useVisible();
   const link = useLink();
@@ -312,6 +314,7 @@ function LiveDisplay({ target }: { target: ControlTarget }) {
           : <LiveDisplayPicture target={target} watch={visible && online} />}
       </div>
       <p className={`control-live__state control-state control-state--${state.tone}`}>{state.text}</p>
+      {!blocked && !waiting && !view?.private_step && !desktopBlocker(view, caps, grants) && <RecordVideo projectId={task?.project_id} taskId={task?.task_id} />}
       {/* A display whose input can't be taken says so in its state line, not
           with a button that can never work. */}
       {!mine && (driven || waiting ? (

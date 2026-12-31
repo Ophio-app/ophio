@@ -299,7 +299,7 @@ impl Results {
     pub(crate) fn outcome(&self) -> RunOutcome {
         let mut unknowns = Vec::new();
         if self.limited {
-            unknowns.push("Some native result evidence exceeded the receipt limit.".into());
+            unknowns.push(checks::GAP_LONG_RESULT.into());
         }
         let mut checks = self.checks.clone();
         let running = self.started.values().any(|(_, writes)| *writes);

@@ -36,8 +36,10 @@ fn steer(
             .send_message(
                 message,
                 PromptInput {
+                    feedback: None,
                     text: "also check the tests".into(),
                     images: vec![],
+                    media: vec![],
                 },
                 MessageDelivery::Steer,
             )

@@ -31,6 +31,7 @@ async fn task_origin_is_saved_and_a_second_start_identifies_the_first() {
                 unknowns: vec![],
                 usage: None,
                 report: Some(RunReport {
+                    question_options: Vec::new(),
                     scheduled: None,
                     status: ReportStatus::Done,
                     questions: vec![],
@@ -57,6 +58,7 @@ async fn task_origin_is_saved_and_a_second_start_identifies_the_first() {
         chat: chat_id,
         run: run_id,
         index: 0,
+        after: None,
         auto: false,
         reviewed: false,
     };
@@ -388,6 +390,7 @@ async fn a_suggestion_starts_only_as_its_card_showed() {
                 unknowns: vec![],
                 usage: None,
                 report: Some(RunReport {
+                    question_options: Vec::new(),
                     scheduled: None,
                     status: ReportStatus::Done,
                     questions: vec![],
@@ -654,6 +657,7 @@ async fn a_suggestion_starts_only_as_its_card_showed() {
             chat: chat_id,
             run: run_id,
             index,
+            after: None,
             auto: false,
             reviewed: false,
         };
@@ -742,6 +746,7 @@ async fn chat_suggesting(
                 unknowns: vec![],
                 usage: None,
                 report: Some(RunReport {
+                    question_options: Vec::new(),
                     scheduled: None,
                     status: ReportStatus::Done,
                     questions: vec![],
@@ -781,6 +786,7 @@ async fn a_cross_project_question_binds_read_only_access_to_its_destination() {
         chat,
         run,
         index: 0,
+        after: None,
         auto: false,
         reviewed: false,
     };
@@ -848,6 +854,7 @@ async fn an_archived_chats_card_does_not_start() {
             chat: chat_id,
             run: run_id,
             index: 0,
+            after: None,
             auto: false,
             reviewed,
         };
@@ -886,6 +893,7 @@ async fn a_card_started_from_review_is_still_that_cards_task() {
         chat: chat_id,
         run: run_id,
         index,
+        after: None,
         auto: false,
         reviewed,
     };
@@ -988,6 +996,7 @@ async fn review_starts_keep_run_all_and_a_sets_order() {
         chat: chat_id,
         run: run_id,
         index,
+        after: None,
         auto: false,
         reviewed: true,
     };
@@ -1044,6 +1053,7 @@ async fn a_plan_for_another_project_starts_there_under_that_projects_own_rules()
         chat,
         run,
         index: 0,
+        after: None,
         auto: false,
         reviewed: false,
     };
@@ -1081,19 +1091,18 @@ async fn a_plan_for_another_project_starts_there_under_that_projects_own_rules()
     };
     paused(garden, true);
     let held = submit(auto_start(garden)).await;
-    assert_eq!(
-        held.error.map(|e| e.message).as_deref(),
-        Some(crate::work_card_binding::PAUSED)
-    );
-    paused(garden, false);
-    paused(project, true);
-    let started = submit(auto_start(garden)).await;
-    let Some(CommandResult::TaskCreated { task_id, .. }) = started.result else {
-        panic!("{started:?}");
+    let Some(CommandResult::TaskCreated { task_id, .. }) = held.result else {
+        panic!("{held:?}");
     };
-    let task: Task = f.hub.read(|r| r.require("task", task_id)).unwrap();
-    assert_eq!(task.project_id, garden);
-    assert_eq!(task.mode, TaskMode::Plan);
-    assert_eq!(task.origin.map(|o| o.chat), Some(chat));
+    let task = || -> Task { f.hub.read(|r| r.require("task", task_id)).unwrap() };
+    assert_eq!(task().project_id, garden);
+    assert_eq!(task().mode, TaskMode::Plan);
+    assert_eq!(task().origin.map(|o| o.chat), Some(chat));
+    f.hub.advance_queues().await.unwrap();
+    assert_eq!(task().current_run, None);
+    paused(project, true);
+    super::schedules_tests::set_next_up(&f, garden, false).await;
+    f.hub.advance_queues().await.unwrap();
+    run_started(&f, task_id).await;
     f.close().await;
 }

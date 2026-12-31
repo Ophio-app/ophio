@@ -24,6 +24,10 @@ export function focusAfterDecision(decided: HTMLElement | null, fallback: HTMLEl
     const target = after ?? open[0] ?? (fallback?.isConnected ? fallback : undefined);
     if (!target) return;
     if (!target.hasAttribute("tabindex")) target.tabIndex = -1;
-    target.focus();
+    // The list keeps its place: scrolled to the next request, or to the
+    // heading above, the person would lose where they were. Only a keyboard,
+    // which goes on from here, has to see where the focus went.
+    target.focus({ preventScroll: true });
+    if (target.matches(":focus-visible")) target.scrollIntoView?.({ block: "nearest" });
   };
 }

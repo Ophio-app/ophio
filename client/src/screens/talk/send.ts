@@ -15,7 +15,7 @@ import { announce, withdraw } from "../../design/Announcer";
 import { toast } from "../../design/Toast";
 import { previewCaptureIn, previewDeliveryFocus, recordPreviewSend } from "../control/previewDelivery";
 import { recordSend } from "../../app/outbox";
-import { draftKey, type Route, type SendAttempt, type UiState, type UiStore } from "../../app/ui";
+import { draftKey, type Draft, type Route, type SendAttempt, type UiState, type UiStore } from "../../app/ui";
 import { journalReached } from "../../host/commandResult";
 import { CommandError, NotConnectedError, OutcomeUnknownError, type HostSession } from "../../host/session";
 import { TransferError } from "../../host/transfer";
@@ -31,7 +31,13 @@ import { CHAT_GOAL_FEATURE, NEW_GOAL } from "./goal";
 import { unplacedMoments } from "../annotate/watch";
 import { consumeFiles, MissingFile, uploadFiles, withFiles } from "./chatFiles";
 
-type SendBusy = { label: string; detail: string | null };
+/** A local display only, never a delivery state or an admission. */
+export type PendingReply = { text: string; afterSeq: number; files: number; markup: boolean; followUp: WeakSet<Draft> };
+type SendBusy = { label: string; detail: string | null; reply?: PendingReply };
+/** What a send needs of the app: background work has no screen of its own. */
+type Sender = Pick<App, "platform" | "profile" | "session" | "ui">;
+/** Where this computer's chats show now, and how to open one from anywhere. */
+export type Whereabouts = { visible(): readonly UiStore[]; open(projectId: string, taskId: string): void };
 type AutoSettlement = { users: number; stop(): void };
 
 /** A computer owns sends; the independently navigable panes only observe them. */
@@ -40,8 +46,15 @@ const sendingByComputer = new WeakMap<UiStore, {
   inFlight: Map<string, Promise<SendOutcome>>;
   queries: Map<string, Promise<void>>;
   automatic: Map<string, AutoSettlement>;
-  origins: Map<string, App>;
+  origins: Map<string, Sender>;
   completed: Set<string>;
+  /** What was typed under a message that is still in doubt, by its command. */
+  doubted: Map<string, PendingReply>;
+  /** Commands the computer is being asked about now. */
+  asking: Store<Readonly<Record<string, true>>>;
+  /** The connection each command last went again over by itself. */
+  repeated: Map<string, number>;
+  place: Whereabouts | null;
 }>();
 
 function sendState(ui: UiStore) {
@@ -50,7 +63,8 @@ function sendState(ui: UiStore) {
   if (!state) {
     state = {
       busy: new Store<Readonly<Record<string, SendBusy>>>({}), inFlight: new Map(),
-      queries: new Map(), automatic: new Map(), origins: new Map(), completed: new Set(),
+      queries: new Map(), automatic: new Map(), origins: new Map(), completed: new Set(), doubted: new Map(),
+      asking: new Store<Readonly<Record<string, true>>>({}), repeated: new Map(), place: null,
     };
     sendingByComputer.set(shared, state);
   }
@@ -64,8 +78,9 @@ export function useSendBusy(projectId: string, draftTaskId: string | null): Send
 }
 
 /** Acquire before calling work: even markup preparation can yield to another pane. */
-function onceSending(app: App, projectId: string, draftTaskId: string | null, label: string,
+function onceSending(app: Sender, projectId: string, draftTaskId: string | null, label: string,
   work: (progress: (detail: string | null) => void) => Promise<SendOutcome>,
+  reply?: PendingReply,
 ): Promise<SendOutcome> {
   const state = sendState(app.ui);
   const key = draftKey(projectId, draftTaskId);
@@ -74,10 +89,12 @@ function onceSending(app: App, projectId: string, draftTaskId: string | null, la
   let resolve!: (out: SendOutcome) => void;
   let reject!: (error: unknown) => void;
   const pending = new Promise<SendOutcome>((yes, no) => { resolve = yes; reject = no; });
+  const allowPark = app.session.holdOpen();
   state.inFlight.set(key, pending);
-  const progress = (detail: string | null) => state.busy.set((before) => ({ ...before, [key]: { label, detail } }));
+  const progress = (detail: string | null) => state.busy.set((before) => ({ ...before, [key]: { label, detail, reply } }));
   progress(null);
   const release = () => {
+    allowPark();
     state.inFlight.delete(key);
     state.busy.set((before) => {
       const { [key]: _finished, ...remaining } = before;
@@ -94,13 +111,13 @@ function onceSending(app: App, projectId: string, draftTaskId: string | null, la
   return pending;
 }
 
-function rememberOrigin(app: App, commandId: string): void {
+function rememberOrigin(app: Sender, commandId: string): void {
   const origins = sendState(app.ui).origins;
   if (!origins.has(commandId)) origins.set(commandId, app);
 }
 
 /** Claim confirmation before consuming text or notifying any mounted view. */
-function completeOnce(app: App, commandId: string): boolean {
+function completeOnce(app: Sender, commandId: string): boolean {
   const state = sendState(app.ui);
   if (state.completed.has(commandId)) return false;
   state.completed.add(commandId);
@@ -108,27 +125,30 @@ function completeOnce(app: App, commandId: string): boolean {
 }
 
 /** Follow a created task while making a change of project explicit. */
-function selectCreatedTask(app: App, projectId: string, taskId: string): boolean {
+function selectCreatedTask(app: Sender, projectId: string, taskId: string): boolean {
   const switched = app.ui.get().projectId !== projectId;
   app.ui.selectCreated(projectId, taskId);
   if (switched) toast(`Switched to ${app.session.state.get().projects[projectId]?.name ?? "the task’s project"} for this task`);
   return switched;
 }
 
-/**
- * Say once that a request for a task was confirmed. Where the task is on
- * screen its conversation shows the result; anywhere else the notice offers
- * to open it, and the person stays where they are.
- */
-export function confirmed(app: App, projectId: string, taskId: string | null, said: string): void {
-  const { ui, session } = app;
+function onScreen({ ui, session }: Sender, projectId: string, taskId: string): boolean {
   const local = ui.get();
   const front = local.stacks[local.tab].at(-1);
-  const shown = !taskId
-    || (front?.screen === "talk" && !local.taskList && local.projectId === projectId && local.taskByProject[projectId] === taskId)
+  return (front?.screen === "talk" && !local.taskList && local.projectId === projectId && local.taskByProject[projectId] === taskId)
     || taskOnScreen(session.state.get(), local)?.task_id === taskId;
-  if (shown) announce(said);
-  else toast(said, { action: { label: session.state.get().tasks[taskId]?.conversation ? "Open conversation" : "Open task", run: () => ui.openTask(projectId, taskId) } });
+}
+
+/**
+ * Say once that a request for a task was confirmed. Where the task is on
+ * screen its conversation shows the result, as does what it was sent from
+ * when `inPlace`; anywhere else the notice offers to open it, and the person
+ * stays where they are.
+ */
+export function confirmed(app: Sender, projectId: string, taskId: string | null, said: string, inPlace = false): void {
+  const { ui, session } = app;
+  if (!taskId || inPlace || onScreen(app, projectId, taskId)) announce(said);
+  else toast(said, { passing: true, action: { label: session.state.get().tasks[taskId]?.conversation ? "Open conversation" : "Open task", run: () => ui.openTask(projectId, taskId) } });
 }
 
 /**
@@ -139,7 +159,7 @@ export function confirmed(app: App, projectId: string, taskId: string | null, sa
  * looking at the draft or Talk still shows it; the current tab never changes.
  * Call it after the sent words are consumed from the draft.
  */
-function delivered(app: App, projectId: string, draftTaskId: string | null, body: Command | null | undefined, receipt: CommandReceipt, ordered = false): void {
+function delivered(app: Sender, projectId: string, draftTaskId: string | null, body: Command | null | undefined, receipt: CommandReceipt, ordered = false, inPlace = false): void {
   const { ui, session, profile } = app;
   const ofDraft = (r: Route | undefined) => r?.screen === "review" && !r.queueItemId && r.projectId === projectId && r.taskId === draftTaskId;
   const before = ui.get();
@@ -183,7 +203,7 @@ function delivered(app: App, projectId: string, draftTaskId: string | null, body
     else {
       const capture = side.get().tab === "control" ? previewCaptureIn(body, profile.hostId) : null;
       if (capture) previewDeliveryFocus(side).set({ captureId: capture, at: Date.now() });
-      if (created && (draftTaskId === null || draftTaskId === NEW_CONVERSATION || draftTaskId === NEW_GOAL)) {
+      if (created && isNewDraft(draftTaskId)) {
         if (side.get().tab === "talk") taskHeadingFocus(side).set(created);
         side.selectCreated(home, created);
       }
@@ -207,7 +227,7 @@ function delivered(app: App, projectId: string, draftTaskId: string | null, body
     announce(said);
     return;
   }
-  const fresh = draftTaskId === null || draftTaskId === NEW_CONVERSATION || draftTaskId === NEW_GOAL;
+  const fresh = isNewDraft(draftTaskId);
   if (created && fresh && (watching || showsNewTask(state, ui.get(), projectId, draftTaskId))) {
     if (ui.get().tab === "talk") {
       taskHeadingFocus(ui).set(created);
@@ -216,7 +236,7 @@ function delivered(app: App, projectId: string, draftTaskId: string | null, body
     }
     ui.selectCreated(home, created);
   }
-  confirmed(app, home, created ?? (fresh ? null : draftTaskId), said);
+  confirmed(app, home, created ?? (fresh ? null : draftTaskId), said, inPlace);
 }
 
 /** Whether Talk, on its own root, shows the project's new-task draft, or its
@@ -241,6 +261,9 @@ export interface SendRequest {
   text: string;
   annotationId: string | null;
   label: string;
+  /** Show this message in its Chat from the tap, including during upload. A
+   * first message opens the chat it starts. */
+  previewReply?: boolean;
   expectedRevision?: number | null;
   /** The chat a reply was written to, as the person saw it: `expectedRevision` is its revision. */
   seen?: Task;
@@ -248,6 +271,11 @@ export interface SendRequest {
   readOnly?: boolean;
   /** A conversation carried on as a task, in words written for that. */
   asTask?: boolean;
+  /** An answer or a Carry on tapped where the work is shown, not typed in the
+   * message field: files waiting there stay there. */
+  card?: boolean;
+  /** Where it was tapped goes on to show what came of it. */
+  inPlace?: boolean;
   build(bundle: AnnotationBundle | null): Command;
 }
 
@@ -289,16 +317,129 @@ export function sameChat(seen: Task, now: Task): boolean {
   return true;
 }
 
-export function send(app: App, req: SendRequest, progress: (detail: string | null) => void): Promise<SendOutcome> {
-  return onceSending(app, req.projectId, req.draftTaskId, req.label, (sharedProgress) =>
-    prepareAndSend(app, req, (detail) => { sharedProgress(detail); progress(detail); }));
+export function send(app: Sender, req: SendRequest, progress: (detail: string | null) => void): Promise<SendOutcome> {
+  const reply = req.previewReply ? {
+    text: req.text, afterSeq: app.session.state.get().journalHead, markup: !!req.annotationId,
+    files: app.ui.draft(req.projectId, req.draftTaskId)?.files?.length ?? 0, followUp: new WeakSet<Draft>(),
+  } : undefined;
+  return onceSending(app, req.projectId, req.draftTaskId, req.label, (sharedProgress) => {
+    const key = draftKey(req.projectId, req.draftTaskId);
+    const stop = reply && watchNextMessage(app.ui.sharedStore(), key, reply);
+    const pending = prepareAndSend(app, req, (detail) => { sharedProgress(detail); progress(detail); });
+    if (!reply) return pending;
+    return pending.finally(stop).then(out => {
+      if (out.ok) showNextMessage(app.ui, key, reply);
+      return out;
+    });
+  }, reply);
 }
 
-async function prepareAndSend(app: App, req: SendRequest, progress: (detail: string | null) => void): Promise<SendOutcome> {
+/** Keep new typing separate even if the app stops before an upload finishes.
+ * The link is local to this send; on restart it's just another saved draft. */
+export function saveNextMessage(ui: UiStore, projectId: string, taskId: string | null, reply: PendingReply, text: string) {
+  const key = draftKey(projectId, taskId);
+  const current = ui.get().savedDrafts[key]?.find(d => reply.followUp.has(d));
+  const next = { ...current, projectId, taskId, text, annotationId: current?.annotationId ?? null, attempt: null, updatedAt: Date.now() };
+  ui.set(s => ({ ...s, savedDrafts: replaceNext(s, key, reply, next) }));
+}
+
+function replaceNext(s: UiState, key: string, reply: PendingReply, next: Draft) {
+  const saved = (s.savedDrafts[key] ?? []).filter(d => !reply.followUp.has(d));
+  if (next.text || next.files?.length || next.annotationId || next.agent) {
+    reply.followUp.add(next);
+    saved.push(next);
+  }
+  return { ...s.savedDrafts, [key]: saved };
+}
+
+/** A picker or editor already open in another pane can still finish after
+ * Send. Separate new work immediately, including in the persisted draft. An
+ * upload updating the original file's transfer id is not a new attachment. */
+function watchNextMessage(ui: UiStore, key: string, reply: PendingReply) {
+  const original = ui.get().drafts[key];
+  if (!original) return;
+  const files = new Map(original.files?.map(f => [f.key, f]));
+  let previous = original;
+  return ui.subscribe(() => {
+    const draft = ui.get().drafts[key];
+    if (!draft || draft === previous) return;
+    previous = draft;
+    const added = draft.files?.filter(f => !files.has(f.key)) ?? [];
+    const markup = draft.annotationId && draft.annotationId !== original.annotationId;
+    const agent = draft.agent && draft.agent !== original.agent;
+    const words = draft.text && draft.text !== original.text;
+    if (!added.length && !markup && !agent && !words) return;
+    ui.set(s => {
+      const held = s.savedDrafts[key]?.find(d => reply.followUp.has(d));
+      const next: Draft = { projectId: draft.projectId, taskId: draft.taskId, attempt: null,
+        text: words ? draft.text : held?.text ?? "", updatedAt: draft.updatedAt,
+        annotationId: markup ? draft.annotationId : held?.annotationId ?? null,
+        agent: agent ? draft.agent : held?.agent,
+        files: [...(held?.files ?? []), ...added],
+      };
+      const restored = { ...draft, text: original.text, annotationId: original.annotationId, agent: original.agent,
+        files: original.files?.map(f => draft.files?.find(now => now.key === f.key) ?? f) };
+      return { ...s, drafts: { ...s.drafts, [key]: restored }, savedDrafts: replaceNext(s, key, reply, next) };
+    });
+  });
+}
+
+/** Only a confirmed send releases the original draft for the next message.
+ * Don't replace independent edits or attachments made in another pane. */
+function showNextMessage(ui: UiStore, key: string, reply: PendingReply) {
+  const { drafts, savedDrafts } = ui.get();
+  const current = drafts[key];
+  const next = savedDrafts[key]?.find(d => reply.followUp.has(d));
+  if (!next || current?.text || current?.attempt || (current?.annotationId && next.annotationId)) return;
+  const active = current ? { ...current, text: next.text,
+    agent: next.agent ?? current.agent, annotationId: next.annotationId ?? current.annotationId,
+    files: [...(current.files ?? []), ...(next.files ?? [])] } : next;
+  reply.followUp.add(active);
+  ui.set(s => ({ ...s,
+    drafts: { ...s.drafts, [key]: active },
+    savedDrafts: { ...s.savedDrafts, [key]: savedDrafts[key]!.filter(d => d !== next) },
+  }));
+}
+
+/** The draft a task or chat is started from, rather than one's own. */
+const isNewDraft = (draftTaskId: string | null) => draftTaskId === null || draftTaskId === NEW_CONVERSATION || draftTaskId === NEW_GOAL;
+
+/** What was typed under a first message while it was on its way is the next
+ * message of the chat it started, not the start of another one. Words already
+ * waiting in that chat stay, and these go to its Saved drafts. */
+function carryNextMessage(ui: UiStore, projectId: string, draftTaskId: string | null, home: string, taskId: string, reply: PendingReply | undefined) {
+  const key = draftKey(projectId, draftTaskId), to = draftKey(home, taskId);
+  const next = reply && ui.get().savedDrafts[key]?.find(d => reply.followUp.has(d));
+  if (!next) return;
+  ui.set(s => {
+    const there = s.drafts[to], carried = { ...next, projectId: home, taskId };
+    const taken = !!there && !!(there.text.trim() || there.files?.length || there.annotationId || there.attempt);
+    return { ...s,
+      drafts: taken ? s.drafts : { ...s.drafts, [to]: { ...there, ...carried, agent: next.agent ?? there?.agent } },
+      savedDrafts: { ...s.savedDrafts, [key]: s.savedDrafts[key]!.filter(d => d !== next),
+        ...(taken ? { [to]: [...(s.savedDrafts[to] ?? []), carried] } : {}) },
+    };
+  });
+}
+
+function takeDoubted(ui: UiStore, commandId: string): PendingReply | undefined {
+  const { doubted } = sendState(ui), reply = doubted.get(commandId);
+  doubted.delete(commandId);
+  return reply;
+}
+
+/** The computer has the message that `reply` was typed under: it is next. */
+function bringNextMessage(app: Sender, projectId: string, draftTaskId: string | null, body: Command | null | undefined, receipt: CommandReceipt, reply: PendingReply | undefined) {
+  if (body?.command === "create_task" && isNewDraft(draftTaskId)) {
+    if (receipt.result?.kind === "task_created") carryNextMessage(app.ui, projectId, draftTaskId, body.project_id, receipt.result.task_id, reply);
+  } else if (reply) showNextMessage(app.ui, draftKey(projectId, draftTaskId), reply);
+}
+
+async function prepareAndSend(app: Sender, req: SendRequest, progress: (detail: string | null) => void): Promise<SendOutcome> {
   const { session, platform, profile, ui } = app;
   // Files, like markup and words, belong to the tap, not to later edits made
   // in either pane while preparation is waiting.
-  const files = req.readOnly || req.asTask ? [] : (ui.draft(req.projectId, req.draftTaskId)?.files ?? []);
+  const files = req.readOnly || req.asTask || req.card ? [] : (ui.draft(req.projectId, req.draftTaskId)?.files ?? []);
   const store = annotationStore(profile.profileId);
   let holder: string | null = null;
   let outgoingId: string | null = null;
@@ -307,7 +448,13 @@ async function prepareAndSend(app: App, req: SendRequest, progress: (detail: str
       letGo(app, req.annotationId, holder);
       if (outgoingId) sendState(ui).origins.delete(outgoingId);
     }
-    const attempt: SendAttempt = { ...a, at: Date.now(), text: req.text, annotationId: req.annotationId, ...(req.readOnly ? { readOnly: true } : {}), ...(req.asTask ? { asTask: true } : {}) };
+    const attempt: SendAttempt = { ...a, at: Date.now(), text: req.text, annotationId: req.annotationId, ...(req.readOnly ? { readOnly: true } : {}), ...(req.asTask ? { asTask: true } : {}), ...(req.card ? { card: true } : {}) };
+    const key = draftKey(req.projectId, req.draftTaskId);
+    const reply = sendState(ui).busy.get()[key]?.reply;
+    if (reply && ui.get().savedDrafts[key]?.some(d => reply.followUp.has(d))) {
+      attempt.detail += " Your next message is in Saved drafts.";
+      if (a.phase === "unknown" && a.commandId) sendState(ui).doubted.set(a.commandId, reply);
+    }
     ui.saveDraft(req.projectId, req.draftTaskId, { attempt });
     return { ok: false, attempt };
   };
@@ -368,6 +515,8 @@ async function prepareAndSend(app: App, req: SendRequest, progress: (detail: str
     if (previousId) sendState(ui).origins.delete(previousId);
     rememberOrigin(app, commandId);
     const historyId = session.commandHistory;
+    // What it takes to finish this send, or repeat it, once its fate is known.
+    const kept = { ...sentFiles, ...(seen ? { seen } : {}), ...(body.command === "send_message" ? { run: session.state.get().tasks[body.task_id]?.current_run ?? null } : {}) };
     const attempt: SendAttempt = {
       phase: "sending",
       historyId,
@@ -379,10 +528,11 @@ async function prepareAndSend(app: App, req: SendRequest, progress: (detail: str
       annotationId: req.annotationId,
       ...(req.readOnly ? { readOnly: true } : {}),
       ...(req.asTask ? { asTask: true } : {}),
+      ...(req.card ? { card: true } : {}),
       body,
       expectedRevision,
       markup,
-      ...sentFiles,
+      ...kept,
     };
     // The markup now holds its letters under this send until its outcome is
     // known, whatever later sends on this message do to its attempt.
@@ -394,7 +544,7 @@ async function prepareAndSend(app: App, req: SendRequest, progress: (detail: str
     if (req.annotationId) store.preparing.delete(req.annotationId);
     const saved = recorded(app, req.projectId, req.draftTaskId, attempt);
     if (!(typeof saved === "boolean" ? saved : await saved)) return fail({ ...unrecorded(profile.name), delivery });
-    const sent = { text: req.text, annotationId: req.annotationId, markup, commandId, ...sentFiles };
+    const sent = { text: req.text, annotationId: req.annotationId, markup, commandId, ...sentFiles, card: req.card };
     // The computer refused this id as out of date. If only the chat's version
     // number had moved, the same words go again under a new id.
     const again = seen && retries > 0 ? (now: Task): Promise<SendOutcome> | null => {
@@ -404,7 +554,7 @@ async function prepareAndSend(app: App, req: SendRequest, progress: (detail: str
       sendState(ui).origins.delete(commandId);
       return attemptAt(now.revision, retries - 1);
     } : undefined;
-    return deliver(app, req.projectId, req.draftTaskId, { body, commandId, expectedRevision, label: req.label, sent, seen, again }, (a) => fail({ ...a, historyId, delivery }));
+    return deliver(app, req.projectId, req.draftTaskId, { body, commandId, expectedRevision, label: req.label, sent, seen, again, inPlace: req.inPlace }, (a) => fail({ ...a, ...(a.phase === "unknown" ? kept : {}), historyId, delivery }));
   };
   return attemptAt(req.expectedRevision ?? null, STALE_RETRIES);
 }
@@ -414,7 +564,7 @@ async function prepareAndSend(app: App, req: SendRequest, progress: (detail: str
  * when it has one, otherwise in the phone's saved state. Without an outbox
  * there is nothing to wait for, so the command leaves in the same turn.
  */
-function recorded(app: App, projectId: string, draftTaskId: string | null, attempt: SendAttempt): boolean | Promise<boolean> {
+function recorded(app: Sender, projectId: string, draftTaskId: string | null, attempt: SendAttempt): boolean | Promise<boolean> {
   const saved = app.ui.persistNow();
   const outbox = app.platform.outbox;
   if (!outbox) return saved;
@@ -454,7 +604,7 @@ const unrecorded = (computer: string): Omit<SendAttempt, "at" | "text"> => ({
 
 /** Frees the letters a send held: it did not arrive, or its confirmation
  * reserved them. */
-function letGo(app: App, annotationId: string | null | undefined, commandId: string | null): void {
+function letGo(app: Sender, annotationId: string | null | undefined, commandId: string | null): void {
   if (annotationId && commandId) releaseLabels(annotationStore(app.profile.profileId), annotationId, commandId);
 }
 
@@ -462,14 +612,45 @@ function letGo(app: App, annotationId: string | null | undefined, commandId: str
 export const repeatable = (a: SendAttempt | null, session: HostSession): boolean => a?.phase === "unknown" && !!a.body && !!a.commandId && session.sameCommandHistory(a.historyId);
 
 /**
+ * Whether a message in doubt goes again by itself once the computer says it
+ * never had it. Only an ordinary reply in a chat, exactly as it still stands
+ * in the composer: it was already sent once, and the same words go to the
+ * same chat. Starting a task or a chat, a tapped answer and a summary wait
+ * for the person, as does a message whose chat has since moved on. The computer
+ * refuses one the phone hasn't heard about yet.
+ */
+export function goesByItself(draft: Draft | null | undefined, state: HostState, session: HostSession): boolean {
+  const a = draft?.attempt;
+  if (a?.phase !== "unknown" || !a.body || !a.commandId || a.held || a.card || a.readOnly || a.asTask) return false;
+  // Until the computer has been heard from, its records can't be compared.
+  if (session.knowsCommandHistory && !session.sameCommandHistory(a.historyId)) return false;
+  const { body } = a;
+  if (body.command !== "resume_task" && body.command !== "send_message") return false;
+  if (body.command === "resume_task" && (!a.seen || body.read_only || body.mode !== undefined)) return false;
+  const task = state.tasks[body.task_id];
+  if (!task?.conversation || draft!.taskId !== body.task_id) return false;
+  if (body.command === "resume_task" && !sameChat(a.seen!, task)) return false;
+  if (body.command === "send_message" && (!a.run || a.run !== task.current_run)) return false;
+  const files = draft!.files?.map((f) => f.key) ?? [];
+  return draft!.text.trim() === a.text.trim() && (draft!.annotationId ?? null) === (a.annotationId ?? null)
+    && files.length === (a.files?.length ?? 0) && files.every((key) => a.files!.includes(key));
+}
+
+/** Keep a message in doubt from going again by itself. It is still asked about. */
+export function holdBack(ui: UiStore, projectId: string, draftTaskId: string | null): void {
+  const attempt = ui.draft(projectId, draftTaskId)?.attempt;
+  if (attempt?.phase === "unknown") ui.saveDraft(projectId, draftTaskId, { attempt: { ...attempt, held: true } });
+}
+
+/**
  * Send an unknown attempt again under its original id. The computer
  * recognises the id: it answers with what it recorded rather than acting twice.
  */
-export function resend(app: App, projectId: string, draftTaskId: string | null, attempt: SendAttempt, label: string): Promise<SendOutcome> {
-  return onceSending(app, projectId, draftTaskId, label, () => repeatSend(app, projectId, draftTaskId, attempt, label));
+export function resend(app: Sender, projectId: string, draftTaskId: string | null, attempt: SendAttempt, label: string): Promise<SendOutcome> {
+  return onceSending(app, projectId, draftTaskId, label, () => repeatSend(app, projectId, draftTaskId, attempt, label, STALE_RETRIES));
 }
 
-async function repeatSend(app: App, projectId: string, draftTaskId: string | null, attempt: SendAttempt, label: string): Promise<SendOutcome> {
+async function repeatSend(app: Sender, projectId: string, draftTaskId: string | null, attempt: SendAttempt, label: string, retries: number): Promise<SendOutcome> {
   const { body, commandId } = attempt;
   if (!body || !commandId || !repeatable(attempt, app.session)) throw new Error("This attempt can’t be repeated safely. Check its outcome first.");
   rememberOrigin(app, commandId);
@@ -498,8 +679,21 @@ async function repeatSend(app: App, projectId: string, draftTaskId: string | nul
     settle(app, projectId, draftTaskId, attempt, null);
     throw new Error("This attempt can’t be repeated safely. Check its outcome first.");
   }
-  const sent = { text: attempt.text, annotationId: attempt.annotationId ?? null, markup: attempt.markup ?? null, commandId, files: attempt.files };
-  return deliver(app, projectId, draftTaskId, { body, commandId, expectedRevision, label, sent }, (a) =>
+  const sent = { text: attempt.text, annotationId: attempt.annotationId ?? null, markup: attempt.markup ?? null, commandId, files: attempt.files, card: attempt.card };
+  // As for a first send: refused only because the chat's version number had
+  // moved, as it does while the phone is away, it goes under a new id.
+  const { seen } = attempt;
+  const again = seen && retries > 0 ? (now: Task): Promise<SendOutcome> | null => {
+    if (!sameChat(seen, now)) return null;
+    const next: SendAttempt = { ...attempt, commandId: uuidv7(), historyId: app.session.commandHistory, expectedRevision: now.revision };
+    letGo(app, attempt.annotationId, commandId);
+    if (attempt.annotationId && attempt.markup?.labels !== undefined) holdLabels(annotationStore(app.profile.profileId), attempt.annotationId, next.commandId!, attempt.markup.labels);
+    const { origins } = sendState(app.ui);
+    origins.set(next.commandId!, origins.get(commandId) ?? app);
+    origins.delete(commandId);
+    return repeatSend(app, projectId, draftTaskId, next, label, retries - 1);
+  } : undefined;
+  return deliver(app, projectId, draftTaskId, { body, commandId, expectedRevision, label, sent, seen, again }, (a) =>
     // Its id stays bound to that request, so a refusal can't be retried under it.
     fail(a.phase === "unknown" ? { ...a, body, expectedRevision }
       // The repeat never left, but the first send may still have arrived.
@@ -509,10 +703,10 @@ async function repeatSend(app: App, projectId: string, draftTaskId: string | nul
 }
 
 async function deliver(
-  app: App,
+  app: Sender,
   projectId: string,
   draftTaskId: string | null,
-  out: { body: Command; commandId: string; expectedRevision: number | null; label: string; sent: Sent;
+  out: { body: Command; commandId: string; expectedRevision: number | null; label: string; sent: Sent; inPlace?: boolean;
     /** The chat as the person saw it, when a refusal should say what changed since then. */
     seen?: Task;
     /** Sends a refused chat reply again when `now` is still the chat it was written to; null when it isn't. */
@@ -529,17 +723,20 @@ async function deliver(
     const origin = sendState(app.ui).origins.get(commandId) ?? app;
     sendState(app.ui).origins.delete(commandId);
     recordPreviewSend(app, body, receipt);
-    const ordered = !!app.ui.draft(projectId, draftTaskId)?.review?.ordered;
+    const ordered = !out.sent.card && !!app.ui.draft(projectId, draftTaskId)?.review?.ordered;
     consume(app, projectId, draftTaskId, out.sent);
+    const state = sendState(app.ui);
+    // After an ordinary reply, `send` brings it once this one is through.
+    bringNextMessage(app, projectId, draftTaskId, body, receipt, takeDoubted(app.ui, commandId)
+      ?? (body.command === "create_task" ? state.busy.get()[draftKey(projectId, draftTaskId)]?.reply : undefined));
     platform.haptic?.("confirm");
-    delivered(origin, projectId, draftTaskId, body, receipt, ordered);
+    delivered(origin, projectId, draftTaskId, body, receipt, ordered, out.inPlace);
     return { ok: true, receipt };
   };
-  // The answer was lost, but the computer's record of the send may already be here.
-  const unknown = (detail: string) => {
-    const receipt = journaled(session, commandId, body);
-    return receipt ? accepted(receipt) : fail({ phase: "unknown", commandId, detail, body, expectedRevision: out.expectedRevision, markup: out.sent.markup });
-  };
+  // The computer's record of it may already be on screen, but is no proof
+  // that it is kept: `useAutoSettle` asks.
+  const unknown = (detail: string) =>
+    fail({ phase: "unknown", commandId, detail, body, expectedRevision: out.expectedRevision, markup: out.sent.markup });
   try {
     return await accepted(await session.command(body, { label: out.label, expectedRevision: out.expectedRevision, commandId }));
   } catch (e) {
@@ -592,14 +789,22 @@ async function deliver(
  * The computer has what was sent: take exactly that out of the draft. Text
  * typed or markup changed after Send is newer work and stays.
  */
-type Sent = { text: string; annotationId: string | null; markup: SendAttempt["markup"]; commandId: string | null; files?: string[] };
+type Sent = { text: string; annotationId: string | null; markup: SendAttempt["markup"]; commandId: string | null; files?: string[]; card?: boolean };
 
-function consume(app: App, projectId: string, draftTaskId: string | null, sent: Sent): void {
+function consume(app: Sender, projectId: string, draftTaskId: string | null, sent: Sent): void {
   const { ui } = app;
   // The files sent are on the computer now; any added since stay.
   consumeFiles(ui, projectId, draftTaskId, sent.files);
   const draft = ui.draft(projectId, draftTaskId);
   if (!draft) return;
+  if (sent.card) {
+    // Nothing of it was in the message field, so what waits there stays,
+    // with the choices made for it.
+    const empty = !draft.text.trim() && !draft.annotationId && !draft.files?.length && !draft.agent && !draft.access && !draft.review;
+    if (empty) ui.clearDraft(projectId, draftTaskId);
+    else ui.saveDraft(projectId, draftTaskId, { attempt: null });
+    return;
+  }
   const store = annotationStore(app.profile.profileId);
   const sentMarkup = sent.annotationId;
   if (sentMarkup && sent.markup) {
@@ -627,7 +832,7 @@ function remaining(now: string, sent: string): string {
  * what was sent (not later edits) and completes it like a direct send; never
  * received leaves the draft ready to send again.
  */
-export function settle(app: App, projectId: string, draftTaskId: string | null, attempt: SendAttempt, receipt: CommandReceipt | null): void {
+export function settle(app: Sender, projectId: string, draftTaskId: string | null, attempt: SendAttempt, receipt: CommandReceipt | null): void {
   const { ui } = app;
   const current = ui.draft(projectId, draftTaskId)?.attempt;
   // A late receipt must not overwrite a newer command. An accepted receipt
@@ -653,6 +858,7 @@ export function settle(app: App, projectId: string, draftTaskId: string | null, 
     });
     return;
   }
+  const reply = takeDoubted(ui, attempt.commandId);
   // Known not to have arrived, or refused: its letters are free again.
   if (!receipt || receipt.status === "rejected") letGo(app, attempt.annotationId, attempt.commandId);
   if (!receipt) {
@@ -676,25 +882,28 @@ export function settle(app: App, projectId: string, draftTaskId: string | null, 
     return;
   }
   recordPreviewSend(app, attempt.body, receipt, attempt.at);
-  const ordered = !!ui.draft(projectId, draftTaskId)?.review?.ordered;
-  consume(app, projectId, draftTaskId, { text: attempt.text, annotationId: attempt.annotationId ?? null, markup: attempt.markup ?? null, commandId: attempt.commandId, files: attempt.files });
+  const ordered = !attempt.card && !!ui.draft(projectId, draftTaskId)?.review?.ordered;
+  consume(app, projectId, draftTaskId, { text: attempt.text, annotationId: attempt.annotationId ?? null, markup: attempt.markup ?? null, commandId: attempt.commandId, files: attempt.files, card: attempt.card });
+  bringNextMessage(app, projectId, draftTaskId, attempt.body, receipt, reply);
   delivered(origin, projectId, draftTaskId, attempt.body, receipt, ordered);
 }
 
 /** Explicit Check can refresh a stalled automatic query; two manual checks still join. */
-export function check(app: App, projectId: string, draftTaskId: string | null, attempt: SendAttempt): Promise<void> {
+export function check(app: Sender, projectId: string, draftTaskId: string | null, attempt: SendAttempt): Promise<void> {
   return queryStatus(app, projectId, draftTaskId, attempt, false);
 }
 
-function queryStatus(app: App, projectId: string, draftTaskId: string | null, attempt: SendAttempt, automatic: boolean): Promise<void> {
+function queryStatus(app: Sender, projectId: string, draftTaskId: string | null, attempt: SendAttempt, automatic: boolean): Promise<void> {
   if (!attempt.commandId) return Promise.resolve();
   const state = sendState(app.ui);
   if (state.completed.has(attempt.commandId)) return Promise.resolve();
   const key = JSON.stringify([draftKey(projectId, draftTaskId), attempt.commandId, automatic]);
   const existing = state.queries.get(key);
   if (existing) return existing;
-  const pending = app.session.query({ kind: "command_status", command_id: attempt.commandId }).then((r) => {
-    settle(app, projectId, draftTaskId, attempt, r.receipt);
+  const asked = automatic ? app.session.commandStatus(attempt.commandId) : app.session.query({ kind: "command_status", command_id: attempt.commandId });
+  const pending = asked.then((r) => {
+    if (r.receipt || !automatic) settle(app, projectId, draftTaskId, attempt, r.receipt);
+    else missing(app, projectId, draftTaskId, attempt);
   });
   state.queries.set(key, pending);
   const remove = () => { if (state.queries.get(key) === pending) state.queries.delete(key); };
@@ -702,76 +911,150 @@ function queryStatus(app: App, projectId: string, draftTaskId: string | null, at
   return pending;
 }
 
-/**
- * The receipt the computer's journal already proves. It records a command's
- * admission under the command's id in the same step as what the command
- * changed, and a refusal records nothing, so a message on screen means its
- * send was accepted. A new task's id comes with the receipt, not always the
- * journal: without it the person could not be taken to the task, so that
- * send waits for its receipt.
- */
-function journaled(session: HostSession, commandId: string, body: Command | null | undefined): CommandReceipt | null {
-  const progress = session.state.get().commandStages[commandId];
-  if (!progress || ((body?.command === "create_task" || body?.command === "reply_to_scheduled_run") && progress.result?.kind !== "task_created")) return null;
-  return { command_id: commandId, status: "accepted", seq: null, result: progress.result ?? null, error: null };
+/** The computer doesn't have it: send a chat reply again, or give the rest
+ * back to the person. */
+function missing(app: Sender, projectId: string, draftTaskId: string | null, attempt: SendAttempt): void {
+  const { session, ui, profile } = app, state = sendState(ui);
+  // Already on its way again: that answer is older than the repeat.
+  if (state.inFlight.has(draftKey(projectId, draftTaskId))) return;
+  const draft = ui.draft(projectId, draftTaskId), now = draft?.attempt, link = session.link.get(), id = attempt.commandId!;
+  const tell = (detail: string) => {
+    const { place } = state, task = draftTaskId ? session.state.get().tasks[draftTaskId] : undefined;
+    if (!task || (place?.visible() ?? [ui]).some((side) => onScreen({ ...app, ui: side }, projectId, task.task_id))) return announce(detail, "assertive");
+    toast(`Your message in “${task.title}” wasn’t sent.`, { tone: "stop", action: { label: task.conversation ? "Open conversation" : "Open task",
+      run: () => place ? place.open(projectId, task.task_id) : ui.openTask(projectId, task.task_id) } });
+  };
+  // Once over each connection, so one that keeps failing comes back to the person.
+  if (now?.commandId !== id || link.state !== "online" || state.repeated.get(id) === link.since
+    || !repeatable(now, session) || !goesByItself(draft, session.state.get(), session)) {
+    settle(app, projectId, draftTaskId, attempt, null);
+    if (ui.draft(projectId, draftTaskId)?.attempt?.phase === "not_delivered" && now?.phase === "unknown") tell(`Your message wasn’t sent. ${profile.name} never received it.`);
+    return;
+  }
+  state.repeated.set(id, link.since);
+  void resend(app, projectId, draftTaskId, now, "Send again").then((out) => {
+    if (!out.ok && !out.joined && out.attempt.phase !== "unknown") tell(out.attempt.detail);
+  }, (e: Error) => announce(e.message, "assertive"));
 }
+
+/** How long after an unanswered question the computer is asked again, and how often. */
+const ASK_AGAIN_MS = 5_000, ASKS = 3;
+/** How long the card only says it is being asked; a slower answer gives the choice back. */
+export const PATIENCE_MS = 4_000;
 
 /**
  * While a draft's last send is unknown, settle it as soon as the session
- * learns that command's fate: from the journal the moment the computer's
- * record of it arrives, even offline, or from its receipt (after a reconnect
- * the session asks the computer). An attempt restored after a restart was
- * never sent by this session, so it is asked about directly once the phone
- * is connected.
+ * learns that command's fate: from its receipt, or by asking the computer.
+ * It is asked as soon as the phone is connected again; for a command still in
+ * doubt on the same connection, once the journal shows it. The journal alone
+ * doesn't settle it: the phone hears of a message a moment before it is on
+ * the computer's disk, and the draft is the only other copy until then.
  */
+function watchDoubt(app: Sender, projectId: string, draftTaskId: string | null, attempt: SendAttempt): () => void {
+  const { session, ui } = app, state = sendState(ui), id = attempt.commandId!;
+  const link = session.link.get(), online = link.state === "online";
+  const key = JSON.stringify([draftKey(projectId, draftTaskId), id, online]);
+  let entry = state.automatic.get(key);
+  if (!entry) {
+    entry = { users: 0, stop: () => {} };
+    state.automatic.set(key, entry);
+    const current = () => {
+      const now = ui.draft(projectId, draftTaskId)?.attempt;
+      return now?.commandId === id && now.phase === "unknown";
+    };
+    const answered = () => state.asking.set((now) => {
+      if (!now[id]) return now;
+      const { [id]: _answered, ...rest } = now;
+      return rest;
+    });
+    let asks = 0, told = false, timer: ReturnType<typeof setTimeout> | undefined, patience: ReturnType<typeof setTimeout> | undefined;
+    const ask = () => {
+      if (!online || !current()) return;
+      // Said once: while it is asked again after no answer, the person can too.
+      if (++asks === 1) {
+        state.asking.set((now) => ({ ...now, [id]: true }));
+        patience = setTimeout(answered, PATIENCE_MS);
+      }
+      void queryStatus(app, projectId, draftTaskId, attempt, true).catch(() => {
+        if (asks < ASKS && state.automatic.get(key) === entry) timer = setTimeout(ask, ASK_AGAIN_MS);
+      }).finally(answered);
+    };
+    const c = session.commands.get()[id];
+    if (!c || (link.state === "online" && link.since >= c.issuedAt && c.phase === "unknown")) ask();
+    const test = () => {
+      const c = session.commands.get()[id];
+      if (!c || !current()) return;
+      if ((c.phase === "accepted" || c.phase === "duplicate" || c.phase === "rejected") && c.receipt) settle(app, projectId, draftTaskId, attempt, c.receipt);
+      else if (c.phase === "not_delivered") missing(app, projectId, draftTaskId, attempt);
+      else if (c.phase === "unknown" && online && !session.sameCommandHistory(attempt.historyId)) {
+        if (!told) { told = true; settle(app, projectId, draftTaskId, attempt, null); }
+      } else if (!asks && session.state.get().commandStages[id]) ask();
+    };
+    test();
+    const offCommands = session.commands.subscribe(test);
+    const offJournal = session.state.subscribe(test);
+    entry.stop = () => { clearTimeout(timer); clearTimeout(patience); if (asks) answered(); offJournal(); offCommands(); };
+  }
+  entry.users++;
+  return () => {
+    if (--entry.users === 0) {
+      entry.stop();
+      state.automatic.delete(key);
+    }
+  };
+}
+
 export function useAutoSettle(projectId: string, draftTaskId: string | null, attempt: SendAttempt | null): void {
   const app = useApp();
   const online = useLink().state === "online";
   const id = attempt?.phase === "unknown" ? attempt.commandId : null;
-  useEffect(() => {
-    if (!id || !attempt) return;
-    const state = sendState(app.ui);
-    const key = JSON.stringify([draftKey(projectId, draftTaskId), id, online]);
-    let entry = state.automatic.get(key);
-    if (!entry) {
-      entry = { users: 0, stop: () => {} };
-      state.automatic.set(key, entry);
-      const { session, ui } = app;
-      const current = () => {
-        const now = ui.draft(projectId, draftTaskId)?.attempt;
-        return now?.commandId === id && now.phase === "unknown";
-      };
-      const recorded = () => {
-        const receipt = current() ? journaled(session, id, attempt.body) : null;
-        if (receipt) settle(app, projectId, draftTaskId, attempt, receipt);
-        return receipt !== null;
-      };
-      if (!recorded()) {
-        const offJournal = session.state.subscribe(() => void recorded());
-        if (!session.commands.get()[id]) {
-          if (online && current()) void queryStatus(app, projectId, draftTaskId, attempt, true).catch(() => {});
-          entry.stop = offJournal;
-        } else {
-          const test = () => {
-            const c = session.commands.get()[id];
-            if (!c || !current()) return;
-            if ((c.phase === "accepted" || c.phase === "duplicate" || c.phase === "rejected") && c.receipt) settle(app, projectId, draftTaskId, attempt, c.receipt);
-            else if (c.phase === "not_delivered") settle(app, projectId, draftTaskId, attempt, null);
-            else if (c.phase === "unknown" && online && !session.sameCommandHistory(attempt.historyId)) settle(app, projectId, draftTaskId, attempt, null);
-          };
-          test();
-          const offCommands = session.commands.subscribe(test);
-          entry.stop = () => { offJournal(); offCommands(); };
-        }
-      }
-    }
-    entry.users++;
-    return () => {
-      if (--entry.users === 0) {
-        entry.stop();
-        state.automatic.delete(key);
-      }
-    };
+  useEffect(() => id && attempt ? watchDoubt(app, projectId, draftTaskId, attempt) : undefined,
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [app.ui, id, online]);
+    [app.ui, id, online]);
+}
+
+/** Every send in doubt on this computer, whichever screen is showing: a
+ * message left waiting is settled without its chat being open. */
+export function watchDoubts(app: Sender, place: Whereabouts): () => void {
+  const { ui, session } = app, watching = new Map<string, () => void>(), state = sendState(ui);
+  state.place = place;
+  const sync = () => {
+    const online = session.link.get().state === "online";
+    const wanted = new Map<string, Draft>();
+    for (const draft of Object.values(ui.get().drafts)) if (draft.attempt?.phase === "unknown" && draft.attempt.commandId)
+      wanted.set(JSON.stringify([draftKey(draft.projectId, draft.taskId), draft.attempt.commandId, online]), draft);
+    for (const [key, stop] of [...watching]) if (!wanted.has(key)) { watching.delete(key); stop(); }
+    for (const [key, draft] of wanted) if (!watching.has(key)) {
+      watching.set(key, () => {});
+      const stop = watchDoubt(app, draft.projectId, draft.taskId, draft.attempt!);
+      // Settled on the spot, it is already no longer wanted.
+      if (watching.has(key)) watching.set(key, stop); else stop();
+    }
+  };
+  sync();
+  const offs = [ui.sharedStore().subscribe(sync), session.link.subscribe(sync)];
+  return () => { if (state.place === place) state.place = null; for (const off of offs) off(); for (const stop of watching.values()) stop(); watching.clear(); };
+}
+
+/** What Ophio is doing by itself about a send in doubt. */
+export type Doubt = {
+  /** The computer isn't connected; or it is, and is being asked. */
+  stage: "waiting" | "asking" | null;
+  /** The message goes again by itself if it never arrived. */
+  goes: boolean;
+  /** Keep it from going again. */
+  hold(): void;
+};
+
+export function useDoubt(projectId: string, draftTaskId: string | null): Doubt {
+  const { ui, session } = useApp(), link = useLink();
+  const draft = useStore(ui, (s) => s.drafts[draftKey(projectId, draftTaskId)] ?? null);
+  const attempt = draft?.attempt, id = attempt?.phase === "unknown" ? attempt.commandId : null;
+  const asking = useStore(sendState(ui).asking, (now) => !!id && !!now[id]);
+  const goes = useStore(session.state, (state) => goesByItself(draft, state, session));
+  return {
+    // Without access there is nothing to wait for.
+    stage: !id || link.state === "failed" ? null : link.state !== "online" ? "waiting" : asking ? "asking" : null,
+    goes, hold: () => holdBack(ui, projectId, draftTaskId),
+  };
 }

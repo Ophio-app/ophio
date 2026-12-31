@@ -58,7 +58,7 @@ it("lists reports, reviews the exact sent bundle, confirms withdrawal, and saves
   fireEvent.click(screen.getByRole("button", { name: "See what was sent" }));
   expect(screen.getByText("The task did not start.")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Withdraw" }));
-  expect(screen.getByText(/Any copy sent to the project is deleted with its attachments/)).toBeTruthy();
+  expect(screen.getByText("The copy that was sent is deleted, with its attachments. Its reference stays here.")).toBeTruthy();
   expect(window.__sim!.host.reports.details.has(d.id)).toBe(true);
   fireEvent.click(screen.getByRole("button", { name: "Withdraw report" })); await advance(300);
   expect(screen.getByRole("status").textContent).toBe("This report was withdrawn. Removal of any sent copy may still be pending.");

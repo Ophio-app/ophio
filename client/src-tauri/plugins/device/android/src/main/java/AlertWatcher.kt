@@ -175,6 +175,8 @@ object AlertWatcher {
 
     @JvmStatic external fun running(): Boolean
 
+    @JvmStatic external fun serviceRunning(running: Boolean)
+
     /**
      * Sends `text` as the answer to the question named by `reply`, a JSON
      * object, and waits for the computer to take it: null once taken,

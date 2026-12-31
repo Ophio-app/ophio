@@ -1,6 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-//! Manage-only directory names. No file contents, Git commands, recursive scan,
+//! Manage-only project folders. No file contents, Git commands, recursive scan,
 //! Library grants or registrations are produced by browsing.
+mod create;
+
 use crate::{CompanionHub, api::Caller, error, internal};
 use cap_std::fs::Dir;
 use protocol::{ErrorCode, ProtocolError, model::Project, project_folders::*};
@@ -208,16 +210,13 @@ impl CompanionHub {
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
                 Err(e) => return Err(folder_error(e)),
             };
-            if !meta.is_dir() || meta.file_type().is_symlink() {
+            if !ordinary_folder(&meta) {
                 continue;
             }
             #[cfg(windows)]
             {
                 use cap_std::fs::MetadataExt;
-                // Junctions/reparse points are not followed during discovery.
-                if meta.file_attributes() & 0x400 != 0
-                    || (!show_hidden && meta.file_attributes() & 2 != 0)
-                {
+                if !show_hidden && meta.file_attributes() & 2 != 0 {
                     continue;
                 }
             }
@@ -243,6 +242,19 @@ impl CompanionHub {
         listing.next_after = more.then(|| listing.folders.last().expect("full page").name.clone());
         Ok(listing)
     }
+}
+
+/// Use with symlink_metadata: neither discovery nor creation follows a link.
+fn ordinary_folder(meta: &cap_std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use cap_std::fs::MetadataExt;
+        // Includes junctions and other reparse points.
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    meta.is_dir() && !meta.file_type().is_symlink()
 }
 
 fn folder_name(path: &Path) -> String {
@@ -280,6 +292,18 @@ pub(crate) fn open_project_root(host_path: &Path) -> std::io::Result<Dir> {
         ));
     }
     Ok(dir)
+}
+
+/// Opens a chat's scratch folder, which its agent can replace on a computer
+/// whose sandbox doesn't pin it there. A link in its place could lead to
+/// files the agent itself may not read, so only the folder itself is opened.
+/// The folders above it are out of the agent's reach, and may be links.
+pub(crate) fn open_scratch_root(scratch: &Path) -> std::io::Result<Dir> {
+    let (Some(above), Some(name)) = (scratch.parent(), scratch.file_name()) else {
+        return Err(std::io::ErrorKind::InvalidInput.into());
+    };
+    let own = ports::library::plain(std::fs::canonicalize(above)?.join(name));
+    open_project_root(&own)
 }
 
 #[cfg(target_os = "linux")]

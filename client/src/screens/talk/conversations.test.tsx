@@ -6,6 +6,7 @@ import { UiStore } from "../../app/ui";
 import { HostSession } from "../../host/session";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
+import { openMore, seeConversation, showFull, summaryShown } from "../../dev/sim/showFull";
 import { SurfaceActive } from "../../design/surface";
 import { RouteProvider } from "../../shell/Screen";
 import { stopStore } from "../control/stops";
@@ -46,6 +47,79 @@ async function begin(text = "How does the rate limiter decide when to back off?"
   await tick(4000);
   return conversation();
 }
+
+it("opens a short Chat by default, surfaces a buried question and file, and keeps all original text", async () => {
+  const chat = await begin();
+  expect(summaryShown()).toBe(true);
+  const question = "Should I also update the mobile guide?";
+  const long = `I fixed the broken links.\n\n${"I checked the redirects. ".repeat(40)}\n\n${question}\n\n[Release checklist](docs/guides/release.md)`;
+  act(() => app.session.state.set(s => {
+    const log = s.timelines[chat.task_id]!;
+    const items = log.items.map(row => row.item.kind === "agent_message" ? { ...row, item: { ...row.item, text: long } } : row);
+    return { ...s, timelines: { ...s.timelines, [chat.task_id]: { ...log, items } } };
+  }));
+  expect(screen.getByText(question)).toBeTruthy();
+  expect(screen.getByText("I fixed the broken links.")).toBeTruthy();
+  expect(screen.getByRole("link", { name: "Release checklist" })).toBeTruthy();
+  expect(screen.queryByText(/I checked the redirects/)).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Full reply" }));
+  expect(screen.getByText(/I checked the redirects/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Show less" }));
+  expect(screen.queryByText(/I checked the redirects/)).toBeNull();
+  showFull();
+  expect(screen.getByText(/I checked the redirects/)).toBeTruthy();
+  expect(JSON.parse(localStorage.getItem("prefs")!).chatSummary).toBe(false);
+  act(() => app.ui.openTask(ids.pTide, ids.tFlaky));
+  await tick(300);
+  expect(summaryShown()).toBe(true);
+  act(() => app.ui.openTask(ids.pTide, chat.task_id));
+  await tick(300);
+  expect(summaryShown()).toBe(false);
+});
+
+it.each(["Allow", "Reject"])("puts the current request ahead of Task history and lets you %s without opening it", async choice => {
+  act(() => app.ui.openTask(ids.pTide, ids.tFlaky));
+  await tick(300);
+  expect(summaryShown()).toBe(true);
+  expect(screen.getAllByText("printf fixture")[0]!.closest(".approval")).toBeTruthy();
+  expect(screen.queryByText(/Found it\. The test/)).toBeNull();
+  expect(document.querySelector(".talk-log__item--steps")).toBeNull();
+  const action = screen.getByRole("button", { name: choice });
+  expect(action.compareDocumentPosition(screen.getByRole("list", { name: "Conversation" })) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  fireEvent.click(action);
+  await tick(450);
+  expect(screen.queryByRole("button", { name: "Allow" })).toBeNull();
+  expect(app.session.state.get().approvals[ids.aTest]?.state).toBe(choice === "Allow" ? "allowed" : "denied");
+  showFull();
+  expect(document.querySelector(".talk-log__item--steps")).toBeTruthy();
+  expect(screen.getByText(/Found it\. The test/)).toBeTruthy();
+  expect(JSON.parse(localStorage.getItem("prefs")!).taskSummary).toBe(false);
+});
+
+it("asks a turn's question right after its reply, until it is answered", async () => {
+  const chat = await begin("An earlier question");
+  const id = chat.current_run!;
+  const ask = "Which date should I use?";
+  act(() => app.session.state.set(s => {
+    const run = s.runs[id]!;
+    const outcome = { summary: "Updated the notes.", changed_files: [], checks: [], still_active: [], unknowns: [], usage: null,
+      report: { status: "needs_you" as const, questions: [ask], remaining: [], new_work: [] } };
+    return { ...s, runs: { ...s.runs, [id]: { ...run, outcome } } };
+  }));
+  // Summary puts it on its own; the conversation holds it in its place.
+  expect(within(screen.getByRole("region", { name: "What needs you" })).getByText(ask)).toBeTruthy();
+  seeConversation();
+  const card = screen.getByRole("region", { name: "A question for you" });
+  expect(within(card).getByText(ask)).toBeTruthy();
+  // The message it answers stays above it: a chat reads down.
+  const asked = within(screen.getByRole("list", { name: "Conversation" })).getByText("An earlier question");
+  expect(asked.compareDocumentPosition(card) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  fireEvent.change(composer(), { target: { value: "Use Friday." } });
+  fireEvent.click(screen.getByRole("button", { name: "Send" }));
+  await tick(4000);
+  expect(screen.queryByText(ask)).toBeNull();
+  expect(screen.getByText("Use Friday.")).toBeTruthy();
+});
 
 const goalWords = "Check the release instructions.\nList any missing steps.";
 const goalCheck = "Goal check: Ophio asked the agent whether the goal is done.";
@@ -93,17 +167,22 @@ it("starts a new chat with the goal flag and shows working, checking, and done",
   expect(command.mock.calls.find(([body]) => body.command === "create_task")?.[0]).toMatchObject({
     command: "create_task", goal: true, conversation: true, prompt: goalWords,
   });
-  const line = () => within(screen.getByLabelText("Goal"));
-  expect(line().getByText("Check the release instructions.")).toBeTruthy();
-  expect(line().queryByText("List any missing steps.")).toBeNull();
-  expect(line().getByText("Working on the goal")).toBeTruthy();
-  expect(line().getByRole("button", { name: "Stop goal" })).toBeTruthy();
-  for (let i = 0; i < 40 && !line().queryByText("Checking whether it’s done"); i++) await tick(100);
-  expect(line().getByText("Checking whether it’s done")).toBeTruthy();
-  expect(line().getByRole("button", { name: "Stop goal" })).toBeTruthy();
+  // While it is worked on, the heading's one mark says so and has its Stop;
+  // no row under it repeats either.
+  const head = () => within(document.querySelector<HTMLElement>(".chat-head")!);
+  expect(head().getByText("Working on the goal")).toBeTruthy();
+  expect(screen.queryByLabelText("Goal")).toBeNull();
+  expect(screen.getAllByRole("button", { name: /^Stop/ }).map((b) => b.getAttribute("aria-label"))).toEqual(["Stop goal"]);
+  for (let i = 0; i < 40 && !head().queryByText("Checking whether it’s done"); i++) await tick(100);
+  expect(head().getByText("Checking whether it’s done")).toBeTruthy();
+  expect(head().getByRole("button", { name: "Stop goal" })).toBeTruthy();
   await tick(4000);
-  expect(line().getByText(/^Goal done: .+/)).toBeTruthy();
-  expect(line().queryByRole("button", { name: "Stop goal" })).toBeNull();
+  const line = within(screen.getByLabelText("Goal"));
+  expect(line.getByRole("button", { name: "Goal done" })).toBeTruthy();
+  expect(line.getByRole("button", { name: "Dismiss goal summary" })).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Stop goal" })).toBeNull();
+  expect(screen.queryByText(goalCheck)).toBeNull();
+  showFull();
   const note = screen.getByText(goalCheck);
   expect(note.matches("p.talk-note")).toBe(true);
   expect(note.closest(".talk-user")).toBeNull();
@@ -116,6 +195,50 @@ it("starts a new chat with the goal flag and shows working, checking, and done",
   });
 });
 
+it("keeps long results out of the header, remembers dismissal and retains the full report under More", async () => {
+  enterGoal();
+  await tick(5000);
+  const { task_id: id, project_id } = conversation();
+  const note = "I checked the guide. ".repeat(100) + "The final page is ready.";
+  const update = (later = false) => act(() => app.session.state.set(s => {
+    const task = s.tasks[id]!;
+    const goal = { ...task.goal!, note, started_at: task.goal!.started_at + (later ? 1 : 0) };
+    return { ...s, tasks: { ...s.tasks, [id]: { ...task, goal } } };
+  }));
+  update();
+  const commands = vi.spyOn(app.session, "command");
+  fireEvent.change(composer(), { target: { value: "Keep this draft" } });
+  const open = () => screen.getByRole("button", { name: "Goal done" });
+  const report = () => within(screen.getByRole("dialog", { name: "Goal done" }));
+  expect(screen.getByLabelText("Goal").textContent).not.toContain(note);
+  fireEvent.click(open());
+  expect(report().getByText(note)).toBeTruthy();
+  expect(report().getByText("Check the release instructions. List any missing steps.")).toBeTruthy();
+  fireEvent.click(report().getByRole("button", { name: "Close" }));
+  expect(screen.queryByRole("dialog")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss goal summary" }));
+  update();
+  expect(screen.queryByLabelText("Goal")).toBeNull();
+  act(() => app.ui.openTask(ids.pTide, ids.tFlaky));
+  await tick(300);
+  act(() => app.ui.openTask(project_id, id));
+  await tick(300);
+  expect(screen.queryByLabelText("Goal")).toBeNull();
+  const saved = new UiStore(app.profile.profileId);
+  expect(saved.get().dismissedGoals).toHaveLength(1);
+  expect(saved.fork("right").get().dismissedGoals).toEqual(app.ui.get().dismissedGoals);
+  expect(new UiStore("another-computer").get().dismissedGoals).toEqual([]);
+  fireEvent.click(screen.getByRole("button", { name: "More about this conversation" }));
+  fireEvent.click(screen.getByRole("button", { name: /^Goal details/ }));
+  expect(report().getByText(note)).toBeTruthy();
+  fireEvent.click(report().getByRole("button", { name: "Close" }));
+  expect(screen.queryByLabelText("Goal")).toBeNull();
+  expect(composer()).toHaveProperty("value", "Keep this draft");
+  expect(commands).not.toHaveBeenCalled();
+  update(true);
+  expect(open()).toBeTruthy();
+});
+
 it("shows why an unable goal stopped and lets a normal message carry it on", async () => {
   const command = vi.spyOn(app.session, "command");
   enterGoal();
@@ -125,9 +248,14 @@ it("shows why an unable goal stopped and lets a normal message carry it on", asy
     ...s.tasks[id]!, goal: { ...s.tasks[id]!.goal!, state: "unable", note: "The release checklist is missing." },
   } } })));
   const line = within(screen.getByLabelText("Goal"));
-  expect(line.getByText("On hold: The release checklist is missing.")).toBeTruthy();
-  expect(line.getByText("The goal carries on when you reply.")).toBeTruthy();
-  expect(line.getByRole("button", { name: "Stop goal" })).toBeTruthy();
+  expect(line.queryByRole("button", { name: "Dismiss goal summary" })).toBeNull();
+  expect(line.getByText("Reply to continue")).toBeTruthy();
+  fireEvent.click(line.getByRole("button", { name: /On hold/ }));
+  const details = within(screen.getByRole("dialog", { name: "On hold" }));
+  expect(details.getByText("The release checklist is missing.")).toBeTruthy();
+  expect(details.getByText("The goal carries on when you reply.")).toBeTruthy();
+  fireEvent.click(details.getByRole("button", { name: "Close" }));
+  expect(screen.getByRole("button", { name: "Stop goal" })).toBeTruthy();
   fireEvent.change(composer(), { target: { value: "Use the checklist in the docs folder." } });
   fireEvent.click(screen.getByRole("button", { name: "Send" }));
   await tick(4000);
@@ -143,13 +271,15 @@ it("says a goal waits for the person while its turn needs checking", async () =>
   const set = (state: Task["state"], attention_count: number) => act(() => app.session.state.set(s => ({
     ...s, tasks: { ...s.tasks, [id]: { ...s.tasks[id]!, state, attention_count, goal: { ...s.tasks[id]!.goal!, state: "working" } } },
   })));
-  const line = within(screen.getByLabelText("Goal"));
+  const working = () => screen.queryByText("Working on the goal");
+  expect(working()).toBeTruthy();
   set("reconciliation_required", 1);
-  expect(line.getByText("Waiting for you to check what happened")).toBeTruthy();
-  expect(line.queryByText("Working on the goal")).toBeNull();
+  expect(within(screen.getByLabelText("Goal")).getByText("Waiting for you to check what happened")).toBeTruthy();
+  expect(working()).toBeNull();
   // Cut off with nothing left running, it carries on by itself.
   set("reconciliation_required", 0);
-  expect(line.getByText("Working on the goal")).toBeTruthy();
+  expect(screen.queryByLabelText("Goal")).toBeNull();
+  expect(working()).toBeTruthy();
 });
 
 it("reacts immediately to a tap on Stop goal and keeps the computer’s confirmation", async () => {
@@ -162,39 +292,41 @@ it("reacts immediately to a tap on Stop goal and keeps the computer’s confirma
     await delay;
     return send(...args);
   });
-  const line = within(screen.getByLabelText("Goal"));
-  fireEvent.click(line.getByRole("button", { name: "Stop goal" }));
-  expect(line.getByText("Stopping goal…")).toBeTruthy();
-  expect(line.queryByRole("button", { name: "Stop goal" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Stop goal" }));
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Stopping goal…" }).disabled).toBe(true);
+  expect(screen.queryByRole("button", { name: "Stop goal" })).toBeNull();
   expect(command).toHaveBeenCalledWith({ command: "stop_task", task_id: conversation().task_id }, expect.anything());
+  expect(screen.queryByLabelText("Goal")).toBeNull();
   confirm();
   await tick(6000);
-  expect(line.getByText("Stopped: You stopped the goal.")).toBeTruthy();
-  expect(line.queryByRole("button", { name: "Stop goal" })).toBeNull();
+  // The person knows they stopped it, so no row tells them; ⋯ keeps it.
+  expect(screen.queryByLabelText("Goal")).toBeNull();
+  expect(screen.queryByRole("button", { name: /^Stop/ })).toBeNull();
+  fireEvent.click(openMore().getByRole("button", { name: /^Goal details/ }));
+  expect(within(screen.getByRole("dialog", { name: "Goal stopped" })).getByText("You stopped the goal.")).toBeTruthy();
 });
 
 it("restores the stop control if the computer refuses to stop the goal", async () => {
   enterGoal();
   await tick(500);
   vi.spyOn(app.session, "command").mockRejectedValueOnce(new Error("Could not stop this goal."));
-  const line = within(screen.getByLabelText("Goal"));
-  fireEvent.click(line.getByRole("button", { name: "Stop goal" }));
-  expect(line.getByText("Stopping goal…")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Stop goal" }));
+  expect(screen.getByRole("button", { name: "Stopping goal…" })).toBeTruthy();
   await tick(100);
-  expect(line.getByText("Working on the goal")).toBeTruthy();
-  expect(line.getByRole("button", { name: "Stop goal" })).toBeTruthy();
+  expect(screen.getByText("Working on the goal")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Stop goal" })).toBeTruthy();
 });
 
 it("starts a conversation in Ask from Chat, and its first reply is in the chat (D-065)", async () => {
   // New conversation first, with no description, then the conversations.
   expect(screen.getAllByRole("button").find((b) => b.textContent?.includes("conversation"))?.textContent).toBe("New conversation");
   expect(screen.getByRole("heading", { name: "Conversations" })).toBeTruthy();
-  expect(screen.getByText("No conversations yet.")).toBeTruthy();
+  expect(screen.getByText("None here yet. Start one, or carry on one from your computer below.")).toBeTruthy();
   const started = await begin();
   expect(started).toMatchObject({ mode: "ask", conversation: true, project_id: ids.pTide });
   expect(app.ui.get()).toMatchObject({ taskList: false, taskByProject: { [ids.pTide]: started.task_id } });
   const model = screen.getByRole("button", { name: /^Agent for your next message: Claude Code/ });
-  expect(model.textContent).toBe("Claude · Opus 5.5 · High");
+  expect(model.textContent).toBe("Opus 5.5");
   // Turn into a task is in the chat's menu, not beside the message.
   expect(screen.queryByRole("button", { name: /Turn into a task/ })).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "More about this conversation" }));
@@ -205,6 +337,8 @@ it("starts a conversation in Ask from Chat, and its first reply is in the chat (
   // Between messages it hasn't ended: no "Finished", in the header or the chat.
   expect(document.querySelector(".chat-head__state")).toBeNull();
   expect(screen.queryByText(/^Finished/)).toBeNull();
+  expect(screen.queryByText(/^Replied · /)).toBeNull();
+  showFull();
   expect(screen.getByText(/^Replied · /)).toBeTruthy();
   // The count on the way back is Work's tasks, which a conversation doesn't hold.
   expect(screen.getByRole("button", { name: /^Conversations, \d+ needs? attention in Tasks$/ })).toBeTruthy();
@@ -279,6 +413,7 @@ it("switches the model for the next message without asking which agent should ge
   const after = conversation();
   expect(after.model).not.toBe(before);
   expect(after).toMatchObject({ mode: "ask", conversation: true });
+  showFull();
   // The first reply needs no name; the one from the new model gives it.
   expect(screen.getAllByText(/^Replied · /).map((d) => d.textContent)).toEqual([expect.stringMatching(/^Replied · \d/), expect.stringMatching(/^Replied · Claude .+ · \d/)]);
 });
@@ -291,10 +426,9 @@ async function intoTask() {
   await tick(100);
 }
 
-/** A control in the access bar, opened from its summary line first. */
-function control(name: string | RegExp): HTMLElement {
-  const line = document.querySelector(".access__line");
-  if (line?.getAttribute("aria-expanded") === "false") fireEvent.click(line);
+/** A control of what this chat may reach, from its ⋯. */
+async function control(name: string | RegExp): Promise<HTMLElement> {
+  if (!document.querySelector("dialog[open] .access__bar")) { fireEvent.click(openMore().getByRole("button", { name: /^Access/ })); await tick(50); }
   return screen.getByRole("button", { name });
 }
 
@@ -341,8 +475,9 @@ it("Turn into a task keeps what was typed while another screen is in front, and 
 it("Turn into a task keeps the conversation's access, says all of it, and keeps the access bar", async () => {
   const started = await begin();
   freeWriter();
-  fireEvent.click(control("Internet"));
+  fireEvent.click(await control("Internet"));
   await tick(2000);
+  fireEvent.click(within(screen.getByRole("dialog", { name: "This chat’s access" })).getByRole("button", { name: "Close" }));
   expect(conversation().access).toMatchObject({ internet: false, write: [] });
   await intoTask();
   const sheet = screen.getByRole("dialog", { name: /Turn into a task/ });
@@ -354,8 +489,8 @@ it("Turn into a task keeps the conversation's access, says all of it, and keeps 
   const task = window.__sim!.host.tasks.find((t) => t.task_id === started.task_id)!;
   expect(task.conversation).toBeFalsy();
   expect(task.access).toMatchObject({ internet: false, write: [ids.pTide] });
-  expect(control("Internet").getAttribute("aria-pressed")).toBe("false");
-  expect(control(/^Change & run: /).getAttribute("aria-label")).toBe(`Change & run: ${name}`);
+  expect((await control("Internet")).getAttribute("aria-pressed")).toBe("false");
+  expect((await control(/^Change & run: /)).getAttribute("aria-label")).toBe(`Change & run: ${name}`);
 });
 
 it("says which task holds the project when a conversation can't become a task yet, and opens it", async () => {

@@ -3,7 +3,7 @@
 // a short walk-through video to talk over, the preview it started and a
 // request for a capture. All of it is drawn here; nothing is real.
 
-import type { ArtifactMeta, Run, Shown } from "../../protocol/types";
+import type { ApprovalQuestion, ArtifactMeta, Run, Shown } from "../../protocol/types";
 import { webm, type VideoPacket } from "../../screens/annotate/webm";
 import type { SimHost } from "./host";
 import { paintDesktop } from "./annotate";
@@ -63,26 +63,36 @@ export async function seedShown(
       checked_at: Date.now(),
     },
   ];
+  const questions: ApprovalQuestion[] = [
+    {
+      header: "Pay button", question: "Where should the Pay button sit?",
+      options: [
+        { label: "Under the total", description: "Where it is now, after the order summary." },
+        { label: "Pinned to the bottom", description: "Always in reach while the summary scrolls." },
+      ],
+    },
+    { header: "Anything else", question: "Anything else feel off as you go through it?", options: [] },
+  ];
   show({
     what: "preview", preview_id: CHECKOUT_PREVIEW, label: "Checkout", url: "http://127.0.0.1:5173", note: "It’s running, so you can try the new flow yourself.",
-    questions: [
-      {
-        header: "Pay button", question: "Where should the Pay button sit?",
-        options: [
-          { label: "Under the total", description: "Where it is now, after the order summary." },
-          { label: "Pinned to the bottom", description: "Always in reach while the summary scrolls." },
-        ],
-      },
-      { header: "Anything else", question: "Anything else feel off as you go through it?", options: [] },
-    ],
+    questions,
   }, at(16));
+  // The computer counts what a turn asked beside a page as what it needs.
+  if (run.outcome) {
+    run.outcome.report = {
+      status: "needs_you", remaining: [], new_work: [],
+      questions: questions.map((q) => q.question),
+      question_options: questions.map((q) => ({ options: q.options.map((o) => o.label) })),
+    };
+    host.emit({ type: "run_upserted", run: structuredClone(run) });
+  }
   show({ what: "invitation", action: "capture", note: "Could you capture the checkout page as it looks on your screen? I’d like to check the spacing at your window size." }, at(17));
   show({ what: "invitation", action: "computer_use", note: "Want an agent to try checkout in a real browser on your screen while you watch?", goal: "Buy the cheapest item with the test card and confirm the receipt page shows it" }, at(18));
 }
 
 /** A four-second walk-through with a finite duration, as an agent's
  * recording would have; MediaRecorder's has none. */
-async function walkthrough(): Promise<Blob | null> {
+export async function walkthrough(): Promise<Blob | null> {
   if (typeof VideoEncoder === "undefined") return null;
   const width = 640, height = 360, fps = 10, durationMs = 4000;
   const config: VideoEncoderConfig = { codec: "vp8", width, height, bitrate: 1_000_000, framerate: fps };

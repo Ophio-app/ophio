@@ -114,7 +114,7 @@ it("says the device is full before it asks the computer to enroll it", async () 
   fireEvent.change(screen.getByLabelText("Pairing link"), { target: { value: "fixture" } });
   await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Continue" })); });
   expect(screen.getByText("This phone already remembers 32 computers")).toBeTruthy();
-  expect(screen.getByText("Forget one of them in Connections, then scan a new code to pair with Desk.")).toBeTruthy();
+  expect(screen.getByText("Forget one of them in Connections, then paste a new link to pair with Desk.")).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Pair" })).toBeNull();
   expect(screen.queryByLabelText("Name this phone")).toBeNull();
   expect(pair).not.toHaveBeenCalled();
@@ -258,6 +258,16 @@ it("leaves the focus alone when the field is shown because this device can't sca
   expect(document.activeElement).not.toBe(screen.getByLabelText("Pairing link"));
 });
 
+it.each([
+  [true, "Scan it with this phone, then", "shows the code to scan here."],
+  [false, "Paste it below, then", "shows the link to paste here."],
+])("asks for a scan only where this device can scan (%s)", (scans, step, setup) => {
+  localStorage.clear();
+  render(<Welcome platform={(scans ? { scanPairingCode: async () => null } : {}) as unknown as Platform} {...callbacks} onCancel={() => {}} />);
+  expect(screen.getByText(step, { exact: false })).toBeTruthy();
+  expect(screen.getByText(setup, { exact: false })).toBeTruthy();
+});
+
 it("offers only copying again when this device can't scan", async () => {
   localStorage.clear();
   const platform = { parsePairingLink: () => ({ problem: "incomplete" }) } as unknown as Platform;
@@ -366,10 +376,21 @@ it.each([
   await act(async () => held.answer().reject(error));
   expect(screen.getByRole("heading", { name: title })).toBeTruthy();
   expect(screen.getByText(lede)).toBeTruthy();
-  expect(screen.getByText(/To try again, run/).textContent).toBe("To try again, run ophio pair on the computer, scan the new code, then confirm on the computer when it asks.");
+  expect(screen.getByText(/To try again, run/).textContent).toBe("To try again, run ophio pair on the computer, paste the new link, then confirm on the computer when it asks.");
   // A code from an ended request is never left on screen to compare.
   expect(screen.queryByText("042 917")).toBeNull();
   expect(screen.getByRole("button", { name: "Use a new code" })).toBeTruthy();
+});
+
+it("asks for the new code to be scanned after a refusal where this device can scan", async () => {
+  const held = heldPairing();
+  localStorage.clear();
+  Element.prototype.scrollTo ??= () => {};
+  render(<Welcome platform={{ ...held.platform, scanPairingCode: async () => "fixture" } as Platform} {...callbacks} onCancel={() => {}} />);
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Scan the code" })); });
+  await act(async () => { fireEvent.click(screen.getByRole("button", { name: "Pair" })); });
+  await act(async () => held.answer().reject({ code: "permission_denied", message: "Refused" }));
+  expect(screen.getByText(/To try again, run/).textContent).toBe("To try again, run ophio pair on the computer, scan the new code, then confirm on the computer when it asks.");
 });
 
 it("withdraws the request when the person cancels, and the withdrawn request stays quiet", async () => {

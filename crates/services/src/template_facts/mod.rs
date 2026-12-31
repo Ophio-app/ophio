@@ -150,7 +150,7 @@ pub(crate) fn label(text: &str) -> Option<String> {
     safe_label(text, MAX_LABEL)
 }
 
-fn safe_label(text: &str, max: usize) -> Option<String> {
+pub(crate) fn safe_label(text: &str, max: usize) -> Option<String> {
     let text = text.trim();
     if text.is_empty() || text.chars().count() > max {
         return None;

@@ -12,6 +12,8 @@ export interface ListRowProps {
   meta?: ReactNode;
   trailing?: ReactNode;
   onClick?: () => void;
+  /** A finger or pointer is down on it, which may yet become a scroll. */
+  onTouch?: () => void;
   /** Show a chevron: the row opens something. */
   chevron?: boolean;
   selected?: boolean;
@@ -27,7 +29,7 @@ export interface ListRowProps {
 }
 
 /** A tappable row. Title and subtitle wrap at large text; nothing is truncated to illegibility. */
-export function ListRow({ icon: Icon, leading, title, subtitle, meta, trailing, onClick, chevron, selected, checked, ticked, disabled, className, ariaLabel }: ListRowProps) {
+export function ListRow({ icon: Icon, leading, title, subtitle, meta, trailing, onClick, onTouch, chevron, selected, checked, ticked, disabled, className, ariaLabel }: ListRowProps) {
   const subtitleId = useId(),
     described = onClick && ariaLabel && subtitle ? subtitleId : undefined;
   const radio = checked !== undefined;
@@ -51,7 +53,7 @@ export function ListRow({ icon: Icon, leading, title, subtitle, meta, trailing, 
   );
   const cls = ["row", onClick && "row--action", (selected || checked || ticked) && "is-selected", className].filter(Boolean).join(" ");
   return onClick ? (
-    <button type="button" className={cls} onClick={onClick} disabled={disabled} role={radio ? "radio" : box ? "checkbox" : undefined} aria-checked={radio ? checked : box ? ticked : undefined}
+    <button type="button" className={cls} onClick={onClick} onPointerDown={onTouch} disabled={disabled} role={radio ? "radio" : box ? "checkbox" : undefined} aria-checked={radio ? checked : box ? ticked : undefined}
       aria-current={(!radio && !box && selected) || undefined} aria-label={ariaLabel} aria-describedby={described}>
       {body}
     </button>

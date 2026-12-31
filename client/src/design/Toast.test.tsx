@@ -66,3 +66,15 @@ it("tells an undo window it closed unless its action was taken", () => {
   act(() => { toast("Removed", { action: { label: "Undo", run() {} }, expire }); toast("Two"); toast("Three"); });
   expect(expire).toHaveBeenCalledTimes(2);
 });
+
+it("lets one that is also shown elsewhere go when the person touches something else", async () => {
+  act(() => { toast("Removed", { action: { label: "Undo", run() {} } }); toast("Allowed.", { passing: true, action: { label: "Open", run() {} } }); });
+  const said = () => [...document.querySelectorAll(".toast__text")].map((p) => p.textContent);
+  // Not by the tap it confirms, nor by touching it.
+  fireEvent.pointerDown(document.body);
+  await act(async () => { await vi.advanceTimersByTimeAsync(1_000); });
+  fireEvent.pointerDown(screen.getByRole("button", { name: "Open" }));
+  expect(said()).toEqual(["Removed", "Allowed."]);
+  fireEvent.pointerDown(document.body);
+  expect(said()).toEqual(["Removed"]);
+});

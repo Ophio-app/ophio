@@ -14,7 +14,7 @@ import type { QueueItem, QueueView, Task } from "../../protocol/types";
 import type { RouteProps } from "../types";
 import { useLocalText } from "../work/local";
 import { useOpenTask } from "../work/shared";
-import { pendingQueueItems, useQueue } from "../work/useQueue";
+import { heldSaid, pendingQueueItems, startsItself, useMinute, useQueue } from "../work/useQueue";
 import { agentLabel, modeSupport, writerHold, writerHoldText } from "./intent";
 import { LaunchLine } from "./LaunchLine";
 import { modeLabel } from "./ModePicker";
@@ -26,6 +26,8 @@ import { bundleSummary } from "./timeline";
 import { taskBadge } from "./TaskBar";
 
 type Props = RouteProps<"review">;
+
+const STOPPED: ReadonlySet<Task["state"]> = new Set(["completed", "failed", "interrupted"]);
 
 export function QueueReview({ route, itemId }: Props & { itemId: string }) {
   const { queue, error, reload } = useQueue(route.projectId);
@@ -82,7 +84,7 @@ function QueuedRequest({ route, task, item, queue, reload }: Props & { task: Tas
     : changed ? "The queue or task changed. Review the current request first."
     : !item.request ? "This computer did not provide the saved request."
     : pendingQueueItems(queue)[0]?.item_id !== item.item_id ? EARLIER
-    : item.state.state === "blocked" ? item.state.reason
+    : item.state.state === "blocked" ? `${heldSaid(item.state.reason)}.`
     : heldText ? heldText
     : harness?.capabilities.start_run.state !== "available" || support.availability.state !== "available" ? "This agent cannot start the saved mode right now."
     : edited ? "Save your prompt changes, then review before starting." : null;
@@ -90,6 +92,9 @@ function QueuedRequest({ route, task, item, queue, reload }: Props & { task: Tas
   // by itself once that work ends, and the person needn't wait to answer. A
   // paused Next up starts nothing by itself, so there it waits as before.
   const later = !queue.paused && !!blocked && (blocked === heldText || blocked === EARLIER) && !edited;
+  // It has that go-ahead already, and it still lasts: there is nothing to press.
+  const itself = startsItself(item, useMinute());
+  const set = later && itself && pending !== "later";
   const startLater = async () => {
     setPending("later"); setFailure(null);
     try {
@@ -144,20 +149,25 @@ function QueuedRequest({ route, task, item, queue, reload }: Props & { task: Tas
   const summary = startSummary({
     project: project?.name ?? "this project", alone: false, agent: harnesses.find((h) => h.kind === task.harness)?.display_name ?? task.harness,
     harness: task.harness, policy: task.launch_policy, mode: task.mode ?? "work",
-    placement: later ? "queue" : "start_now", authorization: item.authorization, paused: queue.paused,
+    placement: later ? "queue" : "start_now", authorization: itself ? "auto_start" : "ask_before_start", paused: queue.paused,
   });
-  if (!pending && !unknown && (item.state.state === "started" || task.state !== "accepted"))
+  // A task that has stopped waits here with its next message, which can be
+  // changed and started like a new task's request.
+  const continues = STOPPED.has(task.state);
+  if (!pending && !unknown && (item.state.state === "started" || (task.state !== "accepted" && !continues)))
     return <Screen title="Review queued task" subtitle={task.title}><LeftNextUp route={route} task={task} queue={queue} /></Screen>;
-  return <Screen className="review-screen" title="Review queued task" subtitle={task.title} footer={<div className="review-foot">
+  const title = continues ? "Review waiting message" : "Review queued task";
+  const why = set ? `${blocked} This starts by itself after that.` : blocked;
+  return <Screen className="review-screen" title={title} subtitle={task.title} footer={<div className="review-foot">
     {blocked && (blocked === heldText && held?.task ? <div className="review__held">
-      <p className="review-foot__why">{blocked}</p>
+      <p className="review-foot__why">{why}</p>
       <Button size="sm" variant="secondary" trailingIcon={ChevronRight} onClick={() => openTask(held.task!)}>{held.unresolved ? "Check it" : "Open it"}</Button>
-    </div> : <p className="review-foot__why">{blocked}</p>)}
+    </div> : <p className="review-foot__why">{why}</p>)}
     {queue.paused && !blocked && <p className="review-foot__why">Only this task will start. The rest of Next up stays paused.</p>}
     <p className={summary.risk ? "review-foot__summary launch-line__risk" : "review-foot__summary"}>
       {summary.risk && <TriangleAlert aria-hidden strokeWidth={2.2} />}<span>{summary.text}</span>
     </p>
-    {later ? <Button variant="primary" block size="lg" disabled={!!pending || item.authorization === "auto_start"} pending={pending === "later"} onClick={() => void startLater()}>{item.authorization === "auto_start" ? "Starts by itself when it’s free" : "Start when it’s free"}</Button>
+    {set ? null : later ? <Button variant="primary" block size="lg" disabled={!!pending} pending={pending === "later"} onClick={() => void startLater()}>Start when it’s free</Button>
       : <Button variant="primary" block size="lg" disabled={!!blocked || !!pending} pending={starting} onClick={() => void submit(false)}>{starting ? "Starting…" : queue.paused ? "Start only this task" : "Start queued task"}</Button>}
   </div>}><div className="review">
     {queue.paused && <Notice title="Next up is paused">{queue.pause_reason ?? "Automatic starts are paused."}</Notice>}
@@ -165,9 +175,9 @@ function QueuedRequest({ route, task, item, queue, reload }: Props & { task: Tas
     {changed && <Notice tone="warn" title="The task or queue changed" action={<Button onClick={() => { setReviewed({ task: task.revision, queue: queue.revision, signature }); setFailure(null); }}>Review current request</Button>}>
       <p>{task.title} · {taskBadge(task, run, queue).label}</p><p>Saved prompt: {item.request?.prompt ?? "Not reported"}</p>{edited && <p>Your edits are kept below. Review them before saving or starting.</p>}
     </Notice>}
-    <Section title="Saved request"><TextArea label="Queued prompt" value={text} onChange={setText} rows={4} maxRows={12} />
+    <Section title="Saved request"><TextArea label={continues ? "Your message" : "Queued prompt"} value={text} onChange={setText} rows={4} maxRows={12} />
       {!saved && <Notice tone="warn">Your edits could not be saved on this device. Keep this screen open.</Notice>}
-      {edited && <Button disabled={!online || !permitted || changed || !text.trim() || !!unknown || starting} pending={pending === "save"} onClick={() => void submit(true)}>Save prompt changes</Button>}
+      {edited && <Button disabled={!online || !permitted || changed || !text.trim() || !!unknown || starting} pending={pending === "save"} onClick={() => void submit(true)}>{continues ? "Save changes" : "Save prompt changes"}</Button>}
       {item.request?.bundle && <p>{bundleSummary(item.request.bundle)} · saved with this request</p>}
     </Section>
     <Section title="Where and who"><p className="review__strong">{project?.name} · {profile.name}</p><p className="review__mono">{project?.host_path}</p><p>{agentLabel(harnesses, { harness: task.harness, model: task.model, effort: task.effort })}</p>{governedByAccess(task) ? <p>{may}</p> : <p>Mode: {modeLabel(task.mode)}</p>}
@@ -177,7 +187,7 @@ function QueuedRequest({ route, task, item, queue, reload }: Props & { task: Tas
       {task.mission.completion_checks.length > 0 && <><h3>Requested checks</h3><ul>{task.mission.completion_checks.map((check, i) => <li key={i}>{check}</li>)}</ul></>}
       {task.mission.stop_point && <p>Stop when: {task.mission.stop_point} · requested instruction</p>}
     </Section>}
-    <p className="review__sub">Starting uses this saved request, agent and mode. Editing the prompt withdraws earlier permission to start by itself.</p>
+    <p className="review__sub">Starting uses this saved request, agent and mode. If you change the prompt, it asks you again before it starts.</p>
   </div></Screen>;
 }
 

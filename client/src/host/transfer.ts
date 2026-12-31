@@ -74,35 +74,77 @@ export { TransferError as UploadError };
 type Ctx = { platform: Platform; profileId: string; session: HostSession };
 
 export async function upload(ctx: Ctx, o: UploadOptions): Promise<UploadResult> {
-  const sha256 = o.sha256 ?? (await sha256Hex(o.blob));
-  let transferId = o.transferId ?? null;
-  if (!transferId) {
-    const r = await ctx.session.command(
-      { command: "create_upload", name: o.name, size: o.blob.size, sha256, destination: o.destination, evidence: o.evidence },
-      { label: o.label, ...(o.commandId ? { commandId: o.commandId } : {}) },
-    );
-    const result = await commandResult(ctx.session, r);
-    if (result?.kind !== "transfer") throw new TransferError("The computer hasn’t confirmed the upload declaration.", null, !!o.commandId);
-    transferId = result.transfer.transfer_id;
-  }
-  await o.onDeclared?.(transferId);
-  const link = ctx.platform.transfer(ctx.profileId);
+  const allowPark = ctx.session.holdOpen();
   try {
-    return await send(link, transferId, sha256, o);
+    const sha256 = o.sha256 ?? (await sha256Hex(o.blob));
+    let transferId = o.transferId ?? null;
+    if (!transferId) {
+      const r = await ctx.session.command(
+        { command: "create_upload", name: o.name, size: o.blob.size, sha256, destination: o.destination, evidence: o.evidence },
+        { label: o.label, ...(o.commandId ? { commandId: o.commandId } : {}) },
+      );
+      const result = await commandResult(ctx.session, r);
+      if (result?.kind !== "transfer") throw new TransferError("The computer hasn’t confirmed the upload declaration.", null, !!o.commandId);
+      transferId = result.transfer.transfer_id;
+    }
+    await o.onDeclared?.(transferId);
+    const link = ctx.platform.transfer(ctx.profileId);
+    try {
+      return await send(link, transferId, sha256, o);
+    } finally {
+      link.close();
+    }
+  } finally { allowPark(); }
+}
+
+/** A native recording stays in private storage; neither IPC nor the WebView
+ * ever needs to hold the whole movie. Small parts can share one connection. */
+export interface RecordingUpload {
+  transferId: string;
+  sha256: string;
+  size: number;
+  read(offset: number, length: number): Promise<Uint8Array>;
+  onProgress?(sent: number, size: number): void;
+  complete?(result: UploadResult): void;
+}
+
+/** Read, hash and declare at most four parts ahead. Large voice tracks and
+ * the last images shouldn't delay the first picture or keep every JPEG in
+ * memory. Settle in-flight declarations before giving a retry to the UI. */
+export async function uploadRecording(ctx: Ctx, parts: (() => Promise<RecordingUpload>)[]): Promise<void> {
+  if (parts.length > 25) throw new Error("Too many parts in this recording.");
+  const prepare = (start: () => Promise<RecordingUpload>) => Promise.resolve().then(start)
+    .then(part => ({ part }), (error: unknown) => ({ error }));
+  const queue = parts.slice(0, 4).map(prepare);
+  let link: TransferLink | undefined;
+  try {
+    for (let index = 0; index < parts.length; index++) {
+      const next = await queue.shift()!;
+      if ("error" in next) throw next.error;
+      // The first listener must attach as soon as the link opens, before
+      // awaiting another read or declaration, or it can miss the online event.
+      link ??= ctx.platform.transfer(ctx.profileId);
+      if (parts[index + 4]) queue.push(prepare(parts[index + 4]!));
+      const { part } = next;
+      const result = await send(link, part.transferId, part.sha256, part, index > 0, index < parts.length - 1);
+      if (!result.artifactId) throw new TransferError("The computer hasn’t saved the recording.", part.transferId, true);
+      part.complete?.(result);
+    }
   } finally {
-    link.close();
+    link?.close();
+    await Promise.all(queue);
   }
 }
 
-async function send(link: TransferLink, id: string, sha256: string, o: UploadOptions): Promise<UploadResult> {
+async function send(link: TransferLink, id: string, sha256: string, o: UploadOptions | (RecordingUpload & { signal?: AbortSignal }), connected = false, more = false): Promise<UploadResult> {
   const frames = new FrameQueue(link, id);
   try {
-    await frames.online(o.signal);
-    if (!link.send({ type: "upload", transfer_id: id })) throw new TransferError("Not connected.", id, true);
+    if (!connected) await frames.online(o.signal);
+    if (!link.send({ type: more ? "feedback_part" : "upload", transfer_id: id })) throw new TransferError("Not connected.", id, true);
     const start = await frames.next(o.signal);
     if (start.type === "failed") throw new TransferError(start.reason, id, false);
     if (start.type !== "resume_at") throw new TransferError("Unexpected reply from the computer.", id, true);
-    const size = o.blob.size;
+    const size = "blob" in o ? o.blob.size : o.size;
     const offset = Number(start.offset);
     if (!Number.isSafeInteger(offset) || offset < 0 || offset > size)
       throw new TransferError("The computer couldn’t verify where this upload should continue.", id, false, null, true);
@@ -113,7 +155,8 @@ async function send(link: TransferLink, id: string, sha256: string, o: UploadOpt
       }
       frames.throwIfFailed();
       const end = Math.min(size, at + CHUNK_BYTES);
-      const bytes = new Uint8Array(await o.blob.slice(at, end).arrayBuffer());
+      const bytes = "blob" in o ? new Uint8Array(await o.blob.slice(at, end).arrayBuffer()) : await o.read(at, end - at);
+      if (bytes.byteLength !== end - at) throw new TransferError("The file changed during the transfer.", id, false);
       if (!(await link.chunk(bytes))) throw new TransferError("The connection dropped. It can continue where it stopped.", id, true);
       at = end;
       o.onProgress?.(at, size);
@@ -148,33 +191,36 @@ export interface DownloadResult {
 }
 
 export async function download(ctx: Ctx, o: DownloadOptions): Promise<DownloadResult> {
-  let transferId = o.resume?.transferId ?? null;
-  if (!transferId) {
-    const r = await ctx.session.command({ command: "create_download", source: o.source, ...(o.shownInTask ? { shown_in_task: true } : {}) }, { label: o.label });
-    const result = await commandResult(ctx.session, r);
-    if (result?.kind !== "transfer") throw new TransferError("The computer didn’t start the transfer.", null, false);
-    const { transfer } = result;
-    transferId = transfer.transfer_id;
-    // Nothing has moved yet. A file this device can't keep isn't started.
-    const limit = ctx.platform.downloadLimit;
-    if (limit !== undefined && transfer.size > limit) {
-      void ctx.session
-        .command({ command: "cancel_transfer", transfer_id: transferId }, { label: `Cancel ${transfer.name}` })
-        .catch(() => undefined);
-      throw new TransferError(
-        `“${transfer.name}” is ${gigabytes(transfer.size)}. This phone takes files up to ${gigabytes(limit)}, so fetch this one another way, such as on the computer itself.`,
-        transferId,
-        false,
-      );
-    }
-    o.onDeclared?.(transferId, transfer.size);
-  }
-  const link = ctx.platform.transfer(ctx.profileId);
+  const allowPark = ctx.session.holdOpen();
   try {
-    return await receive(link, transferId, o);
-  } finally {
-    link.close();
-  }
+    let transferId = o.resume?.transferId ?? null;
+    if (!transferId) {
+      const r = await ctx.session.command({ command: "create_download", source: o.source, ...(o.shownInTask ? { shown_in_task: true } : {}) }, { label: o.label });
+      const result = await commandResult(ctx.session, r);
+      if (result?.kind !== "transfer") throw new TransferError("The computer didn’t start the transfer.", null, false);
+      const { transfer } = result;
+      transferId = transfer.transfer_id;
+      // Nothing has moved yet. A file this device can't keep isn't started.
+      const limit = ctx.platform.downloadLimit;
+      if (limit !== undefined && transfer.size > limit) {
+        void ctx.session
+          .command({ command: "cancel_transfer", transfer_id: transferId }, { label: `Cancel ${transfer.name}` })
+          .catch(() => undefined);
+        throw new TransferError(
+          `“${transfer.name}” is ${gigabytes(transfer.size)}. This phone takes files up to ${gigabytes(limit)}, so fetch this one another way, such as on the computer itself.`,
+          transferId,
+          false,
+        );
+      }
+      o.onDeclared?.(transferId, transfer.size);
+    }
+    const link = ctx.platform.transfer(ctx.profileId);
+    try {
+      return await receive(link, transferId, o);
+    } finally {
+      link.close();
+    }
+  } finally { allowPark(); }
 }
 
 async function receive(link: TransferLink, id: string, o: DownloadOptions): Promise<DownloadResult> {
@@ -252,7 +298,7 @@ class FrameQueue {
   #heard = Date.now();
 
   constructor(
-    link: TransferLink,
+    private readonly link: TransferLink,
     readonly id: string,
     onChunk?: (bytes: Uint8Array) => void,
   ) {
@@ -289,13 +335,19 @@ class FrameQueue {
     });
   }
 
+  /** Waiting behind other files is not the computer's silence. */
+  #lastHeard = (): number => {
+    if (this.link.queued?.()) this.#heard = Date.now();
+    return this.#heard;
+  };
+
   online(signal?: AbortSignal): Promise<void> {
     if (this.#connectionError) return Promise.reject(this.#connectionError);
     if (this.#online) return Promise.resolve();
     return withTimeout(
       new Promise<void>((resolve, reject) => this.#onlineWaiters.push((e) => (e ? reject(e) : resolve()))),
       15_000,
-      () => this.#heard,
+      this.#lastHeard,
       signal,
       this.id,
     );
@@ -311,7 +363,7 @@ class FrameQueue {
         this.#waiters.push((x) => (x instanceof Error ? reject(x) : resolve(x))),
       ),
       60_000,
-      () => this.#heard,
+      this.#lastHeard,
       signal,
       this.id,
     );

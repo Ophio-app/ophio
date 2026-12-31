@@ -168,7 +168,7 @@
       ],
       [
         "eval",
-        "const e=document.querySelector('.talk .ctx .status__label');if(!e||e.textContent!=='Removed'||getComputedStyle(e).display==='none')throw Error('Status word hidden')"
+        "const b=document.querySelector('.talk .ctx .status'), icon=b?.querySelector('[data-status=failed] svg');if(!icon?.getBoundingClientRect().width||getComputedStyle(icon).visibility!=='visible'||!b.getAttribute('aria-label')?.includes(': Removed. Connection details')||b.disabled)throw Error('Removed connection mark unavailable');if(!b.querySelector('.status__fault')?.getBoundingClientRect().width)throw Error('Removal reason hidden')"
       ]
     ]
   },
@@ -197,7 +197,7 @@
       ],
       [
         "eval",
-        "const e=document.querySelector('.talk .ctx .status__label');if(!e||e.textContent!=='Offline'||getComputedStyle(e).display==='none')throw Error('Status word hidden')"
+        "const b=document.querySelector('.talk .ctx .status'), icon=b?.querySelector('[data-status=offline] svg');if(!icon?.getBoundingClientRect().width||getComputedStyle(icon).visibility!=='visible'||!b.getAttribute('aria-label')?.includes(': Offline. Connection details')||b.disabled)throw Error('Offline connection mark unavailable')"
       ]
     ]
   },
@@ -222,7 +222,7 @@
       ],
       [
         "eval",
-        "const e=document.querySelector('.talk .ctx .status__label');if(!e||e.textContent!=='Connecting'||getComputedStyle(e).display==='none')throw Error('Status word hidden')"
+        "const b=document.querySelector('.talk .ctx .status'), icon=b?.querySelector('[data-status=connecting] svg');if(!icon?.getBoundingClientRect().width||getComputedStyle(icon).visibility!=='visible'||!b.getAttribute('aria-label')?.includes(': Connecting. Connection details')||b.disabled)throw Error('Connecting connection mark unavailable')"
       ]
     ]
   },

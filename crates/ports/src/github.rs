@@ -7,6 +7,11 @@
 use async_trait::async_trait;
 use serde_json::Value;
 
+/// The same verified notice in launch instructions and in the read-only
+/// GitHub command. Neither the check name nor the annotation is echoed.
+pub const BILLING_ENV: &str = "OPHIO_GITHUB_BILLING_BLOCKED";
+pub const BILLING_ADVICE: &str = "GitHub isn't running checks because of account billing. The person already knows. Don't ask about it, investigate it, re-run GitHub checks or schedule a wake to check again. Verify changes locally instead. Only address actual failures, conflicts and review comments. Local tests don't authorize a merge. Leave the pull request for Ophio to follow.";
+
 /// An HTTP method the workflow uses.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Method {

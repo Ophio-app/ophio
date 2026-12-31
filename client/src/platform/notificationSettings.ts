@@ -5,8 +5,9 @@
 // `protocol::notifications` reads them, so this app holds back the same
 // alerts as the background watcher.
 
+import { REPORTS_PROJECT } from "../app/problemReports";
 import type { HostSession } from "../host/session";
-import type { AlertTopic, AttentionItem, NotificationSettings, ProjectNotifications } from "../protocol/types";
+import type { AlertTopic, AlertType, AttentionItem, NotificationSettings, ProjectNotifications } from "../protocol/types";
 import { Store } from "../state/store";
 import { sameTiers } from "./alertTypes";
 
@@ -58,9 +59,13 @@ export function alertsFor(settings: NotificationSettings, projectId: string, top
   if (p?.on.includes(topic)) return true;
   return !settings.off.includes(topic);
 }
-/** Whether `projectId`'s alerts fold into one. */
-export function bundlesFor(settings: NotificationSettings, projectId: string): boolean {
-  return projectChoices(settings, projectId)?.bundle ?? settings.bundle;
+/** Whether an alert of `type` in `projectId` counts in its one note, as the
+ * computer and the background watcher decide: pull requests that need the
+ * person do unless the project says each shows on its own, and new problem
+ * reports, in no project, always do. */
+export function foldsFor(settings: NotificationSettings, projectId: string, type: AlertType): boolean {
+  if (projectId === REPORTS_PROJECT.project_id) return true;
+  return projectChoices(settings, projectId)?.bundle ?? (settings.bundle || type === "pr_needs_you");
 }
 /** The projects with `choice` in place of the project's own, leaving out one that says nothing. */
 export function withProject(settings: NotificationSettings, choice: ProjectNotifications): ProjectNotifications[] {

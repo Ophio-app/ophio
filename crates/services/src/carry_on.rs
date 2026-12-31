@@ -588,7 +588,10 @@ pub(crate) fn later_text(a: &Approval, decision: &ApprovalDecision) -> String {
         [only] => only.question.trim(),
         _ => a.title.trim(),
     };
-    let asked: String = asked.chars().take(400).collect();
+    let asked = match asked.char_indices().nth(400) {
+        Some((at, _)) => format!("{}…", &asked[..at]),
+        None => asked.to_owned(),
+    };
     let question = a.kind == ApprovalKind::Question;
     let what = if question { "question" } else { "request" };
     match decision {

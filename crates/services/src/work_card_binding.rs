@@ -35,8 +35,9 @@ pub(crate) const SCHEDULED_TAP: &str =
 pub(crate) const SCHEDULED_BATCH: &str =
     "Scheduled runs can only suggest independent tasks, each started with its own tap.";
 pub(crate) const DIFFERS: &str = "What would start differs from the suggestion you saw.";
-/// A card's Start never resumes a Next up the person paused.
-pub(crate) const PAUSED: &str = "Next up is paused, so this can't start by itself. Start it again from the card: it waits in Next up until you start it.";
+/// What starts on the project's go-ahead, with no tap, never goes into a
+/// paused Next up. The person's own Start does, and waits there.
+pub(crate) const PAUSED: &str = "Next up is paused, so this can't start by itself.";
 
 /// Compare absolute paths as text, as the phone does. Windows drive and UNC
 /// paths accept either separator and ignore ASCII case; POSIX paths remain

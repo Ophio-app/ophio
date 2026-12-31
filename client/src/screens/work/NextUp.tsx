@@ -1,10 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 import { checkingLabel } from "../../app/checksFeature";
+import { deviceTimeZone, scheduleTime } from "../../app/schedules";
 import {
   ArrowDown,
   ArrowUp,
   CircleHelp,
   Clock,
+  Ellipsis,
   ListOrdered,
   Pause,
   Play,
@@ -18,15 +20,16 @@ import {
   useLink,
   useUi,
 } from "../../app/context";
-import { Button } from "../../design/Button";
+import { Button, IconButton } from "../../design/Button";
+import { StatusBadge, StatusMark } from "../../design/StatusMark";
 import { Pill } from "../../design/Chip";
 import { Empty, ListRow, Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
 import { Screen } from "../../shell/Screen";
 import { useStore } from "../../state/store";
-import { helpersFinishing } from "../../state/projection";
-import type { Command, QueueItem, QueueView, Task } from "../../protocol/types";
+import { helpersFinishing, leftRunning } from "../../state/projection";
+import type { Command, QueueAuthorization, QueueItem, QueueView, Run, Task } from "../../protocol/types";
 import type { RouteProps } from "../types";
 import { dependencyError } from "./logic";
 import {
@@ -39,9 +42,10 @@ import {
   useOpenTask,
   useUnconfirmedCommand,
 } from "./shared";
-import { expectQueue, pendingQueueItems, queueItemState, queueMoveError, queueState, useQueue } from "./useQueue";
+import { cutOffHold, expectQueue, frontHeld, GO_AHEAD, heldSaid, pendingQueueItems, projectWriter, queueItemState, queueOrder, queueState, startsItself, useMinute, useQueue, waitingOn, waitsItsTurn } from "./useQueue";
+import { ContinueCutOff } from "./ContinueCutOff";
 import { useLocalText } from "./local";
-import { writerActivity, writerHold } from "../talk/intent";
+import { leftWords, writerActivity, writerHold } from "../talk/intent";
 import "./work.css";
 import { useWarning } from "../../app/warnings";
 
@@ -50,7 +54,17 @@ type Editing = {
   item: QueueItem;
   revision: number;
 };
+/** When a go-ahead runs out, with its day: a time alone read as already past. */
+const lasts = (item: QueueItem, now: number) => scheduleTime(item.authorization_expires_at!, deviceTimeZone(), now);
 type ForeignDependency = { item: QueueItem; title: string };
+
+/** The holding task is named above this line, so only what it left is said here. */
+function leftHere(run: Run): string {
+  const left = leftRunning(run);
+  if (!left.left) return "Its turn has ended, but helpers it started are still finishing. Nothing else can change files until they end.";
+  const words = leftWords(left, null);
+  return `Its turn has ended, but ${words.who} ${words.still}. Nothing else can change files until ${words.they}.`;
+}
 
 export default function NextUp(_: RouteProps<"next_up">) {
   const { ui, session } = useApp();
@@ -74,27 +88,28 @@ export default function NextUp(_: RouteProps<"next_up">) {
   const missingQueues = useMemo(() => Object.keys(projects).filter(
     (id) => id !== projectId && !queues[id],
   ), [projectId, projects, queues]);
-  const writer = useHost((s) =>
-    queue?.writer ? s.tasks[s.runs[queue.writer]?.task_id ?? ""] ?? Object.values(s.tasks).find(t => t.checking?.job_id === queue.writer) : undefined,
-  );
-  const writerRun = useHost((s) => queue?.writer ? s.runs[queue.writer] : undefined);
-  const hasWriter = !!queue?.writer && (!writerRun || writerRun.holds_writer || !!writer?.checking);
+  const writerId = useHost((s) => projectId ? projectWriter(s, projectId) : null);
+  const held = useHost((s) => writerHold(writerId, s), shallowEqual);
+  const cut = useHost((s) => projectId ? cutOffHold(s, projectId) : null, shallowEqual);
+  const writer = held?.task;
+  const writerRun = useHost((s) => writerId ? s.runs[writerId] : undefined);
+  const hasWriter = !!writerId;
   const openTask = useOpenTask();
-  const held = useHost((s) => hasWriter ? writerHold(queue?.writer, s) : null, shallowEqual);
+  const online = useLink().state === "online";
   const writerDescription = !hasWriter
-    ? "This project is available for work."
+    ? null
     : writer && checkingLabel(writer)
       ? `${checkingLabel(writer)}. Nothing else can change files until Ophio finishes checking.`
     : held?.checkJob
       ? `${writerActivity(held, "this project")}. Nothing else can change files until these checks end.`
     : !writerRun
-      ? "Waiting for the computer to report what is using this project."
+      ? null
       : writerRun.state === "reconciliation_required"
-        ? "Stopped and waiting for your decision. Nothing else can change files until you decide."
+        ? "It stopped without saying whether it finished. Nothing else can change files until you look it over and say how it went."
         : writerRun.state === "stopping"
           ? "Stopping. The computer is checking what ended."
           : helpersFinishing(writerRun)
-            ? "Its turn has ended, but helpers it started are still finishing. Nothing else can change files until they end."
+            ? leftHere(writerRun)
             : writer?.conversation && !["completed", "failed", "interrupted", "admitted", "dispatching"].includes(writerRun.state)
               ? writerRun.state === "awaiting_approval"
                 ? "This chat is waiting for your approval before its reply can end. Work can start when its reply ends."
@@ -109,30 +124,32 @@ export default function NextUp(_: RouteProps<"next_up">) {
                   ? "Waiting for your approval. Other work can start when this task finishes."
                   : writerRun.state === "awaiting_input"
                     ? "Waiting for you to resume this task. Other work can start when it finishes."
-                    : "Running. This task is changing files.";
-  const pendingItems = pendingQueueItems(queue);
+                    : <StatusMark kind="working" label="Running. This task is changing files." muted={!online} />;
+  const pendingItems = useMemo(() => pendingQueueItems(queue), [queue]);
+  const order = useMemo(() => queueOrder(queue?.items ?? []), [queue?.items]);
+  // Show the order the person chose, but don't claim the computer has changed
+  // start permissions, or resumed, until it reports that change.
+  const confirmed = projectId ? session.state.base().queues[projectId] : undefined;
+  const changingOrder = confirmed?.items !== queue?.items;
+  const resuming = confirmed?.paused && !queue?.paused;
+  const holdOf = (item: QueueItem | undefined) => frontHeld(item, (tasks[item?.task_id ?? ""]?.mode ?? "work") !== "work", held, cut);
+  const frontHold = holdOf(pendingItems[0]);
+  const state = queue && queueState(queue, pendingItems, frontHold);
+  // One lit action: clear what holds the project, then start the front task,
+  // and only while neither can be done, let the rest start by themselves.
+  const canStart = !!pendingItems[0] && pendingItems[0].state.state !== "blocked" && !frontHold;
+  // Which tasks show the rest of what can be done with them.
+  const [opened, setOpened] = useState<ReadonlySet<string>>(new Set());
+  const toggle = (id: string) => setOpened((s) => { const next = new Set(s); if (!next.delete(id)) next.add(id); return next; });
   const [editing, setEditing] = useState<Editing | null>(null);
   const warn = useWarning("next_up.remove");
-  const [localError, setLocalError] = useState<string | null>(null);
   const can = useCanWork();
   const send = useCommand();
   const [pending, setPending] = useState(false);
-  const [pauseAfter, setPauseAfter] = useState<number | null>(null);
-  const commands = useStore(
-    session.commands,
-    (all) =>
-      Object.values(all).filter(
-        (c) =>
-          c.body.command.startsWith("queue_") &&
-          (("project_id" in c.body && c.body.project_id === projectId) ||
-            ("item_id" in c.body &&
-              queue?.items.some(
-                (i) => "item_id" in c.body && i.item_id === c.body.item_id,
-              ))),
-      ),
-    shallowEqual,
-  );
-  const online = useLink().state === "online";
+  const confirmedItems = useMemo(() => new Set(confirmed?.items.map((i) => i.item_id)), [confirmed?.items]);
+  const matchesQueue = (body: Command) => body.command.startsWith("queue_") &&
+    (("project_id" in body && body.project_id === projectId) || ("item_id" in body && !!body.item_id && confirmedItems.has(body.item_id)));
+  const commands = useStore(session.commands, (all) => Object.values(all).filter((c) => matchesQueue(c.body)), shallowEqual);
   // A change still on its way isn't in doubt: the next one waits for it.
   // Only one whose outcome is unknown holds the list back.
   const uncertain = commands.some((c) => c.phase !== "sending" && inDoubt(session, online, c));
@@ -149,31 +166,14 @@ export default function NextUp(_: RouteProps<"next_up">) {
     lastStopped?.body.command === "stop_task"
       ? tasks[lastStopped.body.task_id]
       : undefined;
-  const pause = commands.filter((c) => c.body.command === "queue_pause").at(-1);
-  const receipt = useHost((s) =>
-    pause
-      ? s.interventions
-          .filter(
-            (i) =>
-              i.receipt.kind === "pause_queue" &&
-              pauseAfter !== null &&
-              i.seq > pauseAfter &&
-              (i.taskId
-                ? s.tasks[i.taskId]?.project_id === projectId
-                : i.seq === pause.receipt?.seq),
-          )
-          .at(-1)
-      : undefined,
-  );
-  const runTask = receipt?.taskId ? tasks[receipt.taskId] : undefined;
+  // Pausing holds what's waiting; a task already running carries on.
+  const running = hasWriter && !writer?.conversation && writerRun && ["admitted", "dispatching", "working", "awaiting_approval", "awaiting_input"].includes(writerRun.state) ? writer : undefined;
   // Next up's changes go one at a time. Each is made against the queue's
   // revision, so one tapped while another is on its way waits for it and
   // goes against the revision that one leaves; the buttons stay usable.
   const line = useRef<Promise<number | null> | null>(null);
   const sendQueue = (body: Command, label: string, revision: number) => {
     const pausing = body.command === "queue_pause" || body.command === "queue_resume";
-    if (body.command === "queue_pause")
-      setPauseAfter(session.state.get().journalHead);
     // A move, removal or resume shows at once. If the computer refuses it,
     // the queue goes back and the refusal is a toast, so it never changes
     // back silently. A pause waits for the computer: until it answers,
@@ -208,6 +208,36 @@ export default function NextUp(_: RouteProps<"next_up">) {
     });
     return mine;
   };
+  const now = useMinute();
+  const asking = pendingItems.filter((i) => !startsItself(i, now) && tasks[i.task_id]?.kind !== "computer_use");
+  const linked = pendingItems.some((i) => i.depends_on.length > 0);
+  const movable = pendingItems.some((i) => startsItself(i, now));
+  const [allowing, setAllowing] = useState(false);
+  // Last first: the front one may start the moment it's allowed, which
+  // changes the queue under the ones still to go.
+  const allowAll = async () => {
+    if (!queue) return;
+    setAllowing(true);
+    try {
+      let at = queue.revision;
+      for (const item of [...asking].reverse()) {
+        const body: Command = { command: "queue_set_authorization", item_id: item.item_id, authorization: "auto_start" };
+        const allow = (revision: number) => sendQueue(body, `Let ${tasks[item.task_id]?.title ?? "this task"} start by itself`, revision);
+        let next = await allow(at);
+        if (next === null) {
+          // Something started or moved meanwhile. Once more, against the queue as it is now.
+          const current = session.state.base().queues[queue.project_id];
+          if (!current || current.revision === at) return;
+          if (!pendingQueueItems(current).some((i) => i.item_id === item.item_id)) { at = current.revision; continue; }
+          next = await allow(current.revision);
+          if (next === null) return;
+        }
+        at = next;
+      }
+    } finally {
+      setAllowing(false);
+    }
+  };
   const safety = queue ? (
     <div className="work-safety">
       <Button
@@ -222,17 +252,21 @@ export default function NextUp(_: RouteProps<"next_up">) {
               command: queue.paused ? "queue_resume" : "queue_pause",
               project_id: queue.project_id,
             },
-            queue.paused ? "Resume queue" : "Pause queue",
+            queue.paused ? "Resume Next up" : "Pause Next up",
             queue.revision,
           )
         }
       >
-        {queue.paused ? "Resume queue" : "Pause queue"}
+        {pending ? "Pausing…" : queue.paused ? "Resume Next up" : "Pause Next up"}
       </Button>
+      {pending && !queue.paused && <p className="work-caption" role="status">Tasks may still start until the computer confirms the pause.</p>}
     </div>
   ) : undefined;
   return (
-    <Screen title="Next up" className="work-screen" footer={safety}>
+    <Screen title="Next up" className="work-screen" footer={safety}
+      actions={state === "Running" && pendingItems.length > 0 && !resuming && !changingOrder && (
+        <StatusMark kind="working" label="Next up running" muted={!online} />
+      )}>
       <div className="work-stack">
         <ConnectionNote />
         <TaskPermissionNote />
@@ -254,32 +288,36 @@ export default function NextUp(_: RouteProps<"next_up">) {
           </Notice>
         ) : (
           <>
-            <Section title="Changing files now">
+            {hasWriter && <Section title={held?.unresolved ? "Check this first" : "Changing files now"}>
               {/* The task that holds the project opens from here, as anywhere a task is named. */}
-              {hasWriter && writer ? (
+              {writer ? (
                 <div className="group">
                   <ListRow title={writer.title} subtitle={writerDescription} chevron onClick={() => openTask(writer)} />
                 </div>
               ) : (
                 <div className="work-card">
                   <p className="work-card-title">
-                    {held?.checkJob ? "Ophio checks" : hasWriter ? "The computer hasn’t reported what holds this project" : "No task is changing files"}
+                    {held?.checkJob ? "Ophio checks" : "The computer hasn’t said what is using this project"}
                   </p>
-                  <p className="work-muted">
-                    {writerDescription}
-                  </p>
+                  {writerDescription && <p className="work-muted">{writerDescription}</p>}
                 </div>
               )}
-              {hasWriter && writer && (
+              {writer && (
                 <CommandFeedback
                   match={(c) =>
                     c.command === "stop_task" && c.task_id === writer.task_id
                   }
                 />
               )}
-                {hasWriter && writer && writerRun?.state === "reconciliation_required" && <Button onClick={() => ui.push({ screen: "receipt", taskId: writer.task_id })}>Decide what happened</Button>}
-            </Section>
-            {stopped?.state === "reconciliation_required" && (
+              {writer && held?.unresolved && <Button variant="primary" onClick={() => ui.push({ screen: "receipt", taskId: writer.task_id })}>Check how it went</Button>}
+            </Section>}
+            {cut?.task && <Section title="Cut off by a restart">
+              <div className="group">
+                <ListRow title={cut.task.title} subtitle="Its work so far is saved. Tasks that start by themselves wait until you continue it, mark how it ended or archive it." chevron onClick={() => openTask(cut.task!)} />
+                <ContinueCutOff task={cut.task} />
+              </div>
+            </Section>}
+            {stopped?.state === "reconciliation_required" && stopped.task_id !== writer?.task_id && stopped.task_id !== cut?.task?.task_id && (
               <Notice title="Stop receipt ready">
                 <p>{stopped.title}</p>
                 <Button
@@ -291,52 +329,49 @@ export default function NextUp(_: RouteProps<"next_up">) {
                 </Button>
               </Notice>
             )}
-            {queue.paused && <p>{queue.pause_reason ?? "Next up is paused. Resume it to let tasks start."}</p>}
-            <div className="work-chips">
-              <Pill icon={{ Paused: Pause, "Needs your go-ahead": CircleHelp, Blocked: Clock, Running: Play }[queueState(queue)]}>
-                {queueState(queue)}
-              </Pill>
-            </div>
-            <CommandFeedback
-              limit={1}
-              match={(c) =>
-                c.command.startsWith("queue_") &&
-                (("project_id" in c && c.project_id === projectId) ||
-                  ("item_id" in c &&
-                    queue.items.some((i) => i.item_id === c.item_id)))
-              }
-            />
-            {receipt && (
-              <Notice title="Queue pause receipt">
-                <p>{receipt.receipt.summary}</p>
-                {receipt.receipt.facts.map((f, i) => (
-                  <p key={i}>
-                    {f.label}: {f.status.replaceAll("_", " ")}
-                    {f.detail ? ` · ${f.detail}` : ""}
-                  </p>
-                ))}
-                {runTask && (
-                  <div className="work-stack">
-                    <p>
-                      Already admitted: <strong>{runTask.title}</strong>
-                    </p>
-                  </div>
-                )}
+            {/* What it waits for, the person's go-ahead included, is said on the front one. */}
+            {(!["Running", "Waiting", GO_AHEAD].includes(state ?? "") || resuming || changingOrder) && <div className="work-chips" role="status">
+              {queue.paused && <StatusMark kind="paused" label="Paused" />}
+              {resuming ? <StatusMark kind="syncing" label="Resuming…" />
+                : changingOrder ? <StatusMark kind="syncing" label="Updating queue…" />
+                : state && !queue.paused && <StatusBadge label={state} />}
+              {queue.paused && <p>{queue.pause_reason ?? "Resume Next up to let tasks start."}</p>}
+              {queue.paused && running && <p>“{running.title}” is already running, and pausing doesn’t stop it.</p>}
+            </div>}
+            <CommandFeedback limit={1} match={matchesQueue} />
+            {(allowing || asking.length > 1) && (
+              <Notice
+                title={allowing ? "Setting them to start by themselves…" : `${asking.length} tasks here ask you before they start`}
+                action={<Button variant={canStart || held?.unresolved || cut ? "secondary" : "primary"} pending={allowing} disabled={!can || allowing || uncertain || changingOrder} onClick={() => void allowAll()}>Let them all start by themselves</Button>}
+              >
+                If you allow it, they run in order without asking you again. Any that hasn’t started in a week asks you first.{queue.paused ? " None of them starts while Next up is paused." : ""}
               </Notice>
             )}
-            <p className="work-caption">Each task must stay after the tasks it waits for. Moves that break that order are refused.</p>
-            {localError && <Notice tone="stop">{localError}</Notice>}
+            {pendingItems.length > 1 && (linked || movable) && <p className="work-caption">
+              {linked && "A task can’t move ahead of one it waits for. "}
+              {movable && "If you move any task, all of them ask you again before they start."}
+            </p>}
             {!pendingItems.length ? (
               <Empty icon={ListOrdered} title="Nothing lined up">
-                In Tasks, choose New task, write a request and choose Add to Next up. Each item
-                keeps the start permission you choose during review.
+                In Tasks, choose New task, write a request and choose Add to Next up. You
+                choose there whether it starts by itself or asks you first.
               </Empty>
             ) : (
               <ol className="work-queue" role="list">
                 {pendingItems
                   .map((item, index) => {
                     const task = tasks[item.task_id];
-                    const started = item.state.state === "started";
+                    const titleOf = (id: string) => {
+                      const dependency = order.byId.get(id)?.item;
+                      return dependency ? tasks[dependency.task_id]?.title : foreignItems.get(id)?.title;
+                    };
+                    // The line names the one task it waits for, so no pill repeats it.
+                    const after = item.state.state === "blocked" && item.depends_on.length === 1 ? titleOf(item.depends_on[0]!) : null;
+                    const itself = startsItself(item, now);
+                    const until = itself && (changingOrder || !!item.authorization_expires_at);
+                    // Said once: by its own line on the front one, or above for all of them.
+                    const saysAsks = (index === 0 && !held && item.state.state === "awaiting_start") || (asking.length > 1 && asking.length === pendingItems.length);
+                    const line = queueItemState(item, index, holdOf(item));
                     return (
                       <li className="work-card work-stack" key={item.item_id}>
                         <div className="work-queue-heading">
@@ -349,178 +384,116 @@ export default function NextUp(_: RouteProps<"next_up">) {
                           <h2 className="work-card-title">
                             {task?.title ?? "Task details not reported"}
                           </h2>
+                          <span className="work-queue-state">
+                            {task && <FromChatMark task={task} />}
+                            {item.state.state === "blocked" ? <><StatusMark kind={waitsItsTurn(item.state.reason) ? "queued" : "blocked"} label={waitsItsTurn(item.state.reason) ? "Waiting" : "Blocked"} /> {heldSaid(item.state.reason, after)}</>
+                              : index > 0 ? <StatusMark kind="queued" label={line} />
+                              : line === "Waiting" ? <StatusMark kind="waiting" label={line} /> : line}
+                          </span>
                         </div>
-                        <p className="work-queue-state">
-                          {task && <FromChatMark task={task} />}
-                          {queueItemState(item, index, (task?.mode ?? "work") === "work" ? held : null)}
-                        </p>
-                        {item.authorization_expires_at && <p className="work-caption">Permission expires {new Date(item.authorization_expires_at).toLocaleTimeString([], { hour: "numeric", minute: "2-digit" })}. One start only.</p>}
                         <div className="work-chips">
-                          <Pill
-                            icon={
-                              item.authorization === "auto_start"
-                                ? Play
-                                : CircleHelp
-                            }
-                          >
-                            {item.authorization === "auto_start"
-                              ? "Starts by itself"
-                              : "Asks before starting"}
-                          </Pill>
-                          {item.depends_on.map((id) => {
-                            const dependency = queue.items.find(
-                              (i) => i.item_id === id,
-                            );
+                          {itself ? !until && <Pill icon={Play}>Starts by itself</Pill>
+                            : !saysAsks && <Pill icon={CircleHelp}>Asks you first</Pill>}
+                          {!after && item.depends_on.map((id) => {
+                            const dependency = order.byId.get(id)?.item;
                             return (
                               <Pill key={id} icon={Clock}>
                                 After:{" "}
                                 {dependency
-                                  ? (tasks[dependency.task_id]?.title ??
-                                    "Task not reported")
-                                  : foreignItems.get(id)?.title ?? (missingQueues.length
+                                  ? (titleOf(id) ?? "Task not reported")
+                                  : titleOf(id) ?? (missingQueues.length
                                     ? "May be in a queue that hasn’t loaded"
                                     : "Item no longer in queue")}
                               </Pill>
                             );
                           })}
                         </div>
-                        {task && (
+                        {until && (
+                          <p className="work-caption">
+                            {changingOrder
+                              ? "This task may still start by itself until the computer confirms the change."
+                              : `Starts by itself until ${lasts(item, now)}. If it hasn’t started by then, it asks you first.`}
+                          </p>
+                        )}
+                        <div className="work-queue-actions">
+                          {task && (
+                            <Button
+                              variant={index === 0 && canStart && !cut ? "primary" : "secondary"}
+                              onClick={() =>
+                                ui.push({
+                                  screen: "review",
+                                  projectId: queue.project_id,
+                                  taskId: item.task_id,
+                                  queueItemId: item.item_id,
+                                })
+                              }
+                            >
+                              {index === 0 && item.state.state !== "blocked" && !frontHold?.unresolved ? "Review and start" : "Review"}
+                            </Button>
+                          )}
+                          {([-1, 1] as const).map((step) => {
+                            const position = pendingItems[index + step]?.position ?? -1;
+                            const direction = step < 0 ? "up" : "down";
+                            return <IconButton
+                              key={step}
+                              icon={step < 0 ? ArrowUp : ArrowDown}
+                              label={`Move ${direction}`}
+                              disabled={!can || uncertain || !!order.moveError(item.item_id, position)}
+                              onClick={() => void sendQueue(
+                                { command: "queue_move", item_id: item.item_id, position },
+                                `Move ${task?.title ?? "item"} ${direction}`,
+                                queue.revision,
+                              )}
+                            />;
+                          })}
+                          <IconButton icon={Ellipsis} label="More" aria-expanded={opened.has(item.item_id)} onClick={() => toggle(item.item_id)} />
+                        </div>
+                        {opened.has(item.item_id) && <div className="work-actions">
                           <Button
-                            variant="primary"
+                            variant="quiet"
+                            disabled={!can || uncertain || changingOrder}
                             onClick={() =>
-                              ui.push({
-                                screen: "review",
-                                projectId: queue.project_id,
-                                taskId: item.task_id,
-                                queueItemId: item.item_id,
+                              setEditing({
+                                item,
+                                revision: queue.revision,
+                                mode: "dependencies",
                               })
                             }
                           >
-                            {index === 0 ? "Review and start" : "Review"}
+                            What it waits for
                           </Button>
-                        )}
-                        {!started && (
-                          <>
-                            {item.authorization === "auto_start" && (
-                              <p className="work-caption">
-                                Moving or editing this item revokes its earlier
-                                permission to start by itself.
-                              </p>
+                          <Button
+                            variant="quiet"
+                            disabled={!can || uncertain || changingOrder}
+                            onClick={() =>
+                              setEditing({
+                                item,
+                                revision: queue.revision,
+                                mode: "authorization",
+                              })
+                            }
+                          >
+                            How it starts
+                          </Button>
+                          <Button
+                            variant="quiet"
+                            disabled={!can || uncertain}
+                            onClick={() => warn.ask(
+                              () => setEditing({
+                                item,
+                                revision: queue.revision,
+                                mode: "remove",
+                              }),
+                              () => void sendQueue(
+                                { command: "queue_remove", item_id: item.item_id },
+                                `Remove ${tasks[item.task_id]?.title ?? "item"} from queue`,
+                                queue.revision,
+                              ),
                             )}
-                            <div className="work-actions">
-                              <Button
-                                icon={ArrowUp}
-                                disabled={
-                                  !can ||
-                                  uncertain ||
-                                  !!queueMoveError(
-                                    queue,
-                                    item.item_id,
-                                    (pendingItems[index - 1]?.position ?? -1),
-                                  )
-                                }
-                                onClick={() => {
-                                  const error = queueMoveError(
-                                    queue,
-                                    item.item_id,
-                                    (pendingItems[index - 1]?.position ?? -1),
-                                  );
-                                  setLocalError(error);
-                                  if (!error)
-                                    void sendQueue(
-                                      {
-                                        command: "queue_move",
-                                        item_id: item.item_id,
-                                        position: (pendingItems[index - 1]?.position ?? -1),
-                                      },
-                                      `Move ${task?.title ?? "item"} up`,
-                                      queue.revision,
-                                    );
-                                }}
-                              >
-                                Move up
-                              </Button>
-                              <Button
-                                icon={ArrowDown}
-                                disabled={
-                                  !can ||
-                                  uncertain ||
-                                  !!queueMoveError(
-                                    queue,
-                                    item.item_id,
-                                    (pendingItems[index + 1]?.position ?? -1),
-                                  )
-                                }
-                                onClick={() => {
-                                  const error = queueMoveError(
-                                    queue,
-                                    item.item_id,
-                                    (pendingItems[index + 1]?.position ?? -1),
-                                  );
-                                  setLocalError(error);
-                                  if (!error)
-                                    void sendQueue(
-                                      {
-                                        command: "queue_move",
-                                        item_id: item.item_id,
-                                        position: (pendingItems[index + 1]?.position ?? -1),
-                                      },
-                                      `Move ${task?.title ?? "item"} down`,
-                                      queue.revision,
-                                    );
-                                }}
-                              >
-                                Move down
-                              </Button>
-                            </div>
-                            <div className="work-actions">
-                              <Button
-                                variant="quiet"
-                                disabled={!can || uncertain}
-                                onClick={() =>
-                                  setEditing({
-                                    item,
-                                    revision: queue.revision,
-                                    mode: "dependencies",
-                                  })
-                                }
-                              >
-                                Dependencies
-                              </Button>
-                              <Button
-                                variant="quiet"
-                                disabled={!can || uncertain}
-                                onClick={() =>
-                                  setEditing({
-                                    item,
-                                    revision: queue.revision,
-                                    mode: "authorization",
-                                  })
-                                }
-                              >
-                                Start permission
-                              </Button>
-                              <Button
-                                variant="quiet"
-                                disabled={!can || uncertain}
-                                onClick={() => warn.ask(
-                                  () => setEditing({
-                                    item,
-                                    revision: queue.revision,
-                                    mode: "remove",
-                                  }),
-                                  () => void sendQueue(
-                                    { command: "queue_remove", item_id: item.item_id },
-                                    `Remove ${tasks[item.task_id]?.title ?? "item"} from queue`,
-                                    queue.revision,
-                                  ),
-                                )}
-                              >
-                                Remove{warn.more}
-                              </Button>
-                            </div>
-                          </>
-                        )}
+                          >
+                            Remove{warn.more}
+                          </Button>
+                        </div>}
                       </li>
                     );
                   })}
@@ -537,7 +510,7 @@ export default function NextUp(_: RouteProps<"next_up">) {
                 safety={safety}
                 warn={warn}
                 remove={sendQueue}
-                onClose={() => setEditing(null)}
+                onClose={() => setEditing((current) => current === editing ? null : current)}
               />
             )}
           </>
@@ -574,7 +547,14 @@ function QueueEdit({
   const online = useLink().state === "online";
   const send = useCommand();
   const can = useCanWork();
-  const { item, mode, revision } = editing;
+  const { mode } = editing;
+  // How it starts is about this one task, so it follows the queue as it is
+  // now; an order or a link chosen here was chosen against the queue then.
+  const starts = mode === "authorization";
+  const live = pendingQueueItems(queue).find((i) => i.item_id === editing.item.item_id);
+  const item = (starts && live) || editing.item;
+  const revision = starts ? queue.revision : editing.revision;
+  const now = useMinute();
   const uncertain = useUnconfirmedCommand(
     (c) => "item_id" in c && c.item_id === item.item_id,
   );
@@ -594,7 +574,7 @@ function QueueEdit({
   const [pending, setPending] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [removed, setRemoved] = useState<string[]>([]);
-  const stale = queue.revision !== revision;
+  const stale = starts ? !live : queue.revision !== revision;
   const earlier = queue.items.filter((i) => i.position < item.position);
   const existingForeign = item.depends_on.filter((id) => foreignItems.has(id));
   const localChoices = new Set(earlier.map((i) => i.item_id));
@@ -626,7 +606,7 @@ function QueueEdit({
       }).catch(() => setFailedQueues((ids) => [...ids, id]));
     }
   }, [missingQueues, needsLookup, online, session, stale]);
-  const submit = async () => {
+  const submit = async (authorization?: QueueAuthorization) => {
     if (needsLookup) return;
     const issue = mode === "dependencies"
       ? dependencyError(
@@ -645,28 +625,27 @@ function QueueEdit({
       return;
     }
     setPending(true);
-    const command: Command =
-      mode === "dependencies"
-        ? {
-            command: "queue_set_dependencies",
-            item_id: item.item_id,
-            depends_on: dependencies,
-          }
-        : {
-            command: "queue_set_authorization",
-            item_id: item.item_id,
-            authorization:
-              item.authorization === "auto_start"
-                ? "ask_before_start"
-                : "auto_start",
-          };
+    const command: Command = authorization
+      ? { command: "queue_set_authorization", item_id: item.item_id, authorization }
+      : { command: "queue_set_dependencies", item_id: item.item_id, depends_on: dependencies };
     const result = await send(command, {
-      label: mode === "dependencies" ? "Save dependencies" : "Change start permission",
+      label: !authorization ? "Save what it waits for" : authorization === "auto_start" ? "Let it start by itself" : "Ask me before it starts",
       expectedRevision: revision,
     });
     setPending(false);
     if (result) onClose();
   };
+  // The mark stays on what the computer last confirmed until it takes the change.
+  const own = startsItself(item, now);
+  const choose = (auto: boolean) => {
+    if (auto === own) onClose();
+    else void submit(auto ? "auto_start" : "ask_before_start");
+  };
+  // What will ask again because it waits, directly or through others, on this one.
+  const followers = useMemo(() => {
+    const waiting = waitingOn(queue.items, [item.item_id]);
+    return pendingQueueItems(queue).filter((i) => i.item_id !== item.item_id && waiting.has(i.item_id) && i.authorization === "auto_start").length;
+  }, [queue, item.item_id]);
   return (
     <Sheet
       open
@@ -676,8 +655,8 @@ function QueueEdit({
         mode === "remove"
           ? "Remove from Next up"
           : mode === "dependencies"
-            ? "Dependencies"
-            : "Start permission"
+            ? "What it waits for"
+            : "How it starts"
       }
       subtitle={task?.title}
       footer={safety}
@@ -685,8 +664,9 @@ function QueueEdit({
       <div className="work-stack">
         {stale && (
           <Notice tone="unknown">
-            The queue changed. Close this sheet and review the current order
-            before editing.
+            {starts
+              ? "This task has left Next up, so there is nothing to change here."
+              : "The queue changed. Close this sheet and review the current order before editing."}
           </Notice>
         )}
         {mode === "remove" ? (
@@ -695,24 +675,28 @@ function QueueEdit({
               Remove <strong>{task?.title ?? "this item"}</strong> from Next up?
               This only removes it from the queue. Task history stays on the
               computer.
-              {pendingQueueItems(queue).some((i) => i.item_id !== item.item_id && i.authorization === "auto_start") &&
-                " Items set to start by themselves will then ask before they start."}
+              {followers > 0 && ` ${followers === 1 ? "A task that waits" : `${followers} tasks that wait`} for it will ask you before starting.`}
             </p>
             {warn.check}
           </>
         ) : mode === "authorization" ? (
-          <p>
-            {item.authorization === "auto_start"
-              ? "Require a fresh review and Start before this item runs."
-              : "Allow this item to start by itself when earlier tasks finish and no other task is changing files. Permission lasts a day and covers one start. Editing or reordering requires permission again."}
-          </p>
+          <div className="group" role="radiogroup" aria-label="When its turn comes">
+            <ListRow icon={Play} title="Start by itself" checked={own} disabled={!can || stale || uncertain || pending}
+              subtitle={own && item.authorization_expires_at
+                ? `It starts without asking you. This lasts until ${lasts(item, now)}, then it asks you first.`
+                : "It starts without asking you, once the tasks before it finish. This lasts a week."}
+              onClick={() => choose(true)} />
+            <ListRow icon={CircleHelp} title="Ask me first" checked={!own} disabled={!can || stale || uncertain || pending}
+              subtitle="You get a request when its turn comes, and it waits until you start it."
+              onClick={() => choose(false)} />
+          </div>
         ) : (
           <>
             <p className="work-muted">
-              Wait for the selected tasks to finish successfully. Unknown or
-              failed results keep dependent work blocked.
+              It starts only after the tasks you choose finish. If one of them
+              fails, or nobody knows how it ended, this one keeps waiting.
             </p>
-            {!earlier.length && <p>No earlier items in this project to depend on.</p>}
+            {!earlier.length && <p>No earlier task in this project to wait for.</p>}
             {existingForeign.map((id) => (
               <label key={id} className="work-check">
                 <input
@@ -731,7 +715,7 @@ function QueueEdit({
                 <input
                   type="checkbox"
                   checked={dependencies.includes(i.item_id)}
-                  disabled={stale}
+                  disabled={stale || pending}
                   onChange={(e) =>
                     setRaw(
                       JSON.stringify(
@@ -749,7 +733,7 @@ function QueueEdit({
               <Notice tone="unknown">
                 {checkingQueues
                   ? "Checking other project queues for existing dependencies…"
-                  : "Couldn’t check all project queues. Reopen Dependencies when connected to try again."}
+                  : "Couldn’t check all project queues. Open this again once connected."}
               </Notice>
             )}
             {!needsLookup && hasUnavailable && (
@@ -766,29 +750,32 @@ function QueueEdit({
                 </Button>
               </Notice>
             )}
-            {item.authorization === "auto_start" && (
+            {(own || followers > 0) && (
               <Notice>
-                Saving dependencies changes this item to Ask before start.
+                {!own
+                  ? `If you save, ${followers === 1 ? "a task that waits" : `${followers} tasks that wait`} for this one will ask you before starting.`
+                  : followers
+                    ? `If you save, this task and ${followers === 1 ? "the one that waits" : `the ${followers} that wait`} for it will ask you before starting.`
+                    : "If you save, this task will ask you before it starts."}
               </Notice>
             )}
           </>
         )}
         {error && <Notice tone="stop">{error}</Notice>}
-        <Button
+        {pending && <p role="status" className="work-muted">
+          {mode === "dependencies" ? "Saving dependencies…" : "Changing it on the computer…"}
+        </p>}
+        {!starts && <Button
           variant={mode === "remove" ? "stop-outline" : "primary"}
           disabled={!can || stale || uncertain || needsLookup}
           pending={pending}
           onClick={() => { if (mode === "remove") warn.agreed(); void submit(); }}
         >
-          {mode === "remove"
-            ? `Remove ${task?.title ?? "item"}`
-            : mode === "dependencies"
-              ? "Save dependencies"
-              : item.authorization === "auto_start"
-                ? "Ask before starting"
-                : "Allow this item to start by itself"}
-        </Button>
+          {mode === "remove" ? `Remove ${task?.title ?? "item"}` : "Save"}
+        </Button>}
+        {/* An earlier change that went through would only repeat what the mark above shows. */}
         <CommandFeedback
+          hideAccepted={starts}
           match={(c) => "item_id" in c && c.item_id === item.item_id}
         />
       </div>

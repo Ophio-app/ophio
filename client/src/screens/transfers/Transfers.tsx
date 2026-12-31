@@ -19,6 +19,7 @@ import { saveToPhone } from "./saveToPhone";
 import { DestinationPicker } from "./DestinationPicker";
 import { commandResult } from "../../host/commandResult";
 import { uuidv7 } from "../../protocol/ids";
+import { sha256Hex } from "../../host/transfer";
 import { publicationPath, transferName, TransferRow } from "./TransferRow";
 import { bytes, relativeDir, validName } from "../library/model";
 import { ConnectionNote, useScreenBody } from "../library/shared";
@@ -109,6 +110,12 @@ export default function Transfers(_props: RouteProps<"transfers">) {
       name: string;
       /** Set when cancelling only acknowledges a checked destination. */
       checking: { where: string | null } | null;
+    } | null>(null),
+    /** A failed upload that would replace a file chosen but not yet sent. */
+    [replacing, setReplacing] = useState<{
+      job: TransferJob;
+      draft: string;
+      version: string;
     } | null>(null),
     [busy, setBusy] = useState(false),
     [saving, setSaving] = useState<string | null>(null),
@@ -223,6 +230,13 @@ export default function Transfers(_props: RouteProps<"transfers">) {
         : c.destination.kind === "artifact"
           ? "Choose where to send this file."
           : null;
+  // Said beside Send: the picker starts on a project of its own choosing, and
+  // can be scrolled out of sight.
+  const sendingTo = destinationError
+    ? null
+    : c.destination.kind === "project_dir"
+      ? [projects[c.destination.project_id]?.name, c.destination.dir].filter(Boolean).join("/")
+      : "Inbox";
   useEffect(() => {
     const submitted = c.submitted;
     if (!submitted || jobs[submitted.jobId]?.phase !== "completed") return;
@@ -352,13 +366,42 @@ export default function Transfers(_props: RouteProps<"transfers">) {
     manager.startDownload(j.source, j.name);
     revealCurrent.current = true;
   };
+  const choiceVersion = () => `${composer.get().revision ?? 0}\0${composer.get().fileId ?? ""}`;
+  /** The chosen file that putting `next` in the form would lose, if any. */
+  const unsentFile = async (next: Blob | null): Promise<string | null> => {
+    if (picking) return picking.name;
+    const s = composer.get();
+    if (!s.fileName || (s.mode === "file" && s.submitted?.revision === (s.revision ?? 0))) return null;
+    const mine = holding.current;
+    const chosen = mine && mine.fileId === s.fileId
+      ? mine.blob
+      : await transferBytes.get(composerFileKey(profile.profileId, s.fileId)).catch(() => null);
+    if (!chosen) return null;
+    const same = next?.size === chosen.size && (await sha256Hex(next)) === (await sha256Hex(chosen));
+    return same ? null : s.fileName;
+  };
   /** Puts a failed upload back in the form, for its destination to be
-   * checked again on Send: nothing is sent twice without the person. */
-  const sendAgain = async (j: TransferJob) => {
+   * checked again on Send: nothing is sent twice without the person, and a
+   * file chosen but not sent is replaced only once they agree to it. */
+  const sendAgain = async (j: TransferJob, agreed?: string) => {
     if (!j.destination || j.destination.kind === "artifact") return;
     setError(null);
     const b = await manager.blob(j.id).catch(() => null);
-    if (!canResend(manager.get().jobs[j.id]?.phase)) return;
+    let version = choiceVersion(),
+      draft = await unsentFile(b);
+    // Another view may choose a file while this one's bytes are compared.
+    while (version !== choiceVersion()) {
+      version = choiceVersion();
+      draft = await unsentFile(b);
+    }
+    if (!canResend(manager.get().jobs[j.id]?.phase)) return setReplacing(null);
+    if (draft && !b) {
+      setReplacing(null);
+      setError(`${j.name} is no longer on this device. Choose it again to send it.`);
+      return;
+    }
+    if (draft && agreed !== version) return setReplacing({ job: j, draft, version });
+    setReplacing(null);
     manager.retried(j.id);
     if (b) {
       composer.update({ mode: "file", destination: j.destination });
@@ -480,6 +523,7 @@ export default function Transfers(_props: RouteProps<"transfers">) {
             {name && (
               <p className="transfer-meta transfer-path">
                 {name} · {bytes(size)}
+                {sendingTo && ` · to ${sendingTo}`}
               </p>
             )}
             <Button
@@ -718,6 +762,28 @@ export default function Transfers(_props: RouteProps<"transfers">) {
           )}
           <Button onClick={() => setCollision(null)}>Cancel send</Button>
         </div>
+      </Sheet>
+      <Sheet
+        className="transfer-sheet"
+        open={!!replacing}
+        title="You have an unsent file"
+        onClose={() => setReplacing(null)}
+      >
+        {replacing && (
+          <div className="transfer-stack">
+            <p>
+              Sending <strong>{replacing.job.name}</strong> again replaces the
+              file you chose, <strong>{replacing.draft}</strong>, which hasn’t
+              been sent yet. You’d need to choose that file again.
+            </p>
+            <Button variant="primary" onClick={() => setReplacing(null)}>
+              Keep {replacing.draft}
+            </Button>
+            <Button variant="warn" onClick={() => void sendAgain(replacing.job, replacing.version)}>
+              Replace {replacing.draft}
+            </Button>
+          </div>
+        )}
       </Sheet>
       <Sheet
         className="transfer-sheet"

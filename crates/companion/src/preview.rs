@@ -25,6 +25,23 @@ pub(crate) struct Control {
     controls: Controls,
     stop: CancellationToken,
 }
+impl Control {
+    /// Ends this connection and the previews it owns. Whether the device has
+    /// no other control connection now: after a network change its new one
+    /// opens before the old one closes.
+    pub fn close(self) -> bool {
+        let controls = self.controls.clone();
+        let Ok(mut map) = controls.0.lock() else {
+            return true;
+        };
+        let ended = map.remove(&self.id);
+        let last = ended.is_none_or(|(ended, _)| {
+            !(map.values()).any(|(caller, _)| caller.principal == ended.principal)
+        });
+        drop(map);
+        last
+    }
+}
 impl Drop for Control {
     fn drop(&mut self) {
         self.stop.cancel();
@@ -179,6 +196,9 @@ pub(crate) async fn run(
     };
     // Service records its reason before closing the byte stream.
     let reason = *connection.closed.borrow();
+    // The preview's own connection ends now, not when a phone that went away
+    // has been given its time to hear so.
+    drop((from_host, to_host));
     match result {
         Ok(fallback) => close(wire, deps, reason.or(Some(fallback)), None).await,
         Err(error) => close(wire, deps, reason, Some(error.protocol())).await,

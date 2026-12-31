@@ -39,6 +39,11 @@ message_key?: string,
  */
 text_offset?: number, } | { "kind": "activity", tool: string, summary: string, status: ActivityStatus, detail: string | null, 
 /**
+ * The step has a `detail` this long, which a brief timeline left
+ * out; `Query::TimelineDetails` reads it. Never recorded.
+ */
+detail_bytes?: number, 
+/**
  * The native tool call this reports on; later reports with the same
  * key update the same call.
  */

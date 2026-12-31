@@ -1,10 +1,4 @@
 /* SPDX-License-Identifier: Apache-2.0 */
-.outside-row__markers {
-  display: flex;
-  flex-wrap: wrap;
-  gap: var(--s1);
-}
-.outside-row__markers:not(:empty) { margin-top: var(--s1); }
 .outside-history {
   padding-bottom: var(--s4);
   border-bottom: 1px solid var(--line);

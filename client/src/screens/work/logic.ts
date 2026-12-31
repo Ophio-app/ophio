@@ -13,6 +13,7 @@ import type {
 import { effortLabel } from "../talk/intent";
 import { cutOffRun } from "../talk/timeline";
 import { modelName } from "../talk/catalog";
+import { stillFinishing } from "../../state/projection";
 
 export const taskWords: Record<Task["state"], string> = {
   accepted: "Waiting to start",
@@ -125,9 +126,37 @@ export function childProvenance(child: ChildAgent, run: Run): string {
 export function earlierHelpers(count: number): string {
   return `${count} earlier ${count === 1 ? "helper ended and isn’t" : "helpers ended and aren’t"} listed. The computer keeps the most recent.`;
 }
+/** Other agents this task's agent started that still work, during its turn or
+ * after it. A command left in the background is no helper, and once the
+ * computer has let the run go its last word on a helper is history. */
+export function helpersWorking(task: Task, run: Run | undefined): number {
+  if (!run || run.task_id !== task.task_id || run.state === "reconciliation_required") return 0;
+  if (run.ended_at !== null && !stillFinishing(run)) return 0;
+  return run.children.filter((c) => c.state === "active" && c.lifetime !== "separate_process").length;
+}
+/** Its turn ended but its work goes on without the person: its helpers still
+ * run, or it checks back by itself. */
+export const goesOn = (task: Task, run: Run | undefined): boolean =>
+  hasEndedTask(task) && (!!task.wake || (task.state === "completed" && helpersWorking(task, run) > 0));
+/** StatusBadge shows these words as the helpers mark with its count. */
+export const helpersLabel = (n: number) => `${n} helper${n === 1 ? "" : "s"} working`;
+/** What the computer notes when it couldn't keep a full record of a run, in
+ * plain words. Nothing is known to be wrong or left to do, and a check it
+ * can't vouch for is already called not verified, so none is a doubt. The
+ * computer leaves out the same ones (`is_record_gap` in `ports`). */
+const RECORD_GAPS: Record<string, string> = {
+  "Some native tools have no recorded result.": "The computer didn’t see how every step ended.",
+  "Some native result evidence exceeded the receipt limit.": "Some results were too long to keep in full.",
+  "Some file details or checks exceeded the receipt size limit.": "There were too many files or checks to list them all.",
+};
+/** What the computer couldn't keep of a run's record, as the person reads it. */
+export const recordGaps = (run: Run): string[] => (run.outcome?.unknowns ?? []).flatMap((note) => RECORD_GAPS[note.trim()] ?? []);
+/** What stayed unknown about the work itself, without gaps in the record. */
+export const openUnknowns = (run: Run): string[] => (run.outcome?.unknowns ?? []).filter((note) => note.trim() && !(note.trim() in RECORD_GAPS));
+
 /** What a run leaves in doubt, whatever the agent called its turn: checks
  * that failed, helpers or work still running, unknowns. The receipt's
- * headline, its outcome and the computer's notification all say these, so
+ * headline, its outcome and the computer's notification all go by these, so
  * nothing reads as done while one remains. */
 export function runDoubts(run: Run): string[] {
   // Read for verification, a check counts by its latest run: a failure it
@@ -135,17 +164,20 @@ export function runDoubts(run: Run): string[] {
   // computer says).
   const failed = run.outcome?.verification?.failed ?? run.outcome?.checks.filter((c) => c.status === "failed").length ?? 0;
   const notRerun = run.outcome?.verification?.failed_not_rerun ?? 0;
-  const active = run.children.filter((c) => c.state === "active").length;
+  const active = run.children.filter((c) => c.state === "active");
+  const commands = active.filter((c) => c.lifetime === "separate_process").length;
+  const helpers = active.length - commands;
   const unknown =
     run.children.some((c) => c.state === "unknown") ||
-    !!run.outcome?.unknowns.length;
+    openUnknowns(run).length > 0;
   const rest = run.outcome?.still_active.length ?? 0;
   return [
     failed ? `${failed} check${failed === 1 ? "" : "s"} failed` : "",
     notRerun ? `${notRerun} check${notRerun === 1 ? "" : "s"} failed and ${notRerun === 1 ? "wasn’t" : "weren’t"} run again` : "",
-    active ? `${active} helper${active === 1 ? "" : "s"} still running` : "",
-    rest ? "work still active" : "",
-    unknown ? "unknowns remain" : "",
+    helpers ? `${helpers} helper${helpers === 1 ? " is" : "s are"} still running` : "",
+    commands ? `${commands} background command${commands === 1 ? " is" : "s are"} still running` : "",
+    rest ? "something it started is still running" : "",
+    unknown ? "something it did couldn’t be confirmed" : "",
   ].filter(Boolean);
 }
 /** The final check evidence, separate from whether the agent stopped normally. */
@@ -174,11 +206,19 @@ export function followUpLine(run: Run): string | null {
     default: return null;
   }
 }
+const capital = (text: string) => text.charAt(0).toUpperCase() + text.slice(1);
+/** A reply under a title that already says Done, without saying it again. */
+export function afterDone(text: string): string {
+  const rest = text.replace(/^\s*(?:\*\*)?(?:all )?(?:done|finished)[.!:](?:\*\*)?\s+(?=\S)/iu, "");
+  return rest || text;
+}
 export function receiptHeadline(task: Task, run?: Run): string {
   const base = decisionLabel(run) ?? reportLabel(task, run) ?? (planProposed(task, run) ? "Plan proposed" : run && task.current_run !== run.run_id ? ({ admitted: "Waiting", dispatching: "Starting", working: "Working", awaiting_approval: "Needs you", awaiting_input: "Needs you", stopping: "Stopping", interrupted: "Stopped", completed: "Finished", failed: "Failed", reconciliation_required: "Outcome unknown" }[run.state]) : taskWords[task.state]);
   if (!run) return `${base} · Run details not reported`;
   const details = runDoubts(run);
-  return details.length ? `${base} — ${details.join(" · ")}` : base;
+  if (!details.length) return base;
+  const said = details.length > 2 ? `${details.slice(0, 2).join(", ")} and more` : details.join(" and ");
+  return base === "Finished" ? `Finished, but ${said}` : `${base}. ${capital(said)}`;
 }
 export function latestBundle(items: TimelineItem[]): AnnotationBundle | null {
   for (const item of [...items].sort((a, b) => b.seq - a.seq))

@@ -20,7 +20,8 @@ use hyper_util::{
 };
 use protocol::{
     ClientFrame, ErrorCode, ProtocolError, ProtocolVersion, ServerFrame,
-    auth::{self, Authenticated, Challenge, ConnectionKind, PairRequest, Principal},
+    auth::{self, Authenticated, Challenge, ConnectionKind, Hello, PairRequest, Principal},
+    fast_load,
 };
 use ring::rand::{SecureRandom, SystemRandom};
 use services::api::{Caller, Hub};
@@ -106,6 +107,8 @@ pub struct ServerDeps {
     /// Pushes alerts to phones that can't reach this computer, when pushing
     /// is on.
     pub push: Option<Arc<crate::push::Pusher>>,
+    #[cfg(ophio_personal_signing)]
+    pub(crate) trouble: Option<crate::trouble::Log>,
     /// When the pairing window an agent's program opened closes, while
     /// that window is the latest; `None` once the person opens one.
     agent_window: Arc<tokio::sync::Mutex<Option<protocol::time::Timestamp>>>,
@@ -152,8 +155,14 @@ impl ServerDeps {
             limits: Limits::default(),
             owner: None,
             push: None,
+            #[cfg(ophio_personal_signing)]
+            trouble: None,
             agent_window: Arc::default(),
         })
+    }
+    #[cfg(ophio_personal_signing)]
+    pub fn enable_trouble_log(&mut self, data: &std::path::Path) {
+        self.trouble = Some(crate::trouble::Log::new(data));
     }
     pub async fn pairing_offer(&self) -> Result<auth::PairingOffer> {
         self.open_pairing(None).await
@@ -356,6 +365,10 @@ impl Server {
             mut later,
         } = self;
         let acceptor = tokio_rustls::TlsAcceptor::from(deps.identity.tls_config()?);
+        #[cfg(ophio_personal_signing)]
+        if let Some(log) = &deps.trouble {
+            log.expire_daily(deps.clock.clone(), shutdown.clone());
+        }
         let permits = Arc::new(Semaphore::new(deps.limits.connections));
         let mut tasks = JoinSet::new();
         let sessions = TaskTracker::new();
@@ -604,6 +617,15 @@ async fn upgrade(
     if headers.contains_key("origin") {
         return StatusCode::FORBIDDEN.into_response();
     }
+    let opening = match hello_header(&headers) {
+        Some(Ok(hello)) => Some(open(&app.deps, hello, kind).await),
+        Some(Err(error)) => Some(Err(error)),
+        None => None,
+    };
+    let challenge = match &opening {
+        Some(Ok(opening)) => challenge_header(&opening.challenge),
+        _ => None,
+    };
     let session_token = app.sessions.token();
     // A control connection's queued event frames leave in one write when it
     // flushes; other channels write each message through as it is sent.
@@ -611,26 +633,70 @@ async fn upgrade(
         ConnectionKind::Control => wire::CONTROL_WRITE_BUFFER,
         _ => 0,
     };
-    ws.max_message_size(wire::MAX_JSON_BYTES)
+    let mut response = ws
+        .max_message_size(wire::MAX_JSON_BYTES)
         .max_frame_size(wire::MAX_JSON_BYTES)
         .write_buffer_size(write_buffer)
         .max_write_buffer_size(16 * 1024 * 1024)
         .on_upgrade(move |socket| async move {
             let _session_token = session_token;
-            connection(Wire::websocket(socket), app, binding, kind).await;
-        })
+            connection(Wire::websocket(socket), app, binding, kind, opening).await;
+        });
+    if let Some(challenge) = challenge {
+        (response.headers_mut()).insert(fast_load::CHALLENGE_HEADER, challenge);
+    }
+    response
 }
-async fn connection(mut wire: Wire, app: App, binding: Binding, kind: ConnectionKind) {
+/// The `Hello` a client sent with its upgrade, read as its first frame is.
+fn hello_header(headers: &HeaderMap) -> Option<Result<Hello>> {
+    let mut values = headers.get_all(fast_load::HELLO_HEADER).iter();
+    let value = values.next()?;
+    let mut read = || {
+        if values.next().is_some() {
+            return Err(unauthenticated());
+        }
+        // Base64 adds a third.
+        if value.len() > MAX_SIGN_IN_BYTES / 3 * 4 {
+            return Err(sign_in_too_large());
+        }
+        let json = (URL_SAFE_NO_PAD.decode(value))
+            .map_err(|_| crate::error::invalid("invalid sign-in header"))?;
+        wire::parse_json(&json)
+    };
+    Some(read())
+}
+fn challenge_header(challenge: &Challenge) -> Option<axum::http::HeaderValue> {
+    let json = serde_json::to_vec(challenge).ok()?;
+    URL_SAFE_NO_PAD.encode(json).try_into().ok()
+}
+/// `opening` is what came of a `Hello` sent with the upgrade. A refusal waits
+/// for the connection, which says so and closes as it does for a frame.
+async fn connection(
+    mut wire: Wire,
+    app: App,
+    binding: Binding,
+    kind: ConnectionKind,
+    opening: Option<Result<Opening>>,
+) {
     let end = app.deps.clock.monotonic() + app.deps.limits.authentication;
     let authenticated = tokio::select! {
         _ = app.shutdown.cancelled() => return,
         _ = wire::deadline(app.deps.clock.clone(), end) => Err(Error::Timeout),
-        result = authenticate(&mut wire, &app.deps, &binding.exporter, kind, &app.controls, &app.devices) => result,
+        result = authenticate(&mut wire, &app, &binding.exporter, kind, opening) => result,
     };
-    let (caller, control, _device) = match authenticated {
+    let SignedIn {
+        caller,
+        control,
+        deflate,
+        _device,
+    } = match authenticated {
         Ok(caller) => caller,
         Err(error) => {
             fatal(&mut wire.writer, &error, &app.deps).await;
+            tokio::select! {
+                _ = app.shutdown.cancelled() => {}
+                () = discard(&mut wire.reader) => {}
+            }
             return;
         }
     };
@@ -643,10 +709,12 @@ async fn connection(mut wire: Wire, app: App, binding: Binding, kind: Connection
                 caller.clone(),
                 &app.shutdown,
                 crate::started::Origin::Remote,
+                deflate,
             )
             .await;
-            drop(control);
-            app.deps.hub.control_disconnected(&caller).await;
+            if control.is_none_or(crate::preview::Control::close) {
+                app.deps.hub.control_disconnected(&caller).await;
+            }
             result
         }
         ConnectionKind::Preview => {
@@ -671,6 +739,25 @@ async fn connection(mut wire: Wire, app: App, binding: Binding, kind: Connection
         .await;
     }
 }
+/// Lets a refused client finish what it had already sent, unread by anything
+/// here, until it closes. Closing on unread bytes resets the connection, and
+/// the reset can overtake the refusal.
+async fn discard(reader: &mut wire::Reader) {
+    let _ = tokio::time::timeout(DISCARD_TIME, async {
+        let mut left = DISCARD_BYTES;
+        while let Some(Ok(message)) = reader.next().await {
+            // An empty message counts too.
+            match left.checked_sub(message.into_data().len() + 1) {
+                Some(rest) => left = rest,
+                None => return,
+            }
+        }
+    })
+    .await;
+}
+/// Twice what the app sends behind its proof.
+const DISCARD_BYTES: usize = 512 * 1024;
+const DISCARD_TIME: Duration = Duration::from_secs(3);
 pub(crate) async fn fatal(writer: &mut wire::Writer, error: &Error, deps: &ServerDeps) {
     let _ = wire::send_json(
         writer,
@@ -729,21 +816,15 @@ fn negotiate(supported: &[ProtocolVersion], server: ProtocolVersion) -> Option<P
         .max()
 }
 
-async fn authenticate(
-    wire: &mut Wire,
-    deps: &ServerDeps,
-    exporter: &[u8; 32],
-    kind: ConnectionKind,
-    controls: &crate::preview::Controls,
-    devices: &Tally<protocol::DeviceId>,
-) -> Result<(
-    Caller,
-    Option<crate::preview::Control>,
-    Counted<protocol::DeviceId>,
-)> {
-    let ClientFrame::Hello(hello) = sign_in_frame(&mut wire.reader).await? else {
-        return Err(unauthenticated());
-    };
+/// A `Hello` this computer accepts, and its answer. The key is proven next.
+struct Opening {
+    hello: Hello,
+    client_nonce: [u8; 32],
+    server_nonce: [u8; 32],
+    credential: services::api::DeviceCredential,
+    challenge: Challenge,
+}
+async fn open(deps: &ServerDeps, hello: Hello, kind: ConnectionKind) -> Result<Opening> {
     if hello.channel != kind || hello.supported.len() > 16 || hello.client_version.len() > 64 {
         return Err(unauthenticated());
     }
@@ -763,30 +844,66 @@ async fn authenticate(
     if credential.revoked || credential.device_id != hello.device_id {
         return Err(unauthenticated());
     }
-    let mut nonce = [0u8; 32];
+    let mut server_nonce = [0u8; 32];
     SystemRandom::new()
-        .fill(&mut nonce)
+        .fill(&mut server_nonce)
         .map_err(|_| Error::Tls)?;
-    wire::send_json(
-        &mut wire.writer,
-        &ServerFrame::Challenge(Challenge {
+    Ok(Opening {
+        hello,
+        client_nonce,
+        server_nonce,
+        credential,
+        challenge: Challenge {
             selected,
             host_id: deps.hub.host_id(),
             boot_epoch: deps.hub.boot_epoch(),
-            server_nonce: URL_SAFE_NO_PAD.encode(nonce),
-        }),
-        deps.limits.write,
-    )
-    .await?;
+            server_nonce: URL_SAFE_NO_PAD.encode(server_nonce),
+        },
+    })
+}
+
+struct SignedIn {
+    caller: Caller,
+    control: Option<crate::preview::Control>,
+    /// The client reads compressed control frames.
+    deflate: bool,
+    _device: Counted<protocol::DeviceId>,
+}
+
+/// A client may send more right behind its proof. None of it is read here: it
+/// waits in the socket until the proof has been checked and answered.
+async fn authenticate(
+    wire: &mut Wire,
+    app: &App,
+    exporter: &[u8; 32],
+    kind: ConnectionKind,
+    opening: Option<Result<Opening>>,
+) -> Result<SignedIn> {
+    let deps = &app.deps;
+    let opening = match opening {
+        Some(opening) => opening?,
+        None => {
+            let ClientFrame::Hello(hello) = sign_in_frame(&mut wire.reader).await? else {
+                return Err(unauthenticated());
+            };
+            let opening = open(deps, hello, kind).await?;
+            let challenge = ServerFrame::Challenge(opening.challenge.clone());
+            wire::send_json(&mut wire.writer, &challenge, deps.limits.write).await?;
+            opening
+        }
+    };
     let ClientFrame::Authenticate(proof) = sign_in_frame(&mut wire.reader).await? else {
         return Err(unauthenticated());
     };
+    let Opening {
+        hello, credential, ..
+    } = &opening;
     let transcript = auth::auth_transcript(
         &deps.hub.host_id(),
         &hello.device_id,
         kind,
-        &client_nonce,
-        &nonce,
+        &opening.client_nonce,
+        &opening.server_nonce,
         exporter,
     );
     let key = VerifyingKey::from_bytes(&credential.public_key).map_err(|_| unauthenticated())?;
@@ -801,11 +918,11 @@ async fn authenticate(
             principal: Principal::Device {
                 device_id: hello.device_id,
             },
-            grants: credential.grants,
+            grants: credential.grants.clone(),
         },
     )
     .await?;
-    let device = devices
+    let device = (app.devices)
         .count(hello.device_id, deps.limits.authenticated_per_device)
         .ok_or_else(|| {
             ProtocolError::new(
@@ -814,9 +931,18 @@ async fn authenticate(
             )
         })?;
     let control = if kind == ConnectionKind::Control {
-        Some(controls.register(&caller)?)
+        Some(app.controls.register(&caller)?)
     } else {
         None
+    };
+    let capabilities = deps.hub.capabilities().await;
+    #[cfg(ophio_personal_signing)]
+    let capabilities = {
+        let mut capabilities = capabilities;
+        if control.is_some() && deps.trouble.is_some() {
+            capabilities.features.push(crate::trouble::feature().into());
+        }
+        capabilities
     };
     wire::send_json(
         &mut wire.writer,
@@ -824,7 +950,7 @@ async fn authenticate(
             host_id: deps.hub.host_id(),
             device_id: hello.device_id,
             grants: caller.grants.clone(),
-            capabilities: deps.hub.capabilities().await,
+            capabilities,
             companion_version: env!("CARGO_PKG_VERSION").into(),
             journal_head: deps.hub.journal_head(),
             control_connection_id: control.as_ref().map(|c| c.id.clone()),
@@ -832,8 +958,16 @@ async fn authenticate(
         deps.limits.write,
     )
     .await?;
-    deps.hub.device_seen(&hello.device_id).await;
-    Ok((caller, control, device))
+    // A control connection marks this itself, after its first requests.
+    if kind != ConnectionKind::Control {
+        deps.hub.device_seen(&hello.device_id).await;
+    }
+    Ok(SignedIn {
+        caller,
+        control,
+        deflate: hello.deflate,
+        _device: device,
+    })
 }
 
 /// Largest frame read before a connection authenticates. `Hello` and
@@ -850,11 +984,12 @@ async fn sign_in_frame(reader: &mut wire::Reader) -> Result<ClientFrame> {
     if let axum::extract::ws::Message::Text(text) = &message
         && text.len() > MAX_SIGN_IN_BYTES
     {
-        return Err(
-            ProtocolError::new(ErrorCode::LimitExceeded, "sign-in frame is too large").into(),
-        );
+        return Err(sign_in_too_large());
     }
     wire::parse(message)
+}
+fn sign_in_too_large() -> Error {
+    ProtocolError::new(ErrorCode::LimitExceeded, "sign-in frame is too large").into()
 }
 
 /// Retry resource pressure and aborted connections without discarding the listener.
@@ -909,6 +1044,7 @@ mod accept_tests {
             client_nonce: "n".repeat(64),
             client_version: "\u{1}".repeat(64),
             channel: ConnectionKind::Preview,
+            deflate: false,
         });
         let proof = ClientFrame::Authenticate(Authenticate {
             signature: "s".repeat(128),

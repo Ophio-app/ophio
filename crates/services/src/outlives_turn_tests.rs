@@ -854,7 +854,8 @@ async fn a_request_outlives_its_turn_ending_while_the_agent_still_waits() {
 async fn a_kept_ordinary_request_still_turns_the_chat_into_a_task() {
     let backend = Arc::new(Backend::default());
     let f = Fixture::with(|b| b.sandboxes(backend.clone())).await;
-    let (_, task_id, spec) = chat(&f).await;
+    // With the internet, the fetch would be answered without a card.
+    let (_, task_id, spec) = held(&f, true, |access| access.internet = false).await;
     let binding = bound(&f, &spec).await;
     let hub = f.hub.clone();
     let asking_as = binding.clone();

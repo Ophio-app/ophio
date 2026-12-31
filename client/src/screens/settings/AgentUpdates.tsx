@@ -8,6 +8,7 @@ import { useCommandControl } from "../../app/commandControl";
 import { describeError, useApp, useHost, useLink } from "../../app/context";
 import { Age } from "../../design/Age";
 import { Notice } from "../../design/Notice";
+import { StatusMark } from "../../design/StatusMark";
 import { PRODUCT_NAME } from "../../brand";
 import type { AgentCopy, HarnessKind } from "../../protocol/types";
 import { AGENT_UPDATE_POLICY_FEATURE, useAgentUpdates } from "./useAgentUpdates";
@@ -98,7 +99,10 @@ function AgentUpdatePolicy({ control, inCards }: { control: AgentUpdateControl; 
     {view?.agents.filter(agent => !inCards.includes(agent.harness)).map(agent => {
       const s = agentStatus(agent);
       return <div className="agent-updates__agent" key={agent.harness}>
-        <p><strong>{NAMES[agent.harness] ?? agent.harness} {agent.installed_version ?? "· version unknown"}</strong><span className="settings-meta"> · {s.status}</span></p>
+        <p>
+          <strong>{NAMES[agent.harness] ?? agent.harness} {agent.installed_version ?? "· version unknown"}</strong>{" "}
+          {s.mark ? <StatusMark kind={s.mark} label={s.status} /> : <span className="settings-meta">· {s.status}</span>}
+        </p>
         <AgentUpdateDetails control={control} agent={agent} s={s} />
       </div>;
     })}
@@ -113,16 +117,19 @@ function AgentUpdatePolicy({ control, inCards }: { control: AgentUpdateControl; 
   </article>;
 }
 
-type AgentStatus = { status: string; unchecked: boolean; available: boolean };
+type AgentStatus = { status: string; mark?: "inactive" | "done"; unchecked: boolean; available: boolean };
 
 function agentStatus(agent: AgentCopy): AgentStatus {
   const comparison = agent.installed_version && agent.latest_version ? compareAgentVersions(agent.installed_version, agent.latest_version) : null;
   const available = !!agent.latest_version && (comparison === 1 || !agent.installed_version);
   const unchecked = agent.checked_at == null && !agent.problem;
-  const status = unchecked ? "not checked yet" : !agent.latest_version ? "latest version unknown"
-    : agent.problem ? `latest known ${agent.latest_version}`
-    : comparison === null ? `latest ${agent.latest_version}` : comparison > 0 ? `${agent.latest_version} is out` : "up to date";
-  return { status, unchecked, available };
+  const state = { unchecked, available };
+  if (unchecked) return { ...state, status: "not checked yet", mark: "inactive" };
+  if (!agent.latest_version) return { ...state, status: "latest version unknown" };
+  if (agent.problem) return { ...state, status: `latest known ${agent.latest_version}` };
+  if (comparison === null) return { ...state, status: `latest ${agent.latest_version}` };
+  if (comparison > 0) return { ...state, status: `${agent.latest_version} is out` };
+  return { ...state, status: "up to date", mark: "done" };
 }
 
 /** What follows an agent's version line, wherever it is shown. */
@@ -144,10 +151,10 @@ export function AgentUpdateLine({ control, harness, shownVersion }: { control: A
   if (!agent) return null;
   const s = agentStatus(agent);
   const differs = agent.installed_version && !shownVersion?.includes(agent.installed_version);
-  const line = `${differs ? `Tasks use ${agent.installed_version} · ` : ""}Updates: ${s.status}`;
+  const status = s.mark ? <StatusMark kind={s.mark} label={s.status} /> : s.status;
   const { problem, finished, view } = control;
   return <div className="agent-update-line">
-    <p className="settings-meta">{line}</p>
+    <p className="settings-meta">{differs ? `Tasks use ${agent.installed_version} · ` : ""}Updates: {status}</p>
     <AgentUpdateDetails control={control} agent={agent} s={s} />
     {finished?.about === harness && !view?.checking && <p className="settings-meta" role="status">{finished.text}</p>}
     {problem?.about === harness && <Notice tone="unknown">{problem.text}</Notice>}

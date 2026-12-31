@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-feedback-play"
+description = "Enables the feedback_play command without any pre-configured scope."
+commands.allow = ["feedback_play"]
+
+[[permission]]
+identifier = "deny-feedback-play"
+description = "Denies the feedback_play command without any pre-configured scope."
+commands.deny = ["feedback_play"]

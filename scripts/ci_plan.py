@@ -124,6 +124,10 @@ def needs(path: str, couplings: set[str], every: set[str]) -> set[str]:
     if PACKAGING.match(path):
         return PACKAGES
     extra = set()
+    # This stage compiles both modes in one target directory and checks the
+    # optimized executable, which the ordinary Rust test build cannot do.
+    if path in {"crates/companion/build.rs", "crates/companion/src/trouble.rs"} or path.startswith("crates/companion/src/trouble/"):
+        extra.add("package-linux")
     if path.startswith(REPEAT_DIRS):
         extra |= REPEATS
     # Manifests choose the dependencies, whose licences the packages carry.

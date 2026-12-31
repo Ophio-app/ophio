@@ -16,6 +16,16 @@ across computers; a task-specific selection overrides them. Bypass permits
 native tools to act without approval, and Codex bypass also removes its command
 sandbox. Use it only for trusted work.
 
+Even then Claude Code checks a few requests itself, mostly deletions with `rm`
+or a path built from a variable, and any that your own Claude Code settings say
+to ask about. When Ophio started it with its prompts off, whether through Skip
+permissions or in a limited chat, Ophio allows those itself: your settings have
+already answered. That covers running commands, reading and changing files, and
+fetching or searching the web where the chat has **Internet**, and a limited
+chat's sandbox still holds it to that chat's access. The agent's questions, its
+plans and other tools' requests always wait for you. To be asked before
+deletions, choose Ask for approval.
+
 A device with **Tasks** permission can choose these modes even without
 **Terminal** or **Approvals**. That includes the **Everyday** pairing choice.
 Give Tasks only to devices you trust to run commands as you.

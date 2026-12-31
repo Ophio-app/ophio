@@ -558,3 +558,30 @@ async fn terminal_exit_during_resize_drains_exit_before_close_and_detaches() {
     until(|| control.detached.load(Ordering::SeqCst)).await;
     fixture.stop().await;
 }
+
+#[tokio::test]
+async fn feedback_parts_share_one_authenticated_link_but_each_has_its_own_receipt() {
+    let fixture = Fixture::new().await;
+    let mut client = fixture.authenticated(ConnectionKind::Transfer).await;
+    for part in 0..25u8 {
+        let transfer_id = TransferId::new();
+        let request = if part < 24 {
+            TransferClientFrame::FeedbackPart { transfer_id }
+        } else {
+            TransferClientFrame::Upload { transfer_id }
+        };
+        client.send(&request).await;
+        assert!(
+            matches!(client.receive::<TransferServerFrame>().await, TransferServerFrame::ResumeAt { transfer_id: got, offset: 0 } if got == transfer_id)
+        );
+        client.binary(&[part]).await;
+        client
+            .send(&TransferClientFrame::Finish { transfer_id })
+            .await;
+        assert!(
+            matches!(client.receive::<TransferServerFrame>().await, TransferServerFrame::Completed { transfer_id: got, sha256, .. } if got == transfer_id && sha256 == companion::identity::fingerprint(&[part]))
+        );
+        fixture.hub.uploaded.lock().unwrap().clear();
+    }
+    fixture.stop().await;
+}

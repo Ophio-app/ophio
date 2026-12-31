@@ -5,8 +5,9 @@
 // preview it opened, or what it asked the person to do, the checklist too. The agent offered;
 // each action here is the person's to take.
 
+import { RecordVideo } from "../feedback/RecordVideo";
 import { AudioLines, Bot, Camera, FolderUp, ListChecks, Monitor, Pencil, Play, Mic } from "lucide-react";
-import { useEffect, useState } from "react";
+import { useEffect, useState, type ReactNode } from "react";
 import { describeError, useApp, useHost, useLink } from "../../app/context";
 import { draftKey } from "../../app/ui";
 import { Button } from "../../design/Button";
@@ -19,19 +20,21 @@ import { suggestGoal } from "../control/computerReview";
 import { PreviewCard, samePage } from "../control/Previews";
 import { PendingMessageError } from "../control/previewAnnotation";
 import { transferComposer } from "../transfers/composer";
+import { useArtifactMedia } from "../work/MediaDownload";
 import { acquirePicture, usePicture } from "../work/pictures";
+import { PictureLoading } from "./PictureLoading";
 import { shownAnnotation } from "./shownAnnotation";
 import { PreviewAsked, usePreviewAsked } from "./PreviewAsked";
 import "./shown.css";
 
 type Media = Extract<Shown, { what: "media" }>;
 
-export function ShownCard({ shown, taskId, at, fromTask }: { shown: Shown; taskId: string; at: number; fromTask?: string }) {
+export function ShownCard({ shown, taskId, at, fromTask, pictureKey }: { shown: Shown; taskId: string; at: number; fromTask?: string; pictureKey?: string }) {
   const projectId = useHost((s) => s.tasks[taskId]?.project_id ?? null);
   if (!projectId) return null;
   switch (shown.what) {
     case "media":
-      return <ShownMedia shown={shown} taskId={taskId} projectId={projectId} at={at} compact={!!fromTask} />;
+      return <ShownMedia shown={shown} taskId={taskId} projectId={projectId} at={at} compact={!!fromTask} pictureKey={pictureKey} />;
     case "preview":
       return <ShownPreview shown={shown} taskId={fromTask ?? taskId} projectId={projectId} at={at} feedbackChatId={fromTask ? taskId : undefined} />;
     case "invitation":
@@ -89,43 +92,54 @@ export function useAnswerOver(taskId: string, projectId: string) {
   return { open, busy, error };
 }
 
-function ShownMedia({ shown, taskId, projectId, at, compact }: { shown: Media; taskId: string; projectId: string; at: number; compact: boolean }) {
+function ShownMedia({ shown, taskId, projectId, at, compact, pictureKey }: { shown: Media; taskId: string; projectId: string; at: number; compact: boolean; pictureKey?: string }) {
   const video = shown.media_type.startsWith("video/");
   const [watching, setWatching] = useState(false);
   const picture = usePicture(!video || watching ? shown.artifact_id : undefined);
-  const answer = useAnswerOver(taskId, projectId);
   const name = shown.path.split("/").at(-1) || shown.path;
-  const artifact = { artifact_id: shown.artifact_id, media_type: shown.media_type, created_at: at };
-  // A video is answered by talking while it plays; a picture by drawing on it.
-  const answerButton = <Button size="sm" icon={video ? Mic : Pencil} variant={shown.invite ? "primary" : "secondary"}
-    pending={answer.busy} disabled={answer.busy} onClick={() => void answer.open(artifact)}>{video ? "Talk over it" : "Draw on it"}</Button>;
+  const { player, failed, download } = useArtifactMedia(shown, name, picture, true);
+  const viewerActions = <>{download}{picture.picture && <RecordVideo variant="icon" projectId={projectId} taskId={taskId} />}</>;
+  const fallback = picture.error
+    ? <Notice tone="unknown" action={!picture.gone && <Button size="sm" onClick={picture.retry}>Try again</Button>}>{picture.error}</Notice>
+    : <PictureLoading className="talk-shown__poster" waiting={picture.waiting} />;
   return (
     <figure className={`talk-shown${compact && video && !watching ? " talk-shown--play" : ""}`}>
-      {picture.error ? (
-        <Notice tone="unknown" action={!picture.gone && <Button size="sm" onClick={picture.retry}>Try again</Button>}>{picture.error}</Notice>
-      ) : video && !watching ? (
+      {video && !watching ? (
         <button type="button" className="talk-shown__poster" onClick={() => setWatching(true)}
           aria-label={compact ? `Watch video: ${name}` : `Watch ${name}`}>
           <Play aria-hidden strokeWidth={2.1} />{compact && "Watch video"}
         </button>
       ) : picture.picture ? (
         video
-          ? <video className="talk-shown__media" src={picture.picture.url} controls playsInline autoPlay />
-          : <PicturePreview src={picture.picture.url} alt={shown.caption || name} title={name}
+          ? player
+          : <PicturePreview src={picture.picture.url} alt={shown.caption || name} title={name} action={viewerActions}
+              pictureKey={pictureKey}
               buttonClassName="talk-shown__picture" imageClassName="talk-shown__media" />
-      ) : (
-        <div className="talk-shown__poster" role="status" aria-label="Loading">
-          <span className="stateline__spinner" aria-hidden />
-        </div>
-      )}
+      ) : fallback}
       <figcaption className="talk-shown__caption">
         {shown.caption && <span className="talk-shown__text">{shown.caption}</span>}
         <span className="talk-shown__meta">{compact ? `${name} · ${clockTime(at)}` : `${video ? "Video" : "Picture"} from the agent · ${name} · ${clockTime(at)}`}</span>
       </figcaption>
-      {!picture.gone && <div className="talk-shown__actions">{answerButton}</div>}
-      {answer.error && <Notice tone="stop">{answer.error}</Notice>}
+      {failed ? download && <div className="talk-shown__actions">{download}</div>
+        : !picture.gone && <MediaActions key={shown.artifact_id} shown={shown} taskId={taskId} projectId={projectId} at={at} loaded={!!picture.picture} download={download} />}
     </figure>
   );
+}
+
+function MediaActions({ shown, taskId, projectId, at, loaded, download }: { shown: Media; taskId: string; projectId: string; at: number; loaded: boolean; download: ReactNode }) {
+  const video = shown.media_type.startsWith("video/");
+  const answer = useAnswerOver(taskId, projectId);
+  const artifact = { artifact_id: shown.artifact_id, media_type: shown.media_type, created_at: at };
+  // A video is answered by talking while it plays; a picture by drawing on it.
+  const answerButton = <Button size="sm" icon={video ? Mic : Pencil} variant={shown.invite ? "primary" : "secondary"}
+    pending={answer.busy} disabled={answer.busy} onClick={() => void answer.open(artifact)}>{video ? "Talk over it" : "Draw on it"}</Button>;
+  return <>
+    <div className="talk-shown__actions">{answerButton}
+      {loaded && <RecordVideo projectId={projectId} taskId={taskId} />}
+      {download}
+    </div>
+    {answer.error && <Notice tone="stop">{answer.error}</Notice>}
+  </>;
 }
 
 /** Answers belong to the task that asked. A new drawing belongs to the
@@ -134,7 +148,7 @@ function ShownPreview({ shown, taskId, projectId, at, feedbackChatId }: {
   shown: Extract<Shown, { what: "preview" }>; taskId: string; projectId: string; at: number; feedbackChatId?: string;
 }) {
   const { session } = useApp();
-  const asked = usePreviewAsked(taskId, at, shown.questions ?? []);
+  const asked = usePreviewAsked(taskId, at, shown.questions ?? [], !!feedbackChatId);
   const link = useLink();
   const loaded = useHost((s) => projectId in s.previews);
   // A found preview whose server stopped a while is found anew when it starts.
@@ -157,7 +171,7 @@ function ShownPreview({ shown, taskId, projectId, at, feedbackChatId }: {
         {shown.note && <span className="talk-shown__text">{shown.note}</span>}
         <span className="talk-shown__meta">{`Preview from the agent · ${shown.label} · ${clockTime(at)}`}</span>
       </p>
-      {endpoint ? <PreviewCard preview={endpoint} ask={asked.ask} compact={!!feedbackChatId} feedbackChatId={feedbackChatId} /> : loaded && (
+      {endpoint ? <PreviewCard preview={endpoint} ask={asked.ask} compact={!!feedbackChatId} feedbackChatId={feedbackChatId} sourceTaskId={taskId} /> : loaded && (
         <p className="fine">{`${shown.url} is no longer one of this project’s previews.`}</p>
       )}
       {asked.questions.length > 0 && <PreviewAsked asked={asked} taskId={taskId} label={shown.label} fromChat={!!feedbackChatId} />}

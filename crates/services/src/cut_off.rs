@@ -1,9 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-//! A chat whose reply was cut off, once its agent and what it started under
-//! Øphio have stopped, carries on when the person writes: their message goes to the same agent
-//! session, and the cut-off turn is settled as stopped with who carried on
-//! and when. Its result stays unknown, so it is never recorded as completed,
-//! and nothing is sent again by itself.
+//! A chat or task cut off, once its agent and what it started under Øphio
+//! have stopped, carries on when the person writes or taps Continue: their
+//! message goes to the same agent session, and the cut-off turn is settled as
+//! stopped with who carried on and when. Its result stays unknown, so it is
+//! never recorded as completed, and nothing is sent again by itself.
+//!
+//! A task does this only for a restart. One whose agent was seen to end
+//! without saying how keeps the person's review: that end was its own. Until
+//! the person carries a cut-off task on, marks how it ended or archives it:
+//! - it lets go of its project, so they can start other work there, but
+//!   nothing that starts by itself in Next up does ([`holds_queue`]): that
+//!   was let start after this task's work, not on top of half of it;
+//! - its scratch folder is kept, as it may hold the only copy of its changes.
 //!
 //! That they have stopped is known, never guessed:
 //! - When the turn's result was unknown but the agent's exit was reported, an
@@ -24,10 +32,11 @@
 
 use crate::{CompanionHub, error};
 use protocol::{
-    ErrorCode, Event,
+    ErrorCode, Event, QueueItemId, RunId,
     auth::Principal,
-    model::{AttentionItem, AttentionKind, HumanCheck, Run, RunState, Task, TaskState},
+    model::{AttentionItem, AttentionKind, HumanCheck, Run, RunState, Task, TaskMode, TaskState},
     notifications::AlertTopic,
+    queue::{QueueItem, QueueItemState, QueueView},
     time::Timestamp,
 };
 use serde::{Deserialize, Serialize};
@@ -42,6 +51,12 @@ pub(crate) const CUT_OFF_TURN: &str = "cut_off_turn";
 /// Put before the person's words on the turn that carries a cut-off chat on,
 /// and on no other. They see their own words only.
 pub(crate) const CUT_OFF_NOTE: &str = "Ophio: your previous reply in this conversation was cut off before it finished, so its result is unknown. A step you were waiting on may not have returned. Anything you started outside this session, in the background or through another service, may still be running: check before repeating work. The person's next message follows.";
+/// [`CUT_OFF_NOTE`] for a task: what it changed is normally still there, some
+/// of it perhaps finished, and the person may have said no more than to go on.
+pub(crate) const CUT_OFF_TASK_NOTE: &str = "Ophio: a restart cut you off before this task finished, so its result is unknown. What you had changed should still be there, unless it was only in a temporary folder that has since been cleaned up. First check what is already done: the files, commits, branches and pull requests, and anything you started outside this session, which may still be running. Then carry on with what is left, without repeating finished steps. The person's next message follows.";
+/// A task's context while its next turn waits in Next up, or for the person
+/// to bring it back from the archive: by task, until a turn takes it.
+pub(crate) const WAITING: &str = "cut_off_waiting";
 /// How [`CUT_OFF_NOTE`] ends when the person wrote next.
 const PERSON_NEXT: &str = "The person's next message follows.";
 
@@ -82,6 +97,10 @@ pub(crate) fn context(
     observed: Option<&protocol::command::ObservedReply>,
 ) -> store::Result<String> {
     use protocol::model::TimelineBody;
+    let note = match task.conversation {
+        true => CUT_OFF_NOTE.to_owned(),
+        false => task_note(read, task)?,
+    };
     let id = task
         .current_run
         .ok_or_else(|| error(ErrorCode::Conflict, "No reply to carry on from"))?;
@@ -133,7 +152,7 @@ pub(crate) fn context(
             // verify these optional words. Do not trap the person's new turn,
             // or pass unanchored phone text off as restored model context. The
             // phone keeps its own observation; process checks still follow.
-            return Ok(CUT_OFF_NOTE.into());
+            return Ok(note);
         }
         matched.ok_or_else(|| {
             error(
@@ -165,7 +184,7 @@ pub(crate) fn context(
         }
         match unfinished[..] {
             [(_, latest)] => latest,
-            _ => return Ok(CUT_OFF_NOTE.into()),
+            _ => return Ok(note),
         }
     };
     let TimelineBody::AgentMessage {
@@ -181,7 +200,7 @@ pub(crate) fn context(
             )
             .into());
         }
-        return Ok(CUT_OFF_NOTE.into());
+        return Ok(note);
     };
     let mut parts = Vec::new();
     for item in messages.iter().rev() {
@@ -217,7 +236,7 @@ pub(crate) fn context(
         }
     }
     let mut context = format!(
-        "{CUT_OFF_NOTE}\n\nThe native session may not have saved the interrupted assistant text. The following JSON string is the exact end of the reply Ophio durably received (it may start mid-message), not evidence that any work completed:\n{}",
+        "{note}\n\nThe native session may not have saved the interrupted assistant text. The following JSON string is the exact end of the reply Ophio durably received (it may start mid-message), not evidence that any work completed:\n{}",
         serde_json::to_string(&durable)?
     );
     if let Some(observed) = observed {
@@ -252,6 +271,38 @@ pub(crate) fn context(
     context.push_str(FOLLOW_PERSON);
     context.push_str(" check actual work before repeating any action.");
     Ok(context)
+}
+
+/// What a cut-off task's agent is told first. One cut off before its agent
+/// had a session has nothing to go back to, so it is given its request again.
+fn task_note(read: &store::Read<'_>, task: &Task) -> store::Result<String> {
+    let Some(id) = task.current_run else {
+        return Ok(CUT_OFF_TASK_NOTE.into());
+    };
+    let run: Run = read.require("run", id)?;
+    let intent = read.get::<crate::runs::RunIntent>("run_intent", id)?;
+    if run.native_session.is_some() || intent.as_ref().is_some_and(|i| i.resume.is_some()) {
+        return Ok(CUT_OFF_TASK_NOTE.into());
+    }
+    let asked = match intent.and_then(|intent| intent.text) {
+        Some(text) => text,
+        None => {
+            let (text, _): (String, Option<Box<protocol::annotation::AnnotationBundle>>) =
+                read.require("prompt", task.task_id)?;
+            text
+        }
+    };
+    Ok(format!(
+        "{} {PERSON_NEXT}",
+        CUT_OFF_TASK_NOTE.replacen(
+            PERSON_NEXT,
+            &format!(
+                "Your session was not saved. As a JSON string, what you were asked: {}",
+                serde_json::to_string(&asked)?
+            ),
+            1,
+        ),
+    ))
 }
 
 /// What this computer can later check about where a run's processes were.
@@ -324,10 +375,10 @@ pub(crate) fn settled_but_unknown(run: &Run) -> bool {
             .any(|child| crate::children::stoppable(child.state))
 }
 
-/// Whether `task` is a chat cut off with nothing its turn started left
-/// running, so that its next message carries it on.
+/// Whether `task` was cut off with nothing its turn started left running, so
+/// that the person's next message, or Continue, carries it on.
 pub(crate) fn carryable(r: &store::Read<'_>, task: &Task) -> store::Result<bool> {
-    if !task.conversation || task.state != TaskState::ReconciliationRequired {
+    if task.state != TaskState::ReconciliationRequired {
         return Ok(false);
     }
     let Some(id) = task.current_run else {
@@ -337,10 +388,51 @@ pub(crate) fn carryable(r: &store::Read<'_>, task: &Task) -> store::Result<bool>
         .is_some_and(|run| run.nothing_running && settled_but_unknown(&run)))
 }
 
-/// Marks a chat's run whose result is unknown, after Øphio restarted, when
-/// this computer confirms the agent and what it started have stopped. A run whose
-/// leftovers were found unconfirmed this start, or of a task, is left for
-/// the person.
+/// Whether what was cut off is a task's read-only side question, not its work.
+pub(crate) fn carryable_question(r: &store::Read<'_>, task: &Task) -> store::Result<bool> {
+    Ok(!task.conversation
+        && carryable(r, task)?
+        && match task.current_run {
+            Some(id) => r.get::<TaskState>(crate::runs::SIDE_TURN, id)?.is_some(),
+            None => false,
+        })
+}
+
+/// Whether Next up in `project_id` starts nothing by itself: a task doing
+/// Work there was cut off and the person hasn't said what becomes of it.
+/// What they start themselves, they start knowing that.
+pub(crate) fn holds_queue(
+    r: &store::Read<'_>,
+    project_id: protocol::ProjectId,
+) -> store::Result<bool> {
+    for task in r.list::<Task>("task")? {
+        if task.project_id == project_id
+            && !task.conversation
+            && carryable(r, &task)?
+            && let Some(id) = task.current_run
+            && crate::runs::run_mode(&r.require("run", id)?, &task) == TaskMode::Work
+        {
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+/// Whether a task's run was still going when Øphio stopped: its end was
+/// never seen, nor is it a step of something that settles it itself.
+fn cut_by_restart(r: &store::Read<'_>, run: &Run, task: &Task) -> store::Result<bool> {
+    Ok(run.ended_at.is_none()
+        && task.checking.is_none()
+        && !r
+            .get::<bool>("run_process_ended", run.run_id)?
+            .unwrap_or(false)
+        && !crate::app_start::sets_up(r, task.task_id)?)
+}
+
+/// Marks a run whose result is unknown, after Øphio restarted, when this
+/// computer confirms the agent and what it started have stopped. A run whose
+/// leftovers were found unconfirmed this start, or a task's that ended before
+/// the restart, is left for the person.
 pub(crate) fn mark_at_start(
     tx: &mut store::Write<'_>,
     run: &mut Run,
@@ -348,17 +440,22 @@ pub(crate) fn mark_at_start(
     boot: Option<&str>,
     now: Timestamp,
 ) -> store::Result<()> {
-    if !task.conversation || task.current_run != Some(run.run_id) {
+    if task.current_run != Some(run.run_id) {
         return Ok(());
     }
     // Also clear old versions' decision requests for already confirmed chats.
     if run.nothing_running && settled_but_unknown(run) {
+        // A task's own notice is a decision request too, and stays.
+        if !task.conversation {
+            return Ok(());
+        }
         resolve_review(tx, run, now)?;
         return tell_once(tx, run, task, now);
     }
     if run.state != RunState::ReconciliationRequired
         || run.cleanup_pending
         || crate::runs::still_finishing(run)
+        || !(task.conversation || cut_by_restart(&tx.read(), run, task)?)
     {
         return Ok(());
     }
@@ -372,7 +469,12 @@ pub(crate) fn mark_at_start(
     if settled_but_unknown(run) {
         run.nothing_running = true;
         resolve_review(tx, run, now)?;
-        tell_once(tx, run, task, now)?;
+        if task.conversation {
+            tell_once(tx, run, task, now)?;
+        } else {
+            let rebooted = matches!((&group.boot, boot), (Some(then), Some(now)) if then != now);
+            offer_to_continue(tx, run, rebooted, now)?;
+        }
     }
     tx.put("run", run.run_id, &*run)?;
     tx.emit(Event::RunUpserted {
@@ -454,6 +556,76 @@ fn tell_once(
     tx.put(TOLD, run.run_id, &true)
 }
 
+/// A task's one notice that a restart cut it off, for the person to continue
+/// it from. Ophio's own words only: a phone that hides titles shows them.
+fn offer_to_continue(
+    tx: &mut store::Write<'_>,
+    run: &Run,
+    rebooted: bool,
+    now: Timestamp,
+) -> store::Result<()> {
+    let item = AttentionItem {
+        run_id: Some(run.run_id),
+        ..crate::github_watch::headline_item(
+            run.task_id,
+            AttentionKind::ReconciliationRequired,
+            AlertTopic::NeedsYou,
+            match rebooted {
+                true => "The computer restarted and cut this off",
+                false => "Ophio restarted and cut this off",
+            },
+            Some(
+                "Its work so far is saved. Tap Continue and the same agent checks what’s done, then carries on.".into(),
+            ),
+            now,
+        )
+    };
+    crate::github_watch::put_item(tx, item)
+}
+
+/// Asks the person to settle a run a restart cut off, once. Until they do, a
+/// Work run keeps its project from other work, so nothing about it may be
+/// left unsaid. A chat that carries on when they write has nothing to
+/// settle, a task that can says so already, a helper's own open notice already asks about its run, and one
+/// working out how to start a review's app is told by that review.
+pub(crate) fn ask_at_start(
+    tx: &mut store::Write<'_>,
+    run: &Run,
+    task: &Task,
+    now: Timestamp,
+) -> store::Result<()> {
+    if task.state != TaskState::ReconciliationRequired
+        || run.state != RunState::ReconciliationRequired
+        || task.current_run != Some(run.run_id)
+        || task.checking.is_some()
+        || (run.nothing_running && settled_but_unknown(run))
+        || crate::app_start::sets_up(&tx.read(), task.task_id)?
+        || tx
+            .read()
+            .list::<AttentionItem>("attention")?
+            .iter()
+            .any(|item| {
+                item.run_id == Some(run.run_id)
+                    && item.kind == AttentionKind::ReconciliationRequired
+                    && (item.child_id.is_none() || item.resolved_at.is_none())
+            })
+    {
+        return Ok(());
+    }
+    // Its title is the task's, not a heading of Ophio's own, so it isn't kept
+    // as one: a phone that hides titles must not show it.
+    let item = crate::runs::end_attention(
+        task,
+        run.run_id,
+        AttentionKind::ReconciliationRequired,
+        None,
+        now,
+    );
+    tx.put("attention", item.attention_id, &item)?;
+    tx.emit(Event::AttentionUpserted { item })?;
+    crate::runs::recount_attention(tx, task.task_id)
+}
+
 /// Process certainty removes the decision request, not the unknown result.
 fn resolve_review(tx: &mut store::Write<'_>, run: &Run, now: Timestamp) -> store::Result<()> {
     for mut item in tx.read().list::<AttentionItem>("attention")? {
@@ -475,8 +647,8 @@ fn resolve_review(tx: &mut store::Write<'_>, run: &Run, now: Timestamp) -> store
 }
 
 impl CompanionHub {
-    /// Settles a chat's cut-off turn as stopped because the person wrote
-    /// again, so the next turn resumes its session. Refuses with the reason
+    /// Settles a cut-off turn as stopped because the person carried it on, so
+    /// the next turn resumes its session. Refuses with the reason
     /// when something it started may still be running. Old command records
     /// keep their own unknown outcome.
     pub(crate) fn carry_on_cut_off(
@@ -497,8 +669,36 @@ impl CompanionHub {
             )
             .into());
         }
-        run.state = RunState::Interrupted;
         run.carried_on = Some(HumanCheck { at: now, by });
+        self.settle_cut_off(tx, task, run, now)
+    }
+
+    /// Settles a cut-off task as stopped, for the person to put it away. What
+    /// its agent must know is kept for whoever brings it back.
+    pub(crate) fn put_cut_off_away(
+        &self,
+        tx: &mut store::Write<'_>,
+        task: &mut Task,
+        now: Timestamp,
+    ) -> store::Result<()> {
+        let id = task
+            .current_run
+            .ok_or_else(|| error(ErrorCode::Conflict, "Nothing was cut off"))?;
+        let note = context(&tx.read(), task, None)?;
+        tx.put(WAITING, task.task_id, &note)?;
+        let run: Run = tx.read().require("run", id)?;
+        self.settle_cut_off(tx, task, run, now)
+    }
+
+    fn settle_cut_off(
+        &self,
+        tx: &mut store::Write<'_>,
+        task: &mut Task,
+        mut run: Run,
+        now: Timestamp,
+    ) -> store::Result<()> {
+        let id = run.run_id;
+        run.state = RunState::Interrupted;
         let held_writer = run.holds_writer;
         run.holds_writer = false;
         run.ended_at.get_or_insert(now);
@@ -519,6 +719,63 @@ impl CompanionHub {
             self.tidy_queue(tx, task.project_id)
         }
     }
+
+    /// Makes what waited in any Next up for the cut-off turn `old` wait for
+    /// what carries it on instead: that turn never finishes, and a step of a
+    /// set after one that didn't succeed is put away.
+    pub(crate) fn followers_wait_for(
+        &self,
+        tx: &mut store::Write<'_>,
+        old: RunId,
+        next: Next,
+        now: Timestamp,
+    ) -> store::Result<()> {
+        let is_old =
+            |i: &QueueItem| matches!(i.state, QueueItemState::Started { run_id } if run_id == old);
+        let queues = tx.read().list::<QueueView>("queue")?;
+        let before: Vec<_> = (queues.iter().flat_map(|q| &q.items))
+            .filter(|i| is_old(i))
+            .map(|i| i.item_id)
+            .collect();
+        for mut queue in queues {
+            let mut changed = false;
+            for item in &mut queue.items {
+                match next {
+                    Next::Run(run_id) if is_old(item) => {
+                        item.state = QueueItemState::Started { run_id };
+                        changed = true;
+                    }
+                    Next::Run(_) => {
+                        changed |= item.depends_on.iter().any(|dep| before.contains(dep));
+                    }
+                    Next::Item(next) => {
+                        for dep in &mut item.depends_on {
+                            if before.contains(dep) {
+                                *dep = next;
+                                changed = true;
+                            }
+                        }
+                    }
+                }
+            }
+            if changed {
+                crate::runs::bump_queue_revision(tx, &mut queue)?;
+                self.refresh_queue(tx, &mut queue)?;
+                tx.put("queue", queue.project_id, &queue)?;
+                crate::runs::sync_queue_attention(tx, &queue, now)?;
+                tx.emit(Event::QueueChanged { queue })?;
+            }
+        }
+        Ok(())
+    }
+}
+
+/// What carries a cut-off turn on: one that started, or a message waiting in
+/// Next up to start it.
+#[derive(Clone, Copy)]
+pub(crate) enum Next {
+    Run(RunId),
+    Item(QueueItemId),
 }
 
 #[cfg(test)]

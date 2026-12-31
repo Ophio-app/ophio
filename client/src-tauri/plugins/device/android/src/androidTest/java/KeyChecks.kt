@@ -90,9 +90,11 @@ class KeyChecks : Instrumentation() {
         if (clipsOnly) {
             try {
                 ClipChecks.run(targetContext)
-                finish(Activity.RESULT_OK, Bundle().apply { putString("stream", "Clip checks passed: remux, duration, hashes, malformed input, bounds and cleanup.\n") })
-            } catch (_: Throwable) {
-                finish(Activity.RESULT_CANCELED, Bundle().apply { putString("stream", "Clip checks failed.\n") })
+                FeedbackAudioChecks.run(targetContext)
+                finish(Activity.RESULT_OK, Bundle().apply { putString("stream", "Clip checks passed: decoded audio markers, remux, duration, hashes, malformed input, bounds and cleanup.\n") })
+            } catch (e: Throwable) {
+                val at = e.stackTrace.firstOrNull { it.className.startsWith("app.ophio") }
+                finish(Activity.RESULT_CANCELED, Bundle().apply { putString("stream", "Clip checks failed (${at?.fileName}:${at?.lineNumber}).\n") })
             }
             return
         }

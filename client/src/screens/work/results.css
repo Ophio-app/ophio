@@ -4,3 +4,24 @@
   font-size: var(--text-sm);
 }
 .work-card + .work-card { margin-top: var(--s3); }
+
+/* Keep the decision in reach even when the title came from a long prompt. */
+.receipt-summary .work-receipt-head {
+  padding-block: var(--s1);
+  gap: var(--s1);
+}
+.receipt-summary .work-receipt-head h1 {
+  font-size: var(--text-lg);
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.receipt-summary .receipt-outcome {
+  gap: var(--s2);
+}
+.receipt-summary .work-mark .work-picture__image {
+  max-height: 28vh;
+  object-fit: contain;
+}

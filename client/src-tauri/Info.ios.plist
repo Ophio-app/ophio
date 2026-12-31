@@ -9,9 +9,9 @@
 	<!-- No assumed encryption exemption. scripts/sign_ios.py prepare adds the
 	     release's explicit App Store Connect export-compliance answer. -->
 	<key>NSMicrophoneUsageDescription</key>
-	<string>Øphio uses the microphone when you choose a voice feature and sends the recording to your computer.</string>
+	<string>Øphio uses the microphone for voice features you turn on. In Live, your words go to your computer as you speak.</string>
 	<key>NSCameraUsageDescription</key>
-	<string>Øphio uses the camera to scan the pairing code your computer shows.</string>
+	<string>Øphio uses the camera to scan pairing codes. If you turn on a camera in Live, it shares recent pictures with your computer.</string>
 	<key>NSFaceIDUsageDescription</key>
 	<string>Øphio uses Face ID when you unlock the app or confirm an action.</string>
 	<key>NSLocalNetworkUsageDescription</key>

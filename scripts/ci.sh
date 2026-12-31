@@ -86,7 +86,9 @@ client() {
         npm test
         npm run build
         npm run smoke
+        OPHIO_PUBLIC_RELEASE=0 OPHIO_PERSONAL_SIGNING=1 node scripts/trouble-smoke.mjs
     )
+    python3 scripts/check_build_modes.py web
     # Protocol tests export bindings before this stage. Fail on stale tracked
     # bindings, and also catch new exported files absent from the commit.
     git diff --exit-code -- client/src/protocol/generated
@@ -167,6 +169,7 @@ PY
     then
         missing "Linux packaging needs glibc <= 2.39 or an equivalent sysroot; found $libc"
     fi
+    python3 scripts/check_build_modes.py companion --linux-package
     bash scripts/package-linux.sh
     printf 'Unsigned host packages assembled locally; nothing installed or uploaded.\n'
     printf 'Android signing/package checks require a separate device release environment.\n'

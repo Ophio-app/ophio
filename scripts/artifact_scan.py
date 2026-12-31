@@ -21,14 +21,14 @@ import sys
 import tarfile
 import zipfile
 
-from release_common import ROOT, ReleaseError
+from release_common import PRIVATE_TRACES, ROOT, ReleaseError
 from source_candidate import (
     HOME_EXAMPLE_USERS, HOME_USER, PRIVATE_KEY, PrivatePolicy, load_private_policy, redact,
 )
 
 # Nested archives are opened up to this depth; deeper ones are a finding.
 DEPTH = 4
-ZIPS = {".zip", ".apk", ".jar", ".aar", ".aab"}
+ZIPS = {".zip", ".apk", ".jar", ".aar", ".aab", ".ipa"}
 # A compiled source root under temporary staging, not ordinary runtime files in
 # /tmp or Android's /data/local/tmp. Rust may concatenate literals directly
 # before /tmp and directly after the source directory, without separators.
@@ -48,6 +48,8 @@ def bytes_pattern(private: re.Pattern[str]) -> re.Pattern[bytes]:
 
 def content_rules(data: bytes, private: re.Pattern[str]) -> set[str]:
     rules = set()
+    if any(trace in data for trace in PRIVATE_TRACES):
+        rules.add("personal-build-content")
     if bytes_pattern(private).search(data):
         rules.add("private-term")
     # A home prefix with no user after it is a string in code that hides them.

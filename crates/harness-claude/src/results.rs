@@ -267,7 +267,7 @@ impl Results {
     ) {
         let failed = block["is_error"] == true;
         let raw = raw_text_of(&block["content"]);
-        let blocked = pre_tool_hook_stopped(&raw, failed);
+        let blocked = pre_tool_hook_stopped(&raw, failed) || permission_tool_missing(&raw, failed);
         if !blocked {
             // Whatever it may have written counts, whether or not it was a
             // check and whatever its status.
@@ -395,10 +395,10 @@ impl Results {
     pub(crate) fn outcome(&self) -> RunOutcome {
         let mut unknowns = Vec::new();
         if self.limited {
-            unknowns.push("Some native result evidence exceeded the receipt limit.".into());
+            unknowns.push(checks::GAP_LONG_RESULT.into());
         }
         if !self.pending.is_empty() {
-            unknowns.push("Some native tools have no recorded result.".into());
+            unknowns.push(checks::GAP_NO_RESULT.into());
         }
         if let Some(summary) = &self.summary {
             unknowns.extend(open_gaps(summary));
@@ -454,6 +454,12 @@ pub(crate) fn pre_tool_hook_stopped(text: &str, failed: bool) -> bool {
             .lines()
             .next()
             .is_some_and(|line| line.contains("hook") && line.contains("PreToolUse"))
+}
+
+/// Whether Claude Code gave up on a tool before running it, because the tool
+/// it asks for permission wasn't there: Ophio's tool server hadn't connected.
+pub(crate) fn permission_tool_missing(text: &str, failed: bool) -> bool {
+    failed && text.contains("(passed via --permission-prompt-tool) not found")
 }
 
 /// A tool result's whole text, whether given as a string or as text blocks.

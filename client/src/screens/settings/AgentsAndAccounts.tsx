@@ -4,6 +4,7 @@ import { useApp, useHost } from "../../app/context";
 import { Button } from "../../design/Button";
 import { Section } from "../../design/ListRow";
 import { Notice, availabilityText } from "../../design/Notice";
+import { StatusMark } from "../../design/StatusMark";
 import type { HarnessCapabilities } from "../../protocol/types";
 import { Age } from "../../design/Age";
 import { AgentPreferences } from "./AgentPreferences";
@@ -50,9 +51,15 @@ function Agents({ control }: { control: AgentUpdateControl | null }) {
         )}
         {harnesses.map((h) => {
           const installed = availabilityText(h.installed);
+          const integrated = h.integration !== "not_integrated";
+          const identity = h.account.state === "signed_in" ? [h.account.account_label, h.account.plan].filter(Boolean).join(" · ") : "";
           return (
             <article className="settings-card" key={h.kind}>
-              <h3>{h.kind === "antigravity" && <Orbit className="settings-agent-mark" aria-hidden="true" />}{h.display_name}</h3>
+              <div className="settings-agent-heading">
+                <h3>{h.kind === "antigravity" && <Orbit className="settings-agent-mark" aria-hidden="true" />}{h.display_name}</h3>
+                {integrated && installed.ok && <StatusMark kind="done" label="Installed" />}
+                {integrated && h.account.state === "signed_in" && <StatusMark kind="signedIn" label="Signed in" />}
+              </div>
               <p className="settings-meta">
                 {/* One the app can't use yet says so once, in the line below. */}
                 {[
@@ -60,11 +67,7 @@ function Agents({ control }: { control: AgentUpdateControl | null }) {
                   h.integration === "managed" ? "Full control" : h.integration === "terminal_only" ? "Terminal only" : null,
                 ].filter(Boolean).join(" · ")}
               </p>
-              {h.integration !== "not_integrated" && <p>
-                {installed.ok
-                  ? "Installed"
-                  : `${installed.label} · ${installed.detail ?? ""}`}
-              </p>}
+              {integrated && !installed.ok && <p>{installed.label} · {installed.detail}</p>}
               {h.integration === "terminal_only" && (
                 <p className="settings-meta">
                   Use this agent in a terminal. Task controls, approvals and
@@ -76,14 +79,8 @@ function Agents({ control }: { control: AgentUpdateControl | null }) {
                   {h.installed.state === "available" ? "Installed, not supported by this version of the app yet." : "Not found on this computer."}
                 </p>
               )}
-              {h.integration === "not_integrated" ? null : h.account.state === "signed_in" ? (
-                <p>
-                  Signed in
-                  {h.account.account_label
-                    ? ` · ${h.account.account_label}`
-                    : ""}
-                  {h.account.plan ? ` · ${h.account.plan}` : ""}
-                </p>
+              {!integrated ? null : h.account.state === "signed_in" ? (
+                identity && <p>{identity}</p>
               ) : h.account.state === "signed_out" ? (
                 <SignedOut harness={h.kind} fallback={
                   <Notice tone="warn" action={<Button size="sm" onClick={accounts}>Open Accounts</Button>} title="Signed out">
@@ -110,11 +107,11 @@ function Agents({ control }: { control: AgentUpdateControl | null }) {
                     const a = availabilityText(h.capabilities[key] ?? { state: "unsupported", reason: "Not reported by this computer" });
                     return (
                       <li key={key}>
-                        <strong>{CAPABILITY[key]}</strong>
-                        <span>
+                        <strong>{CAPABILITY[key]}{a.ok && <> <StatusMark kind="done" label={a.label} /></>}</strong>
+                        {!a.ok && <span>
                           {a.label}
                           {a.detail ? ` · ${a.detail}` : ""}
-                        </span>
+                        </span>}
                       </li>
                     );
                   })}

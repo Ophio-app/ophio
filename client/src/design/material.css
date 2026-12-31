@@ -328,23 +328,6 @@
   from { opacity: 0; transform: scale(0.94); }
 }
 
-/* A healthy connection glows, and lets out one ring when it arrives. */
-.status--ok .status__dot { box-shadow: 0 0 0 3px color-mix(in srgb, var(--dot) 22%, transparent); }
-.status--ok .status__dot::after {
-  content: "";
-  position: absolute;
-  inset: 0;
-  border-radius: inherit;
-  pointer-events: none;
-  background: var(--dot);
-  opacity: 0;
-  animation: dot-release 1400ms cubic-bezier(0.2, 0.8, 0.2, 1);
-}
-@keyframes dot-release {
-  from { opacity: 0.55; transform: scale(1); }
-  to { opacity: 0; transform: scale(3.2); }
-}
-
 ::selection { background: color-mix(in srgb, var(--bloom) 28%, transparent); }
 input,
 textarea { caret-color: var(--bloom); }
@@ -359,13 +342,11 @@ textarea { caret-color: var(--bloom); }
   .toast::before,
   .segmented__opt.is-on::before,
   .empty__icon::before,
-  .welcome--intro::before,
-  .status--ok .status__dot::after { animation: none; }
+  .welcome--intro::before { animation: none; }
   .row--action:active:not(:disabled) .row__chevron { transform: none; }
   .composer__bubble::after { transform: none; }
 }
-:root[data-reduce-motion="true"] :is(.nav__tab.is-on .nav__pill, .toast, .segmented__opt.is-on, .empty__icon, .welcome--intro)::before,
-:root[data-reduce-motion="true"] .status--ok .status__dot::after { animation: none; }
+:root[data-reduce-motion="true"] :is(.nav__tab.is-on .nav__pill, .toast, .segmented__opt.is-on, .empty__icon, .welcome--intro)::before { animation: none; }
 :root[data-reduce-motion="true"] .row--action:active:not(:disabled) .row__chevron { transform: none; }
 :root[data-reduce-motion="true"] .composer__bubble::after { transform: none; }
 
@@ -382,8 +363,7 @@ textarea { caret-color: var(--bloom); }
   .segmented__opt.is-on::before,
   .empty__icon::before,
   .welcome__actions::before,
-  .talk-jump::before,
-  .status--ok .status__dot::after { display: none; }
+  .talk-jump::before { display: none; }
   .welcome__actions,
   .talk-jump,
   .route,

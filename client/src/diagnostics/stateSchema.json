@@ -1688,6 +1688,7 @@
       "copy_setup_skill",
       "create_agent",
       "create_download",
+      "create_project",
       "create_reusable_draft",
       "create_task",
       "create_upload",

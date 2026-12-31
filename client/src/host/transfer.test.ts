@@ -97,6 +97,7 @@ class FakeComputer {
 
   ctx() {
     const session = {
+      holdOpen: () => () => {},
       command: async (body: { command: string; size?: number; sha256?: string }) => ({
         command_id: "c1",
         status: "accepted",
@@ -223,6 +224,7 @@ describe("transfers", () => {
     const ctx = pc.ctx();
     const sent: string[] = [];
     ctx.session = {
+      holdOpen: () => () => {},
       command: async (body: { command: string }) => {
         sent.push(body.command);
         return {
@@ -285,4 +287,32 @@ it.each(["upload", "download"] as const)("keeps a fatal refusal for a Library %s
     ? upload(ctx, { label: "Upload", blob: new Blob([BYTES]), name: "notes.md", destination: { kind: "artifact" } })
     : download(ctx, { label: "Download", source: { kind: "artifact", artifact_id: "a1" } });
   await expect(result).rejects.toMatchObject({ message: "Transfer no longer exists on studio. Start a new transfer.", resumable: false });
+});
+
+it("doesn't take waiting in line for a computer that stopped answering", async () => {
+  vi.useFakeTimers();
+  try {
+    const pc = new FakeComputer(BYTES);
+    const ctx = pc.ctx();
+    let queued = true;
+    let say: (e: TransferEvent) => void = () => {};
+    ctx.platform.transfer = () => ({
+      send: () => true, chunk: async () => true, close() {}, queued: () => queued,
+      listen: (l) => { say = l; return () => {}; },
+    });
+    let failed: unknown;
+    const result = download(ctx, { source: { kind: "artifact", artifact_id: "a1" }, label: "Get" }).catch((e: unknown) => { failed = e; });
+    await vi.advanceTimersByTimeAsync(10 * 60_000 + 14_900);
+    expect(failed).toBeUndefined();
+    // Its own silence counts from when its turn comes.
+    queued = false;
+    say({ type: "state", state: { state: "connecting", attempt: 1 } });
+    await vi.advanceTimersByTimeAsync(14_000);
+    expect(failed).toBeUndefined();
+    await vi.advanceTimersByTimeAsync(2_000);
+    await result;
+    expect(failed).toMatchObject({ message: "The computer stopped answering.", resumable: true });
+  } finally {
+    vi.useRealTimers();
+  }
 });

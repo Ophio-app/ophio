@@ -7,7 +7,7 @@
 import Foundation
 
 final class Downloads {
-  private static let maxSize: Int64 = 1 << 30
+  static let maxSize: Int64 = 1 << 30
   private static let maxChunk = 256 * 1024
   private static let maxActive = 4
 
@@ -41,6 +41,60 @@ final class Downloads {
     !name.trimmingCharacters(in: .whitespaces).isEmpty && name.utf16.count <= 255
       && name != "." && name != ".."
       && !name.unicodeScalars.contains { $0 == "/" || $0 == "\\" || $0.value < 32 || $0.value == 127 }
+  }
+
+  /// A name from a web page, made safe to save and to read: its last part only,
+  /// without hidden characters or anything that would turn it round or hide it.
+  static func clean(_ raw: String) -> String {
+    let turning: Set<UInt32> = [0x061C, 0x200B, 0x200E, 0x200F, 0x2028, 0x2029, 0x2060, 0xFEFF]
+    var kept = String.UnicodeScalarView()
+    kept.append(contentsOf: raw.unicodeScalars.filter {
+      $0.properties.generalCategory != .control && !turning.contains($0.value)
+        && !(0x202A...0x202E).contains($0.value) && !(0x2066...0x2069).contains($0.value)
+    })
+    let last = String(kept).split(whereSeparator: { $0 == "/" || $0 == "\\" }).last.map(String.init) ?? ""
+    var name = String(last.map { ":*?\"<>|".contains($0) ? "_" : $0 }.drop { $0 == "." || $0.isWhitespace })
+    while let end = name.last, end == "." || end.isWhitespace { name.removeLast() }
+    // Room for " (2)" within the 255 bytes a name can have.
+    if name.utf8.count > 240 {
+      let ext = (name as NSString).pathExtension
+      let end = ext.isEmpty || ext.utf8.count > 20 ? "" : ".\(ext)"
+      name = String(name.dropLast(end.count))
+      while name.utf8.count + end.utf8.count > 240 { name.removeLast() }
+      name += end
+    }
+    return name.isEmpty ? "download" : name
+  }
+
+  /// Where to stage a file something else writes; nothing is there yet.
+  func stage() throws -> URL {
+    try lock.sync {
+      try files.createDirectory(at: staging, withIntermediateDirectories: true)
+      return staging.appendingPathComponent(newId())
+    }
+  }
+
+  /// Moves a complete staged file into the app's folder, and says where it is.
+  func keep(_ file: URL, as name: String) throws -> URL {
+    try lock.sync { try place(file, name) }
+  }
+
+  func discard(_ file: URL) {
+    lock.sync { try? files.removeItem(at: file) }
+  }
+
+  func size(of file: URL) -> Int64? {
+    ((try? files.attributesOfItem(atPath: file.path))?[.size] as? NSNumber)?.int64Value
+  }
+
+  /// Whether the phone has space for `size` more bytes, and a little over.
+  func room(for size: Int64) -> Bool {
+    let folder = files.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    let key = URLResourceKey.volumeAvailableCapacityForImportantUsageKey
+    guard let free = try? folder.resourceValues(forKeys: [key]).volumeAvailableCapacityForImportantUsage,
+      free > 0
+    else { return true }
+    return free - max(size, 0) > 8 << 20
   }
 
   func begin(name: String, mime: String, size: Int64) throws -> String {
@@ -90,10 +144,7 @@ final class Downloads {
         guard job.written == job.size else { throw Failure("The download is incomplete.") }
         try job.handle.synchronize()
         try job.handle.close()
-        let folder = files.urls(for: .documentDirectory, in: .userDomainMask)[0]
-        try files.createDirectory(at: folder, withIntermediateDirectories: true)
-        let target = unique(in: folder, job.name)
-        try files.moveItem(at: job.file, to: target)
+        let target = try place(job.file, job.name)
         return "On My iPhone/Øphio/\(target.lastPathComponent)"
       } catch {
         try? job.handle.close()
@@ -116,6 +167,15 @@ final class Downloads {
     guard let job = jobs.removeValue(forKey: id) else { return }
     try? job.handle.close()
     try? files.removeItem(at: job.file)
+  }
+
+  /// Called with the lock held.
+  private func place(_ file: URL, _ name: String) throws -> URL {
+    let folder = files.urls(for: .documentDirectory, in: .userDomainMask)[0]
+    try files.createDirectory(at: folder, withIntermediateDirectories: true)
+    let target = unique(in: folder, name)
+    try files.moveItem(at: file, to: target)
+    return target
   }
 
   /// `name`, or "stem (2).ext" and so on when that's taken.

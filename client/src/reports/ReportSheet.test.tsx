@@ -27,8 +27,10 @@ it("has no empty picture placeholder where capture is unavailable, and saves wor
   expect(screen.queryByRole("img")).toBeNull();
   fireEvent.change(screen.getByLabelText("What happened?"), { target: { value: "The button did not respond." } });
   fireEvent.click(screen.getByRole("button", { name: "Send" }));
-  expect(screen.getByText(/Got it, report/).textContent).toContain(d.draft.reference);
-  expect(screen.getByText("Saved here. It will go when it can.")).toBeTruthy();
+  // Nothing has gone anywhere yet, so it doesn't say anyone got it.
+  expect(screen.getByRole("dialog", { name: "Saved, not sent yet" })).toBeTruthy();
+  expect(screen.getByRole("status").querySelector(".report-receipt")?.textContent).toBe(`Report ${d.draft.reference} is saved on this phone. It hasn’t been sent yet, and goes when it can.`);
+  expect(screen.queryByText(/Got it/)).toBeNull();
   expect(d.service.get().queued[0]?.bundle.words).toBe("The button did not respond.");
 });
 it("opens zoom from the screenshot without starting markup or closing the report", async () => {

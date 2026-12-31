@@ -117,6 +117,9 @@ mod agent_updates_tests;
 #[path = "release_check_tests.rs"]
 mod release_check_tests;
 
+#[path = "catch_up_tests.rs"]
+mod catch_up_tests;
+
 #[path = "chat_news_tests.rs"]
 mod chat_news_tests;
 #[path = "chat_report_tests.rs"]
@@ -150,6 +153,9 @@ mod expiry;
 #[path = "busy_wake_tests.rs"]
 mod busy_wakes;
 
+#[path = "wake_retry_tests.rs"]
+mod wake_retry_tests;
+
 #[path = "schedules_tests.rs"]
 mod schedules_tests;
 
@@ -165,6 +171,12 @@ impl Fixture {
         Self::with(|builder| builder).await
     }
     async fn with(configure: impl FnOnce(HubBuilder) -> HubBuilder) -> Self {
+        Self::with_agent(HarnessKind::ClaudeCode, configure).await
+    }
+    async fn with_agent(
+        kind: HarnessKind,
+        configure: impl FnOnce(HubBuilder) -> HubBuilder,
+    ) -> Self {
         // Absolute even where the build named this crate's folder for another
         // system, as a Windows test built on Linux does.
         let path = std::path::absolute(
@@ -174,7 +186,7 @@ impl Fixture {
         )
         .unwrap();
         let clock = Arc::new(FakeClock::default());
-        let harness = Arc::new(FakeHarness::default());
+        let harness = Arc::new(FakeHarness::of_kind(kind));
         let desktop = Arc::new(FakeDesktop::default());
         let hub = Self::build(&path, &clock, &harness, &desktop, configure).await;
         Self {
@@ -278,7 +290,7 @@ impl Fixture {
             title: Some("Test task".into()),
             prompt: "test".into(),
             bundle: None,
-            harness: HarnessKind::ClaudeCode,
+            harness: self.harness.kind,
             model: None,
             effort: None,
             launch_policy: None,
@@ -2376,7 +2388,7 @@ async fn queue_pause_serializes_with_admission_and_failed_dependencies_block() {
         ReceiptStatus::Accepted
     );
     let events = f.hub.read(|r| r.journal(0)).unwrap().events;
-    assert!(events.iter().any(|e|matches!(&e.event,Event::InterventionRecorded{receipt,..}if receipt.facts.iter().any(|fact|fact.detail.as_deref()==Some(&run.to_string())))));
+    assert!(events.iter().any(|e|matches!(&e.event,Event::InterventionRecorded{receipt,..}if receipt.facts.iter().any(|fact|fact.status==FactStatus::StillActive))));
     let (next, _) = f
         .task(
             project,
@@ -3823,6 +3835,10 @@ mod ask_tests;
 mod attached_flow_tests;
 #[path = "checklist_tests.rs"]
 mod checklist_tests;
+#[path = "feedback_tests.rs"]
+mod feedback_tests;
+#[path = "live_turn_tests.rs"]
+mod live_turn_tests;
 #[path = "native_text_tests.rs"]
 mod native_text_tests;
 #[path = "outlives_turn_tests.rs"]

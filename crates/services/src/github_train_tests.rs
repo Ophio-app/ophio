@@ -684,6 +684,7 @@ async fn helper_findings_hold_merging_until_the_caller_handles_the_answer() {
                 },
                 prompt: "Check for blocking bugs before this merges".into(),
                 title: Some("Check the fix".into()),
+                files: vec![],
             },
         )
         .await
@@ -872,4 +873,59 @@ async fn a_default_branch_with_url_characters_is_read_by_its_own_name() {
     assert_eq!(head.unwrap(), "abc");
     let behind = crate::github_train::behind_by(&gh, path, "release#two", "def").await;
     assert_eq!(behind.unwrap(), Some(0));
+}
+
+#[tokio::test]
+async fn a_billing_block_on_the_combined_check_does_not_split_or_hand_back_the_batch() {
+    let (r, seven, eight) = waiting_7_and_8().await;
+    r.advance_train().await;
+    r.gh.query(
+        "pullRequest(number:$number",
+        super::github_billing_tests::blocked_read(&r),
+    );
+    for hours in [0, 8, 24] {
+        r.f.clock.advance(Duration::from_secs(hours * 3600));
+        r.advance_train().await;
+        let train = r.train().unwrap();
+        assert!(train.split.is_empty());
+        let batch = train.batch.unwrap();
+        assert!(batch.billing_blocked && !batch.green);
+        assert_eq!(batch.number, Some(50));
+        assert!(r.calls_to("PUT ").is_empty());
+        for task in [seven, eight] {
+            assert_eq!(r.get(task).github.unwrap().stage, Some(PrStage::Merging));
+        }
+    }
+    r.gh.query("pullRequest(number:$number", read_at_def(None));
+    r.advance_train().await;
+    assert!(!r.train().unwrap().batch.unwrap().billing_blocked);
+    r.advance_train().await;
+    assert_eq!(r.train().unwrap().batch.unwrap().number, Some(50));
+    assert_eq!(r.calls_to("POST /repos/octo/app/git/refs").len(), 1);
+    r.f.close().await;
+}
+
+#[tokio::test]
+async fn billing_on_the_last_read_before_merging_never_spends_a_retry() {
+    let (r, seven, _) = waiting_7_and_8().await;
+    r.advance_train().await;
+    // The combined check passed. But the next read of the individual
+    // pull request, immediately before merge, reports a refused job.
+    let mut train = r.train().unwrap();
+    train.batch.as_mut().unwrap().green = true;
+    r.f.hub
+        .write(|tx| tx.put(TRAIN, r.project_id, &train))
+        .unwrap();
+    r.gh.query(
+        "pullRequest(number:$number",
+        super::github_billing_tests::blocked_read(&r),
+    );
+    for _ in 0..crate::github_train::MAX_REFUSED {
+        r.advance_train().await;
+        assert_eq!(r.train().unwrap().batch.unwrap().refused, 0);
+    }
+    assert!(!r.calls_to("GET /repos/octo/app/check-runs/").is_empty());
+    assert!(r.calls_to("PUT ").is_empty());
+    assert_eq!(r.get(seven).github.unwrap().stage, Some(PrStage::Merging));
+    r.f.close().await;
 }

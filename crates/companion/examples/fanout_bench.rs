@@ -131,6 +131,7 @@ async fn bench(devices: tokio::runtime::Handle, phones: u64, activities: u64) {
                 after_seq: Some(head),
                 account_items: false,
                 schedule_digest: false,
+                brief: false,
             })))
             .await
             .unwrap();
@@ -147,9 +148,13 @@ async fn bench(devices: tokio::runtime::Handle, phones: u64, activities: u64) {
                         .and_then(|digits| digits.parse().ok())
                         .unwrap_or(applied);
                     applied = applied.max(seq);
-                    received.phones[index]
-                        .events
-                        .fetch_add(1, Ordering::Relaxed);
+                    // What else a step journals, such as its run and task,
+                    // depends on whether they changed.
+                    if body.contains(r#""type":"timeline_appended""#) {
+                        received.phones[index]
+                            .events
+                            .fetch_add(1, Ordering::Relaxed);
+                    }
                     received
                         .event_bytes
                         .fetch_add(body.len() as u64, Ordering::Relaxed);
@@ -163,6 +168,7 @@ async fn bench(devices: tokio::runtime::Handle, phones: u64, activities: u64) {
                         after_seq: Some(applied),
                         account_items: false,
                         schedule_digest: false,
+                        brief: false,
                     })))
                     .await
                     .unwrap();
@@ -176,7 +182,7 @@ async fn bench(devices: tokio::runtime::Handle, phones: u64, activities: u64) {
     tokio::time::sleep(Duration::from_millis(300)).await;
 
     println!(
-        "workload,phones,count,wall per op,companion cpu per op,phones cpu per op,bytes per event,resubscriptions"
+        "workload,phones,count,wall per op,companion cpu per op,phones cpu per op,bytes per step,resubscriptions"
     );
     let measure = |name: &str, count: u64, started: (Instant, f64, f64), bytes: f64| {
         let per = |value: f64| value * 1e6 / count as f64;
@@ -196,7 +202,7 @@ async fn bench(devices: tokio::runtime::Handle, phones: u64, activities: u64) {
         )
     };
 
-    // Each agent activity journals three events that every phone receives.
+    // Each agent activity journals its step, which every phone receives.
     let (before, bytes) = (
         received.least(events),
         received.event_bytes.load(Ordering::Relaxed),
@@ -204,12 +210,12 @@ async fn bench(devices: tokio::runtime::Handle, phones: u64, activities: u64) {
     let started = now();
     for i in 0..activities {
         let behind = (i + 1).saturating_sub(AHEAD);
-        received.reach(events, before + 3 * behind).await;
+        received.reach(events, before + behind).await;
         harness.emit(run, common::activity(i)).await;
     }
-    received.reach(events, before + 3 * activities).await;
+    received.reach(events, before + activities).await;
     let average = (received.event_bytes.load(Ordering::Relaxed) - bytes) as f64
-        / (3 * activities * phones) as f64;
+        / (activities * phones) as f64;
     measure("activity_events", activities, started, average);
 
     // Streamed text is live only and reaches every phone.

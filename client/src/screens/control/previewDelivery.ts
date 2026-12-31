@@ -95,7 +95,7 @@ export function previewCaptureIn(body: Command | null | undefined, hostId: strin
 }
 
 /** Keep delivery updates even when Control is closed or the timeline is later unloaded. */
-export function watchPreviewDeliveries(app: App): void {
+export function watchPreviewDeliveries(app: Pick<App, "session" | "profile">): void {
   if (watched.has(app.session)) return;
   watched.add(app.session);
   const update = () => {
@@ -109,7 +109,7 @@ export function watchPreviewDeliveries(app: App): void {
 }
 
 /** Remember the immutable submitted bundle and follow its message, not its command receipt. */
-export function recordPreviewSend(app: App, body: Command | null | undefined, receipt: CommandReceipt, at = Date.now()): void {
+export function recordPreviewSend(app: Pick<App, "session" | "profile">, body: Command | null | undefined, receipt: CommandReceipt, at = Date.now()): void {
   if (!carrying(body) || receipt.status === "rejected" || !body.bundle) return;
   const taskId = "task_id" in body ? body.task_id
     : receipt.result?.kind === "task_created" ? receipt.result.task_id : null;

@@ -123,6 +123,11 @@ pub enum Command {
         host_path: String,
         name: Option<String>,
     },
+    /// Make a new, empty folder in the computer user's Projects directory
+    /// and register it. Never opens an existing folder. Feature: `create_project`.
+    CreateProject {
+        name: String,
+    },
     UpdateProjectDefaults {
         project_id: ProjectId,
         harness: Option<HarnessKind>,
@@ -280,7 +285,10 @@ pub enum Command {
     /// Send a follow-up or steering message to a task. A chat whose reply has
     /// ended takes a `NextTurn` message too: held while helpers the reply
     /// started still run, and started at once when none do. Advertised as
-    /// `chat_reply_held_v1`.
+    /// `chat_reply_held_v1`. A computer that advertises
+    /// `chat_reply_beside_helpers_v1` gives it to Claude Code at once, as
+    /// another turn of the same run, while the helpers go on: not one that
+    /// changes the agent, model or effort, which is held.
     SendMessage {
         task_id: TaskId,
         text: String,
@@ -310,8 +318,8 @@ pub enum Command {
     /// reply was cut off, once its agent and what it started under Øphio
     /// have stopped (`Run::nothing_running`), carries on too, given only the
     /// person's next message: its old turn is settled as stopped, with
-    /// `Run::carried_on`.
-    /// Advertised as `chat_carry_on_v1`.
+    /// `Run::carried_on`. Advertised as `chat_carry_on_v1`. A task that was
+    /// cut off does the same wherever its run says `nothing_running`.
     ResumeTask {
         task_id: TaskId,
         /// Chat-only agent for this and later turns. With an explicit agent,
@@ -713,7 +721,9 @@ pub enum Command {
     },
     /// Put the next message for a task that isn't running in Next up, to go
     /// to its agent as a new turn when its turn there comes. One per task;
-    /// a message sent to the task meanwhile carries it along.
+    /// a message sent to the task meanwhile carries it along. For a task that
+    /// was cut off (`Run::nothing_running`) it goes ahead of what waits, and
+    /// settles the old turn at once.
     QueueContinuation {
         task_id: TaskId,
         text: String,
@@ -969,6 +979,33 @@ pub enum Command {
     Github {
         action: crate::github::GithubAction,
     },
+    /// Resume the video of an admitted recording, or replace a failed or
+    /// cancelled upload. Always refer to the original reviewed declaration.
+    RetryFeedbackVideo {
+        video_transfer: TransferId,
+        #[schemars(range(max = crate::MAX_SAFE_INTEGER))]
+        size: u64,
+        sha256: String,
+    },
+    /// One question sent by a person now, never a queued message. The
+    /// recipient and task revision are assertions, not selections. A bundle
+    /// can contain only JPEG stills and a short playback WAV. Advertised
+    /// as `live_turns_v1`; requires a short relative deadline.
+    LiveTurn {
+        task_id: TaskId,
+        text: String,
+        bundle: Option<Box<AnnotationBundle>>,
+        harness: HarnessKind,
+        model: String,
+        // Phone transcription of playback, not the person's own words.
+        // Untrusted, never a steering instruction or a second audio input.
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        playback_text: Option<String>,
+        // The person confirmed paid extras are off. This does not replace
+        // the computer's checks of the native route and sign-in.
+        extras_disabled: bool,
+    },
 }
 
 #[derive(
@@ -1134,6 +1171,12 @@ pub enum ReceiptStatus {
 #[serde(tag = "kind", rename_all = "snake_case")]
 #[ts(export)]
 pub enum CommandResult {
+    /// The user's timeline entry, not proof that the agent has heard it.
+    LiveTurn {
+        run_id: RunId,
+        #[schemars(range(max = crate::MAX_SAFE_INTEGER))]
+        message_seq: u64,
+    },
     ScheduleSaved {
         schedule_id: crate::ScheduleId,
     },
@@ -1340,6 +1383,31 @@ impl CommandEnvelope {
 mod compatibility_tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn live_turn_requires_an_explicit_recipient_and_billing_confirmation() {
+        let task_id = TaskId::new();
+        let wire = json!({
+            "command":"live_turn", "task_id":task_id, "text":"What changed?",
+            "bundle":null, "harness":"codex", "model":"selected", "extras_disabled":true
+        });
+        let command = serde_json::from_value::<Command>(wire.clone()).unwrap();
+        assert_eq!(serde_json::to_value(command).unwrap(), wire);
+        for field in ["model", "harness", "extras_disabled"] {
+            let mut missing = wire.clone();
+            missing.as_object_mut().unwrap().remove(field);
+            assert!(serde_json::from_value::<Command>(missing).is_err());
+        }
+        let run_id = RunId::new();
+        assert_eq!(
+            serde_json::to_value(CommandResult::LiveTurn {
+                run_id,
+                message_seq: 7
+            })
+            .unwrap(),
+            json!({"kind":"live_turn", "run_id":run_id, "message_seq":7})
+        );
+    }
 
     #[test]
     fn scheduled_run_reply_has_a_standalone_wire_command() {

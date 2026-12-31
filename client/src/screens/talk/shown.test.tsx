@@ -16,29 +16,33 @@ import { annotationStore, blobs } from "../../state/annotations";
 import { RouteProvider } from "../../shell/Screen";
 import { rows } from "./timeline";
 import { MediaSheet } from "./RecentMedia";
+import { PictureGrid, type MediaItem } from "./PictureGrid";
 import { ShownCard } from "./Shown";
 import { transferComposer } from "../transfers/composer";
 
 const bytes = (text: string, type: string) =>
   Object.assign(new Blob([text], { type }), { arrayBuffer: async () => new TextEncoder().encode(text).buffer });
 const picture = bytes("checkout picture", "image/png");
+const mp4 = bytes("synthetic original, not a playable movie", "video/mp4");
 
 const loaded: (string | undefined)[] = [];
 const expired = new Set<string>();
+const loading = new Set<string>();
 const EXPIRED = "Removed from the computer after a week unopened";
 vi.mock("../work/pictures", () => ({
   usePicture: (id: string | undefined) => (loaded.push(id), id && expired.has(id) ? { error: EXPIRED, gone: true, retry() {} } : {
-    picture: id ? { url: `blob:${id}`, blob: picture, sha256: "s", width: 480, height: 270 } : undefined,
+    picture: id && !loading.has(id) ? { url: `blob:${id}`, blob: id === "film" ? mp4 : picture, sha256: "s", width: 480, height: 270 } : undefined,
     error: undefined,
     retry() {},
   }),
-  acquirePicture: () => ({ promise: Promise.resolve({ url: "blob:x", blob: picture, sha256: "s", width: 480, height: 270 }), release() {} }),
+  downloadOriginal: async (_ctx: unknown, id: string) => id === "film" ? mp4 : picture,
+  acquirePicture: (_ctx: unknown, id: string) => ({ promise: Promise.resolve({ url: "blob:x", blob: id === "film" ? mp4 : picture, sha256: "s", width: 480, height: 270 }), release() {} }),
 }));
 vi.mock("../work/useTaskArtifacts", () => ({ useTaskArtifacts: () => ({ loading: false, error: null, missingGrants: [] }) }));
 
 let app: App;
 beforeEach(async () => {
-  localStorage.clear(); expired.clear(); vi.useFakeTimers();
+  localStorage.clear(); expired.clear(); loading.clear(); vi.useFakeTimers();
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   HTMLDialogElement.prototype.close = function () { this.open = false; };
@@ -88,7 +92,7 @@ it("groups only successive visuals from one source, only in Chat", () => {
   expect(rows(batch).every(r => r.kind === "shown")).toBe(true);
 });
 
-it("keeps the playing video and selected picture as a large delivery grows at either end, and draws into Chat", async () => {
+it("shows a large delivery's first pictures at once, keeps the playing video and open picture as it grows at either end, and draws into Chat", async () => {
   const task = app.session.state.get().tasks[ids.tDash]!;
   const chat = { ...task, task_id: "review-chat", current_run: null, conversation: true };
   const pictureAt = (n: number) => delivery(n, media(`pic${n}`, "image/png", "draw"), task.task_id);
@@ -99,12 +103,13 @@ it("keeps the playing video and selected picture as a large delivery grows at ei
     previews: { ...s.previews, [task.project_id]: [] } }, chat.task_id, batch, true));
   loaded.length = 0;
   show(<Transcript task={chat} agent="Agent" />);
-  expect(screen.getAllByRole("img")).toHaveLength(1);
+  // Six in view with their words, and none of the other 94 fetched.
+  const tiles = () => screen.getAllByRole("button", { name: /^View picture: / }).map(b => b.getAttribute("aria-label")!.slice("View picture: ".length));
+  expect(tiles()).toEqual([3, 4, 5, 6, 7, 8].map(n => `pic${n}.png`));
+  expect(screen.getAllByText("Here it is now.").length).toBeGreaterThanOrEqual(6);
+  expect(new Set(loaded.filter(Boolean))).toEqual(new Set([3, 4, 5, 6, 7, 8].map(n => `pic${n}`)));
+  expect(screen.getByRole("button", { name: "Show all 100 pictures" })).toBeTruthy();
   expect(screen.getByText("Try this level.")).toBeTruthy();
-  expect(new Set(loaded.filter(Boolean))).toEqual(new Set(["pic3"]));
-  const picker = screen.getByRole<HTMLSelectElement>("combobox", { name: "Choose picture" });
-  expect(picker.options).toHaveLength(100);
-  fireEvent.change(picker, { target: { value: picker.options[99]!.value } });
   fireEvent.click(screen.getByRole("button", { name: "Watch video: clip103.webm" }));
   const player = document.querySelector("video");
   expect(player?.getAttribute("src")).toBe("blob:clip103");
@@ -112,12 +117,55 @@ it("keeps the playing video and selected picture as a large delivery grows at ei
   expect(document.querySelector("video")).toBe(player);
   act(() => app.session.state.set(s => applyTimelinePage(s, chat.task_id, [clipAt(1), pictureAt(2)], false, true)));
   expect(document.querySelector("video")).toBe(player);
-  expect(screen.getByRole("img").getAttribute("src")).toBe("blob:pic102");
-  expect(new Set(loaded.filter(Boolean))).toEqual(new Set(["pic3", "pic102", "clip103"]));
-  fireEvent.click(screen.getByRole("button", { name: "Draw on it" }));
+  expect(tiles()).toEqual([2, 3, 4, 5, 6, 7].map(n => `pic${n}.png`));
+  // From one of them, the viewer reaches every other.
+  fireEvent.click(screen.getByRole("button", { name: "View picture: pic4.png" }));
+  const viewer = screen.getByRole("dialog", { name: "pic4.png" });
+  expect(within(viewer).getByText("3 of 102")).toBeTruthy();
+  const surface = within(viewer).getByRole("group", { name: "Picture zoom" });
+  loading.add("pic3");
+  fireEvent.pointerDown(surface, { pointerId: 1, button: 0, clientX: 50 });
+  fireEvent.pointerUp(surface, { pointerId: 1, button: 0, clientX: 220 });
+  expect(screen.getByRole("dialog", { name: "pic3.png" })).toBe(viewer);
+  expect(within(viewer).getByRole("status", { name: "Loading" })).toBeTruthy();
+  expect(within(viewer).queryByRole("img")).toBeNull();
+  loading.delete("pic3");
+  act(() => app.session.state.set(s => applyTimelinePage(s, chat.task_id, [pictureAt(107)], true)));
+  expect(within(viewer).getByText("2 of 103")).toBeTruthy();
+  expect(within(viewer).getByRole("img").getAttribute("src")).toBe("blob:pic3");
+  expect(document.querySelector("video")).toBe(player);
+  dismiss(viewer);
+  await tick();
+  // Focus is on the picture it ended on.
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "View picture: pic3.png" }));
+  fireEvent.click(screen.getByRole("button", { name: "Draw on it: pic3.png" }));
   await act(() => vi.waitFor(() => expect(app.ui.route()).toMatchObject({ screen: "annotate" })));
-  expect(app.ui.draft(task.project_id, chat.task_id)?.annotationId).toBeTruthy();
+  const id = app.ui.draft(task.project_id, chat.task_id)?.annotationId;
+  expect(annotationStore(app.profile.profileId).get()[id!]!.sources[0]?.artifactId).toBe("pic3");
   expect(app.ui.draft(task.project_id, task.task_id)?.annotationId).toBeUndefined();
+});
+
+it("opens the rest of the pictures in place, and draws from the large view on one the agent asked nothing about", async () => {
+  const task = app.session.state.get().tasks[ids.tDash]!;
+  const items = (n: number) => Array.from({ length: n }, (_, i) => ({ key: `k${i}`, at: AT + i, shown: { ...media(`pic${i}`, "image/png", null), caption: i ? `Version ${i}` : "" } as MediaItem["shown"] }));
+  const many = show(<PictureGrid items={items(9)} taskId={task.task_id} />);
+  expect(screen.getAllByRole("img")).toHaveLength(6);
+  // One without words of its own goes by its file's name.
+  expect(screen.getByText("pic0.png")).toBeTruthy();
+  expect(screen.queryByText("Version 8")).toBeNull();
+  expect(screen.queryByRole("button", { name: /Draw on it/ })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Show all 9 pictures" }));
+  expect(screen.getAllByRole("img")).toHaveLength(9);
+  expect(screen.getByText("Version 8")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: /^Show all/ })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "View picture: pic8.png" }));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "pic8.png" })).getByRole("button", { name: "Draw on it" }));
+  await act(() => vi.waitFor(() => expect(app.ui.route()).toMatchObject({ screen: "annotate" })));
+  many.unmount();
+  // Nobody is asked to tap for one more.
+  show(<PictureGrid items={items(7)} taskId={task.task_id} />);
+  expect(screen.getAllByRole("img")).toHaveLength(7);
+  expect(screen.queryByRole("button", { name: /^Show all/ })).toBeNull();
 });
 
 it("opens zoom from the picture itself without starting a drawing", () => {
@@ -134,6 +182,64 @@ it("opens zoom from the picture itself without starting a drawing", () => {
   dismiss(viewer);
   expect(screen.queryByRole("dialog", { name: "pic.png" })).toBeNull();
   expect(screen.getByRole("button", { name: "Draw on it" })).toBe(draw);
+});
+
+it("saves the picture from the full-screen viewer, waits for the phone, and reports its actual name on the card too", async () => {
+  let finish!: (value: { savedAs: string }) => void;
+  const save = vi.spyOn(app.platform, "saveToPhone").mockImplementation(() => new Promise(resolve => { finish = resolve; }));
+  show(<ShownCard shown={media("pic", "image/png", null)} taskId={ids.tDash} at={AT} />);
+  fireEvent.click(screen.getByRole("button", { name: "View picture: pic.png" }));
+  const dialog = screen.getByRole("dialog", { name: "pic.png" });
+  const button = within(dialog).getByRole<HTMLButtonElement>("button", { name: "Download picture: pic.png" });
+  fireEvent.click(button);
+  expect(button.disabled).toBe(true);
+  fireEvent.click(button);
+  await tick();
+  expect(save).toHaveBeenCalledTimes(1);
+  expect(save.mock.calls[0]![0]).toBe(picture);
+  expect(save.mock.calls[0]![1]).toBe("pic.png");
+  expect(within(dialog).queryByText(/Saved to/)).toBeNull();
+  await act(async () => finish({ savedAs: "Downloads/pic (1).png" }));
+  expect(within(dialog).getByText("Saved to Downloads/pic (1).png")).toBeTruthy();
+  dismiss(dialog);
+  expect(screen.getByText("Saved to Downloads/pic (1).png")).toBeTruthy();
+});
+
+it.each([false, true])("downloads the original MP4 without needing playback (player error: %s)", async failed => {
+  const save = vi.spyOn(app.platform, "saveToPhone").mockRejectedValueOnce("Storage full");
+  show(<ShownCard shown={media("film", "video/mp4", "talk")} taskId={ids.tDash} at={AT} />);
+  if (failed) {
+    fireEvent.click(screen.getByRole("button", { name: "Watch film.mp4" }));
+    const player = document.querySelector("video")!;
+    expect(player.getAttribute("controlslist")).toBe("nodownload");
+    fireEvent.error(player);
+    expect(screen.getByText(/can’t play this video/)).toBeTruthy();
+    expect(screen.queryByRole("button", { name: "Talk over it" })).toBeNull();
+    expect(screen.getByText("Download")).toBeTruthy();
+  }
+  const button = screen.getByRole("button", { name: "Download video: film.mp4" });
+  fireEvent.click(button);
+  await tick();
+  expect(screen.getByText(/Couldn’t save/)).toBeTruthy();
+  expect(screen.queryByText(/Saved to/)).toBeNull();
+  fireEvent.click(button);
+  await tick();
+  expect(save).toHaveBeenCalledTimes(2);
+  expect(save.mock.calls[1]![0]).toBe(mp4);
+  expect(save.mock.calls[1]![1]).toBe("film.mp4");
+  expect(screen.getByText("Saved to Downloads/film.mp4")).toBeTruthy();
+  expect(screen.queryByText(/Couldn’t save/)).toBeNull();
+  if (!failed) expect(document.querySelector("video")).toBeNull();
+});
+
+it("doesn’t suggest Download or Talk over it if playback fails without a phone saver", () => {
+  delete app.platform.saveToPhone;
+  show(<ShownCard shown={media("film", "video/mp4", "talk")} taskId={ids.tDash} at={AT} />);
+  fireEvent.click(screen.getByRole("button", { name: "Watch film.mp4" }));
+  fireEvent.error(document.querySelector("video")!);
+  expect(screen.getByText(/can’t play this video/)).toBeTruthy();
+  expect(screen.queryByText(/download/i)).toBeNull();
+  expect(screen.queryByRole("button", { name: /Talk over it|Download/ })).toBeNull();
 });
 
 it("opens a picture the agent showed in the task's drawing, as its own source", async () => {
@@ -334,4 +440,20 @@ it("keeps the task's pictures and videos newest first, and deletes only what was
   await tick();
   expect(command).toHaveBeenCalledTimes(2);
   expect(document.querySelector(".talk-media__grid")).toBeTruthy();
+});
+
+it("browses individual conversation photos in order, skipping clips and returning to the last card", async () => {
+  const task = app.session.state.get().tasks[ids.tDash]!;
+  const batch = [delivery(70, media("first", "image/png", "draw")), delivery(71, media("movie", "video/webm", "talk")),
+    delivery(72, media("second", "image/png", "draw"))];
+  app.session.state.set(s => applyTimelinePage(s, task.task_id, batch, false));
+  show(<Transcript task={task} agent="Agent" />);
+  fireEvent.click(screen.getByRole("button", { name: "View picture: first.png" }));
+  const viewer = screen.getByRole("dialog", { name: "first.png" });
+  expect(within(viewer).getByText("1 of 2")).toBeTruthy();
+  fireEvent.keyDown(within(viewer).getByRole("heading"), { key: "ArrowRight" });
+  expect(screen.getByRole("dialog", { name: "second.png" })).toBe(viewer);
+  dismiss(viewer);
+  await tick();
+  expect(document.activeElement).toBe(screen.getByRole("button", { name: "View picture: second.png" }));
 });

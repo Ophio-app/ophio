@@ -71,6 +71,8 @@ it("says one item needs attention, and says the Tasks tab's count as one name", 
   cleanup();
 
   shown.limit = null;
+  // What needs the person is kept until the computer's state changes.
+  act(() => app.session.state.set(s => ({ ...s, tasks: { ...s.tasks } })));
   render(<AppProvider app={app}><RouteProvider value={{ tab: "work", route, depth: 0, active: true }}><BottomNav /></RouteProvider></AppProvider>);
   await advance();
   expect(screen.getByRole("button", { name: `Tasks, ${all} need attention` })).toBeTruthy();

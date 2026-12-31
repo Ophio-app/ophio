@@ -17,11 +17,13 @@ mod alerts;
 pub mod api;
 mod app_start;
 mod approval_rule;
+mod ask_files;
 mod asking;
 mod attached;
 pub mod bridge;
 mod calm;
 mod carry_on;
+mod catch_up;
 mod chat_news;
 mod chat_report;
 mod chat_schedules;
@@ -44,6 +46,7 @@ mod diagnostics;
 mod disabled;
 mod drawn;
 mod expiry;
+mod feedback;
 mod findings;
 mod follow_up;
 mod followups;
@@ -52,8 +55,12 @@ mod git;
 mod github;
 mod github_access;
 mod github_after;
+mod github_billing;
 mod github_dupes;
+mod github_evidence;
 mod github_run;
+mod github_runner;
+mod github_stack;
 mod github_together;
 mod github_tools;
 mod github_train;
@@ -70,6 +77,8 @@ pub mod inbox;
 mod launch_recheck;
 mod launchers;
 mod library_workflows;
+mod live_turn;
+mod media;
 mod model_helper_run;
 mod model_helpers;
 mod model_tools;
@@ -81,9 +90,11 @@ mod outside;
 mod outside_metadata;
 mod partial_reply;
 mod plumbing;
+mod pr_notices;
 pub mod preview;
 pub mod preview_forward;
 mod preview_server;
+mod progress;
 mod proposals;
 mod queue_commands;
 mod release_check;
@@ -121,6 +132,7 @@ mod transfers;
 mod turned_from_chat;
 mod usage_limits;
 mod waiting;
+mod wake_retry;
 mod watchdog;
 mod watching;
 mod work_card_binding;
@@ -174,6 +186,9 @@ mod force_stop_tests;
 
 #[cfg(test)]
 mod inbox_tests;
+
+#[cfg(test)]
+mod flush_tests;
 
 #[cfg(test)]
 #[test]

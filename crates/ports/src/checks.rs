@@ -421,11 +421,24 @@ pub fn fit_outcome(mut outcome: RunOutcome, max: usize) -> RunOutcome {
         }
     }
     if limited {
-        outcome
-            .unknowns
-            .push("Some file details or checks exceeded the receipt size limit.".into());
+        outcome.unknowns.push(GAP_RECEIPT_FULL.into());
     }
     outcome
+}
+
+/// An agent's tool never reported how it ended.
+pub const GAP_NO_RESULT: &str = "Some native tools have no recorded result.";
+/// A tool's result was longer than a receipt keeps.
+pub const GAP_LONG_RESULT: &str = "Some native result evidence exceeded the receipt limit.";
+/// There were more files or checks than a receipt holds.
+pub const GAP_RECEIPT_FULL: &str = "Some file details or checks exceeded the receipt size limit.";
+
+/// A note in a run's `unknowns` that says only that the record is
+/// incomplete. It leaves nothing about the work for the person to look at,
+/// so it is shown with the run's details, never as a doubt (`RECORD_GAPS` in
+/// the client puts each in plain words).
+pub fn is_record_gap(note: &str) -> bool {
+    [GAP_NO_RESULT, GAP_LONG_RESULT, GAP_RECEIPT_FULL].contains(&note.trim())
 }
 
 /// Which checks decide the run's verification or its doubts: those after

@@ -33,6 +33,7 @@ import type {
   Project,
   QueueView,
   ReadinessReport,
+  Resumed,
   Run,
   Snapshot,
   TargetControlView,
@@ -115,6 +116,13 @@ export interface HostState {
   control: Record<string, TargetControlView>;
   interventions: InterventionRecord[];
   queues: Record<string, QueueView>;
+  /** Per project whose Next up isn't in `queues` yet, the tasks a message
+   * waited for when this phone last knew. */
+  waitsInNextUp?: Record<string, string[]>;
+  /** Tasks, by their project, that ended needing a word from the person while
+   * this phone was away. Not asked until that Next up has been read: the
+   * answer may wait there. */
+  unreadAnswers?: Record<string, string>;
   libraryRoots: LibraryRoot[];
   /** Latest revision the host reported per `${root}\u0000${path}`; null = deleted. */
   libraryRevisions: Record<string, string | null>;
@@ -321,6 +329,16 @@ export function refreshFromSnapshot(state: HostState, snap: Snapshot, now: numbe
   };
 }
 
+/** The whole snapshot behind a `resume` answer: what changed, with what this
+ * phone kept for the rest. Null when it no longer has something the computer
+ * left out, and only a whole snapshot will do. */
+export function resumedSnapshot(state: HostState, { snapshot, same_tasks, same_runs }: Resumed): Snapshot | null {
+  const tasks = same_tasks.map((id) => state.tasks[id]);
+  const runs = same_runs.map((id) => state.runs[id]);
+  if (tasks.includes(undefined) || runs.includes(undefined)) return null;
+  return { ...snapshot, tasks: [...snapshot.tasks, ...tasks as Task[]], runs: [...snapshot.runs, ...runs as Run[]] };
+}
+
 /** The computer reads older tasks and whole runs on request. One from before
  * that sends every task and run whole in its snapshot, and closes a
  * connection that asks it for them. */
@@ -387,6 +405,22 @@ export function applyTimelinePage(
   return next;
 }
 
+/** Steps read whole after a person opened them, in place of their brief
+ * copies. Steps no longer held are left out. */
+export function applyStepDetails(state: HostState, taskId: string, items: TimelineItem[]): HostState {
+  const timeline = state.timelines[taskId];
+  if (!timeline || !items.length) return state;
+  const whole = new Map(items.map((i) => [i.seq, i]));
+  let changed = false;
+  const next = timeline.items.map((held) => {
+    const read = whole.get(held.seq);
+    if (held.item.kind !== "activity" || held.item.detail_bytes == null || read?.item.kind !== "activity") return held;
+    changed = true;
+    return read;
+  });
+  return changed ? { ...state, timelines: { ...state.timelines, [taskId]: { ...timeline, items: next } } } : state;
+}
+
 /** An agent's message as the person reads it: without the report it ends with for Ophio. */
 function readable(i: TimelineItem): TimelineItem {
   if (i.item.kind !== "agent_message") return i;
@@ -394,7 +428,15 @@ function readable(i: TimelineItem): TimelineItem {
   return text === i.item.text ? i : { ...i, item: { ...i.item, text } };
 }
 
-function mergeTimeline(existing: TimelineItem[], incoming: TimelineItem[]): TimelineItem[] {
+/** A step read whole stays whole when a brief copy of it arrives. */
+function keepDetail(held: TimelineItem | undefined, i: TimelineItem): TimelineItem {
+  if (held?.item.kind !== "activity" || i.item.kind !== "activity" || i.item.detail_bytes == null || held.item.detail == null) return readable(i);
+  const { detail_bytes: _, ...step } = i.item;
+  void _;
+  return { ...i, item: { ...step, detail: held.item.detail } };
+}
+
+export function mergeTimeline(existing: TimelineItem[], incoming: TimelineItem[]): TimelineItem[] {
   if (incoming.length === 0) return existing;
   // Journal appends are already ordered. Copy once and only scan delivery
   // history when a new delivery could change an earlier message.
@@ -410,7 +452,7 @@ function mergeTimeline(existing: TimelineItem[], incoming: TimelineItem[]): Time
   }
   const seen = new Map<number, TimelineItem>();
   for (const i of existing) seen.set(i.seq, i);
-  for (const i of incoming) seen.set(i.seq, readable(i));
+  for (const i of incoming) seen.set(i.seq, keepDetail(seen.get(i.seq), i));
   return applyDeliveries([...seen.values()].sort((a, b) => a.seq - b.seq));
 }
 
@@ -426,6 +468,10 @@ export type ProjectionFrame = { env: EventEnvelope; now: number } | { live: Live
 /** Reduce journal/live effects in wire order, but merge each task's timeline
  * just once. No other event reducer reads timeline items. */
 export function applyReplay(state: HostState, frames: ProjectionFrame[]): HostState {
+  if (frames.length === 1) {
+    const frame = frames[0]!;
+    return "env" in frame ? applyEvent(state, frame.env, frame.now) : applyLive(state, frame.live, frame.now);
+  }
   const pending = new Map<string, TimelineItem[]>();
   const collect = (s: HostState, taskId: string, item: TimelineItem): HostState => {
     const items = pending.get(taskId) ?? [];
@@ -436,7 +482,7 @@ export function applyReplay(state: HostState, frames: ProjectionFrame[]): HostSt
   };
   let next = state;
   for (const frame of frames) next = "env" in frame
-    ? reduceEvent(next, frame.env, frame.now, collect)
+    ? reduceEvent(next, frame.env, frame.now, collect, state)
     : applyLive(next, frame.live, frame.now);
   for (const [taskId, items] of pending) next = appendTimeline(next, taskId, items);
   return next;
@@ -446,8 +492,23 @@ export function applyEvent(state: HostState, env: EventEnvelope, now: number): H
   return reduceEvent(state, env, now, (s, taskId, item) => appendTimeline(s, taskId, [item]));
 }
 
+/** Longer than one transaction takes, and far shorter than any later change. */
+const MAKING_MS = 2_000;
+/** Whether this event is a task's first, not a change to one the phone hadn't
+ * heard of. Both times are the computer's own. */
+const justMade = (task: Task, at: number) => !task.continued_from && at - task.created_at < MAKING_MS;
+
+/** Only the state at the start of a replay has been published. Copy each
+ * growing record on its first write; later events in the same synchronous
+ * batch own that copy. Never edit its rows, which can still be shared. */
+function upsert<T>(original: Record<string, T>, current: Record<string, T>, id: string, row: T): Record<string, T> {
+  if (current === original || id === "__proto__") return { ...current, [id]: row };
+  current[id] = row;
+  return current;
+}
+
 function reduceEvent(state: HostState, env: EventEnvelope, now: number,
-  append: (state: HostState, taskId: string, item: TimelineItem) => HostState): HostState {
+  append: (state: HostState, taskId: string, item: TimelineItem) => HostState, original = state): HostState {
   // The journal is ordered; replays after reconnect may repeat old seqs.
   if (env.seq <= state.journalHead) return state;
   const s: HostState = { ...state, journalHead: env.seq, lastHeardAt: now };
@@ -467,13 +528,17 @@ function reduceEvent(state: HostState, env: EventEnvelope, now: number,
       delete projects[e.project_id];
       return { ...s, projects };
     }
-    case "task_upserted":
-      return { ...s, tasks: { ...s.tasks, [e.task.task_id]: e.task } };
-    case "run_upserted": {
-      let next: HostState = { ...s, runs: { ...s.runs, [e.run.run_id]: e.run } };
-      if (isTerminalRunState(e.run.state)) next = endLiveForRun(next, e.run.run_id, e.run.state);
-      return next;
+    case "task_upserted": {
+      const { task } = e;
+      const made = !s.tasks[task.task_id] && !s.timelines[task.task_id] && justMade(task, env.at);
+      s.tasks = upsert(original.tasks, s.tasks, task.task_id, task);
+      // Everything it will ever hold comes after this event, so its
+      // conversation is whole already and there is no page to ask for.
+      return made ? keepTimeline(s, task.task_id, { items: [], hasMore: false, loaded: true }) : s;
     }
+    case "run_upserted":
+      s.runs = upsert(original.runs, s.runs, e.run.run_id, e.run);
+      return isTerminalRunState(e.run.state) ? endLiveForRun(s, e.run.run_id, e.run.state) : s;
     case "timeline_appended": {
       let next = reconcileLiveText(append(s, e.task_id, e.item), e.task_id, e.item);
       const body = e.item.item;
@@ -482,23 +547,26 @@ function reduceEvent(state: HostState, env: EventEnvelope, now: number,
     }
     case "command_progress": {
       // Newest last, so a bound on old stages drops the least recent.
-      const { [e.command_id]: _earlier, ...others } = s.commandStages;
-      return {
-        ...s,
-        commandStages: { ...others, [e.command_id]: { stage: e.stage, detail: e.detail, at: env.at, result: e.result, error: e.error } },
-      };
+      if (s.commandStages === original.commandStages) s.commandStages = { ...s.commandStages };
+      delete s.commandStages[e.command_id];
+      s.commandStages = upsert(original.commandStages, s.commandStages, e.command_id,
+        { stage: e.stage, detail: e.detail, at: env.at, result: e.result, error: e.error });
+      return s;
     }
     case "approval_upserted":
-      return { ...s, approvals: { ...s.approvals, [e.approval.approval_id]: e.approval } };
+      s.approvals = upsert(original.approvals, s.approvals, e.approval.approval_id, e.approval);
+      return s;
     case "attention_upserted":
-      return { ...s, attention: { ...s.attention, [e.item.attention_id]: e.item } };
+      s.attention = upsert(original.attention, s.attention, e.item.attention_id, e.item);
+      return s;
     case "attention_resolved": {
       const item = s.attention[e.attention_id];
       if (!item) {
         const kept = Object.entries(s.resolvedAttention).slice(1 - MAX_RESOLVED_ATTENTION);
         return { ...s, resolvedAttention: { ...Object.fromEntries(kept), [e.attention_id]: env.at } };
       }
-      return { ...s, attention: { ...s.attention, [e.attention_id]: { ...item, resolved_at: item.resolved_at ?? env.at } } };
+      if (item.resolved_at === null) s.attention = upsert(original.attention, s.attention, e.attention_id, { ...item, resolved_at: env.at });
+      return s;
     }
     case "targets_changed":
       return { ...s, targets: e.targets, control: currentControls(e.targets, s.control) };
@@ -595,9 +663,11 @@ export function applyLive(state: HostState, live: LiveEvent, now: number): HostS
       const key = `${live.run_id}\u0000${live.message_key}`;
       const prev = state.liveText[key];
       const offset = live.text_offset;
-      let value: LiveText = { taskId: live.task_id, runId: live.run_id, key: live.message_key, text: live.text, at: now,
-        ...(offset === undefined ? {} : { offset, bytes: utf8Length(live.text) }) };
-      if (prev) {
+      let value: LiveText;
+      if (!prev) {
+        value = { taskId: live.task_id, runId: live.run_id, key: live.message_key, text: live.text, at: now,
+          ...(offset === undefined ? {} : { offset, bytes: utf8Length(live.text) }) };
+      } else {
         value = { ...prev, at: now };
         if (!prev.interrupted) {
           if (offset === undefined || prev.offset === undefined) {
@@ -682,6 +752,7 @@ export function applyJournalReset(state: HostState, hostHead: number, now: numbe
     journalHead: hostHead,
     timelines,
     queues: {},
+    waitsInNextUp: undefined,
     liveText: {},
     activity: {},
     resolvedAttention: {},
@@ -706,7 +777,8 @@ function clearLiveForRun(state: HostState, runId: string): HostState {
   return { ...state, liveText: Object.fromEntries(entries) };
 }
 
-const utf8Length = (text: string): number => new TextEncoder().encode(text).length;
+const encoder = new TextEncoder();
+const utf8Length = (text: string): number => encoder.encode(text).length;
 
 /** Convert a byte position only at an actual UTF-8 character boundary. */
 function utf8Index(text: string, bytes: number): number | null {
@@ -812,11 +884,15 @@ function computeAttention(s: AttentionInputs): AttentionItem[] {
   }
   // The host normally publishes an approval or waiting item with this state.
   // Older/incomplete projections must still expose the person's next action.
+  const waiting = new Set<string>();
+  for (const item of latest.values()) {
+    if (item.task_id && item.kind !== "completed" && item.kind !== "failure") waiting.add(item.task_id);
+  }
   for (const task of Object.values(s.tasks)) {
     const target = handBackTarget(s, task);
     const run = s.runs[task.current_run ?? ""];
-    if ((!target && (task.state !== "awaiting_decision" || (run && (run.ended_at !== null || isTerminalRunState(run.state))))) || pendingApprovals(s, task.task_id).length ||
-      [...latest.values()].some(a => a.task_id === task.task_id && a.kind !== "completed" && a.kind !== "failure")) continue;
+    if ((!target && (task.state !== "awaiting_decision" || (run && (run.ended_at !== null || isTerminalRunState(run.state)))))
+      || waiting.has(task.task_id) || pendingOf(s.approvals).byTask.has(task.task_id)) continue;
     const attention_id = `waiting:${task.task_id}`;
     latest.set(attention_id, { attention_id, task_id: task.task_id, run_id: task.current_run,
       approval_id: null, kind: "waiting_for_you", title: task.title,
@@ -881,10 +957,29 @@ function runsByTask(runs: HostState["runs"]): Map<string, Run[]> {
   return byTask;
 }
 
-export const projectTasks = (s: HostState, projectId: string): Task[] =>
-  Object.values(s.tasks)
-    .filter((t) => t.project_id === projectId)
-    .sort((a, b) => b.updated_at - a.updated_at);
+/** Chat, Tasks and GitHub can all be mounted at once. Group once when tasks
+ * change, and only sort a project when a screen actually requests its rows. */
+type ProjectRows = { tasks: Task[]; sorted: boolean };
+const projectMemo = new WeakMap<HostState["tasks"], Map<string, ProjectRows>>();
+export function projectTasks(s: HostState, projectId: string): Task[] {
+  let groups = projectMemo.get(s.tasks);
+  if (!groups) {
+    groups = new Map();
+    for (const task of Object.values(s.tasks)) {
+      const group = groups.get(task.project_id);
+      if (group) group.tasks.push(task);
+      else groups.set(task.project_id, { tasks: [task], sorted: false });
+    }
+    projectMemo.set(s.tasks, groups);
+  }
+  const group = groups.get(projectId);
+  if (!group) return [];
+  if (!group.sorted) {
+    group.tasks.sort((a, b) => b.updated_at - a.updated_at);
+    group.sorted = true;
+  }
+  return [...group.tasks];
+}
 
 type PartialRange = { item: TimelineItem; text: string; offset: number; end: number };
 
@@ -1050,6 +1145,15 @@ export function stillFinishing(run: Run): boolean {
     || (run.ended_at !== null && !!run.cleanup_pending && ["completed", "failed", "interrupted"].includes(run.state));
 }
 
+/** What a run started that may still run: other agents helping it, and
+ * commands it left in the background. A server it left up is no helper, so
+ * nothing should call it one. `label` names the only one there is. */
+export interface LeftRunning { left: number; commands: number; label: string | null }
+export function leftRunning(run: Run): LeftRunning {
+  const live = run.children.filter((c) => c.state === "active" || c.state === "unknown");
+  return { left: live.length, commands: live.filter((c) => c.lifetime === "separate_process").length, label: live.length === 1 ? live[0]!.label : null };
+}
+
 /** Tasks the computer reports as running, for every Stop, strip and badge. A
  * known current run's native state takes precedence over the task's older
  * summary, so an ended run never keeps a stale badge alive, unless something
@@ -1066,7 +1170,15 @@ export function isTaskRunning(s: HostState, task: Task): boolean {
     && ["admitted", "dispatching", "working", "awaiting_approval", "awaiting_input", "stopping"].includes(run.state)));
 }
 
-export const runningTasks = (s: HostState): Task[] => Object.values(s.tasks).filter((task) => isTaskRunning(s, task));
+const runningMemo = new WeakMap<HostState["tasks"], { runs: HostState["runs"]; tasks: Task[] }>();
+export function runningTasks(s: HostState): Task[] {
+  let memo = runningMemo.get(s.tasks);
+  if (!memo || memo.runs !== s.runs) {
+    memo = { runs: s.runs, tasks: Object.values(s.tasks).filter((task) => isTaskRunning(s, task)) };
+    runningMemo.set(s.tasks, memo);
+  }
+  return [...memo.tasks];
+}
 
 /** Badges count blockers; results have a separate review list. */
 export const openAttention = (s: HostState): AttentionItem[] => attentionOf(s).filter(a => !isResult(s, a));

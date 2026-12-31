@@ -13,22 +13,22 @@ import { transferPhase, type TransferJob } from "./manager";
 import { Button } from "../../design/Button";
 import { Age } from "../../design/Age";
 import { Notice } from "../../design/Notice";
+import { StatusMark } from "../../design/StatusMark";
 import { bytes } from "../library/model";
 import "./transfers.css";
 import { InlineCode } from "../../design/InlineCode";
-const phaseLabel = {
-  preparing: "Preparing",
-  pending: "Waiting",
-  sending: "Sending",
-  in_progress: "Transferring",
-  verifying: "Verifying bytes",
-  paused: "Paused",
-  completed: "Completed",
-  failed: "Needs attention",
-  unknown: "Outcome unknown",
-  reconciliation_required: "Check on the computer",
-  cancelled: "Cancelled",
-};
+
+const phaseMark = {
+  preparing: { kind: "starting", label: "Preparing" },
+  pending: { kind: "waiting", label: "Waiting" },
+  sending: { kind: "sending", label: "Sending" },
+  in_progress: { kind: "syncing", label: "Transferring" },
+  verifying: { kind: "checking", label: "Verifying bytes" },
+  paused: { kind: "paused", label: "Paused" },
+  completed: { kind: "done", label: "Completed" },
+  failed: { kind: "failed", label: "Needs attention" },
+  cancelled: { kind: "stopped", label: "Cancelled" },
+} as const;
 /** Where the computer may have put an upload, in the computer's own path style. */
 export function publicationPath(p: { root: string; path: string }): string {
   const sep = p.root.includes("\\") && !p.root.includes("/") ? "\\" : "/";
@@ -90,16 +90,19 @@ export function TransferRow({
   const publication = record?.publication ?? job?.publication;
   const published = publication ? publicationPath(publication) : null;
   const cleared = phase === "cancelled" && !!published;
-  // An upload its connection interrupted continues by itself.
-  const status = job?.interrupted
-    ? phase === "paused"
-      ? online
-        ? "Continues shortly"
-        : "Continues when connected"
-      : phase === "preparing" || phase === "sending"
-        ? "Continuing where it stopped"
-        : phaseLabel[phase]
-    : phaseLabel[phase];
+  // Keep uncertain outcomes and automatic retries explicit: they change what to do next.
+  function status() {
+    if (phase === "reconciliation_required") return "Check on the computer";
+    if (phase === "unknown") return "Outcome unknown";
+    if (cleared) return "Cleared after checking";
+    if (complete && record?.shown_in_task) return "Shown in a task";
+    if (job?.interrupted) {
+      if (phase === "paused") return online ? "Continues shortly" : "Continues when connected";
+      if (phase === "preparing" || phase === "sending") return "Continuing where it stopped";
+    }
+    return <StatusMark {...phaseMark[phase]} />;
+  }
+  const state = status();
   return (
     <article className="transfer-row">
       <div className="transfer-row-head">
@@ -107,8 +110,8 @@ export function TransferRow({
         <div>
           <h3>{name}</h3>
           <p className="transfer-meta">
-            {direction === "upload" ? "To computer" : "To this device"} ·{" "}
-            {cleared ? "Cleared after checking" : complete && record?.shown_in_task ? "Shown in a task" : status}
+            {direction === "upload" ? "To computer" : "To this device"}{" "}
+            {typeof state === "string" ? `· ${state}` : state}
           </p>
         </div>
       </div>
@@ -226,7 +229,7 @@ export function TransferRow({
         )}
         {onRetry && (
           <Button icon={RotateCcw} disabled={direction === "download" && !online} onClick={onRetry}>
-            {direction === "upload" ? "Send again…" : "Download again"}
+            {direction === "upload" ? "Review and send again" : "Download again"}
           </Button>
         )}
         {complete && direction === "download" && onSave && (

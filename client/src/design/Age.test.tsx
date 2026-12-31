@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { Profiler } from "react";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { expect, it, vi } from "vitest";
 import { Age, relativeAge } from "./Age";
@@ -39,6 +40,23 @@ it("keeps no ticker while the app is hidden and shows the current age as soon as
   } finally {
     cleanup();
     delete (document as { visibilityState?: unknown }).visibilityState;
+    vi.useRealTimers();
+  }
+});
+
+it("renders an age again only when its words change", () => {
+  vi.useFakeTimers({ now: 10 * 3_600_000 });
+  let renders = 0;
+  try {
+    render(<Profiler id="age" onRender={() => { renders++; }}><Age at={7 * 3_600_000} suffix=" ago" /></Profiler>);
+    act(() => { vi.advanceTimersByTime(1000); });
+    const first = renders;
+    for (let i = 0; i < 30; i++) act(() => { vi.advanceTimersByTime(1000); });
+    expect(renders).toBe(first);
+    act(() => { vi.advanceTimersByTime(3_600_000); });
+    expect(screen.getByText("4 h ago")).toBeTruthy();
+  } finally {
+    cleanup();
     vi.useRealTimers();
   }
 });

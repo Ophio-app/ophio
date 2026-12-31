@@ -283,6 +283,11 @@ pub struct ModelOption {
     /// Suggested for GUI computer-use specialists.
     pub suggested_for_computer_use: bool,
     pub is_default: bool,
+    // Inputs supported by both the model and its installed agent interface.
+    // Empty on older catalogs, where support was not reported.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    #[ts(as = "Option<Vec<String>>", optional)]
+    pub input_modalities: Vec<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub details: Option<ModelDetails>,
@@ -332,4 +337,23 @@ pub struct HarnessCapabilities {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub cancel_queued_message: Option<Availability>,
+}
+
+#[cfg(test)]
+mod model_input_tests {
+    use super::ModelOption;
+    use serde_json::json;
+
+    #[test]
+    fn old_catalogs_do_not_gain_unverified_inputs() {
+        let old = json!({"id":"native", "label":"Native", "suggested_for_computer_use":false, "is_default":true});
+        let mut model: ModelOption = serde_json::from_value(old.clone()).unwrap();
+        assert!(model.input_modalities.is_empty());
+        assert_eq!(serde_json::to_value(&model).unwrap(), old);
+        model.input_modalities = vec!["text".into(), "image".into(), "audio".into()];
+        assert_eq!(
+            serde_json::to_value(&model).unwrap()["input_modalities"],
+            json!(["text", "image", "audio"])
+        );
+    }
 }

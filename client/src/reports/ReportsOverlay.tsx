@@ -122,7 +122,7 @@ export function ReportsOverlay({ computerCrashes = NONE, connected = false }: { 
   const clearCrashes = () => { dismissCrashes(pending); crashes.acknowledge(pending.filter(c => c.side === "phone")); setPhoneCrashes([]); render(n => n + 1); };
   return <>
     {draft && request && <ReportSheet key={draft.id} draft={draft} taskId={request.context.task} requiredExtra={request.extra} onClose={() => reportRequest.set(null)} onSent={() => { if (request.origin.type === "crash") clearCrashes(); request.onSent?.(); }} speech={connected ? (words, onWords, onRecording) => <ReportSpeech words={words} onWords={onWords} onRecording={onRecording} /> : undefined} />}
-    <Sheet open={pending.length > 0 && !request} title={title} onClose={clearCrashes} footer={<><Button variant="primary" onClick={() => openReport({ type: "crash" }, {}, { crashes: pending })}>Send</Button><Button variant="quiet" onClick={clearCrashes}>Not now</Button></>}><p>Send what happened?</p></Sheet>
+    <Sheet open={pending.length > 0 && !request} title={title} onClose={clearCrashes} footer={<><Button variant="primary" onClick={() => openReport({ type: "crash" }, {}, { crashes: pending })}>Review report</Button><Button variant="quiet" onClick={clearCrashes}>Dismiss</Button></>}><p>You can look over a report before anything is sent.</p></Sheet>
     {chip && !request && <aside className="report-chip" aria-label="Screenshot report"><div className="toast">
       <Bug className="toast__icon" aria-hidden />
       <p className="toast__text">Something wrong on this screen?</p>

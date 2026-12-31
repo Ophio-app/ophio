@@ -422,8 +422,11 @@ it("a linked chat whose connector needs setup says it can't reach the computer, 
   expect(card("Alex Chen").getByText(`${PROGRAM_NAME} channels token set discord`).tagName).toBe("CODE");
   expect(card("Alex Chen").getByRole("button", { name: "Copy command" })).toBeTruthy();
   expect(card("Sam Rivers").queryByText("This chat can’t reach the computer")).toBeNull();
-  expect(screen.getByText("Telegram · ready")).toBeTruthy();
-  expect(screen.getByText("Discord · not checked").closest("li")!.textContent).toContain("Needs setup.");
+  const telegram = screen.getByText("Telegram", { selector: "strong" });
+  expect(telegram.querySelector('[data-status="done"]')?.textContent).toBe("ready");
+  const discord = screen.getByText("Discord", { selector: "strong" });
+  expect(discord.querySelector('[data-status="inactive"]')?.textContent).toBe("not checked");
+  expect(discord.closest("li")!.textContent).toContain("Needs setup.");
   expect(screen.queryByText(/Not configured/)).toBeNull();
 
   const host = window.__sim!.host;

@@ -1,0 +1,21 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.summary-text {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s2);
+  overflow-wrap: anywhere;
+}
+.summary-text > p { margin: 0; white-space: pre-line; }
+.summary-text__points {
+  display: grid;
+  gap: var(--s1);
+  margin: 0;
+  padding-inline-start: 1.15em;
+}
+.summary-text__points.is-numbered { padding-inline-start: 0; list-style: none; }
+.summary-text__points > .summary-text__more { list-style: none; color: var(--ink-2); font-size: var(--text-sm); }
+.summary-text__ask { font-weight: 650; }
+.summary-text > button { justify-self: start; }
+.summary-text__links { display: flex; flex-wrap: wrap; gap: var(--s2) var(--s3); }
+.summary-text .summary-text__links > p { margin: 0; }
+.talk-user__text .summary-text__message { display: block; color: inherit; text-decoration: underline; }

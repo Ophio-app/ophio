@@ -69,5 +69,5 @@ it.each(["mark_completed", "mark_failed"] as const)("labels a human %s in Chat, 
   expect(screen.queryByText(task.title)).toBeNull();
   cleanup();
   view(<Receipt route={{ screen: "receipt", taskId }} />);
-  expect(screen.getByText(/Your decision covers this run and its helper unknowns/)).toBeTruthy();
+  expect(screen.getByText(/What you marked covers them too/)).toBeTruthy();
 });

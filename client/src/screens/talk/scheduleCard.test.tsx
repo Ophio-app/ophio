@@ -10,11 +10,13 @@ import { AppProvider, useUi, type App } from "../../app/context";
 import { UiStore } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
+import { seeConversation } from "../../dev/sim/showFull";
 import { HostSession } from "../../host/session";
 import type { Grants, ScheduleAction } from "../../protocol/types";
 import { RouteProvider } from "../../shell/Screen";
 import ScheduleEditor from "../work/ScheduleEditor";
 import { ScheduleDetails } from "../work/Schedules";
+import { resetPath } from "./pathState";
 import Talk from "./Talk";
 
 let app: App;
@@ -23,7 +25,7 @@ const all = { tasks: true, approvals: true, admin: true } as unknown as Grants;
 const tick = async (ms = 300) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
 
 beforeEach(async () => {
-  localStorage.clear(); vi.useFakeTimers();
+  localStorage.clear(); resetPath(); vi.useFakeTimers();
   window.history.replaceState(null, "", "/?cards=1");
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
@@ -62,6 +64,7 @@ async function openChat(chat: string) {
   app.ui.selectTask(ids.pTide, chat);
   render(<AppProvider app={app}><Front /></AppProvider>);
   await tick(600); await tick(600);
+  seeConversation();
 }
 const card = (name: RegExp | string) => screen.getAllByRole("region", { name: /Suggested schedule/ })
   .find((c) => within(c).queryByText(name))!;
@@ -105,6 +108,7 @@ it("says what a suggested schedule is, and sets it up only from the editor's Sav
   // Back in the chat, the card says it is set up and opens it.
   act(() => app.ui.selectTab("talk"));
   await tick(600); await tick(600);
+  seeConversation();
   const done = card("Weekly dependency check");
   expect(within(done).getByText("Set up")).toBeTruthy();
   expect(within(done).queryByRole("button", { name: "Review and save" })).toBeNull();
@@ -144,6 +148,8 @@ it("applies a change with one tap at the revision its agent saw, and a stop only
   act(() => within(retime).getByRole("button", { name: "Change the time" }).click());
   await tick(1500);
   const pause = card("Pause “Project briefing”");
+  // Before the tap it says what pausing would do, not that it is paused.
+  expect(within(pause).getByText(/If you pause it, it doesn’t run until you resume it\./)).toBeTruthy();
   act(() => within(pause).getByRole("button", { name: "Pause" }).click());
   await tick(1500);
   const sent = command.mock.calls.filter((c) => c[0].command === "schedule");

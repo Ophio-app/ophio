@@ -707,6 +707,11 @@ fn open_for(r: &store::Read<'_>, task: &Task) -> store::Result<Option<Kept>> {
         .then_some(kept))
 }
 
+/// Whether `task` is a schedule's run that hasn't settled.
+pub(crate) fn is_open(r: &store::Read<'_>, task: &Task) -> store::Result<bool> {
+    Ok(open_for(r, task)?.is_some())
+}
+
 /// Whether this failure will be the one that pauses its schedule. The run is
 /// still open while the digest captures its final result, so count the failure
 /// that is about to settle.

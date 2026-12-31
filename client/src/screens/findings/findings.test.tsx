@@ -74,11 +74,14 @@ it("lists FINDINGS.md, open first, and fixes one finding at a time", async () =>
   expect(section("Set aside").getAllByRole("button").map((b) => b.textContent)).toEqual([
     expect.stringMatching(/^3\. The seed list.*Each button gets an aria-label.*Not a problem/),
   ]);
+  expect(section("Open").getByRole("button", { name: /Confirmed — from reading the code.*Medium/ }).querySelector('[data-status="medium"]')).toBeTruthy();
+  expect(section("Done").getByRole("button").querySelector('[data-status="done"]')).toBeTruthy();
   expect(section("Done").getByRole("button").textContent).toContain("Fixed: frost.ts reads");
   expect(screen.getByRole("button", { name: /^Fix all/ }).textContent).toContain("the open finding, in order, and leaves the set-aside ones");
   fireEvent.click(section("Open").getByRole("button", { name: /^2\./ })); await tick();
   const sheet = within(screen.getByRole("dialog", { name: "2. Deleting a bed leaves its plantings behind" }));
   expect(sheet.getByText(/removeBed drops the bed/)).toBeTruthy();
+  expect(sheet.getByText("Medium").closest(".pill")).toBeTruthy();
   expect(sheet.queryByText(/^Severity:/)).toBeNull();
   fireEvent.click(sheet.getByRole("button", { name: "Fix this one" })); await tick();
   const fix = within(screen.getByRole("dialog", { name: "Fix 2. Deleting a bed leaves its plantings behind" }));
@@ -187,6 +190,26 @@ it("puts Fix all in Next up for later", async () => {
   expect(creates()).toEqual([expect.objectContaining({ prompt: fixAllPrompt(), placement: { mode: "queue", position: null, authorization: "auto_start" } })]);
 });
 
+it("says before the tap that fixing or reviewing resumes a paused Next up, and nothing when it runs", async () => {
+  const said = (button: string) => screen.queryByText(`Next up is paused. “${button}” resumes it, so other tasks waiting there can start too.`);
+  const pause = (paused: boolean) => {
+    const host = window.__sim!.host, queue = host.talk.queue(ids.pGarden);
+    act(() => host.talk.put({ ...queue, paused, revision: queue.revision + 1 }));
+  };
+  await hub();
+  fireEvent.click(screen.getByRole("button", { name: /^Fix all/ })); await tick();
+  expect(said("Add to Next up")).toBeNull();
+  pause(true); await tick();
+  expect(said("Add to Next up")).toBeTruthy();
+  cleanup();
+  await newOne(true);
+  expect(said("Start review")).toBeTruthy();
+  // A fix that asks first leaves it paused, and says that instead.
+  fireEvent.click(within(screen.getByRole("radiogroup", { name: "After the review" })).getByRole("radio", { name: "Ask first" }));
+  expect(said("Start review")).toBeNull();
+  expect(screen.getByText(/Next up is paused, so nothing in it starts until you resume it\./)).toBeTruthy();
+});
+
 it("says when there's no FINDINGS.md yet, and when every box is ticked", async () => {
   const { findings } = await import("../../dev/sim/scenario");
   const saved = findings[ids.pGarden]!;
@@ -278,11 +301,11 @@ function checking(state: TaskState) {
   for (const task of [review, checker]) host.emit({ type: "task_upserted", task });
 }
 
-it("says a second agent is checking the findings, and holds Fix all until it's done unless the person starts anyway", async () => {
+it("says a second agent is checking the findings, and that Fix all is best left until it's done, without stopping the person", async () => {
   checking("working");
   await hub();
   expect(screen.getByText("A second agent is checking the findings")).toBeTruthy();
-  expect(screen.getByRole("button", { name: /^Fix all/ }).textContent).toContain("Waits until the second agent has checked them");
+  expect(screen.getByRole("button", { name: /^Fix all/ }).textContent).toContain("Best once the second agent has checked them");
   fireEvent.click(screen.getByRole("button", { name: /^Fix all/ })); await tick();
   const sheet = within(screen.getByRole("dialog", { name: "Fix all" }));
   expect(sheet.getByText("The findings are still being checked")).toBeTruthy();

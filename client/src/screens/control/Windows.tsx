@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { RecordVideo } from "../feedback/RecordVideo";
 import { useEffect, useState } from "react";
 import { AppWindow, Hand, RefreshCw } from "lucide-react";
 import {
@@ -15,6 +16,7 @@ import { Empty, Section } from "../../design/ListRow";
 import { CapabilityNote, Notice } from "../../design/Notice";
 import { OwnershipStrip } from "../../design/Ownership";
 import { useStore } from "../../state/store";
+import { handBackTarget } from "../../state/handBack";
 import { StateLine } from "../../design/StateLine";
 import { Age } from "../../design/Age";
 import { Sheet } from "../../design/Sheet";
@@ -33,7 +35,7 @@ import { LivePicture } from "./LivePicture";
 import { SafetyActions } from "./SafetyStrip";
 import { ConnectionNote } from "./Feedback";
 import { ownership } from "./ownership";
-import { inputBlocker } from "./readiness";
+import { desktopBlocker, inputBlocker } from "./readiness";
 import "./windows.css";
 import { useWarning } from "../../app/warnings";
 
@@ -47,6 +49,11 @@ export default function Windows({ route }: RouteProps<"windows">) {
     s.targets.find((t) => t.target_id === route.targetId),
   );
   const grants = useHost((s) => s.grants);
+  const task = useHost(s => {
+    const owner = s.control[route.targetId]?.lease?.owner;
+    return owner?.kind === "agent" ? s.tasks[s.runs[owner.run_id]?.task_id ?? ""] : undefined;
+  });
+  const waiting = useHost(s => Object.values(s.tasks).some(t => t.target_id === route.targetId && !!handBackTarget(s, t)));
   const caps = useHost((s) => s.capabilities?.window_actions);
   const hostCaps = useHost((s) => s.capabilities);
   const media = useMedia(target, visible && !!grants?.view);
@@ -192,6 +199,8 @@ export default function Windows({ route }: RouteProps<"windows">) {
       title="Apps and windows"
       subtitle={profile.name}
       className="windows-screen"
+      actions={target && grants?.view && !waiting && !control.view?.private_step && !desktopBlocker(control.view ?? undefined, hostCaps, grants) &&
+        <RecordVideo variant="icon" projectId={task?.project_id} taskId={task?.task_id} />}
       footer={
         target && (
           <div className="control-footer">

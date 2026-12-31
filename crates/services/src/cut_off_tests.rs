@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A chat whose reply was cut off carries on with the person's next message,
 //! once the computer knows nothing the old run started is still running. A
-//! task keeps its review.
+//! task that may still be running, or ended unsure, keeps its review.
 use super::conversation_access::{Backend, allow_ask, create};
 use super::*;
 use protocol::{access::ConversationAccess, capability::Availability};
+
+#[path = "cut_off_task_tests.rs"]
+mod tasks;
 
 /// A cgroup hierarchy the fake run says holds its processes, with the run's
 /// group in it reporting whether anything is still inside.
@@ -833,7 +836,7 @@ async fn a_cut_off_chat_can_still_be_marked_completed() {
 }
 
 #[tokio::test]
-async fn a_task_cut_off_by_a_restart_is_refused_as_before() {
+async fn a_task_cut_off_when_only_ophio_restarted_carries_on_too() {
     let group = Group::new();
     let f = Fixture::new().await;
     *f.harness.controls.run_group.lock().unwrap() = Some(group.dir.clone());
@@ -859,22 +862,106 @@ async fn a_task_cut_off_by_a_restart_is_refused_as_before() {
     let f = stopped(f).await;
     let cut = run_of(&f, old);
     assert_eq!(cut.state, RunState::ReconciliationRequired);
-    assert!(!cut.nothing_running, "only a chat carries on");
+    assert!(cut.nothing_running, "its group is empty");
+    assert!(!cut.holds_writer);
     assert!(reply_notices(&f, old).is_empty());
-    assert_eq!(cut.children[0].state, ChildState::Active);
+    assert_eq!(cut.children[0].state, ChildState::Stopped);
     assert_eq!(open_reviews(&f, task), 1);
+    let headline: Vec<String> = f
+        .hub
+        .read(|r| {
+            (r.list::<AttentionItem>("attention")?.iter())
+                .filter_map(|i| r.get(crate::alerts::HEADLINE, i.attention_id).transpose())
+                .collect()
+        })
+        .unwrap();
+    assert_eq!(headline, ["Ophio restarted and cut this off"]);
 
     let starts = f.harness.specs.lock().unwrap().len();
     let receipt = reply(&f, task, "Keep going").await;
-    assert_eq!(receipt.status, ReceiptStatus::Rejected, "{receipt:?}");
-    let refused = receipt.error.unwrap();
-    assert_eq!(refused.code, ErrorCode::Conflict, "{refused:?}");
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    let spec = next_spec(&f, starts).await;
+    assert_eq!(spec.resume_session.as_deref(), Some("native-1"));
+    assert_eq!(run_of(&f, old).state, RunState::Interrupted);
+    f.close().await;
+}
+
+/// A task that may still be running holds its project from other work until
+/// it is settled, so the
+/// person is asked, once however often Øphio restarts, and answering ends it.
+#[tokio::test]
+async fn a_task_cut_off_by_a_restart_asks_the_person_to_settle_it_once() {
+    let group = Group::new();
+    let f = Fixture::new().await;
+    *f.harness.controls.run_group.lock().unwrap() = Some(group.dir.clone());
+    *f.harness.controls.containment.lock().unwrap() = Some(ports::Containment::Complete);
+    let project = f.project().await;
+    let (task, _) = f
+        .task(
+            project,
+            TaskPlacement::StartNow,
+            &Caller::local_owner(),
+            false,
+        )
+        .await;
+    let old = run_started(&f, task).await;
+    session(&f, old, "native-1").await;
+    let f = stopped(f).await;
     assert_eq!(
-        refused.message,
-        "Task cannot be resumed in its current state"
+        run_of(&f, old).state,
+        RunState::ReconciliationRequired,
+        "the restart cut it off"
     );
-    assert_eq!(f.harness.specs.lock().unwrap().len(), starts);
+    assert_eq!(open_reviews(&f, task), 1, "it says so");
+    assert_eq!(task_of(&f, task).attention_count, 1);
+    // Its title is the task's, which a phone may be told to keep off the lock
+    // screen, so it is never passed off as Ophio's own words.
+    f.hub
+        .read(|r| {
+            for item in r.list::<AttentionItem>("attention")? {
+                let headline = r.get::<String>(crate::alerts::HEADLINE, item.attention_id)?;
+                assert_eq!(headline, None, "{}", item.title);
+            }
+            Ok(())
+        })
+        .unwrap();
+
+    let f = stopped(f).await;
+    assert_eq!(open_reviews(&f, task), 1, "and never twice");
+
+    let receipt = mark(&f, task, Reconciliation::MarkFailed).await;
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    assert_eq!(open_reviews(&f, task), 0);
+    assert_eq!(task_of(&f, task).attention_count, 0);
+    let f = stopped(f).await;
+    assert_eq!(open_reviews(&f, task), 0, "nor once it is settled");
+    f.close().await;
+}
+
+/// A helper Ophio started to work out how a review's app starts is that
+/// review's to tell of, before a restart and after it.
+#[tokio::test]
+async fn a_helper_setting_up_a_reviews_app_asks_nothing_of_its_own_after_a_restart() {
+    let f = Fixture::new().await;
+    let project = f.project().await;
+    let (task, _) = f
+        .task(
+            project,
+            TaskPlacement::StartNow,
+            &Caller::local_owner(),
+            false,
+        )
+        .await;
+    let old = run_started(&f, task).await;
+    f.hub
+        .write(|tx| {
+            let review = serde_json::json!({ "review": TaskId::new(), "run": RunId::new() });
+            tx.put("app_setup", task, &review)
+        })
+        .unwrap();
+    let f = stopped(f).await;
     assert_eq!(run_of(&f, old).state, RunState::ReconciliationRequired);
+    assert_eq!(open_reviews(&f, task), 0);
     f.close().await;
 }
 

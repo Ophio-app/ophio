@@ -207,6 +207,7 @@ fn card_start(project_id: ProjectId, chat: TaskId, run: RunId, index: u32, w: &N
             chat,
             run,
             index,
+            after: None,
             auto: false,
             reviewed: false,
         }),

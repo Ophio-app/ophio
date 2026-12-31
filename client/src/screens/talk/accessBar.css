@@ -86,6 +86,8 @@
 .access.is-open .access__line-chevron {
   transform: rotate(180deg);
 }
+/* In the ⋯ menu's sheet, the words stand over the controls. */
+.access__says { margin: 0; }
 .access__default {
   display: flex;
   align-items: center;
@@ -286,13 +288,4 @@
 }
 @media (prefers-reduced-motion: reduce) {
   .access__line-chevron { transition: none; }
-}
-
-/* Asked for from the line saying what the agent may do: each control is
-   ringed for a moment, so the eye finds them. */
-.access:focus {
-  outline: none;
-}
-.access.is-called :is(.access__pick, .access__net) {
-  box-shadow: var(--focus-ring);
 }

@@ -180,8 +180,10 @@ fn spec() -> RunSpec {
         mode: TaskMode::Ask,
         cwd: std::env::temp_dir(),
         prompt: PromptInput {
+            feedback: None,
             text: "Read the project's notes.".into(),
             images: Vec::new(),
+            media: vec![],
         },
         model: Some("fixture-model".into()),
         effort: Some("medium".into()),
@@ -408,7 +410,9 @@ async fn returns_only_the_bounded_final_plain_answer_after_observed_exit() {
     assert!(text.starts_with("answer λ"));
     assert!(text.len() <= MAX_REPLY_BYTES);
     assert!(MAX_REPLY_BYTES - text.len() < 'λ'.len_utf8());
-    assert!(!text.chars().any(char::is_control));
+    // The agent that asked is told there was more, not left with half of it.
+    assert!(text.ends_with(CUT_REPLY));
+    assert!(!text.chars().any(|c| c.is_control() && c != '\n'));
 }
 
 #[tokio::test]

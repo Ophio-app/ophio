@@ -4,27 +4,42 @@
 // name or folder. A draft stays with the project and task it was typed for.
 
 import { useEffect, useState } from "react";
-import { Check, FolderGit2, FolderPlus, House, ListChecks, MessagesSquare, MonitorSmartphone, Trash2 } from "lucide-react";
+import { Check, FolderGit2, FolderPlus, House, ListChecks, MessagesSquare, MonitorSmartphone, Plus, Trash2 } from "lucide-react";
 import { useApp, useHost, useUi, useLink, shallowEqual } from "../app/context";
 import { Empty, ListRow, Section } from "../design/ListRow";
-import { IconButton } from "../design/Button";
-import { Pill } from "../design/Chip";
+import { Button, IconButton } from "../design/Button";
+import { StatusMark } from "../design/StatusMark";
 import { TextField } from "../design/Field";
 import { Sheet } from "../design/Sheet";
 import { PRODUCT_NAME } from "../brand";
 import { Age } from "../design/Age";
-import { isTaskRunning, openAttention, reviewAttention, tasksMovedAt } from "../state/projection";
+import { isTaskRunning, tasksMovedAt } from "../state/projection";
+import { needsByProject, needsYou, resultsToSee, useNeeds, type NeedsYou } from "../screens/work/needsYou";
+import { attentionGroups } from "../screens/work/attention";
 import type { HostState } from "../state/projection";
 import type { LinkState } from "../host/link";
 import { useComputerEntries, useEveryComputer, type ComputerEntry } from "../app/fleet";
 import { showEveryProject, useEveryProject } from "../app/everyProject";
 import { useRouteTab } from "./Screen";
 import { PathText } from "../design/PathText";
-import type { Project } from "../protocol/types";
+import type { Project, Task } from "../protocol/types";
 import { DeleteOneOff, useDeleteOneOff } from "../screens/work/DeleteOneOff";
 import { useWarning } from "../app/warnings";
 import { useTalkAll } from "../app/talkScope";
+import { NewProject } from "../screens/work/NewProject";
 import ProjectSettingsSheet from "../screens/work/ProjectSheet";
+
+function ProjectMarks({ counts, online, draft }: {
+  counts: ReturnType<typeof projectCounts>[string] | undefined; online: boolean; draft: boolean;
+}) {
+  const { attention, active, queued } = counts ?? { attention: 0, active: 0, queued: 0 };
+  return <>
+    {attention > 0 && <StatusMark kind="attention" count={attention} label={`${attention} ${attention === 1 ? "needs" : "need"} you`} />}
+    {active > 0 && <StatusMark kind="working" count={active} muted={!online} label={`${active} working`} />}
+    {queued > 0 && <StatusMark kind="queued" count={queued} label={`${queued} queued`} />}
+    {draft && <StatusMark kind="draft" label="Draft" />}
+  </>;
+}
 
 /** Each project's tasks working and queued, what needs the person,
  * `unread`: results finished or failed that they haven't looked at yet,
@@ -41,36 +56,29 @@ export function projectCounts(s: HostState) {
     else if (isTaskRunning(s, t)) o.active++;
     o.moved = Math.max(o.moved, moved[t.task_id] ?? 0);
   }
-  const projectOf = (a: { task_id: string | null }) => {
-    const task = a.task_id ? s.tasks[a.task_id] : undefined;
-    return task ? out[task.project_id] : undefined;
-  };
-  for (const a of openAttention(s)) {
-    const project = projectOf(a);
-    if (project) project.attention++;
-  }
-  for (const a of reviewAttention(s)) {
-    const project = projectOf(a);
+  for (const [id, count] of Object.entries(needsByProject(s))) if (out[id]) out[id].attention = count;
+  // By line, as the lists show them.
+  for (const [a] of attentionGroups(resultsToSee(s), s.tasks)) {
+    const project = out[s.tasks[a?.task_id ?? ""]?.project_id ?? ""];
     if (project) project.unread++;
   }
   return out;
 }
 
 const ELSEWHERE_INPUTS = ["attention", "tasks", "approvals", "runs", "control", "targets", "projects"] as const;
-let elsewhereMemo: { inputs: Pick<HostState, (typeof ELSEWHERE_INPUTS)[number]>; current: string | null; count: number } | undefined;
+let elsewhereMemo: { needs: NeedsYou; inputs: Pick<HostState, (typeof ELSEWHERE_INPUTS)[number]>; current: string | null; count: number } | undefined;
 
 /** What waits in projects other than `current`: needs and unread results.
  * The header reads it on every update, words streaming included, so it is
  * counted again only when what it counts changes. */
 export function elsewhere(s: HostState, current: string | null): number {
-  const memo = elsewhereMemo;
-  if (memo && memo.current === current && ELSEWHERE_INPUTS.every((k) => memo.inputs[k] === s[k])) return memo.count;
-  const count = [...openAttention(s), ...reviewAttention(s)].filter((a) => {
-    const task = a.task_id ? s.tasks[a.task_id] : undefined;
-    return task !== undefined && task.project_id !== current && s.projects[task.project_id] !== undefined;
-  }).length;
+  const memo = elsewhereMemo, needs = needsYou(s);
+  if (memo && memo.needs === needs && memo.current === current && ELSEWHERE_INPUTS.every((k) => memo.inputs[k] === s[k])) return memo.count;
+  const other = (task: Task | undefined) => task !== undefined && task.project_id !== current && s.projects[task.project_id] !== undefined;
+  const count = needs.asks.filter((a) => other(a.task)).length
+    + [...needs.requests, ...attentionGroups(resultsToSee(s), s.tasks).flatMap((g) => g[0] ?? [])].filter((a) => other(a.task_id ? s.tasks[a.task_id] : undefined)).length;
   const { attention, tasks, approvals, runs, control, targets, projects } = s;
-  elsewhereMemo = { inputs: { attention, tasks, approvals, runs, control, targets, projects }, current, count };
+  elsewhereMemo = { needs, inputs: { attention, tasks, approvals, runs, control, targets, projects }, current, count };
   return count;
 }
 
@@ -94,28 +102,43 @@ export function matchingProjects(projects: Project[], query: string): Project[] 
 /** Drops from the header as a search field over the list. The field isn't
  * focused on opening, so the keyboard comes up only when it's tapped. */
 export function ProjectSheet({ open, onClose, allowAll = false, conversations = false, onChooseProject }: { open: boolean; onClose: () => void; allowAll?: boolean; conversations?: boolean; onChooseProject?: (project: Project) => void }) {
-  const { profile, all: allComputers } = useApp();
-  // Adding a project replaces the list with the add sheet, which closes both.
-  const [adding, setAdding] = useState(false);
+  const { profile, ui, all: allComputers } = useApp();
+  const [adding, setAdding] = useState<"new" | "existing" | null>(null);
   const [query, setQuery] = useState("");
-  useEffect(() => { if (!open) { setAdding(false); setQuery(""); } }, [open]);
-  if (open && adding) return <ProjectSettingsSheet project={undefined} onClose={() => { setAdding(false); onClose(); }} />;
-  // Counting every project's tasks on each store update is work only an open sheet shows.
-  return (
-    <Sheet open={open} onClose={onClose} title="Projects" subtitle={allComputers && !conversations ? "On every computer" : `On ${profile.name}`} size="drop" closeLabel="Close projects"
-      head={<TextField label="Search projects" hideLabel placeholder="Search projects" type="search" value={query} onChange={setQuery} enterKeyHint="search" />}>
-      {allComputers && !conversations
-        ? <AllProjectList onClose={onClose} onAdd={() => setAdding(true)} query={query} allowAll={allowAll} />
-        : <ProjectList onClose={onClose} onAdd={() => setAdding(true)} query={query} allowAll={allowAll} conversations={conversations} onChooseProject={onChooseProject} />}
+  const every = allComputers && !conversations;
+  useEffect(() => { if (!open) { setAdding(null); setQuery(""); } }, [open]);
+  function closeBoth() { setAdding(null); onClose(); }
+  if (open && adding === "existing") return <ProjectSettingsSheet project={undefined} onClose={closeBoth} />;
+  // Search and New stay within reach even in a long list or with no matches.
+  return <>
+    <Sheet open={open} onClose={onClose} title="Projects" subtitle={every ? "On every computer" : `On ${profile.name}`} size="drop" closeLabel="Close projects"
+      head={<>
+        <TextField label="Search projects" hideLabel className="project-search" placeholder="Search" type="search" value={query} onChange={setQuery} enterKeyHint="search" />
+        <Button className="project-new" variant="primary" size="sm" icon={Plus} aria-label="New project" onClick={() => setAdding("new")}>New</Button>
+      </>}>
+      {every
+        ? <AllProjectList onClose={onClose} query={query} allowAll={allowAll} />
+        : <ProjectList onClose={onClose} query={query} allowAll={allowAll} conversations={conversations} onChooseProject={onChooseProject} />}
     </Sheet>
-  );
+    {open && adding === "new" && <NewProject key={profile.profileId} initialName={query.trim()}
+      onClose={() => setAdding(null)} onExisting={() => setAdding("existing")}
+      onCreated={project => {
+        if (onChooseProject) onChooseProject(project);
+        else if (conversations) ui.selectTalkProject(project.project_id);
+        else {
+          if (every && allowAll) showEveryProject(false);
+          ui.selectProject(project.project_id);
+        }
+        closeBoth();
+      }} />}
+  </>;
 }
 
-function ProjectList({ onClose, onAdd, query, allowAll, conversations, onChooseProject }: { onClose: () => void; onAdd: () => void; query: string; allowAll: boolean; conversations: boolean; onChooseProject?: (project: Project) => void }) {
+function ProjectList({ onClose, query, allowAll, conversations, onChooseProject }: { onClose: () => void; query: string; allowAll: boolean; conversations: boolean; onChooseProject?: (project: Project) => void }) {
   const { profile } = useApp();
   const { ui } = useApp();
   const projects = useHost((s) => Object.values(s.projects), shallowEqual);
-  const counts = useHost(projectCounts, (a, b) => JSON.stringify(a) === JSON.stringify(b));
+  const counts = useNeeds(projectCounts, (a, b) => JSON.stringify(a) === JSON.stringify(b));
   const online = useLink().state === "online";
   const heard = useHost(s => s.lastHeardAt);
   const current = useUi((s) => s.projectId);
@@ -174,10 +197,7 @@ function ProjectList({ onClose, onAdd, query, allowAll, conversations, onChooseP
         selected={p.project_id === current && (!allowAll || !(conversations ? all : todoAll))}
         trailing={
           <span className="row__pills row__pills--counts">
-            {c && c.attention > 0 && <Pill tone="warn">{c.attention} {c.attention === 1 ? "needs" : "need"} you</Pill>}
-            {c && c.active > 0 && <Pill tone={online ? "accent" : "neutral"}>{c.active} working</Pill>}
-            {c && c.queued > 0 && <Pill>{c.queued} queued</Pill>}
-            {hasDraft && <Pill>Draft</Pill>}
+            <ProjectMarks counts={c} online={online} draft={hasDraft} />
             {p.project_id === current && (!allowAll || !(conversations ? all : todoAll)) && <Check className="row__check" aria-label="Current" />}
           </span>
         }
@@ -197,7 +217,7 @@ function ProjectList({ onClose, onAdd, query, allowAll, conversations, onChooseP
       {!projects.length && !searching && (
         <Empty icon={FolderGit2} title={caughtUp ? "No projects yet" : `Waiting for ${profile.name}`}>
           {caughtUp
-            ? "A project is a folder on the computer that agents may work in. Add one below to get started."
+            ? "A project is a folder on the computer that agents may work in. Tap New to get started."
             : "Its projects appear once it answers."}
         </Empty>
       )}
@@ -232,13 +252,6 @@ function ProjectList({ onClose, onAdd, query, allowAll, conversations, onChooseP
       {!searching && <Section>
         <div className="group">
           <ListRow
-            icon={FolderPlus}
-            title="Add project"
-            subtitle="Choose a folder on the computer"
-            chevron
-            onClick={onAdd}
-          />
-          <ListRow
             icon={MonitorSmartphone}
             title="Connections and readiness"
             subtitle="Paired devices, chat links and what’s ready to use"
@@ -267,12 +280,13 @@ interface ComputerProjects {
   caughtUp: boolean;
 }
 const NO_COUNTS: ReturnType<typeof projectCounts> = {};
-const countsMemo = new WeakMap<HostState, ReturnType<typeof projectCounts>>();
+const countsMemo = new WeakMap<HostState, { needs: NeedsYou; counts: ReturnType<typeof projectCounts> }>();
 function projectsOf(entry: ComputerEntry, state: HostState | null, link: LinkState): ComputerProjects {
-  let counts = state ? countsMemo.get(state) : NO_COUNTS;
-  if (state && !counts) { counts = projectCounts(state); countsMemo.set(state, counts); }
+  const needs = state && needsYou(state), had = state && countsMemo.get(state);
+  const counts = !state ? NO_COUNTS : had?.needs === needs ? had!.counts : projectCounts(state);
+  if (state) countsMemo.set(state, { needs: needs!, counts });
   return {
-    entry, projects: state ? Object.values(state.projects) : [], counts: counts ?? NO_COUNTS,
+    entry, projects: state ? Object.values(state.projects) : [], counts,
     online: link.state === "online", reachable: link.state !== "offline" && link.state !== "failed", heard: state?.lastHeardAt ?? null, caughtUp: state?.caughtUp ?? false,
   };
 }
@@ -303,9 +317,9 @@ export function combinedProjects(computers: ComputerProjects[], query: string): 
   };
 }
 
-function AllProjectList({ onClose, onAdd, query, allowAll }: { onClose: () => void; onAdd: () => void; query: string; allowAll: boolean }) {
+function AllProjectList({ onClose, query, allowAll }: { onClose: () => void; query: string; allowAll: boolean }) {
   const app = useApp();
-  const { profile, ui } = app;
+  const { ui } = app;
   const entries = useComputerEntries();
   const computers = useEveryComputer(entries, projectsOf, sameComputerProjects);
   const currentProject = useUi((s) => s.projectId);
@@ -360,10 +374,7 @@ function AllProjectList({ onClose, onAdd, query, allowAll }: { onClose: () => vo
         selected={selected}
         trailing={
           <span className="row__pills row__pills--counts">
-            {c && c.attention > 0 && <Pill tone="warn">{c.attention} {c.attention === 1 ? "needs" : "need"} you</Pill>}
-            {c && c.active > 0 && <Pill tone={at.online ? "accent" : "neutral"}>{c.active} working</Pill>}
-            {c && c.queued > 0 && <Pill>{c.queued} queued</Pill>}
-            {hasDraft && <Pill>Draft</Pill>}
+            <ProjectMarks counts={c} online={at.online} draft={hasDraft} />
             {selected && <Check className="row__check" aria-label="Current" />}
           </span>
         }
@@ -404,11 +415,6 @@ function AllProjectList({ onClose, onAdd, query, allowAll }: { onClose: () => vo
           </div>
         </Section>
       )}
-      {!searching && <Section>
-        <div className="group">
-          <ListRow icon={FolderPlus} title={`Add project on ${profile.name}`} subtitle={`Choose a folder on ${profile.name}`} chevron onClick={onAdd} />
-        </div>
-      </Section>}
     </>
   );
 }

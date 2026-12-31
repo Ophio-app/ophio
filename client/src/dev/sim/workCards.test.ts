@@ -133,17 +133,22 @@ it("tells the chat in one plain line when work from its card ends, as the comput
   expect(notes(host, ids.tCards).slice(earlier)).toEqual([`“${ask.title}” finished.`]);
 });
 
-it("never lets a card's start resume a paused Next up", async () => {
+it("keeps a card's go-ahead in a paused Next up without resuming it, and starts it once the person does", async () => {
   const host = fixture(true);
   const paused = await host.command({ command_id: `cards-${++seq}`, issued_at: Date.now(), expires_at: null,
     expected_revision: host.talk.queue(ids.pTide).revision, body: { command: "queue_pause", project_id: ids.pTide } });
   expect(paused.error ?? null).toBeNull();
   const ask = start(host, 0);
-  const refused = await send(host, { ...ask, placement: { mode: "queue", position: null, authorization: "auto_start" } });
-  expect(refused.error).toMatchObject({ code: "conflict", message: expect.stringMatching(/^Next up is paused/) });
+  const id = made(await send(host, { ...ask, placement: { mode: "queue", position: null, authorization: "auto_start" } }));
+  const item = () => host.talk.queue(ids.pTide).items.find((i) => i.task_id === id)!;
   expect(host.talk.queue(ids.pTide).paused).toBe(true);
-  expect((await send(host, ask)).status).toBe("accepted");
-  expect(host.talk.queue(ids.pTide).paused).toBe(true);
+  expect(item()).toMatchObject({ authorization: "auto_start" });
+  expect(item().state.state).not.toBe("started");
+  const resumed = await host.command({ command_id: `cards-${++seq}`, issued_at: Date.now(), expires_at: null,
+    expected_revision: host.talk.queue(ids.pTide).revision, body: { command: "queue_resume", project_id: ids.pTide } });
+  expect(resumed.error ?? null).toBeNull();
+  expect(item()).toMatchObject({ authorization: "auto_start" });
+  expect(host.host.capabilities.features).toContain("chat_start_waits_v1");
 });
 
 it("keeps the chat a task is turned from, and refuses one that isn't a live chat in its project", async () => {
@@ -218,7 +223,7 @@ it.each(["completed", "interrupted"] as const)("keeps a step in another project'
   expect(second.result?.kind).toBe("task_created");
   const secondId = made(second);
   const item = () => host.talk.queue(ids.pGarden).items.find((i) => i.task_id === secondId)!;
-  expect(item()).toMatchObject({ depends_on: [parent.item_id], state: { state: "blocked", reason: "Waiting for an earlier task" } });
+  expect(item()).toMatchObject({ depends_on: [parent.item_id], state: { state: "blocked", reason: "Waiting for a prerequisite" } });
   const previous = host.tasks.find((t) => t.task_id === firstId)!;
   expect((await send(host, { command: "queue_start", item_id: parent.item_id, task_revision: previous.revision }, host.talk.queue(ids.pNotes).revision)).status).toBe("accepted");
   expect(item().state.state).toBe("blocked");
@@ -228,7 +233,7 @@ it.each(["completed", "interrupted"] as const)("keeps a step in another project'
   expect(firstState()).toBe(end);
   expect(item().state).toMatchObject(end === "completed"
     ? { state: "started" }
-    : { state: "blocked", reason: "An earlier task did not finish successfully" });
+    : { state: "blocked", reason: "A prerequisite did not succeed" });
 });
 
 it("withdraws a foreign successor's go-ahead if its predecessor is removed", async () => {
@@ -240,7 +245,7 @@ it("withdraws a foreign successor's go-ahead if its predecessor is removed", asy
   const second = made(await send(host, { ...step(1), placement: { mode: "queue", position: null, authorization: "auto_start" } }));
   expect((await send(host, { command: "queue_remove", item_id: parent.item_id }, host.talk.queue(ids.pNotes).revision)).status).toBe("accepted");
   expect(host.talk.queue(ids.pGarden).items.find((i) => i.task_id === second)).toMatchObject({
-    authorization: "ask_before_start", state: { state: "blocked", reason: "A task this depends on was removed" },
+    authorization: "ask_before_start", state: { state: "blocked", reason: "A prerequisite was removed" },
   });
 });
 

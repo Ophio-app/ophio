@@ -150,12 +150,12 @@ it("a receipt reads a task the phone does not hold, and its run whole for the re
   act(() => link.answer({ kind: "task", records: { ...records(one), runs: [listed] } }));
   await flush();
   expect(screen.getByText("Older task 1")).toBeTruthy();
-  expect(screen.getByText("No diff was recorded by the agent.", { exact: false })).toBeTruthy();
+  expect(screen.getByText("What changed inside it wasn’t recorded", { exact: false })).toBeTruthy();
   expect(link.asked("run").query).toEqual({ kind: "run", run_id: one.run.run_id });
   const whole = { ...listed, outcome: { ...listed.outcome, changed_files: [{ ...file, diff: { text: "+ rate limit", truncated: false } }] } };
   act(() => link.answer({ kind: "run", run: whole, approvals: [], attention: [] }));
   await flush();
-  expect(screen.getByText("Open the recorded diff", { exact: false })).toBeTruthy();
+  expect(screen.getByText("See what changed", { exact: false })).toBeTruthy();
 });
 
 it("older tasks read stay through a refreshed snapshot, and a stale page does not move the list", () => {
@@ -216,7 +216,7 @@ const note = (seq: number, run_id: string): TimelineItem => ({ seq, at: seq, run
 it("a receipt reads the earlier runs its conversation names", async () => {
   app.session.state.set((s) => applyTaskRecords(s, records(one)));
   view(<Receipt route={{ screen: "receipt", taskId: one.task.task_id }} />, { screen: "receipt", taskId: one.task.task_id });
-  act(() => link.answer({ kind: "task_timeline", items: [note(1, earlier.run_id), note(2, one.run.run_id)], has_more: false }));
+  act(() => link.answer({ kind: "timeline_brief", items: [note(1, earlier.run_id), note(2, one.run.run_id)], has_more: false }));
   await flush();
   // Whole runs are asked for one at a time: the receipt's own run first.
   expect(link.queried("run")).toEqual([{ kind: "run", run_id: one.run.run_id }]);

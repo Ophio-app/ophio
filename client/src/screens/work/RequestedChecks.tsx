@@ -1,6 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
+import { StatusMark } from "../../design/StatusMark";
 import { Section } from "../../design/ListRow";
 import type { CheckResult } from "../../protocol/types";
+
+/** Keep provenance beside the result, not encoded in its colour. */
+export function CheckMark({ status }: { status: CheckResult["status"] }) {
+  switch (status) {
+    case "passed": return <StatusMark kind="done" label="Passed" />;
+    case "failed": return <StatusMark kind="failed" label="Failed" />;
+    case "not_run": return <StatusMark kind="skipped" label="Not run" />;
+    default: return <StatusMark kind="unknown" label="Unknown" />;
+  }
+}
 
 /** Free-form requests are outcomes unless explicitly written or reported as commands. */
 export function RequestedChecks({ requests, checks }: { requests: string[]; checks: CheckResult[] }) {
@@ -14,7 +25,7 @@ export function RequestedChecks({ requests, checks }: { requests: string[]; chec
       return <div className="work-card work-stack" key={i}>
         {command ? <code className="work-command">{text}</code> : <p>{text}</p>}
         <p className="work-caption">{command ? "Requested command" : "Requested outcome"}</p>
-        {matches.length ? matches.map((c, n) => <p key={n}>{c.status === "not_run" ? "Not run" : c.status.charAt(0).toUpperCase() + c.status.slice(1)} · {c.provenance === "observed" ? "Checked on the computer" : "Reported by the agent"}</p>)
+        {matches.length ? matches.map((c, n) => <p key={n}><CheckMark status={c.status} /> {c.provenance === "observed" ? "Checked on the computer" : "Reported by the agent"}</p>)
           : <p className="work-muted">{command ? "No result for this command has been reported." : "No result explicitly matching this request has been reported."}</p>}
       </div>;
     })}

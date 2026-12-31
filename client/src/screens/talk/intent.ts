@@ -16,7 +16,7 @@ import { branchCommand } from "../../app/taskBranch";
 import type { AgentChoice } from "../../app/ui";
 import { awaitingInputBack } from "../../state/handBack";
 import { accessChanges } from "./access";
-import { helpersFinishing, stillFinishing, type HostState } from "../../state/projection";
+import { helpersFinishing, leftRunning, stillFinishing, type HostState, type LeftRunning } from "../../state/projection";
 import { signedOutWords } from "../../app/signInFeature";
 import type {
   Availability,
@@ -61,7 +61,7 @@ type ComposerMode =
   | { mode: "running"; options: IntentOption[] }
   | { mode: "starting" }
   | { mode: "waiting" }
-  /** `cutOff`: a chat whose last reply was cut off, carrying on from it. */
+  /** `cutOff`: a chat or a task whose last turn was cut off, carrying on from it. */
   | { mode: "ended"; options: IntentOption[]; cutOff?: boolean }
   | { mode: "reconcile" }
   | { mode: "archived" };
@@ -94,11 +94,23 @@ export interface WriterHold {
   unresolved: boolean;
   waiting: WriterWait | null;
   helpers: boolean;
+  /** How many of those the computer lists, how many of them are background
+   * commands rather than helpers, and the name of the only one. */
+  left?: number;
+  commands?: number;
+  label?: string | null;
+  /** The holder is the very task this is shown in. Naming it, or offering to
+   * open it, would only point the person at where they already are. */
+  own?: boolean;
+  /** It was cut off and changes nothing now: only what starts by itself in
+   * Next up waits, for the person to continue it. */
+  cutOff?: boolean;
   checkJob?: CheckJob;
 }
 type WriterWait = "approval" | "input_back" | "answer";
 
-export function writerHold(id: RunId | null | undefined, s: Pick<HostState, "runs" | "tasks" | "control" | "checkJobs">): WriterHold | null {
+/** @param viewer the task the hold is shown in, if any. */
+export function writerHold(id: RunId | null | undefined, s: Pick<HostState, "runs" | "tasks" | "control" | "checkJobs">, viewer?: string | null): WriterHold | null {
   if (id == null) return null;
   const run = s.runs[id];
   const task = (run && s.tasks[run.task_id]) || Object.values(s.tasks).find(task => task.checking?.job_id === id) || null;
@@ -109,7 +121,9 @@ export function writerHold(id: RunId | null | undefined, s: Pick<HostState, "run
     : run.state === "awaiting_input" ? "answer"
     : null;
   const checkJob = s.checkJobs?.[id];
-  return { task, unresolved, waiting, helpers: !task?.checking && !!run && helpersFinishing(run), ...(checkJob ? { checkJob } : {}) };
+  const helpers = !task?.checking && !!run && helpersFinishing(run);
+  const own = helpers && !!task && task.task_id === viewer;
+  return { task, unresolved, waiting, helpers, ...(helpers && leftRunning(run)), ...(own && { own }), ...(checkJob ? { checkJob } : {}) };
 }
 
 /** How much of the holder's title a sentence names. */
@@ -117,6 +131,29 @@ export const HOLDER_TITLE = 48;
 const writerHolder = (hold: WriterHold, max = HOLDER_TITLE) => (hold.task ? `“${firstLine(hold.task.title, max)}”` : "Another task");
 /** Short enough that the line beside the composer keeps its ending in two lines. */
 const COMPOSER_HOLDER = 32;
+
+/** What a finished turn left running, and the words that agree with it:
+ * “Build preview” ends, its 2 helpers finish.
+ * @param from the task it belongs to, or null in that task itself. */
+export function leftWords({ left = 0, commands = 0, label }: Partial<LeftRunning>, from: string | null, max = HOLDER_TITLE) {
+  const only = left > 0 && commands === left ? "background command" : commands ? "" : "helper";
+  const one = left === 1 || (from === null && !left);
+  const who = from !== null
+    ? `${left === 1 ? `a ${only}` : `${only || "helper"}s`} from ${from}`
+    : left === 1 && label ? `“${firstLine(label, max)}”`
+    : !left ? "what it started"
+    : only ? `its ${left} ${only}s` : `the ${left} things it left running`;
+  return {
+    who, Who: who[0]!.toUpperCase() + who.slice(1),
+    until: `${who} ${one ? "ends" : only === "helper" ? "finish" : "end"}`,
+    still: `${one ? "is" : "are"} still ${only === "helper" && !one ? "finishing" : "running"}`,
+    they: one ? "it ends" : "they end",
+    stop: one ? "stop it" : "stop them",
+  };
+}
+const leftBy = (hold: WriterHold, max = HOLDER_TITLE) =>
+  leftWords(hold, hold.own ? null : hold.task ? writerHolder(hold, max) : "another task", max);
+
 const WAITS_FOR: Record<WriterWait, string> = { approval: "your approval", input_back: "you to resume it", answer: "your answer" };
 
 /** What the holder is doing now, as a sentence without its full stop. */
@@ -126,7 +163,7 @@ export function writerActivity(hold: WriterHold, project: string): string {
   if (hold.checkJob) return hold.checkJob.state === "uncertain"
     ? "Ophio could not confirm that this project’s checks stopped"
     : "Ophio is running this project’s checks";
-  if (hold.helpers) return `Helpers from ${hold.task ? writerHolder(hold) : "another task"} are still finishing in ${project}`;
+  if (hold.helpers) return `${leftBy(hold).Who} ${leftBy(hold).still} in ${project}`;
   if (hold.task?.conversation && !hold.unresolved) return hold.waiting
     ? `Chat ${writerHolder(hold)} is waiting for ${WAITS_FOR[hold.waiting]}`
     : `Chat ${writerHolder(hold)} is replying in ${project}`;
@@ -139,18 +176,23 @@ export function writerBlockLine(hold: WriterHold, max = COMPOSER_HOLDER): string
   if (hold.task && checkingLabel(hold.task)) return `Waiting for Ophio to finish checking ${holder}`;
   if (hold.checkJob) return "Waiting for Ophio to finish this project’s checks";
   if (hold.unresolved) return `Blocked until you check how ${holder} ended`;
-  if (hold.helpers) return `Blocked until helpers from ${holder} finish`;
+  if (hold.helpers) return `Blocked until ${leftBy(hold, max).until}`;
   if (hold.task?.conversation) return `Wait for chat ${holder} to finish its reply`;
   return hold.waiting ? `Blocked: ${holder} is waiting for ${WAITS_FOR[hold.waiting]}` : `Blocked until ${holder} finishes`;
 }
 
-/** The same line when the message waits in Next up for the hold to end. */
-export function writerQueueLine(hold: WriterHold): string {
+/** The same line when the message waits in Next up for the hold to end.
+ * @param sent it is already there, rather than about to be written. */
+export function writerQueueLine(hold: WriterHold, sent = false): string {
+  const line = queueLine(hold);
+  return sent ? line.replace("Waits in Next up", "Your message waits") : line;
+}
+function queueLine(hold: WriterHold): string {
   const holder = hold.task ? writerHolder(hold, COMPOSER_HOLDER) : "another task";
   if (hold.task && checkingLabel(hold.task)) return `Waits in Next up until Ophio finishes checking ${holder}`;
   if (hold.checkJob) return "Waits in Next up until Ophio finishes this project’s checks";
   if (hold.unresolved) return `Waits in Next up until you check how ${holder} ended`;
-  if (hold.helpers) return `Waits in Next up until helpers from ${holder} finish`;
+  if (hold.helpers) return `Waits in Next up until ${leftBy(hold, COMPOSER_HOLDER).until}`;
   if (hold.task?.conversation) return `Waits in Next up until chat ${holder} finishes its reply`;
   return hold.waiting ? `Waits in Next up: ${holder} is waiting for ${WAITS_FOR[hold.waiting]}` : `Waits in Next up until ${holder} finishes`;
 }
@@ -163,7 +205,7 @@ export function writerHoldText(hold: WriterHold, project: string): string {
     ? `${writerHolder(hold)} ended without a known result, so nothing else can change files in ${project} until you check what happened.`
     : hold.waiting
       ? `${writerActivity(hold, project)}. It is changing files in ${project}, so this can’t start until it finishes.`
-      : `${writerActivity(hold, project)}, so this can’t start until ${hold.helpers ? "they end" : "it finishes"}.`;
+      : `${writerActivity(hold, project)}, so this can’t start until ${hold.helpers ? leftBy(hold).they : "it finishes"}.`;
 }
 
 /** The same hold, for a read-only run that may start beside it. */
@@ -182,9 +224,10 @@ export function writerHoldState(hold: WriterHold): string {
   const holder = hold.task ? writerHolder(hold) : "another task";
   const checking = hold.task && checkingLabel(hold.task);
   if (checking) return `${checking} for ${holder}`;
+  if (hold.cutOff) return `Waiting for you to continue ${holder}`;
   if (hold.checkJob) return "After Ophio finishes this project’s checks";
   if (hold.unresolved) return `Waiting for you to check ${holder}`;
-  if (hold.helpers) return `After helpers from ${holder} finish`;
+  if (hold.helpers) return `After ${leftBy(hold).until}`;
   if (hold.task?.conversation) return `Can start when chat ${holder} finishes its reply`;
   switch (hold.waiting) {
     case "approval": return `Waiting for your approval on ${holder}`;
@@ -198,14 +241,13 @@ export function writerHoldState(hold: WriterHold): string {
 export const CHAT_CARRY_ON_FEATURE = "chat_carry_on_v1";
 
 /**
- * A chat whose last reply was cut off, where the computer has confirmed that
- * the agent and what it started under Øphio have stopped: the person's next
- * message carries on in the same session. Anything that may still run keeps
- * the review.
+ * A chat or a task whose last turn was cut off, where the computer has
+ * confirmed that the agent and what it started under Øphio have stopped: the
+ * person's next message, or their Continue on a task, carries on in the same
+ * session. Anything that may still run keeps the review.
  */
 export function cutOff(task: Task | null, run: Run | null): boolean {
   return !!task && !!run
-    && !!task.conversation
     && task.state === "reconciliation_required"
     && task.current_run === run.run_id
     && run.state === "reconciliation_required"
@@ -213,6 +255,16 @@ export function cutOff(task: Task | null, run: Run | null): boolean {
     && !run.cleanup_pending
     && !run.children.some((c) => c.state === "active" || c.state === "unknown");
 }
+
+/** Whether what was cut off goes on once the person says so. A computer only
+ * confirms it of a task's turn where it can carry one on. */
+export function carriesFromCut(s: Pick<HostState, "runs" | "capabilities">, task: Task): boolean {
+  return cutOff(task, s.runs[task.current_run ?? ""] ?? null)
+    && (!task.conversation || !!s.capabilities?.features.includes(CHAT_CARRY_ON_FEATURE));
+}
+
+/** A task, not a chat, that a restart cut off: Continue carries it on. */
+export const cutOffTask = (task: Task, run: Run | null | undefined): boolean => !task.conversation && cutOff(task, run ?? null);
 
 /**
  * The computer keeps a chat's next message while helpers its last reply
@@ -234,19 +286,48 @@ export function repliesAfterHelpers(task: Task | null, run: Run | null): run is 
 }
 
 /**
+ * An agent that keeps running for its helpers takes a chat's next message at
+ * once, and they go on beside it.
+ */
+export const CHAT_REPLY_BESIDE_FEATURE = "chat_reply_beside_helpers_v1";
+
+/**
+ * Whether the chat's agent, still there for helpers its last reply started,
+ * takes a message now. Which agent, model and effort it has was settled when
+ * it started, so a message that changes one waits: `changes` says so.
+ * @param choice what the message asks for; absent for the chat's own.
+ */
+export function repliesBeside(task: Task | null, run: Run | null, choice?: AgentChoice | null): "now" | "changes" | null {
+  if (!repliesAfterHelpers(task, run) || run.harness !== "claude_code" || !run.children.some((c) => c.state === "active")) return null;
+  const { harness, model, effort } = choice ?? task!;
+  return harness === run.harness && model === run.requested_model && effort === run.requested_effort ? "now" : "changes";
+}
+
+function heldDetail(run: Run, agent: string, beside: ReturnType<typeof repliesBeside>): string {
+  if (beside === "now") return `${agent} replies now. What its last reply started keeps running.`;
+  const left = leftRunning(run);
+  const words = left.left ? leftWords(left, null) : null;
+  const [what, until] = words ? [`${words.Who} ${words.still}`, words.they]
+    : helpersFinishing(run) ? ["Helpers the last reply started are still running", "they end"]
+    : ["Something the last reply started is still running", "it ends"];
+  return `${what}. ${beside === "changes" ? "A different agent, model or effort needs a fresh start, so your" : "Your"} message is held until ${until}, then ${agent} replies.`;
+}
+
+/**
  * @param destination a different agent chosen for the chat's next reply.
  *   Null means that agent is no longer reported by the computer.
  * @param replyHeld the computer advertises {@link CHAT_REPLY_HELD_FEATURE}.
+ * @param beside {@link repliesBeside}, on a computer that advertises {@link CHAT_REPLY_BESIDE_FEATURE}.
  * @param carryOn the computer advertises {@link CHAT_CARRY_ON_FEATURE}.
  * @param writer the run holding this project's writer, if any. The computer
  *   refuses to start a Work run here until it is released. Ask and Plan runs
  *   only read, so they start beside it.
  */
-export function composerMode(task: Task | null, run: Run | null, harness: HarnessInfo | null, writer: WriterHold | null = null, project = "this project", carryOn = false, destination?: HarnessInfo | null, replyHeld = false): ComposerMode {
+export function composerMode(task: Task | null, run: Run | null, harness: HarnessInfo | null, writer: WriterHold | null = null, project = "this project", carryOn = false, destination?: HarnessInfo | null, replyHeld = false, beside: ReturnType<typeof repliesBeside> = null): ComposerMode {
   if (!task) return { mode: "new" };
-  // A cut-off chat is replied to like an ended one. Writing settles the
-  // cut-off reply, and with it the hold that reply kept on the project.
-  const cut = carryOn && cutOff(task, run);
+  // What was cut off is replied to like what ended. Writing settles the
+  // cut-off turn, and with it any hold a chat's reply kept on the project.
+  const cut = cutOff(task, run) && (carryOn || !task.conversation);
   if (cut && writer?.task?.task_id === task.task_id) writer = null;
   const name = harness?.display_name ?? "The agent";
   const switching = !!task.conversation && destination !== undefined;
@@ -298,7 +379,7 @@ export function composerMode(task: Task | null, run: Run | null, harness: Harnes
         ? writer.unresolved
           ? `Can’t continue yet: ${writerHoldText(writer, project)} Check it first, or put your message in Next up.`
           : writer.helpers
-            ? `Can’t continue yet: ${writerActivity(writer, project)}. Continue once they end, or stop them.`
+            ? `Can’t continue yet: ${writerActivity(writer, project)}. Continue once ${leftBy(writer).they}, or ${leftBy(writer).stop}.`
             : writer.task?.conversation
               ? `Can’t continue yet: ${writerHoldText(writer, project)} Put your message in Next up to continue then.`
               : `Can’t continue yet: ${writerActivity(writer, project)}. Put your message in Next up to continue when it finishes.`
@@ -309,7 +390,7 @@ export function composerMode(task: Task | null, run: Run | null, harness: Harnes
       // here waits for the project, which those helpers still hold. The
       // agent must still be able to start the turn that takes it.
       if (replyHeld && repliesAfterHelpers(task, run))
-        return { mode: "ended", options: [{ intent: { kind: "message", delivery: "next_turn" }, label: "Reply", detail: `${helpersFinishing(run) ? "Helpers the last reply started are still running" : "Something the last reply started is still running"}. Your message is held until ${helpersFinishing(run) ? "they end" : "it ends"}, then ${replyName} replies.`, unavailable: agentStart }] };
+        return { mode: "ended", options: [{ intent: { kind: "message", delivery: "next_turn" }, label: "Reply", detail: heldDetail(run, replyName, beside), unavailable: agentStart }] };
       if (task.conversation)
         return { mode: "ended", ...(cut && { cutOff: true }), options: [{ intent: { kind: "continue" }, label: "Reply", detail: `Goes on with the conversation${cut ? " from where the last reply was cut off" : ""}. ${task.access && accessChanges(task.access) ? `${replyName} may change files where you’ve let it, and run commands there.` : `${replyName} reads but changes nothing.`}${fresh}`, unavailable: start }] };
       // Held only by the project's writer, the message can wait its turn.
@@ -318,8 +399,9 @@ export function composerMode(task: Task | null, run: Run | null, harness: Harnes
         : [];
       return {
         mode: "ended",
+        ...(cut && { cutOff: true }),
         options: [
-          { intent: { kind: "continue" }, label: "Continue this task", detail: `Starts a new run of this task with your message.${fresh}`, unavailable: start },
+          { intent: { kind: "continue" }, label: "Continue this task", detail: `${cut ? "The same agent checks what’s already done, then carries on with your message." : "Starts a new run of this task with your message."}${fresh}`, unavailable: start },
           ...later,
           { intent: { kind: "new_task" }, label: "Start a new task", detail: reads ? `A separate task in this project, in Work mode so it can change files. This one stays in ${reads}.` : "A separate task in this project. This one stays as it is.", unavailable: null },
         ],
@@ -426,6 +508,15 @@ export function agentLabel(harnesses: HarnessInfo[], a: AgentChoice): string {
   if (model) parts.push(modelName(model, h, agent));
   if (a.effort) parts.push(effortLabel(a.effort));
   return parts.join(" · ");
+}
+
+/** Only the model, "Opus 5.5", for a heading; the agent's name when it
+ * reports no model to name. */
+export function modelWords(harnesses: HarnessInfo[], a: AgentChoice): string {
+  const h = harnesses.find((x) => x.kind === a.harness);
+  const agent = h?.display_name ?? a.harness;
+  const model = a.model ?? h?.models.find((m) => m.is_default)?.id;
+  return model ? modelName(model, h, agent) : agent;
 }
 
 interface RunAgent {

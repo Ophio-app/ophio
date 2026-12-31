@@ -14,6 +14,296 @@ async fn add(f: &Fixture, folder: &std::path::Path) -> CommandReceipt {
         .await
 }
 
+fn create(name: &str) -> CommandEnvelope {
+    CommandEnvelope::new(Command::CreateProject { name: name.into() })
+}
+
+async fn creation(f: &Fixture, name: &str) -> Result<CommandResult, ProtocolError> {
+    let receipt = f.hub.submit(&Caller::local_owner(), create(name)).await;
+    if let Some(error) = receipt.error {
+        return Err(error);
+    }
+    settle(&f.hub, receipt.command_id).await;
+    let work = f
+        .hub
+        .read(|r| r.command(receipt.command_id))
+        .unwrap()
+        .unwrap();
+    if let Some(error) = work.error {
+        return Err(error);
+    }
+    assert_eq!(work.stage, CommandStage::Observed);
+    Ok(work.result.unwrap())
+}
+
+#[tokio::test]
+async fn create_project_makes_an_empty_ordinary_project_once_for_a_managing_phone() {
+    let home = tempfile::tempdir().unwrap();
+    let f = Fixture::with(|b| b.home_dir(home.path())).await;
+    assert!(
+        f.hub
+            .capabilities()
+            .await
+            .features
+            .iter()
+            .any(|s| s == "create_project")
+    );
+    let phone = f.device().await;
+    let command = create("First draft 2.0");
+    let receipt = f.hub.submit(&phone, command.clone()).await;
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    assert!(receipt.result.is_none());
+    let duplicate = f.hub.submit(&phone, command.clone()).await;
+    assert_eq!(duplicate.status, ReceiptStatus::Duplicate);
+    settle(&f.hub, command.command_id).await;
+    let status = f
+        .hub
+        .query(
+            &phone,
+            Query::CommandStatus {
+                command_id: command.command_id,
+            },
+        )
+        .await
+        .unwrap();
+    let QueryData::CommandStatus {
+        stage: Some(CommandStage::Observed),
+        result: Some(result),
+        error: None,
+        ..
+    } = status
+    else {
+        panic!("{status:?}")
+    };
+    let CommandResult::ProjectAdded { project_id } = *result else {
+        panic!("{result:?}")
+    };
+    let folder = home.path().join("Projects/First draft 2.0");
+    assert_eq!(std::fs::read_dir(&folder).unwrap().count(), 0);
+    let project: Project = f.hub.read(|r| r.require("project", project_id)).unwrap();
+    assert_eq!(project.name, "First draft 2.0");
+    assert_eq!(
+        Path::new(&project.host_path),
+        ports::library::canonical(&folder).unwrap()
+    );
+    assert!(!project.home && !project.one_off && project.vcs.is_none());
+    let queue: QueueView = f.hub.read(|r| r.require("queue", project_id)).unwrap();
+    // Ready to run: nobody has paused it, so nothing says it is paused.
+    assert!(!queue.paused && queue.pause_reason.is_none());
+    assert!(queue.items.is_empty() && queue.writer.is_none());
+    assert!(f.hub.read(|r| r.list::<Task>("task")).unwrap().is_empty());
+    assert_eq!(
+        f.hub.read(|r| r.list::<Project>("project")).unwrap().len(),
+        2
+    );
+    let mut changed = command.clone();
+    changed.body = create("Other").body;
+    assert_eq!(
+        f.hub.submit(&phone, changed).await.error.unwrap().code,
+        ErrorCode::Conflict
+    );
+    assert!(!home.path().join("Projects/Other").exists());
+    // A stale registration must not cause a deleted project to be recreated.
+    std::fs::remove_dir(&folder).unwrap();
+    assert_eq!(
+        f.hub.submit(&phone, command).await.status,
+        ReceiptStatus::Duplicate
+    );
+    assert_eq!(
+        creation(&f, &project.name).await.unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    assert!(!folder.exists());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn create_project_requires_a_person_manage_permission_and_durable_admission() {
+    let home = tempfile::tempdir().unwrap();
+    let f = Fixture::with(|b| b.home_dir(home.path())).await;
+    let owner = Caller::local_owner();
+    let mut restricted = owner.clone();
+    restricted.grants.admin = false;
+    let denied = f.hub.submit(&restricted, create("Denied")).await;
+    assert_eq!(denied.error.unwrap().code, ErrorCode::PermissionDenied);
+    let internal = f.hub.admit(&owner, create("Automatic")).await;
+    assert_eq!(internal.error.unwrap().code, ErrorCode::PermissionDenied);
+    let mut expired = create("Too late");
+    expired.expires_in_ms = Some(0);
+    assert_eq!(
+        f.hub.submit(&owner, expired).await.error.unwrap().code,
+        ErrorCode::Expired
+    );
+    let command = create("Not admitted");
+    let id = command.command_id;
+    *f.hub.inner.fail_write_if.lock().unwrap() =
+        Some(Box::new(move |r| r.command(id).unwrap().is_some()));
+    assert!(f.hub.submit(&owner, command).await.error.is_some());
+    assert!(!home.path().join("Projects").exists());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn create_project_rechecks_manage_after_admission_before_making_projects() {
+    let home = tempfile::tempdir().unwrap();
+    let f = Fixture::with(|b| b.home_dir(home.path())).await;
+    let phone = f.device().await;
+    let Principal::Device { device_id } = phone.principal else {
+        panic!("expected a phone")
+    };
+    let receipt = f.hub.submit(&phone, create("Revoked")).await;
+    assert_eq!(receipt.status, ReceiptStatus::Accepted);
+    // On this current-thread runtime dispatch cannot begin until we yield.
+    f.hub
+        .write(|tx| {
+            let mut device: crate::identity::Device = tx.read().require("device", device_id)?;
+            device.record.grants.admin = false;
+            tx.put("device", device_id, &device)
+        })
+        .unwrap();
+    settle(&f.hub, receipt.command_id).await;
+    let work = f
+        .hub
+        .read(|r| r.command(receipt.command_id))
+        .unwrap()
+        .unwrap();
+    assert_eq!(work.error.unwrap().code, ErrorCode::PermissionDenied);
+    assert!(!home.path().join("Projects").exists());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn create_project_rejects_nonportable_names_before_making_projects() {
+    let home = tempfile::tempdir().unwrap();
+    let f = Fixture::with(|b| b.home_dir(home.path())).await;
+    for name in [
+        "",
+        " ",
+        " leading",
+        "trailing ",
+        ".",
+        "..",
+        ".git",
+        "../elsewhere",
+        "a/b",
+        r"a\b",
+        r"C:\work",
+        "app:stream",
+        "a?",
+        "a.",
+        "a\0b",
+        "a\nb",
+        "a\u{202e}b",
+        "NUL",
+        "com1.test",
+        "LPT² .txt",
+        &"é".repeat(101),
+    ] {
+        let denied = f.hub.submit(&Caller::local_owner(), create(name)).await;
+        assert_eq!(
+            denied.status,
+            ReceiptStatus::Rejected,
+            "{name:?}: {denied:?}"
+        );
+        assert_eq!(denied.error.unwrap().code, ErrorCode::InvalidRequest);
+    }
+    assert!(!home.path().join("Projects").exists());
+    f.close().await;
+}
+
+#[tokio::test]
+async fn create_project_never_adopts_existing_entries_or_follows_links() {
+    let home = tempfile::tempdir().unwrap();
+    let projects = home.path().join("Projects");
+    let outside = home.path().join("outside");
+    std::fs::create_dir_all(&outside).unwrap();
+    std::fs::create_dir_all(projects.join("Empty")).unwrap();
+    std::fs::write(projects.join("File"), "keep").unwrap();
+    link_folder(&outside, &projects.join("Alias"));
+    let f = Fixture::with(|b| b.home_dir(home.path())).await;
+    for name in ["Empty", "File", "Alias"] {
+        assert_eq!(
+            creation(&f, name).await.unwrap_err().code,
+            ErrorCode::Conflict,
+            "{name}"
+        );
+    }
+    assert_eq!(std::fs::read(projects.join("File")).unwrap(), b"keep");
+    remove_link(&projects.join("Alias"));
+    std::fs::rename(&projects, home.path().join("Moved")).unwrap();
+    link_folder(&outside, &projects);
+    assert_eq!(
+        creation(&f, "New").await.unwrap_err().code,
+        ErrorCode::PathNotAllowed
+    );
+    assert!(!outside.join("New").exists());
+    remove_link(&projects);
+    assert!(
+        f.hub
+            .read(|r| r.list::<Project>("project"))
+            .unwrap()
+            .iter()
+            .all(|p| p.home)
+    );
+    f.close().await;
+}
+
+/// Most Macs and Windows computers open `projects` as `Projects`; elsewhere
+/// they are two folders, and the new one goes in its own.
+#[tokio::test]
+async fn create_project_uses_a_projects_folder_named_in_small_letters() {
+    let home = tempfile::tempdir().unwrap();
+    std::fs::create_dir(home.path().join("projects")).unwrap();
+    let same = home.path().join("Projects").exists();
+    assert!(same || !cfg!(windows));
+    let f = Fixture::with(|b| b.home_dir(home.path())).await;
+    creation(&f, "New").await.unwrap();
+    let name = if same { "projects" } else { "Projects" };
+    assert!(home.path().join(name).join("New").is_dir());
+    let folders: Vec<_> = std::fs::read_dir(home.path())
+        .unwrap()
+        .map(|e| e.unwrap().file_name())
+        .collect();
+    assert_eq!(folders.len(), if same { 1 } else { 2 }, "{folders:?}");
+    let projects = f.hub.read(|r| r.list::<Project>("project")).unwrap();
+    let new = projects.iter().find(|p| !p.home).unwrap();
+    assert!(
+        Path::new(&new.host_path).ends_with(Path::new(name).join("New")),
+        "{}",
+        new.host_path
+    );
+    assert_eq!(
+        creation(&f, "New").await.unwrap_err().code,
+        ErrorCode::Conflict
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn create_project_refuses_private_locations_and_rolls_back_a_failed_registration() {
+    let home = tempfile::tempdir().unwrap();
+    let projects = home.path().join("Projects");
+    std::fs::create_dir(&projects).unwrap();
+    let private = Fixture::with(|b| b.home_dir(home.path()).private_dir(&projects)).await;
+    assert_eq!(
+        creation(&private, "New").await.unwrap_err().code,
+        ErrorCode::PathNotAllowed
+    );
+    assert!(!projects.join("New").exists());
+    private.close().await;
+    let f = Fixture::with(|b| b.home_dir(home.path())).await;
+    *f.hub.inner.fail_write_if.lock().unwrap() = Some(Box::new(|r| {
+        r.list::<Project>("project")
+            .unwrap()
+            .iter()
+            .any(|p| !p.home)
+    }));
+    assert!(creation(&f, "New").await.is_err());
+    assert!(!projects.join("New").exists());
+    assert!(creation(&f, "New").await.is_ok());
+    f.close().await;
+}
+
 #[cfg(target_os = "linux")]
 #[tokio::test]
 async fn cleanup_claim_refuses_overlapping_project_roots_and_aliases() {
@@ -276,6 +566,22 @@ fn a_project_folder_opens_only_where_it_was_added() {
     remove_link(&project);
     std::fs::rename(base.join("moved").join("app"), &project).unwrap();
     open(&project).unwrap();
+}
+/// Ophio's own folder may be under a link, as macOS's `/var` is. A chat's
+/// scratch folder in it may not itself be one.
+#[test]
+fn a_scratch_folder_opens_only_as_the_folder_itself() {
+    let base = tempfile::tempdir().unwrap();
+    std::fs::create_dir_all(base.path().join("real").join("0a1b")).unwrap();
+    std::fs::create_dir(base.path().join("private")).unwrap();
+    link_folder(&base.path().join("real"), &base.path().join("data"));
+    let scratch = base.path().join("data").join("0a1b");
+    let open = || crate::project_folders::open_scratch_root(&scratch).map(|_| ());
+    open().unwrap();
+    std::fs::remove_dir(&scratch).unwrap();
+    assert!(open().is_err());
+    link_folder(&base.path().join("private"), &scratch);
+    assert_eq!(open().unwrap_err().kind(), std::io::ErrorKind::NotFound);
 }
 #[cfg(unix)]
 fn link_folder(target: &Path, link: &Path) {
@@ -587,5 +893,17 @@ async fn home_is_always_there_and_keeps_its_files() {
 async fn no_home_folder_no_home() {
     let f = Fixture::new().await;
     assert_eq!(homes(&f), []);
+    assert!(
+        !f.hub
+            .capabilities()
+            .await
+            .features
+            .iter()
+            .any(|s| s == "create_project")
+    );
+    assert_eq!(
+        creation(&f, "Missing").await.unwrap_err().code,
+        ErrorCode::Unsupported
+    );
     f.close().await;
 }

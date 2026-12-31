@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Short-lived ACP connections for checking or ending Antigravity sign-in.
 
+use super::catalog;
 use containment::{Container, Guard};
 use serde_json::{Value, json};
 use std::{collections::BTreeMap, fs, path::Path, sync::Arc, time::Duration};
@@ -123,6 +124,8 @@ async fn probe_with_timeout(
 pub(crate) struct Found {
     pub status: Status,
     pub session: Option<Value>,
+    /// What this ACP connection accepts beside text in session/prompt.
+    pub takes: catalog::Takes,
     /// Each listed model's id and the `configOptions` agy answered with
     /// once it was chosen in the discovery session.
     pub per_model: Vec<(String, Value)>,
@@ -137,6 +140,7 @@ pub(crate) async fn discover(program: &Path, env: &BTreeMap<String, String>) -> 
         .unwrap_or_else(|error| Found {
             status: Status::Unknown(error),
             session: None,
+            takes: catalog::Takes::default(),
             per_model: Vec::new(),
         })
 }
@@ -207,6 +211,7 @@ async fn run(
             return Ok(Found {
                 status: Status::SignedOut,
                 session: None,
+                takes: catalog::Takes::default(),
                 per_model: Vec::new(),
             });
         }
@@ -299,6 +304,7 @@ async fn converse(
             .map(|_| Found {
                 status: Status::SignedOut,
                 session: None,
+                takes: catalog::Takes::default(),
                 per_model: Vec::new(),
             })
             .ok_or("Antigravity did not confirm sign-out.");
@@ -315,6 +321,7 @@ async fn converse(
         return Ok(Found {
             status: Status::SignedOut,
             session: None,
+            takes: catalog::Takes::default(),
             per_model: Vec::new(),
         });
     }
@@ -348,6 +355,7 @@ async fn converse(
             tier_id: tier("id"),
         },
         session: Some(session.clone()),
+        takes: catalog::Takes::of(&init["agentCapabilities"]),
         per_model,
     })
 }

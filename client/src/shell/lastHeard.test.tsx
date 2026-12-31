@@ -61,17 +61,61 @@ it("says the newer of the two times in the offline notes on the work screens", a
       <ColdStartOffline route={{ screen: "talk" }}><p>Talk</p></ColdStartOffline>
     </RouteProvider>
   </>, { wrapper });
-  await advance();
+  await advance(4000);
   expect(screen.getByText(/Last heard/).textContent).toContain("Last heard 5 h ago");
   expect(screen.getByText(/Last reached/).textContent).toContain("Last reached 5 h ago");
   expect(screen.queryByText(/2 d ago/)).toBeNull();
+});
+
+it("keeps a routine reconnection quiet, then shows a longer interruption even if the computer is still retrying", async () => {
+  const online = () => app.session.link.set({ state: "online", since: Date.now() });
+  const offline = () => app.session.link.set({ state: "offline", since: Date.now(), retryAt: Date.now() + 3000, reason: "No answer." });
+  const retry = () => app.session.link.set({ state: "connecting", attempt: 2 });
+  act(online);
+  render(<ConnectionNote />, { wrapper });
+  const notice = () => screen.queryByText(/Offline|Connecting|Still trying/, { selector: ".notice__title" });
+  act(offline); await advance(20);
+  expect(notice()).toBeNull();
+  act(retry); await advance(25);
+  expect(notice()).toBeNull();
+  act(online); await advance(1500);
+  expect(notice()).toBeNull();
+
+  act(offline); await advance(1000);
+  act(retry); await advance(499);
+  expect(notice()).toBeNull();
+  await advance(1);
+  expect(notice()).toBeTruthy();
+  act(online);
+  expect(notice()).toBeNull();
+});
+
+it("gives the connection a short wait again when the phone returns to the app", async () => {
+  const visibility = vi.spyOn(document, "visibilityState", "get");
+  const show = (value: DocumentVisibilityState) => {
+    visibility.mockReturnValue(value);
+    document.dispatchEvent(new Event("visibilitychange"));
+  };
+  act(() => app.session.link.set({ state: "online", since: Date.now() }));
+  render(<ConnectionNote />, { wrapper });
+  try {
+    act(() => {
+      show("hidden");
+      app.session.link.set({ state: "offline", since: Date.now(), retryAt: null, reason: "No answer." });
+    });
+    await advance(5000);
+    act(() => show("visible"));
+    expect(screen.queryByText("Offline", { selector: ".notice__title" })).toBeNull();
+    await advance(1500);
+    expect(screen.getByText("Offline", { selector: ".notice__title" })).toBeTruthy();
+  } finally { visibility.mockRestore(); }
 });
 
 it("tells the work screens the phone is off Tailscale, not only that the computer is offline", async () => {
   const reason = "This phone isn’t connected to Tailscale. Turn Tailscale on to reach the computer.";
   act(() => { app.session.link.set({ state: "offline", since: Date.now(), reason, retryAt: null, noTailscale: true }); });
   render(<ConnectionNote />, { wrapper });
-  await advance();
+  await advance(1500);
   expect(screen.getByText("Tailscale off")).toBeTruthy();
   expect(screen.getByText(/isn’t connected to Tailscale/).textContent).toContain(`${reason} Last heard 2 d ago.`);
   expect(screen.queryByText(/hasn’t confirmed any newer changes/)).toBeNull();

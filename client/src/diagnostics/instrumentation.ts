@@ -5,6 +5,7 @@ import type { LinkState } from "../host/link";
 import type { CommandOutcome, ErrorCode, NoticeTone } from "../protocol/types";
 import { routePattern, screenOn } from "./routes";
 import { scrub } from "./scrub";
+import { observe } from "./trouble";
 import { trail } from "./trail";
 
 /** A notice shown again within this long of the last time is the same one
@@ -19,25 +20,37 @@ export function recordNotice(key: string, tone: NoticeTone, same = "", now = Dat
   noticed.set(id, now);
   if (noticed.size > 200) noticed.delete(noticed.keys().next().value!);
   trail.record({ type: "notice", key, tone });
+  if (__PERSONAL_BUILD__) observe(log => log.shown(key, tone, same));
 }
 export function followRoutes(ui: UiStore): void {
   let previous = "";
   const changed = () => {
     const route = routePattern(screenOn(ui.get()));
-    if (route !== previous) { previous = route; trail.record({ type: "route", route }); }
+    if (route !== previous) {
+      previous = route; trail.record({ type: "route", route });
+      if (__PERSONAL_BUILD__) observe(log => log.route(ui, route));
+    }
   };
   changed(); ui.subscribe(changed);
 }
 /** Follows a link into the trail: each change of state, not each update of
  * one, and why it went offline, which the state alone doesn't say. */
-export function connectionRecorder(): (link: LinkState) => void {
+export function connectionRecorder(session?: HostSession): (link: LinkState) => void {
   let previous: string | null = null;
   const why = new Map<string, number>();
   return (link) => {
+    if (link.state === "parked") {
+      previous = "parked";
+      if (__PERSONAL_BUILD__ && session) observe(log => log.connection(session, "offline", { intentional: true }));
+      return;
+    }
     const state = link.state === "online" ? link.route ?? "direct"
       : link.state === "connecting" || link.state === "authenticating" ? "reconnecting"
       : link.state === "failed" && link.reason === "not_paired" ? "unpaired" : "offline";
-    if (state !== previous) trail.record({ type: "connection", state });
+    if (state !== previous) {
+      trail.record({ type: "connection", state });
+      if (__PERSONAL_BUILD__ && session) observe(log => log.connection(session, state));
+    }
     previous = state;
     const [code, reason] = link.state === "offline" ? [`link_offline${link.code ? `:${link.code}` : ""}`, link.reason]
       : link.state === "failed" ? [`link_failed:${link.reason}`, link.detail] : [null, null];
@@ -62,11 +75,12 @@ export function instrumentSession(session: HostSession, now: () => number): void
     if (outcomes.get(c.id) === outcome) return;
     outcomes.set(c.id, outcome);
     recordCommand(c, outcome, now(), code);
+    if (__PERSONAL_BUILD__) observe(log => log.request(session, c.body.command, outcome, now() - c.issuedAt, code ?? c.error?.code));
   };
   const alerts = new Set<string>();
   let lastStages = session.state.get().commandStages;
   let lastAttention = session.state.get().attention;
-  const connection = connectionRecorder();
+  const connection = connectionRecorder(session);
   session.link.subscribe(() => connection(session.link.get()));
   session.commands.subscribe(() => {
     for (const c of Object.values(session.commands.get())) {

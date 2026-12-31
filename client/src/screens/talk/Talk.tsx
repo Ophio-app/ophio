@@ -1,26 +1,29 @@
 // SPDX-License-Identifier: Apache-2.0
 import { prefs } from "../../app/prefs";
+import { useSummaryMode } from "../../app/SummaryMode";
 import { useStore } from "../../state/store";
 //
 // Talk: one project's conversations, one at a time, as a chat (D-065). The
 // header says what the agent is doing, the transcript shows what was said
 // and done, and the composer offers only what the computer can honestly do
-// next. Back from a conversation shows the project's conversations, as a
-// messaging app's chats, with the tabs. A task opens here too, from Work,
-// and Back from it goes to Work.
+// next. Back returns to the caller. Without one, a conversation returns to
+// the conversation list and a task returns to Tasks.
 
-import { ArrowDown, Bot, FolderPlus, MessageSquarePlus, Sparkles, Target } from "lucide-react";
-import { useEffect, useRef, useState } from "react";
+import { ArrowDown, Bot, FolderPlus, MessageSquare, MessageSquarePlus, Sparkles, Target } from "lucide-react";
+import { useEffect, useLayoutEffect, useMemo, useRef, useState } from "react";
 import { shallowEqual, useApp, useHost, useLink, useUi } from "../../app/context";
 import { talkProject, talkTask, usePinnedTalkTask } from "../../app/taskOnScreen";
 import { draftKey, type AgentChoice } from "../../app/ui";
 import { useStickToBottom } from "./stickToBottom";
+import { useComposerWanted } from "./chatRequests";
+import { usePathShown } from "./usePathShown";
+import { TalkPosition, useTalkPosition } from "./talkPosition";
 import { ReadinessCheck } from "../work/ReadinessCheck";
 import { Button } from "../../design/Button";
 import { Empty } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
 import type { CatalogKind, Project, Run, Task } from "../../protocol/types";
-import { projectTasks, replyAttention, reviewAttention } from "../../state/projection";
+import { isTaskRunning, pendingApprovals, projectTasks, replyAttention, reviewAttention } from "../../state/projection";
 import { ContextHeader } from "../../shell/ContextHeader";
 import { Screen, useRoute } from "../../shell/Screen";
 import type { RouteProps } from "../types";
@@ -33,7 +36,7 @@ import { CHAT_GOAL_FEATURE, NEW_GOAL } from "./goal";
 import { CONVERSATIONS_FEATURE, NEW_CONVERSATION, startConversation, startWith } from "./conversation";
 import { accessHeld, askAccess, describeAccess, newChatAccess, unheldWords } from "./access";
 import { WORK_CARDS_FEATURE } from "./workCards";
-import { send } from "./send";
+import { send, useSendBusy } from "./send";
 import { LAUNCHERS_FEATURE, type LaunchStart } from "../../app/launchers";
 import { StartFromSheet } from "../launch/StartFrom";
 import { announce } from "../../design/Announcer";
@@ -41,15 +44,29 @@ import { TalkConversations, type ConversationListPosition } from "./Conversation
 import { useTalkAll } from "../../app/talkScope";
 import { canStart, resolveAgent } from "./intent";
 import { kindOf, usualAgent } from "../../app/launchMemory";
+import { OneAtATime, useChatPath, useVisit } from "./OneAtATime";
+import { stepSize } from "./path";
+import { PathBar, PathDone, PathTimeline } from "./PathBar";
+import { dropTurn } from "./pathState";
 import { TalkHeader, TalkPins } from "./TalkHeader";
+import { prNeed } from "../work/attention";
 import { latestRun } from "../work/logic";
 import { runOutcome } from "../work/outcome";
 import { OutcomeCard } from "../work/OutcomeCard";
+import { askKey } from "../work/answering";
+import { setAsideStore } from "../work/setAside";
+import { ownQuestions } from "../work/stand";
+import { askedQuestions } from "../work/questions";
+import { goingFrom } from "./ChatTasks";
+import { pageQuestionsLine, usePageQuestions } from "./pageQuestions";
+import { LinkedText } from "../../app/LinkedText";
+import { StatusMark } from "../../design/StatusMark";
 import { useCarryPlan } from "./carryPlan";
-import { Transcript } from "./Transcript";
+import { InlineApproval, StartingConversation, Transcript } from "./Transcript";
 import { ContinuedHistory } from "./OutsideHistory";
 import { PathText } from "../../design/PathText";
 import { AlertsOffer } from "../../shell/AlertsOffer";
+import { markSeen } from "../../app/putAway";
 import { useViewingTask } from "../../app/viewing";
 import { useScreenSeen } from "../../platform/handled";
 
@@ -65,6 +82,8 @@ export default function Talk(_: RouteProps<"talk">) {
   const startingGoal = useUi((s) => !!pid && s.goalProjectId === pid);
   const goals = useHost((s) => !!s.capabilities?.features.includes(CHAT_GOAL_FEATURE));
   const selected = useUi((s) => (pid ? s.taskByProject[pid] : undefined));
+  const showingList = useUi((s) => s.tab === "talk" && s.taskList);
+  const position = useTalkPosition(showingList ? undefined : selected ?? null);
   // With nothing chosen, Talk opens on a conversation still replying, else on the list.
   const replying = useHost((s) => !!pid && selected === undefined && !!talkTask(s, pid, undefined));
 
@@ -73,18 +92,18 @@ export default function Talk(_: RouteProps<"talk">) {
     return <Screen header={caughtUp ? undefined : <ContextHeader heading />}>{caughtUp ? <NoProjects /> : <div className="talk-loading" aria-busy="true" aria-label="Loading projects"><span /><span /><span /></div>}</Screen>;
   }
   if (list || (startingGoal && !goals && selected === null) || (selected === undefined && (!replying || across) && !conversing)) return <TalkConversations key={across ? "all" : project.project_id} project={project} positions={positions.current} />;
-  return <TalkProject key={project.project_id} project={project} />;
+  return <TalkPosition.Provider value={position}><TalkProject key={project.project_id} project={project} /></TalkPosition.Provider>;
 }
 
 function TalkProject({ project }: { project: Project }) {
   const pid = project.project_id;
   const selected = useUi((s) => s.taskByProject[pid]);
-  const tasks = useHost((s) => projectTasks(s, pid), shallowEqual);
+  const hasQueued = useHost(s => projectTasks(s, pid).some(t => t.state === "accepted"));
   const caughtUp = useHost((s) => s.caughtUp);
   const harnesses = useHost((s) => s.harnesses);
 
   const task = usePinnedTalkTask(pid);
-  useQueue(tasks.some((t) => t.state === "accepted") ? pid : null);
+  useQueue(hasQueued ? pid : null);
   const missing = typeof selected === "string" && !task;
   const arriving = useArrival(missing ? selected : null);
   const run = useHost((s) => task ? latestRun(task, s.runs) ?? null : null);
@@ -93,6 +112,8 @@ function TalkProject({ project }: { project: Project }) {
   const goals = useHost((s) => !!s.capabilities?.features.includes(CHAT_GOAL_FEATURE));
   const goal = goals && conversing && goalProjectId === pid;
   const newChatDraft = goal ? NEW_GOAL : NEW_CONVERSATION;
+  const starting = useSendBusy(pid, conversing ? newChatDraft : null)?.reply;
+  const startingHere = task ? undefined : starting;
   const chosenAgent = useUi((s) => s.drafts[draftKey(pid, conversing ? newChatDraft : null)]?.agent ?? null);
   // A new task starts with the person's usual agent for its kind of work.
   const newKind = useUi((s) => {
@@ -105,7 +126,39 @@ function TalkProject({ project }: { project: Project }) {
   const agent = task ? null : resolveAgent(project, harnesses, chosenAgent ?? usual);
   const harness = harnesses.find((h) => h.kind === (task ? task.harness : agent?.harness)) ?? null;
 
-  const { ref, away, jump, sent } = useStickToBottom(task?.task_id ?? null);
+  const summary = useSummaryMode(task);
+  const pending = useHost(s => summary && task?.current_run && s.grants?.approvals && isTaskRunning(s, task)
+    ? pendingApprovals(s, task.task_id).filter(a => a.run_id === task.current_run) : [], shallowEqual);
+  // A Task reads from its outcome down. A Chat follows its replies, with what
+  // each came to right under it, unless a decision needs the first screen.
+  // Don't wait on history to show a request.
+  const outcome = summary && task && run ? runOutcome(task, run) : null;
+  const priority = outcome && !task?.conversation && (outcome.kind === "needs_you" || outcome.kind === "failed" || outcome.kind === "unfinished" ||
+    outcome.kind === "stopped" || outcome.kind === "cut_off" || outcome.doubts.length > 0);
+  // A Chat that needs something shows only that, one step at a time.
+  const chat = summary && task?.conversation ? task : null;
+  const path = useChatPath(chat);
+  const visit = useVisit(chat?.task_id ?? null, path.steps);
+  const step = visit.order[0], first = path.steps[0];
+  const running = useHost((s) => !!chat && isTaskRunning(s, chat));
+  const written = useUi((s) => {
+    const d = chat ? s.drafts[draftKey(pid, chat.task_id)] : undefined;
+    return !!d && (!!d.text.trim() || !!d.files?.length || !!d.annotationId || !!d.attempt);
+  });
+  const scrolledUp = useRef(false);
+  const { shown: stepping, leave, back } = usePathShown({
+    chatId: chat?.task_id ?? null, keys: useMemo(() => path.steps.map((x) => x.key), [path]), finished: visit.finished, running, busy: scrolledUp.current || written,
+    urgent: first?.kind === "request" && first.task === task ? first.key : null,
+  });
+  // The step on screen stays there while it is open, whatever else comes up.
+  const { keep } = visit;
+  useLayoutEffect(() => keep(stepping ? step : undefined), [keep, stepping, step]);
+  // The menu's Turn into a task opens from the message box.
+  useComposerWanted(stepping && !written ? chat?.task_id : undefined, leave);
+  const lead = summary && task && (!task.conversation || pending.length > 0);
+  const { ref, away, jump, sent } = useStickToBottom(task ? `${task.task_id}:${summary}` : startingHere ? "starting" : null,
+    stepping ? step?.key ?? "done" : lead ? pending[0]?.approval_id ?? `${task.task_id}:${run?.run_id}:${run?.state}` : null, summary);
+  scrolledUp.current = away && !stepping;
   useRepliesRead(task);
 
   if (missing && (!caughtUp || arriving)) {
@@ -120,29 +173,67 @@ function TalkProject({ project }: { project: Project }) {
     );
   }
 
+  // A finished Task can still need review. Lead with the actual answer,
+  // then its warnings and review controls, before any gallery of files.
+  const afterReply = priority && outcome.kind === "done";
+  const result = task && run && <TalkOutcome project={project} task={task} run={run} summary={summary} />;
+  // The person's own message is their answer to whatever was still open.
+  const onSent = () => {
+    if (chat) { dropTurn(chat.task_id); leave(); }
+    sent();
+  };
+  const composer = <Composer project={project} task={task} run={run} harness={harness} agent={agent} conversation={conversing} startingGoal={goal} onSent={onSent} />;
+  if (stepping && chat) return (
+    <Screen
+      className="talk"
+      bodyRef={ref}
+      header={<TalkHeader project={project} task={chat} run={run ?? undefined} agent={agent} goal={goal} plain />}
+      top={<TalkPins task={chat} project={project} goal={goal} onlyNeeds />}
+      footerFlows
+      footer={<div className="talk-foot">
+        {/* Words already written, or a send to settle, stay in reach. */}
+        {written ? composer : <Button variant="quiet" block icon={MessageSquare} onClick={leave}>See the conversation</Button>}
+      </div>}
+    >
+      <PathTimeline chat={chat} run={run} />
+      {step ? <OneAtATime chat={chat} project={project} steps={visit.order} total={visit.total} cleared={visit.cleared} onLater={visit.postpone} onKeep={keep} onWrite={leave} />
+        : <PathDone chat={chat} skipped={path.skipped} />}
+      <HandBack task={chat} />
+    </Screen>
+  );
   return (
     <Screen
       className="talk"
       bodyRef={ref}
-      header={<TalkHeader project={project} task={task ?? undefined} run={run ?? undefined} agent={agent} goal={goal} />}
-      top={<TalkPins task={task ?? undefined} project={project} goal={goal} />}
+      header={<TalkHeader project={project} task={task ?? undefined} run={run ?? undefined} agent={agent} goal={goal} starting={startingHere} />}
+      top={<TalkPins task={task ?? undefined} project={project} goal={goal} starting={!!startingHere} />}
+      footerFlows={pending.length > 0}
       footer={
         <div className="talk-foot">
           {task?.conversation && task.state === "archived"
             ? <ArchivedConversation project={project} />
-            : <Composer project={project} task={task} run={run} harness={harness} agent={agent} conversation={conversing} startingGoal={goal} onSent={sent} />}
+            : <>
+              {chat && <PathBar waiting={path.steps.reduce((n, x) => n + stepSize(x), 0)} skipped={path.skipped} onBack={back} />}
+              {composer}
+            </>}
         </div>
       }
     >
-      {task?.continued_from && <ContinuedHistory from={task.continued_from} />}
+      {pending.map(a => <div key={`${a.approval_id}/${a.requested_at}`} className="talk-request">
+        <InlineApproval approvalId={a.approval_id} runId={a.run_id} agent={harness?.display_name ?? "The agent"} />
+      </div>)}
+      {priority && !afterReply && result}
+      {!summary && task?.continued_from && <ContinuedHistory from={task.continued_from} />}
       {task
-        ? <Transcript task={task} agent={harness?.display_name ?? "The agent"} />
+        ? <Transcript task={task} agent={harness?.display_name ?? "The agent"} summary={summary} focused={!!lead} afterReply={afterReply && result} outcome={task.conversation && result} />
+        : startingHere
+          ? <StartingConversation reply={startingHere} />
         : conversing
           ? <NewConversation project={project} agent={agent} goal={goal} hasAgent={harnesses.some(canStart)} missing={missing} />
           : <NewTask project={project} hasAgent={harnesses.some(canStart)} missing={missing} />}
-      {task && run && <TalkOutcome project={project} task={task} run={run} />}
+      {!priority && !task?.conversation && result}
       {task && <HandBack task={task} />}
-      <AlertsOffer projectId={pid} taskId={task?.task_id ?? null} />
+      {!summary && <AlertsOffer projectId={pid} taskId={task?.task_id ?? null} />}
       {away && task && (
         <div className="talk-jump">
           <button type="button" className="talk-jump__pill" onClick={jump}>
@@ -157,20 +248,55 @@ function TalkProject({ project }: { project: Project }) {
 
 /**
  * What the latest turn came to, under it: what the agent asks or left, new
- * work it found, and archiving once it ended, as on the receipt. Carry on
- * and Try again go to the task at once; answering goes in the message
- * below, and a turn waiting for the person already asks in the conversation.
- * A conversation's reply is just its next message, so only a turn that
- * failed or was stopped says so.
+ * work it found, and archiving once it ended, as on the receipt. Carry on,
+ * Try again and an answer to what it asked go to the task at once.
+ * A conversation's reply is just its next message: one that asks nothing and
+ * leaves nothing open gets a line at most, and only after a turn that did some work.
  */
-function TalkOutcome({ project, task, run }: { project: Project; task: Task; run: Run }) {
+function TalkOutcome({ project, task, run, summary }: { project: Project; task: Task; run: Run; summary: boolean }) {
   const plan = useCarryPlan(task);
   const outcome = runOutcome(task, run);
-  if (!outcome || outcome.kind === "waiting" || task.state === "archived" || task.state === "reconciliation_required") return null;
-  if (task.conversation && outcome.kind !== "failed" && outcome.kind !== "stopped") return null;
+  // Skipped as a step, it stays in the reply and isn't asked again.
+  const skipped = useStore(setAsideStore(), (x) => summary && !!task.conversation && askKey(run) in x);
+  const passedOn = useHost((s) => askedQuestions(run.outcome?.report).length > 0 && !ownQuestions(s, run).length);
+  if (!outcome || outcome.kind === "waiting" || task.state === "archived") return null;
+  if (task.conversation) {
+    if (outcome.kind === "watching" || (outcome.kind === "done" && !outcome.doubts.length)) return <TurnSettled task={task} run={run} />;
+    // Everything it asks came from a task it reports, whose card asks it.
+    if (passedOn || skipped) return null;
+  }
   return (
     <div className="talk-outcome">
-      <OutcomeCard task={task} run={run} project={project} outcome={outcome} plan={plan} writing compact />
+      <OutcomeCard task={task} run={run} project={project} outcome={outcome} plan={summary ? null : plan} writing compact summary={summary} hideShown={summary} />
+    </div>
+  );
+}
+
+/** A reply this quick is its own sign that the turn is over. */
+const LONG_TURN_MS = 60_000;
+
+/**
+ * After a turn that changed files or took a while, and asks nothing: that
+ * it is over and nothing waits for the person, with what the agent left for
+ * later and what it asks about a page. What is still going, or offered next, is said by its own card.
+ */
+function TurnSettled({ task, run }: { task: Task; run: Run }) {
+  const going = useHost((s) => goingFrom(s, task, run).length > 0);
+  const prWaits = useHost((s) => prNeed(s, task.task_id) !== null);
+  const report = run.outcome?.report;
+  const left = report?.remaining ?? [];
+  const onPage = usePageQuestions(task.task_id, run);
+  const worked = onPage > 0 || !!run.outcome?.changed_files.length || (run.ended_at ?? 0) - run.admitted_at >= LONG_TURN_MS;
+  if (task.goal || task.wake || report?.status !== "done" || !worked || run.reported?.length) return null;
+  const offered = report.new_work.length > 0 || prWaits;
+  if (!left.length && !onPage && (going || offered)) return null;
+  return (
+    <div className="talk-settled">
+      <p><StatusMark kind="done" label={onPage ? `Done. ${pageQuestionsLine(onPage)}` : going || offered ? "Done." : "Done. Nothing needed from you."} showLabel /></p>
+      {left.length > 0 && <details className="work-details">
+        <summary>Left for later · {left.length}</summary>
+        <ul className="receipt-outcome__items">{left.map((item, i) => <li key={i}><LinkedText text={item} /></li>)}</ul>
+      </details>}
     </div>
   );
 }
@@ -202,14 +328,13 @@ function useRepliesRead(task: Task | null) {
   const unread = useHost((s) => task ? (task.conversation ? replyAttention(s) : reviewAttention(s)).filter((a) => a.task_id === task.task_id).map((a) => a.attention_id) : [], shallowEqual);
   const sent = useRef(new Set<string>());
   useEffect(() => {
-    if (!active || !seen || !online) return;
+    // One that didn't land is unread again, and is tried again the next time
+    // the chat is opened or the computer connects, not at once.
+    if (!active || !seen || !online) { sent.current.clear(); return; }
     for (const id of unread) {
       if (sent.current.has(id)) continue;
       sent.current.add(id);
-      // Not the person's tap: no tap haptic, and no toast. One that didn't
-      // land is tried again the next time this runs.
-      session.command({ command: "acknowledge_attention", attention_id: id }, { label: "Mark reply read" })
-        .catch(() => { sent.current.delete(id); });
+      markSeen(session, id, "Mark reply read").catch(() => {});
     }
   }, [active, seen, online, unread, session]);
 }
@@ -241,7 +366,7 @@ function NewConversation({ project, agent, hasAgent, missing, goal }: { project:
     const chosenAgent = asked ? resolveAgent(project, harnesses, { ...asked, launchPolicy: undefined }) : agent;
     if (!chosenAgent) return;
     const text = startWith(from.name);
-    void send(app, { projectId: pid, draftTaskId: NEW_CONVERSATION, text, annotationId: null, label: text, build: () => startConversation(pid, text, chosenAgent, { start: from.start, access: held ? access : null }) }, () => {}).then((out) => {
+    void send(app, { projectId: pid, draftTaskId: NEW_CONVERSATION, text, annotationId: null, label: text, previewReply: true, build: () => startConversation(pid, text, chosenAgent, { start: from.start, access: held ? access : null }) }, () => {}).then((out) => {
       if (!out.ok) announce(out.attempt.detail, "assertive");
     });
   };

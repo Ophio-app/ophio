@@ -1,8 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
 //
 // The header's computer menu: the pill names the computer on screen, or All
-// computers, with a dot for how current each is. The menu lists All and
-// every paired computer, each with its own dot and its connection details,
+// computers, with a mark for how current each is. The menu lists All and
+// every paired computer, each with its own mark and connection details,
 // and pairs another.
 
 import { Check, ChevronDown, Info, Plus } from "lucide-react";
@@ -17,7 +17,8 @@ import { Sheet } from "../design/Sheet";
 import type { LinkState } from "../host/link";
 import type { HostState } from "../state/projection";
 import { sharedNames } from "../app/computerName";
-import { freshness, type Freshness } from "./freshness";
+import { connectionKind, freshness, type Freshness } from "./freshness";
+import { StatusMark } from "../design/StatusMark";
 import { StatusSheet } from "./StatusSheet";
 import { toast } from "../design/Toast";
 import "./ComputerMenu.css";
@@ -55,15 +56,14 @@ function OnePill({ entry, onOpen, compact }: { entry: ComputerEntry; onOpen: () 
   const f = useComputerFreshness(entry);
   const { profiles } = useApp();
   const name = entry.profile.name;
-  // A narrow bar with one computer paired keeps the project's name whole:
-  // the dot alone, as before, while there is nothing to tell apart.
-  const dotOnly = compact && f.live && profiles.length < 2;
+  // With only one computer the symbol alone is enough at narrow widths.
+  // Otherwise reserve the rest for its name even while it's catching up.
+  const symbolOnly = compact && profiles.length < 2;
   return (
-    <button type="button" className={`status status--${f.tone} computer-pill${compact ? " computer-pill--compact" : ""}${dotOnly ? " computer-pill--dot" : ""}`} onClick={onOpen} aria-haspopup="dialog"
+    <button type="button" className={`status computer-pill${compact ? " computer-pill--compact" : ""}${symbolOnly ? " computer-pill--symbol" : ""}`} onClick={onOpen} aria-haspopup="dialog"
       aria-label={`${name}: ${f.label}. Choose a computer`}>
-      <span className="status__dot" aria-hidden />
-      {!dotOnly && <bdi className="computer-pill__name">{name}</bdi>}
-      {!f.live && <span className="computer-pill__word">{f.label}</span>}
+      <StatusMark kind={connectionKind(f.label) ?? "failed"} label={f.label} />
+      {!symbolOnly && <bdi className="computer-pill__name">{name}</bdi>}
       <ChevronDown className="computer-pill__chevron" aria-hidden />
     </button>
   );
@@ -72,15 +72,13 @@ function OnePill({ entry, onOpen, compact }: { entry: ComputerEntry; onOpen: () 
 function AllPill({ entries, onOpen, compact }: { entries: ComputerEntry[]; onOpen: () => void; compact: boolean }) {
   const tones = useEveryComputer(entries, toneOf, sameTones, caughtUp);
   const word = allWord(tones);
-  const tone: Tone = tones.some((t) => t.offline) ? "warn" : tones.some((t) => !t.live) ? "neutral" : "ok";
+  const offline = tones.filter(t => t.offline).length;
   return (
-    <button type="button" className={`status status--${tone} computer-pill computer-pill--all${compact ? " computer-pill--compact" : ""}`} onClick={onOpen} aria-haspopup="dialog"
+    <button type="button" className={`status computer-pill computer-pill--all${compact ? " computer-pill--compact" : ""}`} onClick={onOpen} aria-haspopup="dialog"
       aria-label={`All computers${word ? `: ${word}` : ""}. Choose a computer`}>
-      <Dots tones={tones.map((t) => t.tone)} />
-      {/* Beside a word, or in a narrow bar, "All" alone keeps the word
-          whole; a narrow bar with a word lets the dots say All. */}
-      {!(compact && word) && <bdi className="computer-pill__name">{word || compact ? "All" : "All computers"}</bdi>}
-      {word && <span className="computer-pill__word">{word}</span>}
+      {word ? <StatusMark kind={offline ? "offline" : "connecting"} label={word} count={offline || undefined} />
+        : <Dots tones={tones.map((t) => t.tone)} />}
+      <bdi className="computer-pill__name">{word || compact ? "All" : "All computers"}</bdi>
       <ChevronDown className="computer-pill__chevron" aria-hidden />
     </button>
   );
@@ -167,14 +165,16 @@ function MenuBody({ onClose, onDetails }: { onClose: () => void; onDetails: (pro
 function ComputerRow({ entry, selected, distinguish, onChoose }: { entry: ComputerEntry; selected: boolean; distinguish: boolean; onChoose: () => void }) {
   const f = useComputerFreshness(entry);
   const heard = useEveryComputer(useMemo(() => [entry], [entry]), lastHeard, sameNumbers, heardAt)[0] ?? null;
+  const kind = connectionKind(f.label);
+  const showAge = !f.live && heard !== null;
   return (
     <ListRow
-      leading={<span className={`row__icon computer-menu__dot status--${f.tone}`} aria-hidden><span className="status__dot" /></span>}
       title={<bdi>{entry.profile.name}</bdi>}
-      subtitle={<>
-        {f.live ? "Connected" : f.label}
-        {!f.live && heard !== null && <> · Last heard <Age at={heard} suffix=" ago" /></>}
-        {distinguish && <><br /><span className="mono">{entry.profile.addresses.join(", ")}</span></>}
+      meta={kind && <StatusMark kind={kind} label={f.live ? "Connected" : f.label} />}
+      subtitle={(!kind || showAge || distinguish) && <>
+        {!kind && <span className="status__fault">{f.label}</span>}
+        {showAge && <>{!kind && " · "}Last heard <Age at={heard} suffix=" ago" /></>}
+        {distinguish && <>{(!kind || showAge) && <br />}<span className="mono">{entry.profile.addresses.join(", ")}</span></>}
       </>}
       selected={selected}
       trailing={selected && <Check className="row__check" aria-label="Current" />}

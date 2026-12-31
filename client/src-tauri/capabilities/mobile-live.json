@@ -1,0 +1,8 @@
+{
+  "$schema": "../gen/schemas/mobile-schema.json",
+  "identifier": "mobile-live",
+  "description": "Only the packaged main phone interface can operate a Live session. No preview or remote origin has access.",
+  "platforms": ["android", "iOS"],
+  "windows": ["main"],
+  "permissions": ["allow-live-media"]
+}

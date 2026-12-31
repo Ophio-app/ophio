@@ -185,6 +185,7 @@ async fn start(
         read_only: false,
         chat: false,
         check_names: vec![],
+        added: None,
     });
     let spec = RunSpec {
         started_by: ports::RunStarter::Ophio,
@@ -193,8 +194,10 @@ async fn start(
         cwd: review.project.clone(),
         mode,
         prompt: PromptInput {
+            feedback: None,
             text: prompt.into(),
             images: Vec::new(),
+            media: vec![],
         },
         model: None,
         effort: None,

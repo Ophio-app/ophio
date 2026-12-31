@@ -17,8 +17,8 @@ import { stageOf } from "./codes";
 import { chooseFolder, chosenFolder, handoffs, type Handoff } from "./handoffs";
 
 /** How long a person's check that a handoff is Clankerhub's counts, as the
- * receiver allows. */
-export const CHECK_LIFETIME_S = 300;
+ * receiver allows. The rules screen asks again a little before (`CHECK_MINUTES`). */
+const CHECK_LIFETIME_S = 300;
 /** The phone records the check this much earlier than it happened, so a
  * phone clock a little ahead of the computer's isn't refused as a check from
  * the future. It only shortens how long the check counts. */

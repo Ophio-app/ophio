@@ -11,11 +11,14 @@ import { ids } from "../../dev/sim/scenario";
 import { HostSession } from "../../host/session";
 import type { ArtifactMeta, PreviewEndpoint, Query } from "../../protocol/types";
 import { RouteProvider } from "../../shell/Screen";
+import { shownAnnotation } from "../talk/shownAnnotation";
 import Inbox from "./InboxScreen";
 import { PROJECT_SHOWN_FEATURE } from "./useProjectShown";
 
+vi.mock("../talk/shownAnnotation", () => ({ shownAnnotation: vi.fn(async () => "drawing") }));
 vi.mock("./pictures", async (original) => ({
   ...(await original<typeof import("./pictures")>()),
+  acquirePicture: () => ({ promise: Promise.resolve({ blob: new Blob() }), release() {} }),
   usePicture: (id: string | undefined) => ({ picture: id ? { url: `blob:${id}`, sha256: "s", width: 480, height: 270 } : undefined, error: undefined, retry() {} }),
 }));
 
@@ -115,6 +118,35 @@ it("opens zoom directly, then keeps the picture's drawing and deletion actions i
     return { ...s, artifacts };
   }));
   expect(tiles()).toEqual(["View picture: now.png", "ended.png"]);
+});
+
+it("pages through the project's agent pictures and draws on the last picture in its own task", async () => {
+  show();
+  await tick();
+  fireEvent.click(screen.getByRole("button", { name: "View picture: oldest.png" }));
+  const viewer = screen.getByRole("dialog", { name: "oldest.png" });
+  expect(within(viewer).getByText("2 of 2")).toBeTruthy();
+  fireEvent.click(within(viewer).getByRole("button", { name: "Previous picture" }));
+  expect(screen.getByRole("dialog", { name: "now.png" })).toBe(viewer);
+  expect(within(viewer).getByRole("img").getAttribute("src")).toBe("blob:now");
+  fireEvent.click(within(viewer).getByRole("button", { name: /^close/i }));
+  const details = within(screen.getByRole("dialog", { name: "Picture details" }));
+  fireEvent.click(details.getByRole("button", { name: "Delete" }));
+  expect(details.getByRole("button", { name: "Keep" })).toBeTruthy();
+
+  // A pending deletion belongs to the first picture, never the next one.
+  fireEvent.click(details.getByRole("button", { name: "View picture: now.png" }));
+  const reopened = screen.getByRole("dialog", { name: "now.png" });
+  fireEvent.click(within(reopened).getByRole("button", { name: "Next picture" }));
+  expect(within(reopened).getByRole("img").getAttribute("src")).toBe("blob:oldest");
+  act(() => { expect(window.systemBack?.()).toBe(true); });
+  await tick();
+  expect(details.getByRole("button", { name: "All pictures and videos" })).toBe(document.activeElement);
+  expect(details.queryByRole("button", { name: "Keep" })).toBeNull();
+  fireEvent.click(details.getByRole("button", { name: "Draw on it" }));
+  await tick();
+  expect(shownAnnotation).toHaveBeenCalledWith(app.ui, app.profile.profileId, { projectId: ids.pTide, taskId: ENDED },
+    expect.objectContaining({ artifact_id: "oldest" }), expect.any(Blob));
 });
 
 it("plays gallery videos without opening picture zoom", async () => {

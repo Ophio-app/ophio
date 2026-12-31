@@ -82,7 +82,7 @@ export function LiveKeyboard({ targetId, enabled, pasteSupported = true, send, o
   };
   useImperativeHandle(bridge, () => ({ insert: (action) => {
     if (!current.current.enabled) return false;
-    // A repeated tap on "Type it" while the code is still on its way must not
+    // A repeated tap on "Type code" while the code is still on its way must not
     // type the code twice.
     const same = JSON.stringify(action);
     if (inserting.current === same) return true;

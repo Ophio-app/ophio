@@ -6,7 +6,8 @@
 // nothing here runs the game's code, starts an agent or spends model usage.
 // Every state says what happened, what didn't, and what to do next.
 
-import { Check, CircleAlert, Gamepad2, Minus, OctagonX, TriangleAlert, type LucideIcon } from "lucide-react";
+import { StatusMark, type StatusKind } from "../../design/StatusMark";
+import { Check, CircleAlert, Gamepad2, OctagonX, TriangleAlert, type LucideIcon } from "lucide-react";
 import { useEffect, useRef, useState, type ReactNode } from "react";
 import { draftNewTask } from "../../app/github";
 import { shallowEqual, useApp, useHost } from "../../app/context";
@@ -91,7 +92,7 @@ export default function Contribution({ route }: RouteProps<"contribution">) {
 function headingOf(c: Flow, stage: string, computer: string): string {
   if (stage === "progress") return "Getting the source";
   if (stage === "ready") return c.view?.code === "reopened" ? "Back in your project" : "Ready. Nothing has run yet.";
-  if (stage === "canceled") return "Canceled";
+  if (stage === "canceled") return c.view?.interruption_pending ? "Canceling…" : "Canceled";
   if (stage === "reconcile") return "Checking what finished";
   if (stage === "blocked") return (c.refused === "permission" ? denied(computer) : blockerFor(c.refused ?? c.view!.code, { computer, folder: null, started: false })).heading;
   return "Open a game from Clankerhub?";
@@ -214,7 +215,7 @@ function Reach({ c, computer }: { c: Flow; computer: string }) {
 
 function ReviewFoot({ c, handoff, onChoose, leave }: { c: Flow; handoff: Handoff; onChoose: (s: "computer" | "folder") => void; leave: () => void }) {
   const { ui, profiles } = useApp();
-  const until = <p className="contribute-foot__note">Works until {clockTime(expiry(handoff))}</p>;
+  const until = <p className="contribute-foot__note">{handoff.expiresAt === null ? `${APP} keeps it until` : "Works until"} {clockTime(expiry(handoff))}</p>;
   const quiet = <Button variant="quiet" block onClick={leave}>Not now</Button>;
   if (c.sendError === "unknown") return <Foot note={until}><Button variant="primary" block pending={c.pending !== null} onClick={() => void c.review()}>Try again</Button>{quiet}</Foot>;
   if (c.reach.state === "unsupported" && profiles.length > 1)
@@ -312,9 +313,8 @@ function Progress({ c }: { c: Flow }) {
     <ol className="group contribute-steps" aria-label="Steps">
       {steps.map(([label, s]) => (
         <li key={label} className={`contribute-step contribute-step--${s}`}>
-          <span className="contribute-step__mark" aria-hidden>{s === "done" ? <Check strokeWidth={2.6} /> : s === "now" ? <span className="contribute-spinner" /> : null}</span>
+          <StatusMark kind={s === "now" ? "working" : s} label={STEP_TEXT[s]} />
           <span className="contribute-step__label">{label}</span>
-          <span className="contribute-step__state">{STEP_TEXT[s]}</span>
         </li>
       ))}
     </ol>
@@ -330,13 +330,12 @@ function ProgressFoot({ c }: { c: Flow }) {
 // ---- Settled -------------------------------------------------------------------
 
 type Mark = "ok" | "warn" | "none";
-const MARK: Record<Mark, LucideIcon> = { ok: Check, warn: CircleAlert, none: Minus };
+const MARK: Record<Mark, StatusKind> = { ok: "done", warn: "warning", none: "skipped" };
 
 function Readiness({ mark, title, state, detail }: { mark: Mark; title: ReactNode; state: string; detail?: string }) {
-  const Icon = MARK[mark];
   return (
-    <ListRow leading={<span className={`contribute-mark contribute-mark--${mark}`} aria-hidden><Icon strokeWidth={2.4} /></span>}
-      title={title} subtitle={detail} meta={state} />
+    <ListRow leading={<StatusMark kind={MARK[mark]} label={state} />}
+      title={title} subtitle={detail} meta={mark !== "ok" && <span aria-hidden>{state}</span>} />
   );
 }
 
@@ -375,7 +374,7 @@ function Ready({ view }: { view: ContributionView }) {
  * doing, so the phone never assumes it's paused. */
 function QueuePill({ q }: { q: ReturnType<typeof useQueue> }) {
   if (!q.queue) return <Pill>{q.allowed && !q.error ? "Next up: checking" : "Next up: not known"}</Pill>;
-  return q.queue.paused ? <Pill>Queue paused</Pill> : <Pill tone="warn" icon={CircleAlert}>Queue running</Pill>;
+  return q.queue.paused ? <Pill>Next up paused</Pill> : <Pill tone="warn" icon={CircleAlert}>Next up running</Pill>;
 }
 
 function QueueNote({ q }: { q: ReturnType<typeof useQueue> }) {
@@ -407,10 +406,11 @@ function Canceled({ c, computer }: { c: Flow; computer: string }) {
   const v = c.view!;
   const added = !!v.project_id;
   return <>
-    <h1 className="contribute-head__title">{added ? "Canceled after it was added" : "Canceled"}</h1>
+    <h1 className="contribute-head__title">{v.interruption_pending ? "Canceling…" : added ? "Canceled after it was added" : "Canceled"}</h1>
     {v.interruption_pending && <p className="contribute-status" role="status"><span className="contribute-spinner" aria-hidden />Waiting for {computer} to confirm it stopped</p>}
     <p className="contribute-body">
       {added ? "The project had already been added. It’s paused and nothing has run."
+        : v.interruption_pending ? `It may still be downloading. Anything it gets stays in its own folder on ${computer}.`
         : c.handoff?.started ? `${APP} stopped getting the source. Anything it got so far stays in its own folder on ${computer}. Nothing was added or run.`
         : "Nothing was downloaded."}
     </p>

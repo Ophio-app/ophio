@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type {
-  Command, CommandResult, GithubAction, GithubItem, GithubItemKind, GithubItems, GithubPrView, GithubProjectView, GithubRepo,
+  AttentionItem, Command, CommandResult, GithubAction, GithubItem, GithubItemKind, GithubItems, GithubPrView, GithubProjectView, GithubRepo,
   GithubSettings, IssueRun, LaunchChoice, TaskOrigin, MergeTogether, ProjectFolder, ProtocolError, RunFix, RunStep, Task, TaskBranch, TaskGithub,
   TriageGroup,
 } from "../../protocol/types";
@@ -26,6 +26,13 @@ const notARepo = (folders: ProjectFolder[]): string => {
     : folders.length === 1 ? `${head} The folder ${names} inside it is one, on GitHub: use GitHub in a project of that folder instead.`
       : `${head} The folders ${names} inside it are, on GitHub: use GitHub in a project of one of those instead.`;
 };
+
+export const billingNotice = (created_at: number): AttentionItem => ({
+  attention_id: "github-billing", kind: "waiting_for_you", topic: "needs_you", alert: "pr_needs_you",
+  title: "GitHub checks paused for octo",
+  body: "GitHub isn’t running checks because a payment failed or the spending limit was reached. 3 pull requests are waiting. After fixing billing, choose Re-run failed jobs in GitHub Actions. Øphio will pick them up.",
+  task_id: null, run_id: null, approval_id: null, priority: 70, resolved_at: null, created_at,
+});
 
 /** A project's Run all as kept: what the phone sees, and the fixes Pause stopped. */
 interface Running { view: IssueRun; pausedTasks: string[] }
@@ -148,6 +155,35 @@ export class GithubSim {
       threads: [],
       mergeable: false, blocked: "The required check test is failing.", method: "squash", roles: [],
     });
+  }
+
+  /** Opt-in startup fixture: three builds never started, and #220 also failed a test. */
+  seedBillingPause(): void {
+    const original = this.repo.url;
+    this.repo.owner = "octo";
+    this.repo.url = `https://github.com/${this.repo.owner}/${this.repo.name}`;
+    for (const item of this.items) {
+      item.url = item.url.replace(original, this.repo.url);
+      const pr = this.prs.get(item.number);
+      if (!pr) continue;
+      pr.repo = `${this.repo.owner}/${this.repo.name}`;
+      pr.summary.url = item.url;
+      for (const link of [...pr.checks, ...pr.threads]) if (link.url) link.url = link.url.replace(original, this.repo.url);
+      if (!pr.task_id) continue;
+      const build = pr.checks.find(c => c.name === "build")!;
+      build.state = "pending";
+      build.billing_blocked = pr.summary.billing_blocked = item.billing_blocked = true;
+      pr.summary.passed--;
+      pr.summary.pending++;
+      pr.mergeable = false;
+      item.checks = pr.summary.failed ? "failed" : "pending";
+      item.merge = "blocked";
+      delete item.status;
+      const github = this.host.tasks.find(t => t.task_id === pr.task_id)!.github!;
+      github.pr = structuredClone(pr.summary);
+      github.stage = "checking";
+    }
+    this.host.attention.push(billingNotice(Date.now()));
   }
 
   #settings(projectId: string): GithubSettings {

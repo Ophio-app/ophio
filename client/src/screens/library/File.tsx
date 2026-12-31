@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { RecordVideo } from "../feedback/RecordVideo";
 import { lazy, Suspense, useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Download, Pencil, Star } from "lucide-react";
 import { describeError, useApp, useHost, useLink, useUi } from "../../app/context";
@@ -429,14 +430,15 @@ export default function File({ route }: RouteProps<"file">) {
       title={basename(route.path)}
       // Many files share a name, SKILL.md or README.md; the folder says which this is.
       subtitle={root && `${root.label}${dirname(route.path) ? ` › ${dirname(route.path)}` : ""}`}
-      actions={
+      actions={<>
+        {display && !editing && <RecordVideo variant="icon" projectId={root?.project_id} taskId={route.taskId} />}
         <IconButton
           icon={Star}
           label={favourite ? "Remove favourite" : "Add favourite"}
           pressed={favourite}
           onClick={() => store.favourite(route.rootId, route.path)}
         />
-      }
+      </>}
       footerFlows
       footer={
         editable && !editing ? (

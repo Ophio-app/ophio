@@ -56,6 +56,8 @@ export interface ScreenProps {
   subtitle?: ReactNode;
   /** Trailing actions in the bar of pushed destinations. */
   actions?: ReactNode;
+  /** A group of tools that can move together below navigation. */
+  toolbar?: ReactNode;
   children: ReactNode;
   /** Pinned below the scrolling body, e.g. a composer or a safety strip. */
   footer?: ReactNode;
@@ -81,7 +83,7 @@ export interface ScreenProps {
   className?: string;
 }
 
-export function Screen({ title, bodyHeading = false, backLabel, stepBack, subtitle, actions, children, footer, footerFlows, top, header, bodyRef, wide, fixed, bare, className }: ScreenProps) {
+export function Screen({ title, bodyHeading = false, backLabel, stepBack, subtitle, actions, toolbar, children, footer, footerFlows, top, header, bodyRef, wide, fixed, bare, className }: ScreenProps) {
   const { ui } = useApp();
   const pane = usePane();
   const { tab, route, depth, active } = useRoute();
@@ -109,7 +111,7 @@ export function Screen({ title, bodyHeading = false, backLabel, stepBack, subtit
       {bare ? null : depth === 0 ? (
         header ?? <ContextHeader />
       ) : (
-        <ScreenBar backLabel={backLabel} title={title} heading={!bodyHeading} subtitle={subtitle} actions={actions} onBack={() => (!close && stepBack ? stepBack() : ui.back())}
+        <ScreenBar backLabel={backLabel} title={title} heading={!bodyHeading} subtitle={subtitle} actions={actions} toolbar={toolbar} onBack={() => (!close && stepBack ? stepBack() : ui.back())}
           close={close} rail={active} />
       )}
       {top}

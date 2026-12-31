@@ -799,7 +799,7 @@
       ],
       [
         "eval",
-        "[...document.querySelectorAll('.section__title')].find(e=>e.textContent==='Running and unresolved').closest('section').scrollIntoView({block:'start'})"
+        "[...document.querySelectorAll('.section__title')].find(e=>e.textContent==='Running or needs checking').closest('section').scrollIntoView({block:'start'})"
       ]
     ]
   },

@@ -37,6 +37,14 @@ export function widerThanRead(a: ConversationAccess, projectId: string): boolean
   return a.whole_read || a.whole_write || a.write.length > 0 || !!a.local_network || a.read.some((r) => r !== projectId);
 }
 
+/** What `a` adds up to in a word or two, where there is no room for more:
+ * whether the agent can change anything, and whether anything is kept from it.
+ * What it may read elsewhere is the shield's colour and the sheet's to say. */
+export function accessWord(a: ConversationAccess): string {
+  if (a.whole_write) return a.internet ? "Full access" : "Whole computer";
+  return a.write.length > 0 ? "Can edit" : "Read only";
+}
+
 /** What a conversation reaches on a computer that can't hold it to a choice. */
 export function askAccess(projectId: string): ConversationAccess {
   return { ...defaultAccess(projectId), internet: false };

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { showFull } from "../../dev/sim/showFull";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../../app/context";
@@ -37,7 +38,7 @@ it("locates other projects’ decisions from Needs you and the project switcher"
   const route = { screen: "work" } as const;
   render(<AppProvider app={app}><RouteProvider value={{ tab: "work", route, depth: 0, active: true }}><Work route={route} /></RouteProvider></AppProvider>);
   await advance();
-  fireEvent.click(screen.getByRole("button", { name: /in tidewater-api.*Approval needed/ }));
+  fireEvent.click(screen.getByRole("button", { name: /in tidewater-api.*\d approvals?/ }));
   expect(app.ui.get().projectId).toBe(ids.pTide);
   // The header's project name is the one switcher.
   fireEvent.click(within(screen.getByRole("heading", { level: 1 })).getByRole("button"));
@@ -72,6 +73,7 @@ it("flags a reported model or effort mismatch beside Requested and Actual", asyn
   act(() => window.__sim!.host.emit({ type: "run_upserted", run: { ...run, requested_model: "claude-sonnet-5", actual_model: "claude-opus-5-5", requested_effort: "medium", actual_effort: "high" } }));
   render(<AppProvider app={app}><RouteProvider value={{ tab: "work", route, depth: 1, active: true }}><Receipt route={route} /></RouteProvider></AppProvider>);
   await advance();
+  showFull();
   expect(screen.getByText("Different from requested")).toBeTruthy();
   act(() => window.__sim!.host.emit({ type: "run_upserted", run: { ...run, actual_model: null, actual_effort: null } }));
   expect(screen.queryByText("Different from requested")).toBeNull();

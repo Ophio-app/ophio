@@ -1261,8 +1261,9 @@ pub(crate) mod unix {
     /// Why a snapshot shows Øphio busy: a run that hasn't ended or cleaned
     /// up, a task starting or working, or an approval waiting for an answer.
     /// Tasks in Next up, ones waiting on the person, finished runs waiting to
-    /// be checked and questions their agent went on without don't hold an
-    /// update: they are kept on disk and come back as they were.
+    /// be checked, ones an earlier restart cut off and questions their agent
+    /// went on without don't hold an update: they are kept on disk and come
+    /// back as they were.
     pub(crate) fn busy(snapshot: &Snapshot) -> Vec<String> {
         let mut reasons = Vec::new();
         let title = |task_id| {
@@ -1272,7 +1273,17 @@ pub(crate) mod unix {
                 .find(|t| t.task_id == task_id)
                 .map_or_else(|| "a task".to_owned(), |t| format!("“{}”", t.title))
         };
+        // A run from before this Øphio started, whose end nobody saw, waits for
+        // the person to settle it. This Øphio runs nothing for it, so another
+        // restart takes nothing from it.
+        let cut_off = |run: &protocol::model::Run| {
+            run.state == RunState::ReconciliationRequired
+                && run.admitted_at < snapshot.host.started_at
+        };
         for run in &snapshot.runs {
+            if cut_off(run) {
+                continue;
+            }
             // A reconciled run keeps its helpers' last state; only a run that
             // ended normally or has not ended can still have live ones.
             let live = run.children.iter().any(|c| {
@@ -1298,7 +1309,8 @@ pub(crate) mod unix {
             .iter()
             .filter(|a| {
                 a.state == ApprovalState::Pending
-                    && (snapshot.runs.iter()).any(|r| r.run_id == a.run_id && r.ended_at.is_none())
+                    && (snapshot.runs.iter())
+                        .any(|r| r.run_id == a.run_id && r.ended_at.is_none() && !cut_off(r))
             })
             .count()
             + snapshot.withheld_approvals.len();
@@ -3931,6 +3943,32 @@ pub(crate) mod unix {
             assert_eq!(
                 busy(&withheld),
                 vec!["an approval is waiting for an answer".to_owned()]
+            );
+        }
+
+        /// Its work can only be settled by the person, who may be away for
+        /// days, and nothing of it is left for a restart to stop.
+        #[test]
+        fn a_run_an_earlier_restart_cut_off_does_not_hold_an_update() {
+            let mut cut_off = asked(false);
+            cut_off.runs[0].state = RunState::ReconciliationRequired;
+            cut_off.runs[0].holds_writer = true;
+            cut_off.host.started_at = protocol::time::Timestamp(2);
+            assert_eq!(busy(&cut_off), Vec::<String>::new());
+
+            // One this Øphio started may still have its agent.
+            cut_off.approvals.clear();
+            cut_off.runs[0].admitted_at = protocol::time::Timestamp(2);
+            assert_eq!(
+                busy(&cut_off),
+                vec!["a task has an agent running".to_owned()]
+            );
+            // Any other state is a run going on, whenever it began.
+            cut_off.runs[0].admitted_at = protocol::time::Timestamp(1);
+            cut_off.runs[0].state = RunState::Working;
+            assert_eq!(
+                busy(&cut_off),
+                vec!["a task has an agent running".to_owned()]
             );
         }
 

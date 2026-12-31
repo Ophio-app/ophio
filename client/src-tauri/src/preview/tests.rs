@@ -11,7 +11,7 @@ struct Fake {
 }
 #[async_trait]
 impl Connector for Arc<Fake> {
-    async fn open(&self) -> Result<(DuplexStream, String)> {
+    async fn open(&self) -> Result<(DuplexStream, String, Cut)> {
         let (client, peer) = tokio::io::duplex(MAX_PREVIEW_CHUNK);
         let fake = self.clone();
         tokio::spawn(async move {
@@ -52,7 +52,7 @@ impl Connector for Arc<Fake> {
                 let _ = peer.write_all(reply.as_bytes()).await;
             }
         });
-        Ok((client, "[::1]:5173".into()))
+        Ok((client, "[::1]:5173".into(), Cut::default()))
     }
 }
 #[derive(Debug)]
@@ -68,9 +68,32 @@ impl ports::Clock for FakeClock {
 #[derive(Default)]
 struct Seen(Mutex<Vec<PreviewState>>);
 impl Events for Seen {
-    fn emit(&self, event: PreviewState) {
+    fn emit(&self, _id: &str, event: PreviewState) {
         self.0.lock().unwrap().push(event);
     }
+}
+/// The phone's connection to the computer, as each test sets it.
+struct Phone {
+    now: Mutex<Option<Live>>,
+    kept: AtomicBool,
+}
+#[async_trait]
+impl Source for Phone {
+    async fn live(&self) -> Result<Live> {
+        let now = self.now.lock().unwrap().clone();
+        now.filter(|live| !live.control.is_cancelled())
+            .ok_or(Error::Closed)
+    }
+    async fn kept(&self) -> bool {
+        self.kept.load(Ordering::SeqCst)
+    }
+}
+/// One connection, with no other to follow it.
+fn on(connector: Arc<dyn Connector>, control: CancellationToken) -> Arc<Phone> {
+    Arc::new(Phone {
+        now: Mutex::new(Some(Live { connector, control })),
+        kept: AtomicBool::new(false),
+    })
 }
 async fn request(authority: &str, path: &str, headers: &str) -> String {
     request_at(authority, authority, path, headers).await
@@ -113,8 +136,7 @@ async fn http_cookie_origin_filtering_upgrade_and_control_loss() {
     let id = manager
         .open(
             GateKind::CookieOnly,
-            Arc::new(fake.clone()),
-            control.clone(),
+            on(Arc::new(fake.clone()), control.clone()),
             Arc::new(AtomicBool::new(true)),
             Arc::new(ports::SystemClock),
             seen.clone(),
@@ -204,8 +226,7 @@ async fn sandbox_preview(fake: &Arc<Fake>) -> (Arc<Previews>, url::Url, String) 
     let id = manager
         .open(
             GateKind::SandboxedFrames,
-            Arc::new(fake.clone()),
-            CancellationToken::new(),
+            on(Arc::new(fake.clone()), CancellationToken::new()),
             Arc::new(AtomicBool::new(true)),
             Arc::new(ports::SystemClock),
             Arc::new(Seen::default()),
@@ -374,8 +395,7 @@ async fn same_preview_sandbox_can_frame_and_fetch_without_a_cookie() {
     let id = manager
         .open(
             GateKind::SandboxedFrames,
-            Arc::new(fake.clone()),
-            CancellationToken::new(),
+            on(Arc::new(fake.clone()), CancellationToken::new()),
             Arc::new(AtomicBool::new(true)),
             Arc::new(ports::SystemClock),
             Arc::new(Seen::default()),
@@ -484,6 +504,35 @@ async fn same_preview_sandbox_can_frame_and_fetch_without_a_cookie() {
 }
 
 #[tokio::test]
+async fn native_recording_keeps_only_its_own_static_preview_open() {
+    let manager = Arc::new(Previews::default());
+    let clock = Arc::new(FakeClock(Mutex::new(Instant::now())));
+    let fake = Arc::new(Fake::default());
+    let open = || {
+        manager.open(
+            GateKind::SandboxedFrames,
+            on(Arc::new(fake.clone()), CancellationToken::new()),
+            Arc::new(AtomicBool::new(true)),
+            clock.clone(),
+            Arc::new(Seen::default()),
+        )
+    };
+    let recording = open().await.unwrap();
+    let idle = open().await.unwrap();
+    let deadline = Duration::from_millis(PREVIEW_IDLE_TIMEOUT_MS.into());
+    *clock.0.lock().unwrap() += deadline / 2;
+    manager.interacted(&recording);
+    *clock.0.lock().unwrap() += deadline / 2;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(manager.url(&recording).is_ok());
+    assert!(manager.url(&idle).is_err());
+    manager.interacted(&idle);
+    *clock.0.lock().unwrap() += deadline / 2;
+    tokio::time::sleep(Duration::from_millis(1200)).await;
+    assert!(manager.url(&recording).is_err());
+}
+
+#[tokio::test]
 async fn background_idle_deadline_closes_origin_and_reports_reason() {
     let manager = Arc::new(Previews::default());
     let fake = Arc::new(Fake::default());
@@ -492,8 +541,7 @@ async fn background_idle_deadline_closes_origin_and_reports_reason() {
     let id = manager
         .open(
             GateKind::CookieOnly,
-            Arc::new(fake),
-            CancellationToken::new(),
+            on(Arc::new(fake), CancellationToken::new()),
             Arc::new(AtomicBool::new(false)),
             clock.clone(),
             seen.clone(),
@@ -572,8 +620,10 @@ async fn websocket_relays_count_against_the_connection_limit() {
     let id = manager
         .open(
             GateKind::CookieOnly,
-            Arc::new(Arc::new(Fake::default())),
-            CancellationToken::new(),
+            on(
+                Arc::new(Arc::new(Fake::default())),
+                CancellationToken::new(),
+            ),
             Arc::new(AtomicBool::new(true)),
             Arc::new(ports::SystemClock),
             Arc::new(Seen::default()),
@@ -614,7 +664,7 @@ impl Default for Streaming {
 }
 #[async_trait]
 impl Connector for Arc<Streaming> {
-    async fn open(&self) -> Result<(DuplexStream, String)> {
+    async fn open(&self) -> Result<(DuplexStream, String, Cut)> {
         let (client, peer) = tokio::io::duplex(MAX_PREVIEW_CHUNK);
         let fake = self.clone();
         tokio::spawn(async move {
@@ -648,7 +698,7 @@ impl Connector for Arc<Streaming> {
                 }
             }
         });
-        Ok((client, "127.0.0.1:5173".into()))
+        Ok((client, "127.0.0.1:5173".into(), Cut::default()))
     }
 }
 #[tokio::test]
@@ -660,8 +710,7 @@ async fn bytes_streaming_either_way_keep_a_preview_open() {
     let id = manager
         .open(
             GateKind::CookieOnly,
-            Arc::new(fake.clone()),
-            CancellationToken::new(),
+            on(Arc::new(fake.clone()), CancellationToken::new()),
             Arc::new(AtomicBool::new(true)),
             clock.clone(),
             seen.clone(),
@@ -768,4 +817,305 @@ fn the_computer_may_report_a_loopback_socket_and_nothing_else() {
     ] {
         assert!(loopback_socket(address).is_err(), "{address}");
     }
+}
+
+/// Answers with a file whose end only the connection closing marks, and says
+/// whether the server closed it or something on the way did.
+struct OpenEnded {
+    cut: bool,
+}
+#[async_trait]
+impl Connector for OpenEnded {
+    async fn open(&self) -> Result<(DuplexStream, String, Cut)> {
+        let (client, mut peer) = tokio::io::duplex(MAX_PREVIEW_CHUNK);
+        let cut = Cut::default();
+        let (ended, was_cut) = (cut.clone(), self.cut);
+        tokio::spawn(async move {
+            let mut head = Vec::new();
+            while !head.ends_with(b"\r\n\r\n") {
+                match peer.read_u8().await {
+                    Ok(byte) => head.push(byte),
+                    Err(_) => return,
+                }
+            }
+            let _ = peer.write_all(b"HTTP/1.0 200 OK\r\n\r\nhello").await;
+            ended.store(was_cut, Ordering::SeqCst);
+        });
+        Ok((client, "127.0.0.1:5173".into(), cut))
+    }
+}
+#[tokio::test]
+async fn an_answer_cut_short_never_reads_as_whole() {
+    for cut in [false, true] {
+        let manager = Arc::new(Previews::default());
+        let id = manager
+            .open(
+                GateKind::CookieOnly,
+                on(Arc::new(OpenEnded { cut }), CancellationToken::new()),
+                Arc::new(AtomicBool::new(true)),
+                Arc::new(ports::SystemClock),
+                Arc::new(Seen::default()),
+            )
+            .await
+            .unwrap();
+        let (authority, cookie) = bootstrap(&manager, &id).await;
+        let mut stream = TcpStream::connect(&authority).await.unwrap();
+        stream
+            .write_all(
+                format!("GET /file HTTP/1.1\r\nHost: {authority}\r\nCookie: {cookie}\r\nConnection: close\r\n\r\n")
+                    .as_bytes(),
+            )
+            .await
+            .unwrap();
+        let mut answer = String::new();
+        let _ = stream.read_to_string(&mut answer).await;
+        assert!(answer.starts_with("HTTP/1.1 200"), "{answer}");
+        assert!(
+            answer
+                .to_ascii_lowercase()
+                .contains("transfer-encoding: chunked"),
+            "{answer}"
+        );
+        // The empty chunk is what tells the phone it has all of it.
+        assert_eq!(
+            answer.ends_with("5\r\nhello\r\n0\r\n\r\n"),
+            !cut,
+            "{answer}"
+        );
+    }
+}
+#[test]
+fn only_the_servers_own_close_leaves_nothing_out() {
+    let closed = |error, reason| {
+        serde_json::to_string(&PreviewServerFrame::Closed { error, reason }).unwrap()
+    };
+    assert!(server_closed(&closed(
+        None,
+        Some(PreviewCloseReason::ServerClosed)
+    )));
+    assert!(!server_closed(&closed(
+        None,
+        Some(PreviewCloseReason::ControlLost)
+    )));
+    // A computer from before reasons were given.
+    assert!(server_closed(&closed(None, None)));
+    let lost = protocol::ProtocolError::new(protocol::ErrorCode::TemporarilyUnavailable, "gone");
+    assert!(!server_closed(&closed(Some(lost), None)));
+    assert!(!server_closed("{}"));
+}
+
+/// Opens a stream, or fails as the computer or the network would.
+#[derive(Default)]
+struct Says {
+    error: Mutex<Option<Error>>,
+    opened: std::sync::atomic::AtomicUsize,
+}
+impl Says {
+    fn code(&self, code: protocol::ErrorCode) {
+        *self.error.lock().unwrap() = Some(Error::Remote(protocol::ProtocolError::new(
+            code,
+            "Why it was refused",
+        )));
+    }
+}
+#[async_trait]
+impl Connector for Arc<Says> {
+    async fn open(&self) -> Result<(DuplexStream, String, Cut)> {
+        self.opened.fetch_add(1, Ordering::SeqCst);
+        match &*self.error.lock().unwrap() {
+            None => Ok((
+                tokio::io::duplex(64).0,
+                "127.0.0.1:5173".into(),
+                Cut::default(),
+            )),
+            Some(Error::Remote(error)) => Err(Error::Remote(error.clone())),
+            Some(_) => Err(Error::Unreachable),
+        }
+    }
+}
+/// A preview following `phone`, without its page.
+struct Followed {
+    phone: Arc<Phone>,
+    seen: Arc<Seen>,
+    streams: watch::Receiver<Option<Live>>,
+    over: tokio::task::JoinHandle<String>,
+}
+impl Followed {
+    fn new(connector: &Arc<Says>, control: &CancellationToken) -> Self {
+        let phone = on(Arc::new(connector.clone()), control.clone());
+        phone.kept.store(true, Ordering::SeqCst);
+        let seen = Arc::new(Seen::default());
+        let (live, streams) = watch::channel(phone.now.lock().unwrap().clone());
+        let over = tokio::spawn(follow::follow(
+            "a".into(),
+            phone.clone(),
+            live,
+            "127.0.0.1:5173".into(),
+            seen.clone(),
+        ));
+        Self {
+            phone,
+            seen,
+            streams,
+            over,
+        }
+    }
+    fn states(&self) -> Vec<PreviewState> {
+        self.seen.0.lock().unwrap().clone()
+    }
+}
+fn open_state() -> PreviewState {
+    PreviewState::Open {
+        connected_address: "127.0.0.1:5173".into(),
+    }
+}
+const MOMENT: Duration = Duration::from_secs(6);
+
+// Munchies closed under the person playing it when the phone changed
+// networks for a few seconds.
+#[tokio::test]
+async fn a_page_stays_open_while_the_phone_finds_the_computer_again() {
+    let manager = Arc::new(Previews::default());
+    let (first, second) = (Arc::new(Fake::default()), Arc::new(Fake::default()));
+    let lost = CancellationToken::new();
+    let phone = on(Arc::new(first.clone()), lost.clone());
+    phone.kept.store(true, Ordering::SeqCst);
+    let seen = Arc::new(Seen::default());
+    let id = manager
+        .open(
+            GateKind::CookieOnly,
+            phone.clone(),
+            Arc::new(AtomicBool::new(true)),
+            Arc::new(ports::SystemClock),
+            seen.clone(),
+        )
+        .await
+        .unwrap();
+    let (authority, cookie) = bootstrap(&manager, &id).await;
+
+    lost.cancel();
+    let cookie = format!("Cookie: {cookie}\r\n");
+    let waiting = tokio::spawn({
+        let (authority, cookie) = (authority.clone(), cookie.clone());
+        async move { request(&authority, "/next.js", &cookie).await }
+    });
+    tokio::time::sleep(Duration::from_millis(300)).await;
+    assert!(!waiting.is_finished());
+    assert!(manager.url(&id).is_ok());
+
+    *phone.now.lock().unwrap() = Some(Live {
+        connector: Arc::new(second.clone()),
+        control: CancellationToken::new(),
+    });
+    // Asked once, through the new connection.
+    assert!(waiting.await.unwrap().ends_with("hello"));
+    let asked = |fake: &Arc<Fake>| {
+        (fake.requests.lock().unwrap().iter())
+            .filter(|text| text.starts_with("GET /next.js "))
+            .count()
+    };
+    assert_eq!((asked(&first), asked(&second)), (0, 1));
+    assert!(request(&authority, "/", &cookie).await.ends_with("hello"));
+    let states = seen.0.lock().unwrap().clone();
+    assert!(
+        matches!(
+            states.as_slice(),
+            [
+                PreviewState::Open { .. },
+                PreviewState::Reconnecting,
+                PreviewState::Open { .. }
+            ]
+        ),
+        "{states:?}"
+    );
+    manager.close(&id);
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_page_outlives_its_own_server_and_a_full_computer() {
+    let computer = Arc::new(Says::default());
+    let page = Followed::new(&computer, &CancellationToken::new());
+    tokio::time::sleep(MOMENT).await;
+    assert_eq!(page.states(), []);
+    // The server an agent started stops with the agent.
+    computer.code(protocol::ErrorCode::TemporarilyUnavailable);
+    tokio::time::sleep(MOMENT).await;
+    assert_eq!(page.states(), [PreviewState::ServerStopped]);
+    // The page's own requests hear so at once.
+    let asked = tokio::time::Instant::now();
+    assert!(follow::open_stream(page.streams.clone()).await.is_err());
+    assert_eq!(asked.elapsed(), Duration::ZERO);
+    *computer.error.lock().unwrap() = None;
+    tokio::time::sleep(MOMENT).await;
+    assert_eq!(page.states(), [PreviewState::ServerStopped, open_state()]);
+    // The page's own requests are all the computer allows at once.
+    computer.code(protocol::ErrorCode::LimitExceeded);
+    tokio::time::sleep(MOMENT * 3).await;
+    assert_eq!(page.states().len(), 2);
+    assert!(!page.over.is_finished());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_long_break_keeps_the_page_and_fails_its_requests() {
+    let computer = Arc::new(Says::default());
+    let control = CancellationToken::new();
+    let page = Followed::new(&computer, &control);
+    *computer.error.lock().unwrap() = Some(Error::Unreachable);
+    control.cancel();
+    let asked = tokio::time::Instant::now();
+    tokio::time::sleep(Duration::from_millis(10)).await;
+    assert!(matches!(
+        follow::open_stream(page.streams.clone()).await,
+        Err(Error::Timeout)
+    ));
+    assert!(asked.elapsed() < Duration::from_secs(15));
+    tokio::time::sleep(Duration::from_secs(120)).await;
+    // Said once, however often it is tried.
+    assert_eq!(page.states(), [PreviewState::Reconnecting]);
+    assert!(!page.over.is_finished());
+    *computer.error.lock().unwrap() = None;
+    *page.phone.now.lock().unwrap() = Some(Live {
+        connector: Arc::new(computer.clone()),
+        control: CancellationToken::new(),
+    });
+    tokio::time::sleep(Duration::from_secs(2)).await;
+    assert_eq!(page.states(), [PreviewState::Reconnecting, open_state()]);
+    assert!(follow::open_stream(page.streams.clone()).await.is_ok());
+}
+
+#[tokio::test(start_paused = true)]
+async fn a_page_closes_when_the_computer_or_the_app_is_done_with_it() {
+    use protocol::ErrorCode;
+    for (code, reason) in [
+        (ErrorCode::NotFound, "removed"),
+        (ErrorCode::Unauthenticated, "device_revoked"),
+        (ErrorCode::PermissionDenied, "Why it was refused"),
+    ] {
+        let computer = Arc::new(Says::default());
+        let page = Followed::new(&computer, &CancellationToken::new());
+        computer.code(code);
+        let over = tokio::time::timeout(Duration::from_secs(20), page.over);
+        assert_eq!(over.await.unwrap().unwrap(), reason, "{code:?}");
+        // Nothing of the page's went through meanwhile.
+        assert!(follow::open_stream(page.streams).await.is_err());
+    }
+    // A connection the computer has already let go of is refused as well,
+    // until the phone has its next one.
+    let (old, next) = (Arc::new(Says::default()), Arc::new(Says::default()));
+    let page = Followed::new(&old, &CancellationToken::new());
+    old.code(ErrorCode::PermissionDenied);
+    tokio::time::sleep(MOMENT).await;
+    *page.phone.now.lock().unwrap() = Some(Live {
+        connector: Arc::new(next.clone()),
+        control: CancellationToken::new(),
+    });
+    tokio::time::sleep(Duration::from_secs(60)).await;
+    assert_eq!(page.states(), [PreviewState::Reconnecting, open_state()]);
+    assert!(!page.over.is_finished());
+    // The person removed the computer, or the app's screen started again.
+    page.phone.kept.store(false, Ordering::SeqCst);
+    let now = page.phone.now.lock().unwrap().take().unwrap();
+    now.control.cancel();
+    let over = tokio::time::timeout(Duration::from_secs(2), page.over);
+    assert_eq!(over.await.unwrap().unwrap(), "lost_connection");
 }

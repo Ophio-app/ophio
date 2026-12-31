@@ -16,7 +16,8 @@ import { GROUP_WORDS, groupItems, linkText, useGithubItems, useGithubProject, us
 import { approvalShownOf, prNeedOf } from "../../app/githubNeed";
 import { GITHUB_TOGETHER_FEATURE } from "../../app/githubFeature";
 import { Button } from "../../design/Button";
-import { Pill, type Tone } from "../../design/Chip";
+import { Pill } from "../../design/Chip";
+import { StatusMark, type StatusKind } from "../../design/StatusMark";
 import { IssuesOrPrs } from "./GithubDoors";
 import { Empty, ListRow, Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
@@ -27,7 +28,7 @@ import { isTaskRunning, projectTasks } from "../../state/projection";
 import { useOpenTask } from "../work/shared";
 import { pendingQueueItems } from "../work/useQueue";
 import type { RouteProps } from "../types";
-import { ItemRow, WithCode, unlockFor, useDraftGithub, useGithubRun } from "./common";
+import { CheckingGithub, ItemRow, WithCode, unlockFor, useDraftGithub, useGithubRun } from "./common";
 import { PrSheet } from "./PrSheet";
 
 export default function GithubList({ route }: RouteProps<"github_list">) {
@@ -56,20 +57,20 @@ export default function GithubList({ route }: RouteProps<"github_list">) {
     return <Screen title="Pull requests"><Empty title="This isn’t on the computer any more">The project may have been removed on {profile.name}.</Empty></Screen>;
   }
   const needing = items?.items.filter((_, at) => reviewNeeds[at]) ?? [];
-  const waiting = items?.items.filter((i) => !needing.includes(i) && line.numbers.includes(i.number)) ?? [];
+  const waiting = items?.items.filter((i) => !needing.includes(i) && !i.billing_blocked && line.numbers.includes(i.number)) ?? [];
   const agents = items?.items.filter((i) => !needing.includes(i) && !waiting.includes(i) && !!i.task_id) ?? [];
   const grouped = items ? groupItems(items.items.filter((i) => !needing.includes(i) && !waiting.includes(i) && !agents.includes(i))) : null;
   const groups = grouped && { ...grouped, needs: [...needing, ...grouped.needs] };
   const others = !!(waiting.length || agents.length);
   const together = togetherSupported ? view?.together ?? null : null;
-  const pickable = items?.items.filter((i) => !!i.head) ?? [];
+  const pickable = items?.items.filter((i) => !!i.head && !i.billing_blocked) ?? [];
   const picking = picked !== null && togetherSupported && allowed && !off && !!view?.repo && !(together && !together.ended_at);
   const chosen = picking ? pickable.filter((i) => picked.includes(i.number)) : [];
   const canPick = togetherSupported && allowed && !off && !!view?.repo && pickable.length >= 2 && !(together && !together.ended_at) && !picking;
   const toggle = (n: number) => setPicked((p) => (p?.includes(n) ? p.filter((x) => x !== n) : [...(p ?? []), n]));
   const rows = (xs: GithubItem[]) => (
     <div className="group">{xs.map((item) => {
-      const pick = picking && !!item.head;
+      const pick = picking && pickable.includes(item);
       return <ItemRow key={item.number} item={item} onOpen={() => (pick ? toggle(item.number) : setOpen(item))} picked={pick ? picked.includes(item.number) : undefined} />;
     })}</div>
   );
@@ -130,7 +131,7 @@ export default function GithubList({ route }: RouteProps<"github_list">) {
               {groups.needs.length > 0 && <Section title={GROUP_WORDS.needs_you}>{rows(groups.needs)}</Section>}
               {waiting.length > 0 && (
                 <Section title="Waiting to merge">
-                  <p className="settings-meta" role="status">{lineWords(line)}</p>
+                  <p className="settings-meta" role="status">{lineWords({ ...line, numbers: waiting.map(i => i.number) })}</p>
                   {rows(waiting)}
                 </Section>
               )}
@@ -138,7 +139,7 @@ export default function GithubList({ route }: RouteProps<"github_list">) {
               {groups.take.length > 0 && <Section title={GROUP_WORDS.agent_can_take}>{rows(groups.take)}</Section>}
               {groups.rest.length > 0 && <Section title={groups.take.length || groups.needs.length || others ? "Others" : "Open"}>{rows(groups.rest)}</Section>}
               {items.truncated && <p className="settings-meta">More are open than are listed here. See them all on GitHub.</p>}
-              {loading && <p className="settings-meta" role="status">Checking GitHub…</p>}
+              {loading && <CheckingGithub />}
             </>)}
         </>}
       </div>
@@ -164,7 +165,7 @@ interface MergeLine {
  */
 function useMergeLine(projectId: string): MergeLine {
   const numbers = useHost((s) => projectTasks(s, projectId)
-    .flatMap((t) => (t.state !== "archived" && t.github?.stage === "merging" && t.github.pr?.state === "open" ? [t.github.pr.number] : []))
+    .flatMap((t) => (t.state !== "archived" && t.github?.stage === "merging" && t.github.pr?.state === "open" && !t.github.pr.billing_blocked ? [t.github.pr.number] : []))
     .sort((a, b) => a - b), shallowEqual);
   const running = useHost((s) => projectTasks(s, projectId).filter((t) => isTaskRunning(s, t)).length);
   const nextUp = useHost((s) => pendingQueueItems(s.queues[projectId]).length);
@@ -177,12 +178,12 @@ export function lineWords(l: MergeLine): string {
   const n = l.numbers.length;
   const head = n === 1 ? "1 is waiting to merge." : `${n} are waiting to merge.`;
   const holds = [l.running ? `${l.running} running` : null, l.nextUp ? `${l.nextUp} in Next up${l.paused ? ", which is paused" : ""}` : null].filter(Boolean);
-  if (!holds.length) return `${head} Nothing is running or in Next up, so ${n === 1 ? "it’s tested and merged" : "they’re tested together and merged"} now.`;
+  if (!holds.length) return `${head} Nothing is running or in Next up, so ${n === 1 ? "it’s tested next and merges if that passes" : "they’re tested together next and merge if that passes"}.`;
   return `${head} ${n === 1 ? "It merges" : "They merge together"} once nothing is running and Next up is empty: ${holds.join(", ")}.`;
 }
 
 const TOGETHER_WORDS: Record<TogetherState, string> = { waiting: "Waiting", testing: "Testing", merged: "Merged", left_out: "Left out" };
-const TOGETHER_TONE: Record<TogetherState, Tone> = { waiting: "neutral", testing: "accent", merged: "ok", left_out: "stop" };
+const TOGETHER_KIND: Record<Exclude<TogetherState, "left_out">, StatusKind> = { waiting: "waiting", testing: "checking", merged: "merged" };
 
 /** "Testing them together with main, then merging each in turn. 1 of 3 merged so far." */
 export function togetherWords(t: MergeTogether, branch: string): string {
@@ -206,9 +207,10 @@ function TogetherSection({ together, view, busy, online, onStop, onOpenCheck }: 
       <p className="settings-meta" role="status">{togetherWords(together, view.repo?.default_branch ?? "main")}</p>
       <div className="group">
         {together.prs.map((p) => (
-          <ListRow key={p.number} icon={p.state === "merged" ? GitMerge : GitPullRequest} title={`#${p.number} ${p.title}`}
+          <ListRow key={p.number} title={`#${p.number} ${p.title}`}
             subtitle={p.why && <WithCode text={p.why} />}
-            meta={<Pill tone={TOGETHER_TONE[p.state]}>{TOGETHER_WORDS[p.state]}</Pill>} />
+            meta={p.state === "left_out" ? <Pill tone="stop">{TOGETHER_WORDS[p.state]}</Pill>
+              : <StatusMark kind={TOGETHER_KIND[p.state]} label={TOGETHER_WORDS[p.state]} />} />
         ))}
       </div>
       <div className="github-list__actions">
@@ -244,7 +246,7 @@ function ItemSheet({ item, projectId, onClose, disabled, onStart }: {
         <Button variant="secondary" disabled={disabled} onClick={() => onStart(check, linkText(check))}>Check it</Button>
       </div>
       <p className="settings-meta">
-        Take it over continues its branch and keeps its checks passing. Check it reviews the changes without changing files. Review opens first; nothing starts until you choose.
+        {item.billing_blocked ? "Take it over continues its branch, but can’t fix GitHub billing." : "Take it over continues its branch and keeps its checks passing."} Check it reviews the changes without changing files. Review opens first; nothing starts until you choose.
       </p>
     </PrSheet>
   );

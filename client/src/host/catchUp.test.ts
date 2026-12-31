@@ -271,7 +271,7 @@ it("protects a page from racing events and cache eviction, then pages back from 
   // The answer was read before these events, but reaches the phone after them.
   for (let seq = 1; seq <= 200; seq++) link.frame(timelineEvent(seq, taskId));
   for (let seq = 201; seq <= 300; seq++) link.frame(timelineEvent(seq, `other-${seq}`));
-  link.answer({ kind: "task_timeline", items: [activity(0)], has_more: false });
+  link.answer({ kind: "timeline_brief", items: [activity(0)], has_more: false });
   await opening;
   expect(session.state.get().timelines[taskId]!.items.map((i) => i.seq)).toEqual(Array.from({ length: 201 }, (_, n) => n));
   expect(session.state.get().timelineReaders[taskId]).toBe(1);
@@ -285,8 +285,8 @@ it("protects a page from racing events and cache eviction, then pages back from 
   const stopReading = session.watchTimeline(taskId);
   const older = session.loadTimeline(taskId, true);
   const query = link.sent.findLast((f) => f.type === "query");
-  expect(query).toMatchObject({ query: { kind: "task_timeline", before_seq: 121 } });
-  link.answer({ kind: "task_timeline", items: Array.from({ length: 80 }, (_, n) => activity(n + 41)), has_more: true });
+  expect(query).toMatchObject({ query: { kind: "timeline_brief", before_seq: 121 } });
+  link.answer({ kind: "timeline_brief", items: Array.from({ length: 80 }, (_, n) => activity(n + 41)), has_more: true });
   await older;
   expect(session.state.get().timelines[taskId]!.items.map((i) => i.seq)).toEqual(Array.from({ length: 160 }, (_, n) => n + 41));
   stopReading();
@@ -307,7 +307,7 @@ it("protects an initial query even without a mounted conversation", async () => 
   for (let seq = 1; seq <= 200; seq++) link.frame(timelineEvent(seq, taskId));
   for (let seq = 201; seq <= 300; seq++) link.frame(timelineEvent(seq, `other-${seq}`));
   expect(session.state.get().timelines[taskId]!.items).toHaveLength(200);
-  link.answer({ kind: "task_timeline", items: [activity(0)], has_more: false });
+  link.answer({ kind: "timeline_brief", items: [activity(0)], has_more: false });
   await opening;
   const timeline = session.state.get().timelines[taskId]!;
   expect(timeline.items.map((i) => i.seq)).toEqual(Array.from({ length: 80 }, (_, n) => n + 121));

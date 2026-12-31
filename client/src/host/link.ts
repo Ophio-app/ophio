@@ -29,6 +29,7 @@ import type { ParsedPairingLink } from "../protocol/pairing";
 
 export type LinkState =
   | { state: "idle" }
+  | { state: "parked" }
   | { state: "connecting"; attempt: number }
   | { state: "authenticating" }
   | { state: "online"; since: number; route?: "direct" | "relay" }
@@ -53,8 +54,20 @@ export type LinkFailure =
 
 export type LinkEvent =
   | { type: "state"; state: LinkState }
-  | { type: "authenticated"; challenge: Challenge; auth: Authenticated }
+  /** `opened`: the link sent its `Opening` right behind the handshake, so the
+   * answers are already on their way. */
+  | { type: "authenticated"; challenge: Challenge; auth: Authenticated; opened?: boolean }
   | { type: "frame"; frame: ServerFrame };
+
+/** The page's first reads, handed to the link before it connects so they
+ * leave with the handshake's last message instead of a round trip after it.
+ * Never a command: nothing here changes the computer. */
+export interface Opening {
+  /** Only sent to the computer still in this boot, which is known to
+   * understand them; otherwise the link drops them and `opened` is false. */
+  bootEpoch: string;
+  frames: Extract<ClientFrame, { type: "query" | "subscribe" }>[];
+}
 
 /** Control connection to one paired computer. */
 /** Who asks a link to try again now: the person tapping Retry, the app or
@@ -66,10 +79,21 @@ export type ConnectAsk = "person" | "event";
 export interface ControlLink {
   connect(ask?: ConnectAsk): void;
   disconnect(): void;
+  /** Let the native activity pause this socket when it has left the screen. */
+  setParkable?(allowed: boolean): void;
   /** Returns false when the link is not online; nothing is queued. */
   send(
     frame: Exclude<ClientFrame, { type: "hello" } | { type: "authenticate" }>,
   ): boolean;
+  /** Replaces what the next connection opens with; it is used at most once.
+   * Set again whenever the link reports `connecting`. Absent from an app that
+   * predates it. */
+  setOpening?(opening: Opening | null): void;
+  /** The app or its network came back, so what the link believes may be
+   * stale: ends a wait between attempts, and has a link that looks online
+   * prove it within about a second, or dials a replacement. Cheap enough to
+   * call on every such event. Absent from an app that predates it. */
+  check?(): void;
   listen(listener: (e: LinkEvent) => void): () => void;
 }
 
@@ -107,7 +131,7 @@ export type SpeechEvent =
 export type AppPresence = "foreground" | "covered" | "background";
 
 export interface SpeechLink {
-  /** Starts microphone capture on the phone and streams it to the host. */
+  /** The ordinary speech link captures from the microphone; recordedSpeech takes chunks instead. */
   send(frame: SpeechClientFrame): boolean;
   close(): void;
   listen(listener: (e: SpeechEvent) => void): () => void;
@@ -128,6 +152,9 @@ export interface TransferLink {
    * when offline.
    */
   chunk(bytes: Uint8Array): Promise<boolean>;
+  /** Whether other files are still ahead of this one. It connects by itself
+   * when its turn comes, so its silence until then is not a failure. */
+  queued?(): boolean;
   close(): void;
   listen(listener: (e: TransferEvent) => void): () => void;
 }
@@ -225,6 +252,8 @@ export interface AlertsState {
   };
   android: {
     running: boolean;
+    /** True only while Android's service runs, not for the screen's watcher. */
+    serviceRunning?: boolean;
     /** Android lets the watcher run without battery limits, which it needs
      * to keep running once the app leaves the screen. */
     unrestricted: boolean;
@@ -311,6 +340,7 @@ export interface Platform {
   media(profileId: string): MediaLink;
   terminal(profileId: string): TerminalLink;
   speech(profileId: string): SpeechLink;
+  recordedSpeech?(profileId: string): SpeechLink & { chunk(bytes: Uint8Array): Promise<boolean> };
   /** Request the phone’s permission without opening a recording. */
   requestSpeechMicrophone?(): Promise<boolean>;
   transfer(profileId: string): TransferLink;
@@ -319,7 +349,15 @@ export interface Platform {
   openExternal(url: string): Promise<void>;
   /** Plain-text system sharing, or clipboard on platforms without a share sheet. */
   shareText?(text: string): Promise<"shared" | "copied">;
-  preview?(profileId: string, previewId: string, sourceUrl: string, changed: (state: import("./preview").PreviewState) => void, taskId?: string | null, ask?: import("./preview").PreviewAsk): Promise<import("./preview").PreviewHandle>;
+  feedback?: import("./feedback").FeedbackDevice;
+  liveMedia?: import("./liveMedia").LiveMedia;
+  preview?(
+    profileId: string, previewId: string, sourceUrl: string,
+    changed: (state: import("./preview").PreviewState) => void,
+    taskId?: string | null, ask?: import("./preview").PreviewAsk,
+    feedback?: (result: import("./feedback").FeedbackRecording | Error) => void,
+    recordAgain?: boolean,
+  ): Promise<import("./preview").PreviewHandle>;
   pendingPreviews?(profileId: string, previewId: string): Promise<import("./preview").PreviewPicture[]>;
   haptic?(kind: "tap" | "confirm"): void;
   saveToPhone?(blob: Blob, name: string): Promise<{ savedAs: string }>;

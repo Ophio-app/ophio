@@ -60,7 +60,7 @@ it("shows a scoped Stop under a completed task and keeps its confirmed receipt a
 it("shows the native remedy when separate child Stop is unsupported", () => {
   const { task } = fixture();
   render(<AgentChildren task={task} />, { wrapper });
-  expect(screen.getByText(/This helper has no native task control/)).toBeTruthy();
+  expect(screen.getByText(/can’t stop this helper by itself/)).toBeTruthy();
   expect(screen.queryByRole("button", { name: /Stop helper · Preview process/ })).toBeNull();
 });
 it("does not equate a Stop accepted by the host with a stopped child", async () => {
@@ -147,7 +147,7 @@ it("shows cached process state and disables Stop when the last scan failed", () 
   const row = host.children.query().sessions[0];
   if (!row) throw new Error("Missing outside process");
   render(<OutsideRow row={row} observationFailed refresh={vi.fn()} />, { wrapper });
-  expect(screen.getByText("Last observed running outside the app")).toBeTruthy();
+  expect(screen.getByText(/Last observed running outside the app/).closest(".visually-hidden")).toBeNull();
   expect((screen.getByRole("button", { name: /Review Stop/ }) as HTMLButtonElement).disabled).toBe(true);
   expect(commands()).toHaveLength(0);
 });
@@ -169,7 +169,7 @@ it("puts live work ahead of requests and setup without losing Stop or the reques
   render(<Agents route={{ screen: "agents" }} />, { wrapper });
   await advance();
   const headings = screen.getAllByRole("heading").map(h => h.textContent ?? "");
-  const running = headings.indexOf("Running and unresolved");
+  const running = headings.indexOf("Running or needs checking");
   const needs = headings.findIndex(h => h.startsWith("Needs you"));
   expect(running).toBeGreaterThan(-1);
   expect(needs).toBeGreaterThan(running);

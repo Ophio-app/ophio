@@ -5,7 +5,7 @@ mounted view holds its own upload Blob. Filename and size do not identify the
 contents: two revisions of `notes.txt` can have identical metadata.
 
 Every selection gets a new `fileId`. The file picker, Capture inbox, and
-**Send again…** store the bytes at `composerFileKey(profileId, fileId)` before
+**Review and send again** store the bytes at `composerFileKey(profileId, fileId)` before
 publishing that identity through `chooseComposerFile`. Views enable Send only
 when their held bytes match the composer's current identity. Late storage reads
 cannot replace a newer selection. Replaced and successfully sent files release
@@ -26,7 +26,7 @@ Recovering an unread draft advances its revision beyond any upload started durin
 the outage, including a File upload that discovers an unsent Text draft.
 
 Run `npm test -- src/screens/transfers` from `client/`. The composer byte tests
-cover equal-metadata replacements through Inbox and Send again, multiple mounted
+cover equal-metadata replacements through Inbox and Review and send again, multiple mounted
 views, delayed reads and writes, storage failure, upload completion, and legacy
 drafts. Storage is mocked in these tests; physical phones and native file
 pickers are not exercised. This logic is shared by Android and iPhone.
@@ -38,3 +38,8 @@ Confirmation covers the revision and file identity, since choosing an inactive
 file leaves the active text revision unchanged. If the draft changes during
 confirmation or an asynchronous storage operation, the handoff checks it again
 before publishing a replacement. The Inbox handoff tests cover these cases.
+
+Review and send again puts a failed or cancelled upload back in the form, with
+its destination, and sends nothing until Send. It asks in the same way before it
+replaces a different chosen file. A failed upload whose bytes are gone leaves an
+unsent choice alone.

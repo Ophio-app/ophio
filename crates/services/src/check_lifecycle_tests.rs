@@ -430,6 +430,7 @@ async fn ask_plan_read_only_interrupted_uncertain_helpers_and_needs_person_are_e
                         unknowns: vec![],
                         usage: None,
                         report: Some(RunReport {
+                            question_options: Vec::new(),
                             scheduled: None,
                             status: if exclusion == "needs-person" {
                                 ReportStatus::NeedsYou
@@ -843,6 +844,60 @@ async fn reported_needs_person_in_a_native_summary_excludes_checks_before_finali
     assert!(jobs(&f, task_id).is_empty());
     assert_eq!(writer(&f, project_id), run_id);
     f.close().await;
+}
+
+/// Checks would only keep the person from the question until they end.
+#[tokio::test]
+async fn a_question_asked_beside_a_page_excludes_checks_though_the_turn_is_called_done() {
+    for asks in [false, true] {
+        let (f, project_id, task_id, run_id) = running().await;
+        approve(&f, project_id, 0, definition("printf approved"));
+        f.hub.capture_checks_start(run_id).await.unwrap();
+        std::fs::write(f.project_dir().join("app.txt"), "after").unwrap();
+        let question = ApprovalQuestion {
+            id: None,
+            header: None,
+            question: "Animate the logo?".into(),
+            options: vec![],
+            multi_select: false,
+            secret: false,
+        };
+        transaction(&f, |tx| {
+            tx.emit(Event::TimelineAppended {
+                task_id,
+                item: TimelineItem {
+                    seq: 0,
+                    at: f.clock.now(),
+                    run_id: Some(run_id),
+                    item: TimelineBody::Shown {
+                        shown: Shown::Preview {
+                            preview_id: PreviewId::new(),
+                            label: "Home".into(),
+                            url: "http://127.0.0.1:5173/".into(),
+                            note: None,
+                            questions: if asks { vec![question] } else { vec![] },
+                        },
+                        from_task: None,
+                    },
+                },
+            })
+        });
+        let mut ending = end(run_id);
+        ending.outcome = Some(RunOutcome {
+            summary: Some("Done.\n```ophio-outcome\n{\"status\":\"done\"}\n```".into()),
+            changed_files: vec![],
+            checks: vec![],
+            still_active: vec![],
+            unknowns: vec![],
+            usage: None,
+            report: None,
+            verification: None,
+            struggle: None,
+        });
+        assert_eq!(admit(&f, run_id, ending).await, !asks);
+        assert_eq!(jobs(&f, task_id).is_empty(), asks);
+        f.close().await;
+    }
 }
 
 #[tokio::test]

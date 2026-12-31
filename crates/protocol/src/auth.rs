@@ -112,6 +112,13 @@ pub struct Hello {
     pub client_version: String,
     /// Which connection this is; each kind is authenticated independently.
     pub channel: ConnectionKind,
+    /// The client reads a large control frame sent compressed, as
+    /// [`crate::fast_load::DEFLATE_TAG`] describes. An older companion
+    /// ignores this and an older client never says it, so either way frames
+    /// stay plain text.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub deflate: bool,
 }
 
 #[derive(

@@ -48,7 +48,7 @@
       ["nav", "Library"],
       ["part", "pick tidewater-api"],
       ["click", "Files", { "exact": true, "role": "radio" }],
-      ["click", "tidewater-api Project · Read and write"],
+      ["click", "tidewater-api Project /home/sam/Projects/tidewater-api Read and write", { "exact": true, "in": ".group:has([data-status=writable] svg)" }],
       ["click", "docs"],
       ["click", "guides"],
       ["click", "release.md"],
@@ -56,6 +56,61 @@
       ["click", "Edit", { "exact": true }],
       ["expectRole", "dialog", "Edit Markdown"],
       ["fill", "Markdown source", "# Release checklist\n\nKeep the change focused.\n"]
+    ],
+    "start Live": [
+      ["reach", "button", "Open Live"],
+      ["click", "Open Live", { "exact": true }],
+      ["expectRole", "dialog", "Go Live"],
+      ["expect", "All inputs start off", { "in": "dialog" }],
+      ["eval", "if (window.__sim.live.open || !document.querySelector('dialog[open] button:disabled')?.textContent.includes('Start Live')) throw new Error('Live was available before confirmation')"],
+      ["shot", "confirmation"],
+      ["click", "I’m using my subscription", { "role": "checkbox", "in": "dialog" }],
+      ["click", "Start Live", { "exact": true, "in": "dialog" }],
+      ["expect", "Ready · All inputs off", { "in": "dialog" }],
+      ["eval", "if (document.querySelectorAll('dialog[open] [role=switch][aria-checked=false]').length !== 5) throw new Error('Not all five Live inputs started off')"],
+      ["inView", "button", "End Live", { "in": "dialog" }],
+      ["shot", "ready"]
+    ],
+    "all Live inputs": [
+      ["click", "Microphone", { "role": "switch", "in": "dialog", "exact": true }],
+      ["click", "Phone audio", { "role": "switch", "in": "dialog", "exact": true }],
+      ["click", "Screen", { "role": "switch", "in": "dialog", "exact": true }],
+      ["click", "Front camera", { "role": "switch", "in": "dialog", "exact": true }],
+      ["click", "Rear camera", { "role": "switch", "in": "dialog", "exact": true }],
+      ["eval", "if (document.querySelectorAll('dialog[open] [role=switch][aria-checked=true]').length !== 5) throw new Error('The five Live inputs did not switch on')"],
+      ["shot", "inputs"],
+      ["click", "Minimize", { "exact": true, "in": "dialog" }],
+      ["expect", "Microphone, Phone audio, Screen, Front camera, Rear camera", { "in": ".live-bar" }],
+      ["inView", "button", "End Live", { "in": ".live-bar" }],
+      ["shot", "minimized"],
+      ["click", "Live · Ready", { "exact": true }]
+    ],
+    "ask Live": [
+      ["fill", "Live question", "Did the tests pass?"],
+      ["click", "Ask", { "exact": true, "in": "dialog" }],
+      ["expect", "Waiting for a reply", { "in": "dialog" }],
+      ["expect", "All twelve tests passed.", { "exact": true, "in": "dialog" }],
+      ["expect", "Speaking", { "in": "dialog .live-status" }],
+      ["eval", "(() => { const host = window.__sim.host, sent = [...host.receipts.values()].find(r => r.result?.kind === 'live_turn')?.result; const message = host.journal.find(e => e.seq === sent?.message_seq)?.event.item; if (!sent || message?.run_id !== sent.run_id || message.item.text !== 'Did the tests pass?' || message.item.bundle?.sources.length !== 3) throw new Error('The receipt did not identify the question with three synthetic images'); })()"],
+      ["eval", "if (JSON.stringify(window.__sim.live.spoken) !== JSON.stringify(['All twelve tests passed.'])) throw new Error('Live should read only the final reply, once')"],
+      ["inView", "button", "Stop speaking", { "in": "dialog" }],
+      ["shot", "speaking"],
+      ["click", "Minimize", { "exact": true, "in": "dialog" }],
+      ["inView", "button", "Stop speaking", { "in": ".live-bar" }],
+      ["inView", "button", "End Live", { "in": ".live-bar" }],
+      ["shot", "minimized-speaking"],
+      ["click", "Stop speaking", { "exact": true, "in": ".live-bar" }],
+      ["expectRole", "button", "Live · Ready", { "in": ".live-bar" }],
+      ["click", "End Live", { "exact": true, "in": ".live-bar" }],
+      ["expectRole", "button", "Open Live"],
+      ["eval", "if (window.__sim.live.open) throw new Error('Live did not close the device session')"],
+      ["expect", "All twelve tests passed.", { "in": "main" }]
+    ],
+    "summary in the chat menu": [
+      ["click", "More about this", { "starts": true, "role": "button" }],
+      ["inView", "button", "Close", { "in": "dialog" }],
+      ["flips", "switch", "Summary"],
+      ["click", "Close", { "exact": true, "in": "dialog" }]
     ],
     "a new conversation": [
       ["nav", "Chat"],
@@ -65,6 +120,104 @@
     ]
   },
   "scenarios": [
+    {
+      "name": "working-pulse",
+      "shapes": ["portrait", "large-text"],
+      "steps": [
+        ["part", "tidewater tasks"],
+        ["eval", "const host = window.__sim.host, task = host.tasks.find(t => t.title.startsWith('Check the staging dashboard')); host.control = host.control.filter(v => v.target_id !== task.target_id); Object.assign(task, { kind: 'coding', target_id: null, status_line: null, revision: task.revision + 1 }); host.emit({ type: 'task_upserted', task })"],
+        ["clickSel", "button.row:has-text('Check the staging dashboard') [data-status=working]"],
+        ["eval", "window.pulses = () => document.getAnimations().filter(a => a.animationName === 'work-pulse'); if (window.pulses().length) throw Error('Pulse ignored reduced motion')"],
+        ["motion", "no-preference"],
+        ["wait", 250],
+        ["eval", "const marks = window.pulses(); if (marks.length !== 1 || marks.some(a => a.playState !== 'running' || a.effect.getTiming().iterations !== Infinity || new Set(a.effect.getKeyframes().map(k => k.transform)).size < 3)) throw Error('Expected one moving pulse, in the heading, and none in the conversation or on hidden rows')"],
+        ["motion", "reduce"],
+        ["eval", "if (window.pulses().length) throw Error('Pulse kept running after reducing motion')"],
+        ["eval", "window.__sim.offline('Disconnected')"],
+        ["expect", "Last reported", { "in": ".chat-head" }],
+        ["motion", "no-preference"],
+        ["wait", 250],
+        ["eval", "if (window.pulses().length) throw Error('Last reported work is not live')"]
+      ]
+    },
+    {
+      "name": "picture-caption",
+      "shapes": ["portrait", "large-text", "landscape", "landscape-large-text"],
+      "steps": [
+        ["part", "tidewater tasks"],
+        ["clickSel", "button.row:has-text('Check the staging dashboard')"],
+        ["expectRole", "button", "More about this task"],
+        ["inView", "button", "Stop · Check the staging dashboard", { "starts": true, "in": ".chat-head" }],
+        ["eval", "const title = document.querySelector('.chat-head__title-text'); if (title.clientWidth < 6 * parseFloat(getComputedStyle(title).fontSize)) throw Error('Task title squeezed between the controls')"],
+        ["eval", "const h = window.__sim.host, task = h.tasks.find(t => t.title.startsWith('Check the staging dashboard')), picture = h.journal.find(e => e.event.type === 'timeline_appended' && e.event.item.item.shown?.path?.endsWith('checkout-after.png')); h.emit({ type: 'timeline_appended', task_id: task.task_id, item: { seq: h.seq + 1, at: Date.now(), run_id: task.current_run, item: picture.event.item.item } })"],
+        ["expectRole", "button", "View picture: checkout-after.png"],
+        ["reach", "button", "Draw on it", { "in": ".chat-results" }],
+        ["eval", "const card = document.querySelector('.chat-results figure.talk-shown'), caption = card.querySelector('figcaption').getBoundingClientRect(), actions = card.querySelector('.talk-shown__actions').getBoundingClientRect(); if (caption.width < card.clientWidth - 1 || actions.top < caption.bottom) throw Error('Picture actions must sit below a full-width caption')"]
+      ]
+    },
+    {
+      "name": "new-project",
+      "steps": [
+        ["nav", "Tasks"],
+        ["click", "Home", { "starts": true, "role": "button", "in": "main" }],
+        ["expectRole", "dialog", "Projects"],
+        ["eval", "const add = document.querySelector('dialog[open] .project-new'), body = add.closest('dialog').querySelector('.sheet__body'), list = body.scrollHeight > body.clientHeight ? body : body.parentElement; list.scrollTop = list.scrollHeight; const r = add.getBoundingClientRect(); if (!add.contains(document.elementFromPoint(r.x + r.width / 2, r.y + r.height / 2))) throw new Error('New disappeared when scrolling Projects')"],
+        ["click", "New project", { "exact": true, "role": "button" }],
+        ["reach", "textbox", "Project name"],
+        ["fill", "Project name", "Garden journal"],
+        ["click", "Create project", { "exact": true }],
+        ["expectRole", "heading", "Garden journal", { "in": "main" }],
+        ["eval", "const h = window.__sim.host, p = h.projects.filter(x => x.host_path === '/home/sam/Projects/Garden journal'); if (p.length !== 1 || h.tasks.some(t => t.project_id === p[0].project_id)) throw new Error('Expected one empty project')"]
+      ]
+    },
+    {
+      "name": "picture-swipes",
+      "path": "/?cards=1&results=1",
+      "steps": [
+        ["part", "tidewater tasks"],
+        ["clickSel", "button.row:has-text('Check the staging dashboard')"],
+        ["expectRole", "button", "More about this task"],
+        ["eval", "const h = window.__sim.host, task = h.tasks.find(t => t.title.startsWith('Check the staging dashboard')); for (const name of ['checkout-narrow.png','checkout-after.png']) { const p = h.journal.find(e => e.event.type === 'timeline_appended' && e.event.item.item.shown?.path?.endsWith(name)); h.emit({ type:'timeline_appended', task_id:task.task_id, item:{ seq:h.seq+1, at:Date.now(), run_id:task.current_run, item:p.event.item.item } }); }"],
+        ["click", "View picture: checkout-after.png", { "in": ".chat-results" }],
+        ["expectRole", "button", "Zoom in", { "in": "dialog" }],
+        ["swipe", ".picture-viewer__surface", "left"],
+        ["expectRole", "dialog", "checkout-narrow.png"],
+        ["expect", "2 of 2", { "in": "dialog" }],
+        ["inView", "button", "Previous picture", { "in": "dialog" }],
+        ["inView", "button", "Zoom in", { "in": "dialog" }],
+        ["inView", "button", "Close", { "in": "dialog" }],
+        ["shot", "second"],
+        ["click", "Download picture: checkout-narrow.png", { "in": "dialog", "exact": true }],
+        ["expect", "Saved to Downloads/checkout-narrow.png", { "in": "dialog" }],
+        ["eval", "const files = window.__sim.device.downloads; if (files.length !== 1 || files[0].name !== 'checkout-narrow.png' || !files[0].size) throw new Error('The selected picture was not saved to the phone')"],
+        ["inView", "button", "Close", { "in": "dialog" }],
+        ["click", "Zoom in", { "in": "dialog" }],
+        ["swipe", ".picture-viewer__surface", "right"],
+        ["click", "Fit to the screen", { "in": "dialog" }],
+        ["swipe", ".picture-viewer__surface", "right"],
+        ["expectRole", "dialog", "checkout-after.png"],
+        ["click", "Next picture", { "in": "dialog" }],
+        ["click", "Close", { "in": "dialog", "exact": true }],
+        ["expectRole", "button", "View picture: checkout-narrow.png", { "in": ".chat-results" }]
+      ]
+    },
+    {
+      "name": "video-download",
+      "path": "/?cards=1",
+      "steps": [
+        ["part", "tidewater tasks"],
+        ["clickSel", "button.row:has-text('Check the staging dashboard')"],
+        ["expectRole", "button", "More about this task"],
+        ["eval", "(async () => { const h = window.__sim.host, task = h.tasks.find(t => t.title.startsWith('Check the staging dashboard')), bytes = new TextEncoder().encode('not a playable movie'), digest = await crypto.subtle.digest('SHA-256', bytes), sha = Array.from(new Uint8Array(digest), b => b.toString(16).padStart(2, '0')).join(''); const a = h.addArtifact(bytes, 'video/mp4', sha, 'tour.mp4', task.task_id); const shown = { what: 'media', artifact_id: a.artifact_id, media_type: a.media_type, path: a.label, invite: 'talk', caption: null }; h.emit({ type: 'timeline_appended', task_id: task.task_id, item: { seq: h.seq+1, at: Date.now(), run_id: task.current_run, item: { kind: 'shown', shown } } }); })()"],
+        ["click", "Watch tour.mp4", { "in": ".chat-results", "exact": true }],
+        ["expect", "This phone can’t play this video", { "in": ".chat-results" }],
+        ["expectNot", "Talk over it", { "in": ".chat-results" }],
+        ["reach", "button", "Download video: tour.mp4"],
+        ["click", "Download video: tour.mp4", { "in": ".chat-results", "exact": true }],
+        ["expect", "Saved to Downloads/tour.mp4", { "in": ".chat-results" }],
+        ["eval", "const files = window.__sim.device.downloads; if (files.length !== 1 || files[0].name !== 'tour.mp4' || files[0].size !== 'not a playable movie'.length) throw new Error('The unplayable original did not reach phone storage')"]
+      ]
+    },
     {
       "name": "terminal-session-controls",
       "steps": [
@@ -116,15 +269,157 @@
       ]
     },
     {
+      "name": "one-at-a-time",
+      "path": "/?cards=1",
+      "steps": [
+        ["nav", "Chat"],
+        ["part", "tidewater"],
+        ["click", "What should we improve after this release?", {"starts": true}],
+        ["expectRole", "region", "What needs you"],
+        ["expect", "1 of 5"],
+        ["expectNot", "Under the total", {"in": ".chat-head"}],
+        ["reach", "button", "Skip these questions"],
+        ["click", "Under the total", {"exact": true}],
+        ["expect", "2 of 5"],
+        ["expectNot", "Where should the Pay button sit?"],
+        ["reach", "button", "Back"],
+        ["wait", 700],
+        ["click", "Skip these questions", {"exact": true}],
+        ["expect", "3 of 5"],
+        ["reach", "button", "Start"],
+        ["wait", 700],
+        ["click", "Start", {"exact": true}],
+        ["expect", "4 of 5"],
+        ["wait", 700],
+        ["click", "Skip", {"exact": true}],
+        ["expect", "5 of 5"],
+        ["wait", 700],
+        ["click", "Skip", {"exact": true}],
+        ["expect", "That’s everything here"],
+        ["reach", "button", "Show what you skipped"],
+        ["click", "See the conversation", {"exact": true}],
+        ["expectRole", "list", "Conversation"]
+      ]
+    },
+    {
+      "name": "live-chat",
+      "path": "/?live&cards=1",
+      "dark": true,
+      "steps": [
+        ["nav", "Chat"],
+        ["part", "tidewater"],
+        ["click", "Which dependency updates matter?", { "starts": true }],
+        ["click", "See the conversation"],
+        ["part", "start Live"],
+        ["part", "all Live inputs"],
+        ["part", "ask Live"],
+        ["expect", "3 images", { "in": ".talk-log__list" }]
+      ]
+    },
+    {
+      "name": "receipt-header",
+      "path": "/?live&cards=1&three-computers",
+      "dark": true,
+      "steps": [
+        ["part", "tidewater tasks"],
+        ["eval", "const h = window.__sim.host, task = h.tasks.find(t => t.title.startsWith('Check the staging dashboard')), run = h.runs.find(r => r.run_id === task.current_run); window.__sim.control.lock(true, task.target_id); h.emit({ type: 'run_upserted', run: { ...run, revision: run.revision + 1, state: 'completed', ended_at: Date.now(), holds_writer: false } }); h.emit({ type: 'task_upserted', task: { ...task, revision: task.revision + 1, state: 'completed' } })"],
+        ["click", "Finished", { "starts": true, "role": "radio" }],
+        ["click", "Review the retry tests for flaky failures", { "starts": true }],
+        ["inView", "button", "Close", { "in": ".bar" }],
+        ["inView", "button", "Open Live", { "in": ".bar" }],
+        ["inView", "button", "Show Stop", { "exact": false, "in": ".bar" }],
+        ["inView", "button", "studio:", { "starts": true, "in": ".bar" }],
+        ["inView", "switch", "Summary mode for tasks"],
+        ["eval", "const bar = document.querySelector('.work-screen .bar'), title = bar.querySelector('.bar__title'); if (title.textContent !== 'Task receipt' || title.offsetHeight > parseFloat(getComputedStyle(title).lineHeight) + 1 || bar.scrollWidth > bar.clientWidth) throw Error('Receipt title or controls squeezed by the toolbar')"],
+        ["shot", "controls"],
+        ["flips", "switch", "Summary mode for tasks"],
+        ["click", "Close", { "exact": true, "in": ".bar" }],
+        ["expectRole", "button", "Review the retry tests for flaky failures", { "exact": false }]
+      ]
+    },
+    {
+      "name": "live-task",
+      "path": "/?live&cards=1",
+      "dark": true,
+      "steps": [
+        ["part", "tidewater tasks"],
+        ["click", "Finished", { "starts": true, "role": "radio" }],
+        ["click", "Review the retry tests for flaky failures", { "starts": true }],
+        ["part", "start Live"],
+        ["part", "all Live inputs"],
+        ["part", "ask Live"]
+      ]
+    },
+    {
+      "name": "goal-report",
+      "steps": [
+        ["nav", "Chat"],
+        ["click", "New goal", { "role": "button", "exact": true }],
+        ["fill", "What should the agent get done?", "Review all the captions in the museum guide."],
+        ["click", "Start goal", { "exact": true }],
+        ["expectRole", "button", "Goal done", { "timeout": 8000 }],
+        ["expect", "Judges · Round 2"],
+        ["eval", "window.__judge = document.querySelector('.judge button').getBoundingClientRect().top"],
+        ["click", "Accuracy judge", { "role": "button", "starts": true }],
+        ["expect", "Sources given"],
+        ["eval", "const moved = document.querySelector('.judge button').getBoundingClientRect().top - window.__judge; if (Math.abs(moved) > 2) throw new Error(`Opening a judge moved it ${moved}px`)"],
+        ["eval", "const h = window.__sim.host, t = h.tasks.find(t => t.conversation && t.goal?.state === 'done'); t.goal = { ...t.goal, note: 'Checked the captions and opening hours. '.repeat(80) + 'The last page is ready.' }; t.revision++; h.emit({ type: 'task_upserted', task: t })"],
+        ["reach", "button", "Goal done"],
+        ["inView", "button", "Dismiss goal summary"],
+        ["eval", "const row = document.querySelector('.chat-goal'); if (row.textContent.includes('last page') || row.offsetHeight > parseFloat(getComputedStyle(row).minHeight) + 2) throw new Error('The report took over Chat')"],
+        ["click", "Goal done", { "role": "button", "exact": true }],
+        ["expect", "The last page is ready.", { "in": "dialog" }],
+        ["eval", "const body = document.querySelector('dialog[open] .sheet__body'), list = body.scrollHeight > body.clientHeight ? body : body.parentElement; list.scrollTop = list.scrollHeight; if (!list.scrollTop) throw new Error('Cannot scroll the report')"],
+        ["inView", "button", "Close", { "in": "dialog" }],
+        ["click", "Close", { "in": "dialog", "exact": true }],
+        ["click", "Dismiss goal summary", { "role": "button" }],
+        ["click", "More about this conversation", { "role": "button" }],
+        ["click", "Goal details", { "in": "dialog" }],
+        ["expect", "The last page is ready.", { "in": "dialog" }],
+        ["eval", "if (!window.systemBack()) throw new Error('Back did not close the report')"],
+        ["eval", "if (document.querySelector('.chat-goal, dialog[open]')) throw new Error('The report came back')"],
+        ["reach", "textbox", "Reply to Claude Code"]
+      ]
+    },
+    {
       "name": "new-chat",
       "steps": [
         ["part", "a new conversation"],
         ["expect", "The agent can read your home folder but can’t change anything."],
         ["fill", "Ask Claude Code anything about Home", "What changed in the parser?"],
         ["click", "Start conversation", { "exact": true }],
+        ["expectRole", "button", "More about this conversation"],
+        ["expectNot", "Delivered to the agent", { "in": "main" }],
+        ["part", "summary in the chat menu"],
         ["expect", "Delivered to the agent", { "in": "main" }],
+        ["part", "summary in the chat menu"],
+        ["expectNot", "Delivered to the agent", { "in": "main" }],
         ["expect", "I only read files; nothing was changed.", { "timeout": 8000 }],
-        ["reach", "textbox", "Reply to Claude Code", { "timeout": 8000 }]
+        ["reach", "textbox", "Reply to Claude Code", { "timeout": 8000 }],
+        ["eval", "if (window.__sim.live || window.__sim.host.host.capabilities.features.includes('live_turns_v1') || document.querySelector('button[aria-label=\"Open Live\"]')) throw new Error('The ordinary simulator unexpectedly enabled Live')"]
+      ]
+    },
+    {
+      "name": "chat-refused-reply",
+      "shapes": ["portrait"],
+      "steps": [
+        ["part", "a new conversation"],
+        ["fill", "Ask Claude Code anything about Home", "What changed in the parser?"],
+        ["click", "Start conversation", { "exact": true }],
+        ["expect", "I only read files; nothing was changed.", { "timeout": 8000 }],
+        ["fill", "Reply to Claude Code", "Show the first change"],
+        ["eval", "(() => { const h = window.__sim.host, run = h.command.bind(h); const held = new Promise(resolve => window.releaseReply = resolve); h.command = async (env, grants) => { if (env.body.text !== 'Show the first change') return run(env, grants); await held; return run({ ...env, expires_in_ms: -1 }, grants); }; })()"],
+        ["clickSel", ".composer__send"],
+        ["expect", "Show the first change", { "in": ".talk-log__list" }],
+        ["expect", "Sending", { "in": ".talk-log__list" }],
+        ["eval", "if (document.querySelector('.composer textarea').value) throw new Error('The draft field did not clear')"],
+        ["fill", "Reply to Claude Code", "This stays separate"],
+        ["shot", "while-sending"],
+        ["eval", "window.releaseReply()"],
+        ["expect", "Not sent", { "in": "main" }],
+        ["expectRole", "button", "Saved drafts", { "exact": false }],
+        ["expectNot", "Show the first change", { "in": ".talk-log__list" }],
+        ["eval", "if (document.querySelector('.composer textarea').value !== 'Show the first change') throw new Error('The refused draft did not come back')"]
       ]
     },
     {
@@ -135,7 +430,7 @@
         ["click", "Change & run: Nothing", { "exact": true }],
         ["expectRole", "dialog", "What the agent may change and run"],
         ["click", "tidewater-api", { "in": "dialog", "role": "checkbox" }],
-        ["click", "Done", { "exact": true, "in": "dialog" }],
+        ["click", "Apply", { "exact": true, "in": "dialog" }],
         ["click", "Internet", { "exact": true }],
         ["expectRole", "button", "Change & run: tidewater-api"],
         ["expect", "The agent can change tidewater-api and run commands there, and read your home folder. It can’t reach the internet."]
@@ -167,8 +462,12 @@
         ["reach", "button", "Start the task", { "in": "dialog" }],
         ["click", "Start the task", { "exact": true, "in": "dialog" }],
         ["expectRole", "button", "More about this task"],
-        ["expect", "Change: Home", { "in": "main" }],
-        ["expect", "Go ahead with what we discussed.", { "in": "main" }]
+        ["expectRole", "button", "can change your home folder", { "exact": false, "in": ".chat-head" }],
+        ["part", "summary in the chat menu"],
+        ["expect", "Go ahead with what we discussed.", { "in": "main" }],
+        ["expect", "Delivered to the agent", { "in": "main .talk-user:has-text('Go ahead with what we discussed.')" }],
+        ["part", "summary in the chat menu"],
+        ["expectNot", "Delivered to the agent", { "in": "main" }]
       ]
     },
     {
@@ -177,11 +476,16 @@
         ["part", "a new conversation"],
         ["fill", "Ask Claude Code anything about Home", "What changed in the parser?"],
         ["click", "Start conversation", { "exact": true }],
+        ["part", "summary in the chat menu"],
         ["expect", "Delivered to the agent", { "in": "main" }],
         ["eval", "(() => { const h = window.__sim.host; const t = [...h.tasks].reverse().find((t) => t.conversation && t.title.startsWith('What changed')); h.keepWorking(t.task_id); })()"],
-        ["click", "Turn into a task", { "exact": true }],
+        ["click", "More about this conversation", { "exact": true }],
+        ["click", "Turn into a task", { "starts": true, "in": "dialog" }],
+        ["expectRole", "button", "More about this task", { "timeout": 8000 }],
+        ["expectRole", "button", "can change your home folder", { "exact": false, "in": ".chat-head" }],
+        ["part", "summary in the chat menu"],
         ["expect", "Turned into a task in Work mode.", { "in": "main", "timeout": 8000 }],
-        ["expect", "Change: Home", { "in": "main" }],
+        ["expectRole", "button", "can change your home folder", { "exact": false, "in": ".chat-head" }],
         ["expectNot", "What should it do?"]
       ]
     },
@@ -193,9 +497,10 @@
         ["expectRole", "heading", "Next up", { "in": "main" }],
         ["click", "Move up", { "exact": true, "in": "main li:has(h2:text-is('Update README install steps for the new CLI'))" }],
         ["expectRole", "heading", "Update README install steps for the new CLI", { "in": "main li:nth-child(3)" }],
-        ["click", "Pause queue", { "exact": true }],
-        ["expect", "Next up is paused. Resume it to let tasks start."],
-        ["reach", "button", "Resume queue"]
+        ["click", "Pause Next up", { "exact": true }],
+        ["expect", "Resume Next up to let tasks start."],
+        ["eval", "if (!document.querySelector('.work-chips [data-status=paused] svg')?.getBoundingClientRect().width) throw Error('No pause mark')"],
+        ["reach", "button", "Resume Next up"]
       ]
     },
     {
@@ -277,11 +582,11 @@
       "steps": [
         ["part", "tidewater tasks"],
         ["click", "Recover the interrupted migration"],
-        ["expect", "The outcome needs your decision"],
+        ["expect", "It stopped without saying whether it finished"],
         ["reach", "button", "Mark failed"],
         ["click", "Mark failed", { "exact": true }],
         ["expect", "not verified by the computer"],
-        ["expectNot", "The outcome needs your decision"],
+        ["expectNot", "It stopped without saying whether it finished"],
         ["reach", "button", "Continue this task"]
       ]
     },
@@ -411,8 +716,8 @@
       "name": "first-run-opens-tasks",
       "steps": [
         ["eval", "(async () => { const tab = () => document.querySelector('.nav [aria-current=page]')?.textContent ?? 'no tab'; for (let i = 0; i < 50 && !tab().includes('Tasks'); i++) await new Promise((r) => setTimeout(r, 100)); if (!tab().includes('Tasks')) throw new Error('a first run with something waiting opened on ' + tab()); })()"],
-        ["inView", "button", "2 in tidewater-api", { "in": "main", "starts": true, "exact": false }],
-        ["click", "2 in tidewater-api", { "in": "main", "starts": true }],
+        ["inView", "button", "3 in tidewater-api", { "in": "main", "starts": true, "exact": false }],
+        ["click", "3 in tidewater-api", { "in": "main", "starts": true }],
         ["expectRole", "heading", "Needs you", { "in": "main" }],
         ["eval", "(() => { const tabs = [...document.querySelectorAll('.nav__tab')]; if (tabs.length !== 5 || tabs.map((t) => t.querySelector('.nav__label')?.textContent).join(',') !== 'Chat,Control,Tasks,Library,To-Do') throw new Error('expected five ordered tabs'); const cut = tabs.filter((t) => { const l = t.querySelector('.nav__label'); if (!l) return true; const a = l.getBoundingClientRect(), b = t.getBoundingClientRect(); return !a.width || a.left < b.left - 1 || a.right > b.right + 1 || l.scrollWidth > Math.ceil(a.width) + 1; }).map((t) => t.textContent); if (cut.length) throw new Error('tabs without their whole name: ' + cut.join(', ')); const opts = [...document.querySelectorAll('.work-parts .segmented__opt')].filter((o) => o.getBoundingClientRect().width); if (opts.length < 3) throw new Error('no Show choice'); if (new Set(opts.map((o) => Math.round(o.getBoundingClientRect().top))).size > 1) throw new Error('Show takes more than one row'); const name = [...document.querySelectorAll('.ctx__project-name')].find((n) => n.getBoundingClientRect().width); const r = document.createRange(); r.selectNodeContents(name); const lines = new Set([...r.getClientRects()].map((x) => Math.round(x.top))).size; if (lines !== 1) throw new Error('the project name takes ' + lines + ' lines'); })()"]
       ]
@@ -449,7 +754,7 @@
         ["nav", "Library"],
         ["part", "pick tidewater-api"],
         ["click", "Files", { "exact": true, "role": "radio" }],
-        ["click", "tidewater-api Project · Read and write"],
+        ["click", "tidewater-api Project /home/sam/Projects/tidewater-api Read and write", { "exact": true, "in": ".group:has([data-status=writable] svg)" }],
         ["click", "docs"],
         ["click", "New file", { "exact": true }],
         ["fill", "File name", "review-notes.md"],
@@ -557,8 +862,14 @@
         ["fill", "Computer name", "Workshop"],
         ["click", "Save name", {"exact": true, "in": "dialog"}],
         ["expectRole", "button", "Rename Workshop"],
+        ["click", "Rename studio", {"exact": true}],
+        ["fill", "Computer name", "workbench"],
+        ["click", "Save name", {"exact": true, "in": "dialog"}],
+        ["expectRole", "button", "Rename workbench"],
         ["clickSel", ".route:not(.is-hidden) .bar > :first-child"],
         ["clickSel", ".route:not(.is-hidden) .bar > :first-child"],
+        ["expectRole", "button", "workbench: Live. Choose a computer"],
+        ["eval", "(() => { const pc = [...document.querySelectorAll('.computer-pill__name')].find(n => n.clientWidth); const project = pc?.closest('.ctx')?.querySelector('.ctx__project-name'); if (!pc || pc.textContent !== 'workbench' || pc.scrollWidth > pc.clientWidth + 1) throw Error('computer name clipped'); if (!project?.clientWidth || project.textContent !== 'Home' || project.scrollHeight > Math.ceil(parseFloat(getComputedStyle(project).lineHeight))) throw Error('short project name split beside computer'); })()"],
         ["click", "Choose a computer"],
         ["expect", "Workshop", {"in": "dialog"}]
       ]

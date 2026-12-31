@@ -90,6 +90,7 @@ try {
     if (scene === "draft-review") await page.getByRole("button", { name: /Suggested checks/ }).first().click();
     if (scene === "receipt") {
       await page.getByText(/Ophio ran 4 checks/).waitFor();
+      await page.getByRole("switch", { name: "Summary mode for tasks", checked: true }).click();
       await page.getByRole("heading", { name: "Checks", exact: true }).evaluate((el) => el.scrollIntoView({ block: "start" }));
       if (orientation === "landscape") await page.locator(".receipt-checks").evaluate((el) => el.scrollIntoView({ block: "start" }));
     }

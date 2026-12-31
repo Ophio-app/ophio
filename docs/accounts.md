@@ -56,7 +56,7 @@ phone:
    along the top: "Signing in to GitHub", and Cancel.
 3. Sign in there. The password manager in that browser fills passwords and
    passkeys; the phone keyboard types anything else. When the provider shows a
-   code, as GitHub does, the strip shows it with **Type it**.
+   code, as GitHub does, the strip shows it with **Type code**.
 4. The computer waits for the official tool to finish, then checks who is
    signed in with the tool's own status command. The strip says who, and goes
    back to Accounts.

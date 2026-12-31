@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, it } from "vitest";
 import type { Project } from "../../protocol/types";
-import { accessHeld, askAccess, defaultAccess, describeAccess } from "./access";
+import { accessHeld, accessWord, askAccess, defaultAccess, describeAccess } from "./access";
 
 const project = (id: string, name: string, home = false) => ({ project_id: id, name, ...(home ? { home: true } : {}) }) as Project;
 const tide = project("p-tide", "tidewater-api");
@@ -41,4 +41,15 @@ it("holds a conversation to a choice only once the computer says it can", () => 
   expect(accessHeld(null)).toBe(false);
   expect(accessHeld({ conversation_access: { state: "unavailable", reason: "x" } } as never)).toBe(false);
   expect(accessHeld({ conversation_access: { state: "available" } } as never)).toBe(true);
+});
+
+it("says what a chat may reach in a word, never less than it may change", () => {
+  const read = defaultAccess(tide.project_id);
+  expect(accessWord(read)).toBe("Read only");
+  expect(accessWord({ ...read, whole_read: true })).toBe("Read only");
+  expect(accessWord({ ...read, write: [site.project_id] })).toBe("Can edit");
+  const whole = { ...read, whole_read: true, whole_write: true };
+  expect(accessWord(whole)).toBe("Full access");
+  // Without the internet the whole computer isn't everything.
+  expect(accessWord({ ...whole, internet: false })).toBe("Whole computer");
 });

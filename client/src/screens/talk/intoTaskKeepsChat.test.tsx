@@ -53,7 +53,7 @@ it("passes the task sheet's picked agent, model and effort to its start handler"
   const route = { screen: "talk" as const };
   render(<AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: 0, active: true, route }}>
     <IntoTaskSheet open onClose={() => {}} project={project} agent="Claude Code" access={null}
-      keeps={{ line: "Change · starts now", agent: "Claude Code · Opus 5.5 · High", review: null }}
+      keeps={{ line: "Changes files in this project.", agent: "Claude Code · Opus 5.5 · High", review: null }}
       initial="Show upload progress." blocked={null} pending={false} onStart={start} />
   </RouteProvider></AppProvider>);
   const taskSheet = () => within(screen.getByRole("dialog", { name: /Turn into a task/ }));

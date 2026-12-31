@@ -34,6 +34,8 @@ import tempfile
 from urllib.parse import urlsplit
 import zipfile
 
+from release_common import ReleaseError, personal_signing, require_android_web, require_standard
+
 
 TIMESTAMP_URL = "http://timestamp.acs.microsoft.com"
 CREDENTIALS = {
@@ -117,6 +119,18 @@ def read_package(path: Path) -> tuple[str, dict[str, bytes], dict[str, zipfile.Z
         raise ValueError("Expected the packaged Windows companion ZIP with SHA256SUMS")
     if contents["SHA256SUMS"] != checksums(contents):
         raise ValueError("Package SHA256SUMS does not match its contents")
+    # This helper handles public signatures. Check the same snapshots before
+    # calling the signing service and again when reading the finished ZIP.
+    try:
+        if personal_signing():
+            raise ReleaseError("Cannot sign a personal build for public distribution")
+        for name, data in contents.items():
+            if name.lower().endswith(".apk"):
+                require_android_web(data, False)
+            else:
+                require_standard(data)
+    except ReleaseError as error:
+        raise ValueError(str(error)) from error
     for name, data in contents.items():
         if is_binary(name):
             offset = int.from_bytes(data[60:64], "little")

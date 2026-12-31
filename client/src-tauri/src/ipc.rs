@@ -6,6 +6,7 @@ use crate::{
     keys::{self, KeyVault},
     links::{Events, LinkEvent, Links},
     network,
+    opening::Opening,
     outbox::Outbox,
     profiles::{HostProfile, Profiles, Record},
 };
@@ -259,13 +260,14 @@ pub async fn forget(core: State<'_, AppCore>, profile_id: String) -> Result<()> 
     // usable forgotten key behind. Repeating forget is safe.
     core.device.delete(&profile_id).await?;
     core.outbox.forget(&profile_id)?;
-    let removed = core
-        .profiles
-        .lock()
-        .await
-        .as_mut()
-        .map_err(|_| Error::Storage)?
-        .remove(&profile_id);
+    let removed = {
+        let mut profiles = core.profiles.lock().await;
+        let profiles = profiles.as_mut().map_err(|_| Error::Storage)?;
+        if let Ok(record) = profiles.get(&profile_id) {
+            network::forget(&record.profile.cert_sha256);
+        }
+        profiles.remove(&profile_id)
+    };
     alerts::reload();
     removed
 }
@@ -342,6 +344,44 @@ pub async fn link_connect(
         .connect(link_id, crate::backoff::Ask::named(ask.as_deref()))
         .await
 }
+/// The app or its network came back: the link makes sure of its connection.
+#[tauri::command]
+pub async fn link_check(core: State<'_, AppCore>, link_id: u32) -> Result<()> {
+    core.links.check(link_id).await
+}
+#[tauri::command]
+pub async fn link_parkable(
+    core: State<'_, AppCore>,
+    link_id: u32,
+    revision: u32,
+    allowed: bool,
+) -> Result<()> {
+    core.links.parkable(link_id, revision, allowed).await
+}
+/// What the link's next connection opens with, or nothing. `number` comes back
+/// with the sign-in of the connection that sent it.
+#[tauri::command]
+pub async fn link_opening(
+    core: State<'_, AppCore>,
+    link_id: u32,
+    number: u32,
+    opening: Option<OpeningFrames>,
+) -> Result<()> {
+    let opening = opening
+        .map(|o| Opening::new(number, o.boot_epoch, o.frames))
+        .transpose();
+    // One that is refused still takes the place of the last.
+    core.links
+        .opening(link_id, opening.as_ref().ok().cloned().flatten())
+        .await?;
+    opening.map(|_| ())
+}
+#[derive(Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OpeningFrames {
+    boot_epoch: protocol::BootEpoch,
+    frames: Vec<Value>,
+}
 #[tauri::command]
 pub async fn link_send(core: State<'_, AppCore>, link_id: u32, text: String) -> Result<bool> {
     core.links.send(link_id, Message::Text(text.into())).await
@@ -379,12 +419,30 @@ pub async fn mic_request(core: State<'_, AppCore>) -> Result<Value> {
 #[tauri::command]
 pub async fn device_events(core: State<'_, AppCore>, events: Channel<Value>) -> Result<()> {
     let links = core.links.clone();
+    let previews = core.previews.clone();
     let channel = Channel::<Value>::new(move |body| {
         if let InvokeResponseBody::Json(text) = body {
             let value: Value = serde_json::from_str(&text)?;
             match value["type"].as_str() {
-                Some("background" | "stopped") => links.foreground.store(false, Ordering::SeqCst),
-                Some("foreground") => links.foreground.store(true, Ordering::SeqCst),
+                Some("background") => links.foreground.store(false, Ordering::SeqCst),
+                Some("stopped") => {
+                    links.foreground.store(false, Ordering::SeqCst);
+                    links.background();
+                }
+                Some("foreground") => {
+                    links.foreground();
+                    // Sooner than the page can ask: it is only waking up.
+                    let links = links.clone();
+                    tauri::async_runtime::spawn(async move { links.check_all().await });
+                }
+                Some("preview_activity") => {
+                    if links.foreground.load(Ordering::SeqCst)
+                        && let Some(id) = value["id"].as_str()
+                    {
+                        previews.interacted(id);
+                    }
+                    return Ok(());
+                }
                 _ => {}
             }
             events.send(value)?;
@@ -694,6 +752,12 @@ pub struct PushState {
 #[tauri::command]
 pub async fn alerts_state(core: State<'_, AppCore>) -> Result<AlertsState> {
     let mut android: Value = core.device.call("alertsInfo", json!({})).await?;
+    if let Some(android) = android.as_object_mut() {
+        android.insert(
+            "serviceRunning".into(),
+            json!(alerts::background_service_running()),
+        );
+    }
     let tiers = android
         .as_object_mut()
         .and_then(|a| a.remove("tiers"))

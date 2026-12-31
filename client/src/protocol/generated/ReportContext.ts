@@ -13,7 +13,11 @@ screen: string,
 /**
  * The task on screen, as a pseudonym.
  */
-task?: string, harness?: HarnessKind, 
+task?: string, 
+/**
+ * One newer than the intake reads as none there.
+ */
+harness?: HarnessKind, 
 /**
  * The model the task runs, such as `claude-opus-5-5`.
  */

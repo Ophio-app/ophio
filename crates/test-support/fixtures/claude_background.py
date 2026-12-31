@@ -19,10 +19,54 @@ if sys.argv[1:3] == ["auth", "status"]:
 
 live = []
 ignore = False
+after_close = None
+# Longer than the three seconds a closed input allows.
+LONG = 3.5
+ONE_JOB = ("answered-exit", "rounds", "stop-round", "unanswered", "answered-late", "mid-turn", "last-step")
 
 
 def tasks():
     send({"type": "system", "subtype": "background_tasks_changed", "tasks": live})
+
+
+def start(*ids):
+    """These background tasks begin."""
+    for task_id in ids:
+        live.append({"task_id": task_id, "task_type": "bash", "description": task_id})
+    tasks()
+
+
+def finish(*ids):
+    """These background tasks finish: each is reported, then the set left."""
+    for task_id in ids:
+        send({"type": "system", "subtype": "task_notification", "task_id": task_id,
+              "status": "completed", "summary": task_id + " finished"})
+        live[:] = [task for task in live if task["task_id"] != task_id]
+        tasks()
+
+
+def told(task_id):
+    """A turn already going reads that a background task finished."""
+    send({"type": "user", "origin": {"kind": "task-notification"}, "message": {
+        "role": "user", "content": "<task-notification>\n<task-id>%s</task-id>\n"
+        "<status>completed</status>\n</task-notification>" % task_id}})
+
+
+def own_turn(text=None):
+    """Claude Code begins a turn by itself, notes an input closed by then,
+    and says `text`."""
+    if select.select([sys.stdin], [], [], 0)[0]:
+        Path("closed-early").touch()
+    send({"type": "system", "subtype": "init", "session_id": "fixture-background"})
+    if text:
+        send({"type": "assistant", "message": {"id": text, "content": [{"type": "text", "text": text}]}})
+
+
+def own_result(text=""):
+    """That turn ends. Without words it is the empty turn Claude Code runs
+    first when two background tasks finish together."""
+    send({"type": "result", "subtype": "success", "is_error": False, "num_turns": 1 if text else 0,
+          "result": text, "origin": {"kind": "task-notification"}})
 
 
 def exit_then(text, delay, **result):
@@ -39,16 +83,57 @@ def exit_then(text, delay, **result):
     os._exit(0)
 
 
+def talk(message, mode):
+    """The person writes after the parent turn ended, with tasks still going.
+    Claude Code echoes the message as it reads it."""
+    def read():
+        send({**message, "session_id": "fixture-background", "isReplay": True})
+
+    with open("talked.jsonl", "a") as log:
+        log.write(json.dumps(message) + "\n")
+    if mode == "talk-merged":
+        # A turn Claude Code began for a finished task reads it, and answers
+        # both. Its result is still that turn's.
+        read()
+        own_turn("Here in the same turn")
+        own_result("Here in the same turn")
+        return
+    if mode == "talk-after":
+        # That turn ends without reading it; the message gets the next one.
+        own_result("Looking at the build")
+        time.sleep(0.3)
+    if mode == "talk-crossed":
+        # A task finished as the message was written: its turn comes first.
+        finish("job-1")
+        own_turn("Job 1 is in")
+        own_result("Job 1 is in")
+    read()
+    own_turn("Here now")
+    if mode == "talk-long":
+        return
+    send({"type": "result", "subtype": "success", "is_error": False, "num_turns": 1, "result": "Here now"})
+    if mode == "talk":
+        time.sleep(0.3)
+        for task_id in [task["task_id"] for task in live]:
+            finish(task_id)
+        own_turn()
+        own_result()
+        own_turn("The rest is in")
+        own_result("The rest is in")
+
+
 for line in sys.stdin:
     value = json.loads(line)
-    if value["type"] == "user":
+    if value["type"] == "user" and value["message"]["content"][0]["text"].startswith("talk"):
+        talk(value, value["message"]["content"][0]["text"])
+    elif value["type"] == "user":
         mode = value["message"]["content"][0]["text"]
         ignore = mode == "ignore"
         live = [{"task_id": "job-1", "task_type": "bash", "description": "Build assets"},
                 {"task_id": "job-2", "task_type": "agent", "description": "Check styles"}]
         if mode in ("resumed", "exited"):
             live = []
-        elif mode == "closed-late":
+        elif mode in ONE_JOB:
             live = live[:1]
         send({"type": "system", "subtype": "init", "session_id": "fixture-background"})
         tasks()
@@ -89,24 +174,73 @@ for line in sys.stdin:
                   "status": "completed", "summary": "Check styles finished"})
             live = []
             tasks()
-            time.sleep(3.5)
+            told("job-2")
+            time.sleep(LONG)
             send({"type": "assistant", "message": {"id": "done", "content": [{"type": "text", "text": "Screenshots are ready"}]}})
             send({"type": "result", "subtype": "success", "is_error": False, "num_turns": 2,
                   "result": "Screenshots are ready", "origin": {"kind": "task-notification"}})
-        elif mode == "closed-late":
-            # The only task finishes and Ophio closes the input; Claude Code
-            # answers it in a turn of its own that outlasts the three seconds
-            # after that, then exits as soon as it has written its result.
+        elif mode == "answered-exit":
+            # The only task finishes; Claude Code answers it in a turn of its
+            # own that outlasts the three seconds a closed input allows, then
+            # exits as soon as it has written its result.
             send({"type": "result", "subtype": "success", "is_error": False})
             time.sleep(0.3)
-            send({"type": "system", "subtype": "task_notification", "task_id": "job-1",
-                  "status": "completed", "summary": "Build assets finished"})
-            live = []
-            tasks()
-            send({"type": "system", "subtype": "init", "session_id": "fixture-background"})
-            send({"type": "assistant", "message": {"id": "look", "content": [{"type": "text", "text": "Looking at the build"}]}})
-            time.sleep(3.5)
+            finish("job-1")
+            own_turn("Looking at the build")
+            time.sleep(LONG)
             exit_then("Screenshots are ready", 0.3, origin={"kind": "task-notification"})
+        elif mode in ("rounds", "stop-round"):
+            # The last task finishes, and a moment later Claude Code answers it
+            # in a turn of its own. That turn leaves a new task running, and
+            # ends, to be woken by it. So it goes for three rounds.
+            send({"type": "result", "subtype": "success", "is_error": False})
+            for turn in (1, 2, 3):
+                time.sleep(0.3 if turn == 1 else LONG)
+                finish("job-%d" % turn)
+                time.sleep(0.3)
+                own_turn("Round %d" % turn)
+                if turn < 3:
+                    start("job-%d" % (turn + 1))
+                if mode == "stop-round":
+                    break
+                own_result("Round %d" % turn)
+        elif mode == "together":
+            # Claude Code 2.1.358: two tasks finish together. It runs an empty
+            # turn, then one that answers both, here leaving new work.
+            send({"type": "result", "subtype": "success", "is_error": False})
+            time.sleep(0.3)
+            finish("job-1", "job-2")
+            own_turn()
+            own_result()
+            time.sleep(0.3)
+            own_turn("Both are in")
+            start("job-3")
+            own_result("Both are in")
+            time.sleep(LONG)
+            finish("job-3")
+            own_turn("All done")
+            own_result("All done")
+        elif mode in ("unanswered", "answered-late"):
+            # The last task finishes and no turn follows; or one does, but
+            # only once the input has been closed.
+            send({"type": "result", "subtype": "success", "is_error": False})
+            time.sleep(0.3)
+            finish("job-1")
+            after_close = mode == "answered-late"
+        elif mode == "mid-turn":
+            # A task finishes while the turn goes on, which reads about it.
+            finish("job-1")
+            told("job-1")
+            send({"type": "result", "subtype": "success", "is_error": False})
+        elif mode == "last-step":
+            # A task finishes during the turn's last step: too late for that
+            # turn, so Claude Code answers it in one of its own.
+            finish("job-1")
+            send({"type": "result", "subtype": "success", "is_error": False})
+            time.sleep(0.3)
+            own_turn("Looking at the build")
+            time.sleep(LONG)
+            own_result("Looking at the build")
         elif mode == "exited":
             # An ordinary turn whose process has exited before its last
             # lines are read, with Stop arriving in between.
@@ -114,6 +248,8 @@ for line in sys.stdin:
         elif mode == "natural":
             live = []
             tasks()
+            told("job-1")
+            told("job-2")
             send({"type": "result", "subtype": "success", "is_error": False})
     elif value["type"] == "control_request":
         request = value["request"]
@@ -127,3 +263,7 @@ for line in sys.stdin:
                 live = [task for task in live if task["task_id"] != request["task_id"]]
             tasks()
 Path("closed").touch()
+if after_close:
+    own_turn("Looking at the build")
+    time.sleep(LONG)
+    own_result("Looking at the build")

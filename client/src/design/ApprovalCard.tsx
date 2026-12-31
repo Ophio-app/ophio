@@ -265,6 +265,7 @@ export function ApprovalCard({ approval: a, agent, myDeviceId, canDecide, draft,
   const requestTitle = plainToolNames(glance ? a.headline || a.title : a.title);
   const shortTitle = glance && requestTitle.length > 110 ? `${requestTitle.slice(0, 107).trimEnd()}…` : requestTitle;
   const longTitle = shortTitle !== requestTitle;
+  const peek = withoutTitle(a, requestTitle);
   const ctx: ApprovalActionsContext = {
     approval: a,
     disabled: !!sending || disabled,
@@ -322,7 +323,7 @@ export function ApprovalCard({ approval: a, agent, myDeviceId, canDecide, draft,
         facts.length ? <FactsLine facts={glanceFacts} clamp={longFacts} />
           // A computer from before it worked out what a request does: the
           // start of the request, as it describes it.
-          : a.detail && <p className="approval__detail approval__peek"><ApprovalDetailText approval={a} brief /></p>
+          : peek && <p className="approval__detail approval__peek"><ApprovalDetailText approval={peek} brief /></p>
       ) : <>
         {questions.length ? (
           <ApprovalQuestions questions={questions} picked={picked} onChange={setPicked} disabled={!canDecide || accepted || !!sending || disabled} />
@@ -502,6 +503,15 @@ function toFailure(e: unknown): DecisionFailure {
   }
   if (e instanceof Error) return { code: "not_sent", message: `Not sent: ${e.message}` };
   return { code: "internal", message: "Something went wrong" };
+}
+
+/** The request as its card's glance describes it: without a line that only
+ * says the title above it again, or null where nothing else is left. */
+function withoutTitle(a: Approval, title: string): Approval | null {
+  const again = (text: string) => plainToolNames(text).trim() === title.trim();
+  if (!a.detail_lines?.length) return a.detail && !again(a.detail) ? a : null;
+  const lines = a.detail_lines.filter((line) => line.label || line.change || !again(line.text));
+  return lines.length ? { ...a, detail_lines: lines } : null;
 }
 
 /**

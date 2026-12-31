@@ -14,6 +14,7 @@ const RENEWED: &str = "ghp_renewed0123456789";
 #[derive(Debug)]
 pub(super) struct FakeAccounts {
     acted: Mutex<Vec<(AccountAction, String)>>,
+    optional_services: bool,
     /// Why the next action fails, as a pause that can't be saved.
     fail: Mutex<Option<String>>,
     /// Why the next run may not start, as a paused agent account refuses it.
@@ -28,9 +29,18 @@ pub(super) struct FakeAccounts {
     renewing: tokio::sync::Notify,
     changed: watch::Sender<u64>,
 }
+impl FakeAccounts {
+    pub(super) fn with_optional_services() -> Self {
+        Self {
+            optional_services: true,
+            ..Default::default()
+        }
+    }
+}
 impl Default for FakeAccounts {
     fn default() -> Self {
         Self {
+            optional_services: false,
             acted: Mutex::default(),
             fail: Mutex::default(),
             refuse: Mutex::default(),
@@ -78,8 +88,22 @@ impl Accounts for FakeAccounts {
             return Ok(RunAccounts::default());
         }
         self.given.lock().unwrap().push(run);
+        let mut env = RunEnv(vec![("GH_TOKEN".into(), TOKEN.into())]);
+        if self.optional_services {
+            for profile in ::accounts::profiles::builtins().into_iter().filter(|p| {
+                matches!(p.id.as_str(), "google" | "openrouter")
+                    && !without.contains(&p.id.as_str())
+            }) {
+                env.0.extend(
+                    profile
+                        .variables()
+                        .into_iter()
+                        .map(|name| (name, "synthetic".into())),
+                );
+            }
+        }
         Ok(RunAccounts {
-            env: RunEnv(vec![("GH_TOKEN".into(), TOKEN.into())]),
+            env,
             secrets: vec![TOKEN.into()],
             files: Vec::new(),
         })
@@ -662,6 +686,38 @@ async fn a_task_that_ends_while_its_token_is_fetched_gets_nothing() {
     slow.add_permits(1);
     let refused = renewing.await.unwrap().unwrap_err();
     assert_eq!(refused.code, ErrorCode::PermissionDenied);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_companions_own_tool_never_sees_a_value() {
+    use ports::bridge::{BridgeHandler, BridgeRequest, BridgeResponse};
+    let (f, _fake) = with_accounts().await;
+    let tool = Arc::new(crate::checks_bridge_tests::Added::default());
+    f.hub.set_added_tool(tool.clone());
+    let owner = Caller::local_owner();
+    let project = f.project().await;
+    let (task, _) = f
+        .task(project, TaskPlacement::StartNow, &owner, false)
+        .await;
+    run_started(&f, task).await;
+    let bridge = f.harness.specs.lock().unwrap()[0].bridge.clone().unwrap();
+    let token = (bridge.env.iter())
+        .find(|(key, _)| key == ports::bridge::RUN_TOKEN_ENV)
+        .map(|(_, token)| token.clone())
+        .unwrap();
+    let binding = f.hub.bind(&token).await.unwrap();
+    let arguments = serde_json::json!({"what": format!("{TOKEN} was refused")});
+    let response = f
+        .hub
+        .handle(&binding, BridgeRequest::Added { arguments })
+        .await;
+    assert!(matches!(response, BridgeResponse::AddedResult { .. }));
+    let (_, given) = tool.0.lock().unwrap().pop().unwrap();
+    assert_eq!(
+        given,
+        serde_json::json!({"what": format!("{MASK} was refused")})
+    );
     f.close().await;
 }
 

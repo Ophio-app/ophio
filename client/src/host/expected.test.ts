@@ -60,20 +60,17 @@ const item = (n: number, more: Partial<QueueItem> = {}): QueueItem => ({
 });
 const three = () => ({ ...queue(0), items: [item(0, { state: { state: "started", run_id: "r" } }), item(1), item(2)] });
 
-it("orders Next up as the computer will once a move or removal is done", () => {
+it("previews moves and removals without predicting permission changes or expiry", () => {
   const moved = queueAfter(three(), { command: "queue_move", item_id: "i2", position: 1 })!;
   expect(moved.items.map((i) => [i.item_id, i.position])).toEqual([["i0", 0], ["i2", 1], ["i1", 2]]);
-  // What has started keeps its permission; everything waiting asks again.
-  expect(moved.items.map((i) => i.authorization)).toEqual(["auto_start", "ask_before_start", "ask_before_start"]);
-  expect(moved.items[0]!.authorization_expires_at).toBe(99);
-  expect(moved.items[1]).not.toHaveProperty("authorization_expires_at");
-  // A removal asks again only of what waited on it.
+  for (const row of moved.items) expect(row).toMatchObject({ authorization: "auto_start", authorization_expires_at: 99 });
+  // Even dependents of a removed item keep their last confirmed permission.
   const removed = queueAfter(three(), { command: "queue_remove", item_id: "i1" })!;
   expect(removed.items.map((i) => [i.item_id, i.position, i.authorization])).toEqual([["i0", 0, "auto_start"], ["i2", 1, "auto_start"]]);
   const chained = { ...three(), items: [...three().items, item(3, { depends_on: ["i2"] })] };
   chained.items[2] = { ...chained.items[2]!, depends_on: ["i1"] };
-  expect(queueAfter(chained, { command: "queue_remove", item_id: "i1" })!.items.map((i) => [i.item_id, i.authorization]))
-    .toEqual([["i0", "auto_start"], ["i2", "ask_before_start"], ["i3", "ask_before_start"]]);
+  expect(queueAfter(chained, { command: "queue_remove", item_id: "i1" })!.items.map((i) => [i.item_id, i.authorization, i.authorization_expires_at]))
+    .toEqual([["i0", "auto_start", 99], ["i2", "auto_start", 99], ["i3", "auto_start", 99]]);
   expect(queueAfter(three(), { command: "queue_move", item_id: "i1", position: 3 })).toBeNull();
   expect(queueAfter(three(), { command: "queue_remove", item_id: "gone" })).toBeNull();
   expect(queueAfter(three(), { command: "queue_pause", project_id: ids.pTide })).toBeNull();

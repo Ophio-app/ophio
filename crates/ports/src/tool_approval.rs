@@ -618,31 +618,24 @@ pub fn permission_reply(tool: &str, input: Value, decision: ApprovalDecision) ->
     }
 }
 
-/// Why Claude Code asks the person about `tool` although Øphio started it
-/// with its own permission prompts off. It still checks a few requests itself,
-/// mostly deletions with `rm`, and no setting of Øphio's turns that off. Its
-/// own reason never reaches Øphio's permission tool (checked against Claude
-/// Code 2.1.332: the tool gets only the tool's name, input and call id), so
-/// this is worked out from the request, in words read once on a phone.
-pub fn why_claude_asks(tool: &str, input: &Value) -> String {
-    use crate::request_facts::{Removal, removal};
-    let deletes = (tool == "Bash")
-        .then(|| input.get("command")?.as_str())
-        .flatten()
-        .and_then(removal);
-    match deletes {
-        Some(Removal::Written) => {
-            "Claude Code itself asks before some deletions, such as deleting the folder it is working in, even when Øphio tells it not to ask. Øphio's access settings can't change that."
-        }
-        Some(Removal::Built) => {
-            "Claude Code itself asks before deleting a path built from a variable, in case the variable is empty, even when Øphio tells it not to ask. Øphio's access settings can't change that."
-        }
-        None => {
-            "Claude Code itself is asking, not Øphio: it checks a few requests even when Øphio tells it not to ask, and Øphio's access settings can't change that."
-        }
+/// Whether `tool` only does what a chat's access and launch settings decide:
+/// run commands, read and change files, or reach the web, which needs
+/// `internet`. An agent those settings start with its prompts off may use it
+/// without asking. A tool not listed asks, as a question or a plan always
+/// does.
+pub fn governed_by_access(tool: &str, internet: bool) -> bool {
+    match tool {
+        "Bash" | "Edit" | "Write" | "MultiEdit" | "NotebookEdit" | "Read" | "Glob" | "Grep" => true,
+        "WebFetch" | "WebSearch" => internet,
+        _ => false,
     }
-    .into()
 }
+
+/// What a card says first when Claude Code asks about something else although
+/// Øphio started it with its own permission prompts off. Its reason never
+/// reaches Øphio's permission tool (checked against Claude Code 2.1.332: the
+/// tool gets only the tool's name, input and call id).
+pub const CLAUDE_ASKS: &str = "Claude Code itself is asking, not Øphio: it checks a few requests even when Øphio tells it not to ask, and Øphio's access settings can't change that.";
 
 pub fn tool_approval(tool: &str, input: &Value) -> ToolApproval {
     let field = |keys: &[&str]| -> Option<&str> {
@@ -875,33 +868,25 @@ pub fn tool_approval(tool: &str, input: &Value) -> ToolApproval {
 mod tests {
     use super::*;
 
-    // What a card says first when Claude Code asks with its prompts off: who
-    // is really asking, in one read, worked out from the request alone.
+    // Only what the settings decide is answered without the person. A
+    // question, a plan to approve or a tool Øphio doesn't know is theirs.
     #[test]
-    fn why_claude_asks_names_the_check_it_can_work_out() {
-        let bash = |command: &str| why_claude_asks("Bash", &json!({ "command": command }));
-        assert_eq!(
-            bash("cd game && ../tools/run.sh; rm -rf /home/sam/scratch/headgame"),
-            "Claude Code itself asks before some deletions, such as deleting the folder it is working in, even when Øphio tells it not to ask. Øphio's access settings can't change that."
-        );
-        assert_eq!(
-            bash("rm -f $OPHIO_SCRATCH/*.orig"),
-            "Claude Code itself asks before deleting a path built from a variable, in case the variable is empty, even when Øphio tells it not to ask. Øphio's access settings can't change that."
-        );
-        let other = "Claude Code itself is asking, not Øphio: it checks a few requests even when Øphio tells it not to ask, and Øphio's access settings can't change that.";
-        assert_eq!(bash("git commit -q -F - <<'EOF'\nMerge\nEOF"), other);
-        // A command that can't be read, or another tool, is said generally.
-        assert_eq!(bash("echo 'unclosed"), other);
-        assert_eq!(why_claude_asks("Bash", &json!({})), other);
-        assert_eq!(
-            why_claude_asks("Write", &json!({"file_path":".git/hooks/pre-commit"})),
-            other
-        );
-        // Only Claude Code's command is read, never one in another tool's input.
-        assert_eq!(
-            why_claude_asks("Edit", &json!({"command":"rm -rf /x"})),
-            other
-        );
+    fn only_tools_the_access_settings_decide_are_governed_by_them() {
+        for tool in ["Bash", "Write", "Edit", "Read", "WebFetch", "WebSearch"] {
+            assert!(governed_by_access(tool, true), "{tool}");
+        }
+        assert!(governed_by_access("Bash", false));
+        assert!(!governed_by_access("WebFetch", false));
+        assert!(!governed_by_access("WebSearch", false));
+        for tool in [
+            "AskUserQuestion",
+            "ExitPlanMode",
+            "mcp__github__create_issue",
+            "bash",
+            "",
+        ] {
+            assert!(!governed_by_access(tool, true), "{tool}");
+        }
     }
 
     // Found by fuzzing. Serde_json's default float parsing is only nearly

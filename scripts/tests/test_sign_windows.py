@@ -17,6 +17,7 @@ import zipfile
 
 SCRIPTS = Path(__file__).resolve().parents[1]
 sys.path.insert(0, str(SCRIPTS))
+from tests.apk_fixture import app
 
 
 def load(name, filename):
@@ -53,7 +54,7 @@ class WindowsSigningTests(unittest.TestCase):
         self.contents = {
             "ophio.exe": pe(), "computer-mcp.exe": pe(),
             "runtime/Helper.DLL": pe(), "runtime/nested/extra.EXE": pe(),
-            "INSTALL.md": b"documentation\n", "ophio.apk": b"untouched phone artifact",
+            "INSTALL.md": b"documentation\n", "ophio.apk": app(None),
         }
         self.write_package()
         self.original = self.source.read_bytes()
@@ -140,6 +141,15 @@ class WindowsSigningTests(unittest.TestCase):
                         signing.sign_package(self.source, self.output, self.signtool, self.dlib, self.metadata)
                 self.assertFalse(self.output.exists())
                 self.assertEqual(self.source.read_bytes(), self.original)
+
+    def test_personal_content_is_rejected_before_any_signing_call(self):
+        for name, data in (("ophio.exe", pe() + b"tap_repeated"), ("ophio.apk", app(None, personal=True))):
+            with self.subTest(name=name), mock.patch.dict(self.contents, {name: data}):
+                self.write_package()
+                with self.assertRaisesRegex(ValueError, "Personal build content"):
+                    self.run_sign()
+                self.assertEqual(self.calls, [])
+                self.assertFalse(self.output.exists())
 
     def test_timeout_never_publishes(self):
         with mock.patch.object(signing.subprocess, "run", side_effect=subprocess.TimeoutExpired("signtool", 300)):

@@ -4,6 +4,12 @@
 //! and the pages it showed. The week counts from the latest of when it was
 //! made, when the phone last opened it and when its task finished, and
 //! doesn't run while its task is still working or waiting in Next up.
+//!
+//! A picture or video shown in a chat is part of what was said there, and
+//! stays while the chat does, as the person's attached files do: its week
+//! starts when the chat is archived. That includes one shown there by a task
+//! the chat started. Nobody has to have opened it in time to find it again.
+//!
 //! What the person kept stays:
 //! a picture they drew on or a video they talked over stays with that
 //! message, and one they saved to the phone is the phone's. What they sent,
@@ -76,10 +82,11 @@ impl CompanionHub {
         self.write(|tx| {
             let (gone, pages, kept_since, stale) = {
                 let r = tx.read();
-                let ended: HashMap<TaskId, Option<i64>> = (r.list::<Task>("task")?.into_iter())
+                let tasks = r.list::<Task>("task")?;
+                let ended: HashMap<TaskId, Option<i64>> = (tasks.iter())
                     .map(|task| {
                         let ended = match task.state {
-                            _ if running(&r, &task) => None,
+                            _ if running(&r, task) => None,
                             TaskState::Completed
                             | TaskState::Failed
                             | TaskState::Interrupted
@@ -90,12 +97,13 @@ impl CompanionHub {
                     })
                     .collect();
                 let artifacts = r.list::<ArtifactMeta>("artifact")?;
+                let chats = chats(&tasks);
                 // Prompts and queues cannot change during this write. Only load
                 // their references and pending tasks if a candidate needs them.
                 let mut protected = None;
                 let mut gone = Vec::new();
                 for meta in &artifacts {
-                    if expires(&r, meta, &ended, now, &mut protected)? {
+                    if expires(&r, meta, &ended, &chats, now, &mut protected)? {
                         gone.push(meta.artifact_id);
                     }
                 }
@@ -160,11 +168,13 @@ fn old(at: Timestamp, now: Timestamp) -> bool {
 /// An agent's picture, video or screenshot, unsent, that nobody has looked
 /// at for [`SHOWN_FOR`]: since it was made, since the phone last fetched it,
 /// and since its last task finished. Never while one of its tasks works or
-/// waits in Next up. A task no longer known ended when the artifact was made.
+/// waits in Next up, nor while a chat it was shown in is open. A task no
+/// longer known ended when the artifact was made.
 fn expires(
     r: &store::Read<'_>,
     meta: &ArtifactMeta,
     ended: &HashMap<TaskId, Option<i64>>,
+    chats: &HashMap<TaskId, Option<i64>>,
     now: Timestamp,
     protected: &mut Option<Protection>,
 ) -> store::Result<bool> {
@@ -180,6 +190,13 @@ fn expires(
     let mut last = meta.created_at;
     if let Some(at) = r.get::<Timestamp>(SEEN, meta.artifact_id)? {
         last = last.max(at);
+    }
+    for shown in (meta.links.iter()).filter(|l| l.role == ArtifactRole::Shown) {
+        match chats.get(&shown.task_id) {
+            Some(None) => return Ok(false),
+            Some(Some(archived)) => last = last.max(Timestamp(*archived)),
+            None => {}
+        }
     }
     for task in tasks.clone() {
         match ended.get(&task) {
@@ -197,6 +214,31 @@ fn expires(
     };
     Ok(!protected.sent.contains(&meta.artifact_id)
         && !tasks.any(|task| protected.queued.contains(&task)))
+}
+
+/// When the chat each task's pictures and videos show in was archived, or
+/// `None` while it's open: a chat's own, and those of a task started from one.
+/// A task without a chat isn't here.
+fn chats(tasks: &[Task]) -> HashMap<TaskId, Option<i64>> {
+    let open: HashMap<TaskId, (&Task, Option<i64>)> = (tasks.iter())
+        .filter(|task| task.conversation)
+        .map(|chat| {
+            let archived = chat.state == TaskState::Archived;
+            let at = archived.then(|| chat.updated_at.millis());
+            (chat.task_id, (chat, at))
+        })
+        .collect();
+    (tasks.iter())
+        .filter_map(|task| {
+            let id = if task.conversation {
+                task.task_id
+            } else {
+                task.origin.as_ref().map(|o| o.chat).or(task.from_chat)?
+            };
+            let (chat, archived) = open.get(&id)?;
+            (chat.project_id == task.project_id).then_some((task.task_id, *archived))
+        })
+        .collect()
 }
 
 struct Protection {

@@ -262,6 +262,8 @@ pub(crate) fn from_list(
         .iter()
         .map(|m| model_name(m.resolved_model.as_deref().unwrap_or(&m.value)))
         .collect();
+    // Claude Code lists picks and resolved IDs, not per-model media flags.
+    // Its stream-json user content accepts text and images, not audio or video.
     let pins = chosen.clone();
     let mut models: Vec<ModelOption> = chosen
         .into_iter()
@@ -274,6 +276,7 @@ pub(crate) fn from_list(
             },
             is_default: default.as_deref() == Some(m.value.as_str()),
             suggested_for_computer_use: false,
+            input_modalities: vec!["text".into(), "image".into()],
             details: Some(ModelDetails {
                 alias: !m.value.starts_with("claude-"),
                 efforts: if m.supports_effort {
@@ -366,6 +369,7 @@ pub(crate) fn parse(help: &str, default: Option<&str>) -> (Vec<ModelOption>, Vec
                 },
                 is_default: default == Some(id.as_str()),
                 suggested_for_computer_use: false,
+                input_modalities: vec!["text".into(), "image".into()],
                 details: Some(ModelDetails {
                     alias,
                     efforts: efforts.clone(),
@@ -456,6 +460,11 @@ mod tests {
             ]
         };
         let (models, efforts) = from_list(list(), None);
+        assert!(
+            models
+                .iter()
+                .all(|m| m.input_modalities == ["text", "image"])
+        );
         let shown: Vec<_> = models
             .iter()
             .take(3)

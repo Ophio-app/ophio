@@ -218,6 +218,26 @@ describe("in a chat", () => {
     expect(created()).toBeUndefined();
   });
 
+  it("takes a file off the message field when a message in doubt turns out to have arrived", async () => {
+    await pick(file("notes.txt", "hello"));
+    type("Read this");
+    // The file arrives; the answer to the message itself is lost.
+    const command = app.session.command.bind(app.session);
+    vi.spyOn(app.session, "command").mockImplementation((body, options) => {
+      if (body.command === "create_task") window.__sim!.dropNextReceipt();
+      return command(body, options);
+    });
+    fireEvent.click(screen.getByRole("button", { name: /^(Send|Start conversation)$/ }));
+    for (let i = 0; i < 200 && draft()?.attempt?.phase !== "unknown"; i++) await tick(20);
+    expect(draft()?.attempt?.phase).toBe("unknown");
+    expect(draft()?.attempt?.files).toHaveLength(1);
+    await act(async () => window.__sim!.online());
+    await tick(8000);
+    expect(app.session.link.get().state).toBe("online");
+    expect(draft()?.files ?? []).toEqual([]);
+    expect(draft()?.text ?? "").toBe("");
+  });
+
   it("sends files on a later message in the same chat", async () => {
     type("Hello");
     fireEvent.click(screen.getByRole("button", { name: "Start conversation" }));

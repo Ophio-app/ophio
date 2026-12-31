@@ -15,6 +15,11 @@ pub const SETS: &str = "chat_work_sets_v1";
 pub const REVIEWED: &str = "chat_work_reviewed_v1";
 /// Project names and paths, and a person's card starts and ordered sets across projects.
 pub const CROSS_PROJECT: &str = "cross_project_work_cards_v1";
+/// The person can queue otherwise independent suggestions in the order shown.
+pub const START_IN_ORDER: &str = "chat_start_in_order_v1";
+/// A card started while Next up is paused keeps its go-ahead there, without
+/// resuming it: resuming Next up is all that is left to do.
+pub const WAITS_FOR_RESUME: &str = "chat_start_waits_v1";
 
 /// The minimum access suggested work needs, not permission to start it.
 #[derive(
@@ -39,7 +44,9 @@ pub struct WorkNeeds {
 }
 
 /// The chat, its turn (run), and the position in that turn's suggested work
-/// (`RunReport.new_work`) from which this task was started.
+/// (`RunReport.new_work`) from which this task was started. `after` is the
+/// index of an earlier task the person chose to wait for with Start all in
+/// order. It never replaces a prerequisite from the suggestion.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
 #[ts(export)]
 pub struct TaskOrigin {
@@ -57,6 +64,9 @@ pub struct TaskOrigin {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub reviewed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    #[ts(optional)]
+    pub after: Option<u32>,
 }
 
 /// A project's standing go-ahead, given by the person and only by them, to

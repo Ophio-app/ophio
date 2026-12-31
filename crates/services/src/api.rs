@@ -6,6 +6,7 @@
 //! authenticate the caller and pass the resulting [`Caller`]; the hub enforces
 //! grants on every call and never trusts identity carried in a payload.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -433,6 +434,30 @@ pub trait Hub: Send + Sync + 'static {
     ) -> Result<(Backlog, u64), ProtocolError> {
         self.backlog(caller, after_seq, head, limit).await
     }
+    /// The events after `after_seq`, up to `head`, that a brief replay leaves
+    /// out (`Subscribe::brief`): records of a task or run that are neither its
+    /// first nor its latest there. They leave holes in the sequence, as events
+    /// a caller may not see do.
+    async fn superseded(&self, _after_seq: u64, _head: u64) -> Result<HashSet<u64>, ProtocolError> {
+        Ok(HashSet::new())
+    }
+    /// `backlog`, or for an `agent` `agent_backlog`, passing over `skip`: a
+    /// page is at most `limit` of the events left.
+    async fn backlog_without(
+        &self,
+        caller: &Caller,
+        after_seq: u64,
+        head: u64,
+        limit: usize,
+        _skip: &HashSet<u64>,
+        agent: bool,
+    ) -> Result<(Backlog, u64), ProtocolError> {
+        if agent {
+            self.agent_backlog(caller, after_seq, head, limit).await
+        } else {
+            self.backlog(caller, after_seq, head, limit).await
+        }
+    }
     async fn input(&self, caller: &Caller, input: InputEnvelope) -> InputAck;
     async fn renew_lease(
         &self,
@@ -440,8 +465,9 @@ pub trait Hub: Send + Sync + 'static {
         lease_id: LeaseId,
         generation: u64,
     ) -> Result<(), ProtocolError>;
-    /// The control connection of `caller` closed; leases it holds stop being
-    /// renewed (they still expire on the arbiter's own clock).
+    /// The last control connection of `caller` closed; leases it holds stop
+    /// being renewed (they still expire on the arbiter's own clock). A phone
+    /// that changed networks has two for a moment.
     async fn control_disconnected(&self, caller: &Caller);
 
     // ── Background alerts ──────────────────────────────────────────────

@@ -26,6 +26,7 @@ use crate::github_watch::{
     REVIEW, as_creator, change_link, change_pr_link, headline_item, hold, raise_headline,
     raise_item, reported, speaking,
 };
+use crate::pr_notices::hold_by_check;
 use crate::{CompanionHub, error};
 use ports::github::{Github, Method};
 use protocol::github::{FindScope, GithubLink, LaunchChoice, PrStage, TaskGithub};
@@ -1646,6 +1647,7 @@ impl CompanionHub {
     /// its end would have been, and Next up goes on.
     fn nothing_to_verify(&self, v: &Verifying) -> Result<(), ProtocolError> {
         let now = self.inner.clock.now();
+        let scrub = self.receipt_masking(v.run_id);
         self.write(|tx| {
             if tx.read().get::<Verifying>(VERIFYING, v.review)?.is_none() {
                 return Ok(());
@@ -1653,11 +1655,15 @@ impl CompanionHub {
             tx.delete(VERIFYING, v.review)?;
             // One the person marked done themselves isn't told again.
             let run: Option<Run> = tx.read().get("run", v.run_id)?;
-            if run.is_some_and(|r| r.human_resolution.is_some()) {
+            if run.as_ref().is_some_and(|r| r.human_resolution.is_some()) {
                 return Ok(());
             }
             let task: Task = tx.read().require("task", v.review)?;
-            let body = crate::watching::ended_body(&tx.read(), &task, v.run_id, now)?;
+            let body =
+                crate::watching::waiting_body(&tx.read(), &task, v.run_id, now)?.or_else(|| {
+                    run.as_ref()
+                        .and_then(|run| crate::reported::ended(run, &scrub))
+                });
             let item = AttentionItem {
                 child_id: None,
                 attention_id: protocol::AttentionId::new(),
@@ -1745,9 +1751,9 @@ impl CompanionHub {
                         n => format!("{n} problems"),
                     };
                     let why = format!(
-                        "PR #{number}'s check found {what}, but checking them didn't finish, so it won't merge by itself. {why} What it found is in its task."
+                        "PR #{number}'s check found {what}, but that couldn't be confirmed, so it won't merge by itself. {why} What it found is in its task."
                     );
-                    hold(tx, fixer.task_id, *number, why, now, unchecked)
+                    hold_by_check(tx, fixer.task_id, *number, why, now)
                 }
             }
         })?;
@@ -2126,6 +2132,23 @@ impl CompanionHub {
                 report,
                 checked_by,
             } => {
+                // What a verifier says after reading a stranger's words may be
+                // theirs: it can't clear a check's findings, or, by turning
+                // them down, let the pull request go on.
+                if self.github_tools_held(verifier)? {
+                    return self.unverified(
+                        &v,
+                        "The agent that checked it also read something written by a bot or by someone outside the project.",
+                    );
+                }
+                // Nor does the check's own report count, if that has read
+                // one since it was handed over.
+                if self.github_tools_held(&review)? {
+                    return self.unverified(
+                        &v,
+                        "The check has since read something written by a bot or by someone outside the project.",
+                    );
+                }
                 self.verified_check(&v, *number, found, report, checked_by, &said)
                     .await
             }
@@ -2374,12 +2397,15 @@ impl CompanionHub {
         change_review(tx, check.task_id, role, now, |r| {
             r.not_run = out.report.not_run.clone()
         })?;
+        // Held only because an earlier check didn't let it through, it goes on
+        // from what this one says.
+        let released = decides && crate::pr_notices::check_ended_hold(tx, &fixer, number, now)?;
         let mut handed: Vec<String> = Vec::new();
         let mut came_back: Vec<String> = Vec::new();
         let mut escalated = None;
         let mut head = None;
         change_link(tx, fixer.task_id, now, |g| {
-            if decided.is_some() && g.stage == Some(PrStage::Checking) {
+            if released || (decided.is_some() && g.stage == Some(PrStage::Checking)) {
                 g.stage = Some(PrStage::Babysitting);
             }
             if decides {
@@ -2717,6 +2743,8 @@ mod tests {
             state: PrState::Open,
             draft: false,
             head: head.into(),
+            billing_blocked: false,
+            runner_unavailable: 0,
             passed: 0,
             failed: 0,
             pending: 0,

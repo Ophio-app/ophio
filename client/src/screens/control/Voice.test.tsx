@@ -27,7 +27,7 @@ const makePlatform = () => ({
   requestSpeechMicrophone,
 });
 let platform = makePlatform();
-const session = { command, renewLease };
+const session = { command, renewLease, holdOpen: () => () => {} };
 const targets = [{ target_id: "target", label: "Test display", geometry: { revision: 1 } }] as ControlTarget[];
 vi.mock("../../app/context", () => ({
  useApp: () => ({ session, platform, profile: { profileId: "phone", name: "Test computer" }, ui: { push } }),

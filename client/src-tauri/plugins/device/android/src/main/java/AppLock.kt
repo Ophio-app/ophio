@@ -66,9 +66,16 @@ internal class AppLock(
         publish()
     }
 
+    // A projection can outlive onPause. Check the very same grace deadline
+    // during sharing, not just when Android eventually resumes this activity.
+    fun allowsLiveMedia(): Boolean = !locked && !relockDue()
+
+    private fun relockDue(): Boolean = enabled && leftAt?.let {
+        SystemClock.elapsedRealtime() - it >= minutes * 60_000L
+    } == true
+
     fun resume() {
-        val left = leftAt
-        if (enabled && left != null && SystemClock.elapsedRealtime() - left >= minutes * 60_000L) locked = true
+        if (relockDue()) locked = true
         leftAt = null
         publish()
     }

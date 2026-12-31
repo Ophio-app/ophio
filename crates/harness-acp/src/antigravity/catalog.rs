@@ -114,6 +114,39 @@ pub(crate) fn effort_label(id: &str) -> String {
     }
 }
 
+/// What agy accepts in a message beside text, as its `initialize` says. ACP
+/// says it for the connection, not per model, and has nothing for video.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Takes {
+    pub image: bool,
+    pub audio: bool,
+}
+
+impl Takes {
+    /// From agy's `agentCapabilities`.
+    pub(crate) fn of(capabilities: &Value) -> Self {
+        let takes = |kind: &str| {
+            (capabilities.get("promptCapabilities"))
+                .and_then(|prompt| prompt.get(kind))
+                .and_then(Value::as_bool)
+                == Some(true)
+        };
+        Self {
+            image: takes("image"),
+            audio: takes("audio"),
+        }
+    }
+
+    /// As a model's `input_modalities`.
+    fn modalities(self) -> Vec<String> {
+        [(true, "text"), (self.image, "image"), (self.audio, "audio")]
+            .into_iter()
+            .filter(|(takes, _)| *takes)
+            .map(|(_, kind)| kind.to_owned())
+            .collect()
+    }
+}
+
 /// What a session lists: its models, each with the thinking levels agy
 /// offered once it was chosen, and the model and level it started with.
 pub(crate) struct Listed {
@@ -125,7 +158,7 @@ pub(crate) struct Listed {
 /// The catalog a discovery session read. `per_model` holds the
 /// `configOptions` agy answered with after each model was chosen; a model
 /// missing from it is offered with the levels the session started with.
-pub(crate) fn listed(session: &Value, per_model: &[(String, Value)]) -> Listed {
+pub(crate) fn listed(session: &Value, per_model: &[(String, Value)], takes: Takes) -> Listed {
     let options = session.get("configOptions");
     let Some(model) = option(options, MODEL) else {
         return Listed {
@@ -171,6 +204,9 @@ pub(crate) fn listed(session: &Value, per_model: &[(String, Value)]) -> Listed {
                 // agy marks none as made for computer use, and Ophio's
                 // computer use doesn't run through it.
                 suggested_for_computer_use: false,
+                // ACP reports these for the session, not per model. Do not
+                // infer video or audio blocks from a model or provider name.
+                input_modalities: takes.modalities(),
                 details: Some(ModelDetails {
                     alias: false,
                     efforts,
@@ -226,7 +262,27 @@ mod tests {
                 ("claude-sonnet-4-6".into(), only_high),
                 ("gpt-oss-120b-medium".into(), none),
             ],
+            Takes {
+                image: true,
+                audio: false,
+            },
         );
+        assert_eq!(listed.models[0].input_modalities, ["text", "image"]);
+        // Sound is offered once agy says it takes it, and nothing it hasn't.
+        for (said, taken) in [
+            (json!({}), &["text"][..]),
+            (
+                json!({"image": true, "audio": true}),
+                &["text", "image", "audio"],
+            ),
+            (json!({"audio": true, "video": true}), &["text", "audio"]),
+        ] {
+            let takes = Takes::of(&json!({"promptCapabilities": said}));
+            assert_eq!(
+                super::listed(&session(), &[], takes).models[0].input_modalities,
+                taken
+            );
+        }
         let ids: Vec<_> = listed.models.iter().map(|m| m.id.as_str()).collect();
         assert_eq!(
             ids,

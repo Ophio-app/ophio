@@ -3,6 +3,7 @@ import type { LinkState, LocalNetworkPromptResult, LocalNetworkPromptState, Plat
 import { Store } from "../state/store";
 
 const SKIPPED = "local-network.skipped";
+const NOT_NEEDED = "local-network.not-needed";
 export const LOCAL_NETWORK_EXPLANATION = "Android asks for local network access so Øphio can reach computers on the same Wi-Fi or home network. You can continue without access and use Tailscale if your computer is set up for it.";
 export const LOCAL_NETWORK_REMEDY = "In Android Settings, open Permissions and allow Local network or Nearby devices, then return to Øphio. If your computer is set up for Tailscale, you can also connect through Tailscale without this permission.";
 
@@ -29,8 +30,31 @@ export async function localNetworkPromptState(platform: Platform): Promise<Local
 }
 
 export async function localNetworkNeeded(platform: Platform, addresses: string[]): Promise<boolean | undefined> {
-  try { return await platform.localNetworkNeeded?.(addresses); }
-  catch { return undefined; } // Native still enforces what the device permits.
+  try {
+    const needed = await platform.localNetworkNeeded?.(addresses);
+    if (needed !== undefined) rememberNeeded(addresses, needed);
+    return needed;
+  } catch { return undefined; } // Native still enforces what the device permits.
+}
+
+const addressKey = (addresses: string[]) => [...addresses].sort().join(" ");
+function notNeeded(): string[] {
+  try {
+    const kept: unknown = JSON.parse(localStorage.getItem(NOT_NEEDED) ?? "[]");
+    return Array.isArray(kept) ? kept.filter((k) => typeof k === "string") : [];
+  } catch { return []; }
+}
+function rememberNeeded(addresses: string[], needed: boolean): void {
+  const key = addressKey(addresses), kept = notNeeded();
+  if (kept.includes(key) === !needed) return;
+  try { localStorage.setItem(NOT_NEEDED, JSON.stringify([...kept.filter((k) => k !== key), ...(needed ? [] : [key])].slice(-20))); } catch { /* Asked first next time too. */ }
+}
+
+/** Nothing to ask the person before connecting, as far as is known without
+ * asking the phone: it said so last time, or they have already chosen. */
+export function localNetworkSettled(platform: Platform, addresses: string[]): boolean {
+  const choice = localNetworkChoice(platform).get();
+  return choice === "allowed" || choice === "skipped" || notNeeded().includes(addressKey(addresses));
 }
 
 type Choice = "ready" | "offer" | "requesting" | "allowed" | "skipped";

@@ -50,7 +50,7 @@ describe("unconfirmed upload publication", () => {
         onCancel={() => {}}
       />,
     );
-    expect(screen.getByText(/Check on the computer/)).toBeTruthy();
+    expect(screen.getByText(/Check on the computer/).closest(".status-mark")).toBeNull();
     expect(screen.getByText("/home/sam/Inbox/notes (2).md")).toBeTruthy();
     expect(
       screen.getByRole("button", { name: "Clear after checking…" }),
@@ -95,6 +95,7 @@ it("names an unnamed attachment fetch as a task attachment, never by its id", ()
 it("says a download that isn't this phone's left no copy here", () => {
   render(<TransferRow record={{ ...record, direction: "host_to_phone", state: { state: "completed" } }} online />);
   expect(screen.getByText("No copy is kept on this device.")).toBeTruthy();
+  expect(screen.getByText("To this device").querySelector('[data-status="done"]')?.textContent).toBe("Completed");
   expect(screen.queryByText(/Shown in a task/)).toBeNull();
 });
 it("offers to start a failed transfer over, a download only while connected", () => {
@@ -105,7 +106,7 @@ it("offers to start a failed transfer over, a download only while connected", ()
   rerender(<TransferRow record={{ ...record, direction: "host_to_phone", state: { state: "failed", reason: "Gone" } }} online={false} onRetry={onRetry} />);
   expect((screen.getByRole("button", { name: "Download again" }) as HTMLButtonElement).disabled).toBe(true);
   rerender(<TransferRow record={{ ...record, state: { state: "failed", reason: "Gone" } }} online={false} onRetry={onRetry} />);
-  expect((screen.getByRole("button", { name: "Send again…" }) as HTMLButtonElement).disabled).toBe(false);
+  expect((screen.getByRole("button", { name: "Review and send again" }) as HTMLButtonElement).disabled).toBe(false);
 });
 it("doesn't offer to attach an upload made for a message, and says where to send it instead", () => {
   render(

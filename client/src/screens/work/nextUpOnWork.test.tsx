@@ -48,7 +48,7 @@ async function work() {
 const sections = () => [...document.querySelectorAll(".section__title")].map((h) => h.textContent);
 const nextUp = () => within(screen.getByRole("heading", { name: "Next up" }).closest("section")!);
 
-it("shows a paused queue in Open, after Running, with why it waits and Resume queue", async () => {
+it("shows a paused queue in Open, after Running, with why it waits and Resume Next up", async () => {
   queueChange({ paused: true, pause_reason: "Next up starts paused. Resume it to let tasks start." });
   await work();
   expect(sections()).toContain("Running");
@@ -61,10 +61,10 @@ it("shows a paused queue in Open, after Running, with why it waits and Resume qu
   // The project's doors don't repeat the way in.
   expect(screen.queryByRole("button", { name: "Open Next up" })).toBeNull();
 
-  fireEvent.click(nextUp().getByRole("button", { name: "Resume queue" }));
+  fireEvent.click(nextUp().getByRole("button", { name: "Resume Next up" }));
   await advance(900);
   expect(app.session.state.get().queues[ids.pTide]?.paused).toBe(false);
-  expect(nextUp().queryByRole("button", { name: "Resume queue" })).toBeNull();
+  expect(nextUp().queryByRole("button", { name: "Resume Next up" })).toBeNull();
   expect(nextUp().getByRole("button", { name: `Open Next up: ${title}` }).textContent).not.toContain("Paused");
 
   fireEvent.click(nextUp().getByRole("button", { name: `Open Next up: ${title}` }));
@@ -77,24 +77,24 @@ it("resumes a paused queue from Work at once, and puts it back with a toast if t
   const refused = vi.spyOn(app.session, "command").mockImplementationOnce(() => new Promise((_, reject) => {
     setTimeout(() => reject(new CommandError({ code: "conflict", message: "Next up changed on the computer." }, null)), 400);
   }));
-  fireEvent.click(nextUp().getByRole("button", { name: "Resume queue" }));
-  expect(nextUp().queryByRole("button", { name: "Resume queue" })).toBeNull();
+  fireEvent.click(nextUp().getByRole("button", { name: "Resume Next up" }));
+  expect(nextUp().queryByRole("button", { name: "Resume Next up" })).toBeNull();
   expect(refused.mock.calls.at(-1)?.[0]).toEqual({ command: "queue_resume", project_id: ids.pTide });
   await advance(900);
   expect(screen.getByText(/Next up changed on the computer/).closest(".toast")?.className).toContain("toast--stop");
-  expect(nextUp().getByRole("button", { name: "Resume queue" })).toBeTruthy();
+  expect(nextUp().getByRole("button", { name: "Resume Next up" })).toBeTruthy();
   expect(app.session.state.get().queues[ids.pTide]?.paused).toBe(true);
 });
 
-it("keeps Next up in Open, after Running, saying how tasks get there, when nothing is queued", async () => {
+it("keeps Next up in Open, after Running, saying it is empty, when nothing is queued", async () => {
   queueChange({ items: [], paused: true });
   await work();
   expect(sections()).toContain("Running");
   expect(sections().slice(-2)).toEqual(["Next up", "Project"]);
   // What the row shows is what a screen reader says.
   const open = nextUp().getByRole("button", {
-    name: "Open Next up: Nothing waiting",
-    description: "Paused · When you review a task, Add to Next up lines it up here",
+    name: "Open Next up: No tasks lined up",
+    description: "Paused",
   });
   expect(within(screen.getByRole("heading", { name: "Project" }).closest("section")!).queryByText(/Next up/)).toBeNull();
   fireEvent.click(open);
@@ -107,20 +107,20 @@ it("does not say nothing is waiting before the computer has sent the queue", asy
   act(() => app.session.state.set((s) => ({ ...s, queues: {} })));
   await work();
   const open = nextUp().getByRole("button", {
-    name: "Open Next up: Queue not loaded",
-    description: "What is waiting shows here once the computer sends it",
+    name: "Open Next up: Not loaded yet",
+    description: "Lined-up tasks show here once the computer sends them",
   });
-  expect(open.textContent).not.toContain("Nothing waiting");
+  expect(open.textContent).not.toContain("No tasks lined up");
   // Once it arrives empty, the row says so.
   queueChange({ items: [], paused: false });
   await advance();
-  expect(nextUp().getByRole("button", { name: "Open Next up: Nothing waiting" })).toBeTruthy();
+  expect(nextUp().getByRole("button", { name: "Open Next up: No tasks lined up" })).toBeTruthy();
 });
 
-it("leaves a queued task waiting on the person to Needs you, and leads with the next one", async () => {
+it("leads with the first task in line, even while it also waits on the person under Needs you", async () => {
   const host = window.__sim!.host;
   const waiting = host.queue.items.filter((i) => i.state.state !== "started").sort((a, b) => a.position - b.position);
-  const [front, second] = [waiting[0]!, waiting[1]!];
+  const front = waiting[0]!;
   const title = (id: string) => host.tasks.find((t) => t.task_id === id)!.title;
   const item = {
     attention_id: "0192f7a1-0000-7000-8000-00000000a7e1", kind: "waiting_for_you" as const, title: "Which branch should it use?",
@@ -129,6 +129,5 @@ it("leaves a queued task waiting on the person to Needs you, and leads with the 
   act(() => { host.attention = [...host.attention, item]; host.emit({ type: "attention_upserted", item }); });
   await work();
   expect(within(screen.getByRole("heading", { name: "Needs you" }).closest("section")!).getByText(title(front.task_id))).toBeTruthy();
-  expect(nextUp().getByRole("button", { name: `Open Next up: ${title(second.task_id)}` })).toBeTruthy();
-  expect(nextUp().queryByText(title(front.task_id))).toBeNull();
+  expect(nextUp().getByRole("button", { name: `Open Next up: ${title(front.task_id)}` })).toBeTruthy();
 });

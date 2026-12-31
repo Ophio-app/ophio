@@ -6,6 +6,7 @@ import { UiStore } from "../../app/ui";
 import { HostSession } from "../../host/session";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
+import { seeConversation } from "../../dev/sim/showFull";
 import { RouteProvider } from "../../shell/Screen";
 import { RailOpen } from "../../shell/focus";
 import { UrgentSlot } from "../../design/urgent";
@@ -44,26 +45,44 @@ function talk(taskId = ids.tDash) {
 }
 const stops = (title: RegExp) => screen.queryAllByRole("button", { name: new RegExp(`^Stop · ${title.source}`) });
 
-it("keeps this task's Stop by its name, once, and every other running task's Stop one row away (D-054)", async () => {
+/** What the ⋯ of the task on screen opens. */
+async function more() {
+  fireEvent.click(screen.getByRole("button", { name: "More about this task" }));
+  await tick(100);
+  return within(screen.getByRole("dialog", { name: "This task" }));
+}
+
+it("keeps this task's Stop by its name, once, and every other running task's Stop two taps away (D-054)", async () => {
   talk();
   await tick();
   expect(stops(/Check the staging/)).toHaveLength(1);
   expect(stops(/Fix the flaky/)).toHaveLength(0);
   expect(screen.queryByRole("button", { name: "Settings" })).toBeNull();
-  fireEvent.click(screen.getByRole("button", { name: /Also running · Fix the flaky.*Show Stop and input controls/ }));
-  await tick(100);
-  expect(stops(/Fix the flaky/)).toHaveLength(1);
-  expect(stops(/Check the staging/)).toHaveLength(1);
+  // The screen itself says nothing of them.
+  expect(screen.queryByText(/Also running/)).toBeNull();
+  // The sheet covers the heading, so it has this task's Stop too, once.
+  const sheet = await more();
+  expect(sheet.getByRole("heading", { name: "Also running" })).toBeTruthy();
+  expect(sheet.getAllByRole("button", { name: /^Stop · Fix the flaky/ })).toHaveLength(1);
+  expect(sheet.getAllByRole("button", { name: /^Stop · Check the staging/ })).toHaveLength(1);
 });
 
-it("keeps another task's display off a task that uses none, still one row from its Stop", async () => {
+it("opens another running task from the list", async () => {
+  talk();
+  await tick();
+  fireEvent.click((await more()).getByRole("button", { name: /^Fix the flaky/ }));
+  await tick(100);
+  expect(screen.queryByRole("dialog")).toBeNull();
+  expect(app.ui.get().taskByProject[ids.pTide]).toBe(ids.tFlaky);
+});
+
+it("keeps another task and its display off a task that uses none, still two taps from its Stop", async () => {
   app.ui.selectTask(ids.pTide, ids.tFlaky);
   talk(ids.tFlaky);
   await tick();
-  const row = screen.getByRole("button", { name: /Show Stop and input controls/ });
-  expect(row.textContent).toBe("Also running · Check the staging dashboard renders the new latency chart");
-  fireEvent.click(row);
-  await tick(100);
+  expect(screen.queryByText(/Check the staging|Screen 1/)).toBeNull();
+  expect(stops(/Check the staging/)).toHaveLength(0);
+  await more();
   expect(stops(/Check the staging/)).toHaveLength(1);
 });
 
@@ -73,11 +92,10 @@ it("goes back from a task to Tasks, counting what needs the person, and the name
   const all = openAttention(app.session.state.get()).length;
   expect(all).toBeGreaterThan(1);
   const back = screen.getByRole("button", { name: `Tasks, ${all} need attention` });
-  // The name is only a name; the line under it saying what the task may do
-  // is what opens its controls.
+  // The name is only a name; the line under it opens the task's agent.
   const heading = screen.getByRole("heading", { level: 1 });
   expect(heading.querySelector(".chat-head__title button")).toBeNull();
-  expect([...heading.querySelectorAll("button")].map((b) => b.className)).toEqual(["may-do chat-head__may"]);
+  expect([...heading.querySelectorAll("button")].map((b) => b.className)).toEqual(["chat-head__model"]);
   expect(app.ui.canGoBack()).toBe(true);
   fireEvent.click(back);
   await tick(100);
@@ -93,10 +111,12 @@ it("goes back from a conversation to Chat's conversations, as a messaging app's 
   await tick(100);
   talk(ids.tHeaders);
   await tick();
+  seeConversation();
   // The heading's second line says which model the next message uses, and
   // opens the picker for it; the message box doesn't repeat it.
   const model = document.querySelector<HTMLButtonElement>(".chat-head__model")!;
   expect(model.textContent).toMatch(/GPT/);
+  expect(model.textContent).not.toMatch(/Codex|High|Medium/);
   expect(screen.queryByRole("button", { name: /^Agent for your next message/, hidden: false })).toBe(model);
   fireEvent.click(model);
   await tick(100);
@@ -121,9 +141,7 @@ it("goes back from a conversation to Chat's conversations, as a messaging app's 
 it("the task's ⋯ carries its pictures, instructions and record, which the chat header has no room for", async () => {
   talk();
   await tick();
-  fireEvent.click(screen.getByRole("button", { name: "More about this task" }));
-  await tick(100);
-  const more = screen.getByRole("dialog", { name: "This task" });
-  for (const name of [/^Pictures and videos/, /^Instructions/, /^What happened in this task/])
-    expect(within(more).getByRole("button", { name })).toBeTruthy();
+  const sheet = await more();
+  for (const name of [/^What it may do/, /^Pictures and videos/, /^Instructions/, /^What happened in this task/])
+    expect(sheet.getByRole("button", { name })).toBeTruthy();
 });

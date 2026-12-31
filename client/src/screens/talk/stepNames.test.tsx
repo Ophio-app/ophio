@@ -96,13 +96,14 @@ it("an opened Codex step reads as a command, not Codex's name for it", async () 
   expect(document.body.textContent).not.toContain("commandExecution");
 });
 
-it("marks a row of steps running, done or stopped, with the spinner only while one runs", async () => {
+it("marks a row of steps running, done or stopped, with nothing turning beside the heading's own mark", async () => {
   const step = (status: "running" | "succeeded") =>
     ({ seq: 1, at: 0, run_id: "run", item: { kind: "activity" as const, tool: "Bash", summary: "Bash", status, detail: null, key: "k" } });
   const head = () => document.querySelector<HTMLElement>(".talk-steps__head")!;
   const { rerender } = render(<AppProvider app={app}><Steps ended={false} steps={[step("running")]} /></AppProvider>);
   await act(async () => { await vi.advanceTimersByTimeAsync(0); });
-  expect(within(head()).getByRole("img", { name: "Running" }).classList.contains("stateline__spinner")).toBe(true);
+  expect(within(head()).getByRole("img", { name: "Running" })).toBeTruthy();
+  expect(head().querySelector(".stateline__spinner")).toBeNull();
   rerender(<AppProvider app={app}><Steps ended={false} steps={[step("succeeded")]} /></AppProvider>);
   expect(within(head()).getByRole("img", { name: "Done" })).toBeTruthy();
   expect(head().querySelector(".stateline__spinner")).toBeNull();

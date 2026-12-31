@@ -117,8 +117,8 @@ export function fitting<T extends { name: string; size: number }>(held: readonly
 
 /** Keeps `picked` with the draft. Returns what was refused, if anything. */
 export async function addFiles(ui: UiStore, projectId: string, taskId: string | null, picked: readonly File[]): Promise<string | null> {
-  const held = ui.draft(projectId, taskId)?.files ?? [];
-  const { take, refused } = fitting(held, picked);
+  const draft = ui.draft(projectId, taskId);
+  const { take, refused } = fitting(draft?.files ?? [], picked);
   const added: FileDraft[] = [];
   try {
     for (const file of take) {
@@ -130,11 +130,18 @@ export async function addFiles(ui: UiStore, projectId: string, taskId: string | 
     return "This device couldn’t keep the files to send. Free some storage and try again.";
   }
   if (added.length) {
-    // Read again: something may have been added while the bytes were stored.
-    const now = ui.draft(projectId, taskId)?.files ?? [];
+    // An old picker must not attach to a refused message that can now be
+    // retried, or to an unrelated replacement. No await between checking the
+    // target and saving: even cleaning up refused bytes can yield to a retry.
+    const current = ui.draft(projectId, taskId);
+    if (current?.attempt !== draft?.attempt && (current?.attempt || draft?.attempt)) {
+      await forget(ui, added);
+      return "The message changed while the files were being saved. Attach them again to the message you want.";
+    }
+    const now = current?.files ?? [];
     const { take: kept, refused: late } = fitting(now, added);
-    await Promise.all(added.filter((f) => !kept.includes(f)).map((f) => blobs.remove(f.blobKey).catch(() => undefined)));
     if (kept.length) ui.saveDraft(projectId, taskId, { files: [...now, ...kept] });
+    await Promise.all(added.filter((f) => !kept.includes(f)).map((f) => blobs.remove(f.blobKey).catch(() => undefined)));
     if (late) return [refused, late].filter(Boolean).join(" ");
   }
   return refused;
@@ -189,7 +196,7 @@ const setProgress = (key: string, fraction: number | null) =>
  * what stopped it; files already uploaded stay recorded.
  */
 export async function uploadFiles(
-  app: App,
+  app: Pick<App, "platform" | "profile" | "session" | "ui">,
   projectId: string,
   taskId: string | null,
   files: readonly FileDraft[],

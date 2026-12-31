@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-feedback-discard"
+description = "Enables the feedback_discard command without any pre-configured scope."
+commands.allow = ["feedback_discard"]
+
+[[permission]]
+identifier = "deny-feedback-discard"
+description = "Denies the feedback_discard command without any pre-configured scope."
+commands.deny = ["feedback_discard"]

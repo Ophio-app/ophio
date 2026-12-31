@@ -130,32 +130,6 @@ pub fn facts(subject: &Subject, place: &Place) -> Vec<ApprovalFact> {
     render(out, place)
 }
 
-/// How a shell command deletes with `rm` or `rmdir`. Claude Code checks
-/// such a command itself, and asks the person, even with its permission
-/// prompts off, when a path may be empty or holds the folder its shell is in.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum Removal {
-    /// Every path is written out.
-    Written,
-    /// A path is built from a variable or a command's output.
-    Built,
-}
-
-/// Whether `command` deletes with `rm` or `rmdir` on this computer, anywhere
-/// in it, and how it writes the paths.
-pub fn removal(command: &str) -> Option<Removal> {
-    let place = Place::default();
-    let mut ctx = Ctx {
-        place: &place,
-        cwd: None,
-        on: None,
-        depth: 0,
-    };
-    let mut out = Out::default();
-    read_text(command, &mut ctx, &mut out);
-    out.removal
-}
-
 // ---------------------------------------------------------------------------
 // Reading a command
 
@@ -849,8 +823,6 @@ const RUNS_OTHER_CODE: &str =
 #[derive(Default)]
 struct Out {
     effects: Vec<(Effect, Option<String>)>,
-    /// How it deletes with `rm` or `rmdir` on this computer, if it does.
-    removal: Option<Removal>,
     /// Every program it starts, for when there is nothing else to say.
     programs: Vec<String>,
     /// What the last process substitution read downloads, if it does.
@@ -1838,17 +1810,7 @@ fn run(name: &str, rest: &[Word], ctx: &mut Ctx, out: &mut Out, input: Input) ->
             } else {
                 rest
             };
-            let targets = positional(args, &[]);
-            if matches!(name, "rm" | "rmdir") && ctx.on.is_none() {
-                let built =
-                    out.removal == Some(Removal::Built) || targets.iter().any(|w| w.dynamic);
-                out.removal = Some(if built {
-                    Removal::Built
-                } else {
-                    Removal::Written
-                });
-            }
-            for w in targets {
+            for w in positional(args, &[]) {
                 if let Some(t) = locate(w, ctx) {
                     out.push(Effect::Delete(t), ctx);
                 }

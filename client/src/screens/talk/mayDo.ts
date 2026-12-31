@@ -39,6 +39,9 @@ function clauses(items: string[]): string {
 
 const MODE_WORD = { ask: "Ask", plan: "Plan", work: "Work" } as const;
 
+/** A task's mode as one word, where the whole line has no room. */
+export const modeWord = (task: Pick<Task, "mode">): string => MODE_WORD[task.mode ?? "work"];
+
 /** What `access` lets the agent do, as "can …" clauses. Its own project may
  * always be read; projects this computer no longer lists are left out. */
 function reach(access: ConversationAccess, projectId: string, projects: Record<string, Project | undefined>): string[] {
@@ -80,3 +83,8 @@ export function mayDo(task: MayDoTask, held: boolean, projects: Record<string, P
   const own = projects[task.project_id];
   return `Task in Work mode, can change ${own ? placeName(own) : "its project"}`;
 }
+
+/** `mayDo` under a heading that already says it is a chat's access, so a chat
+ * isn't called one again: "Can read ophio and use the internet". */
+export const mayReach = (task: MayDoTask, held: boolean, projects: Record<string, Project | undefined>): string =>
+  mayDo(task, held, projects).replace(/^Chat, can /, "Can ");

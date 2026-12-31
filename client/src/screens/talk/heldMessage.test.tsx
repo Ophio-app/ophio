@@ -74,7 +74,7 @@ it("a Cancel whose outcome a restarted computer can't report does not lock the h
   expect(cancel().disabled).toBe(false);
 });
 
-it("Cancel shows the held message as cancelled at the tap, and puts it back with the reason if the computer refuses", async () => {
+it("Cancel shows at the tap that the held message is being cancelled, says it is only once the computer does, and puts it back with the reason if the computer refuses", async () => {
   const host = window.__sim!.host;
   const task = host.tasks.find(t => t.state === "working" && t.harness === "claude_code")!;
   host.emit({ type: "timeline_appended", task_id: task.task_id,
@@ -89,7 +89,8 @@ it("Cancel shows the held message as cancelled at the tap, and puts it back with
   }));
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   await act(async () => { await Promise.resolve(); });
-  expect(screen.getByText("Cancelled before delivery")).toBeTruthy();
+  expect(screen.getByText("Cancelling…")).toBeTruthy();
+  expect(screen.queryByText("Cancelled before delivery")).toBeNull();
   expect(screen.queryByRole("button", { name: "Cancel" })).toBeNull();
   expect(refused.mock.calls.at(-1)?.[0]).toMatchObject({ command: "cancel_message", task_id: task.task_id });
   await tick(600);

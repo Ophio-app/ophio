@@ -29,7 +29,7 @@ import { projectTasks } from "../../state/projection";
 import { NotAllowed, useMay } from "../../shell/NotAllowed";
 import { AgentSheet } from "../talk/AgentSheet";
 import { agentLabel, createTaskCommand, writerHold, writerHoldText } from "../talk/intent";
-import { pendingQueueItems, useQueue } from "../work/useQueue";
+import { heldSaid, pendingQueueItems, useQueue, waitsItsTurn } from "../work/useQueue";
 import { agentBlocker, asAgent, asLaunch, useGithubRun, useRole, useStartTask } from "./common";
 import { useReviewer } from "./Reviewer";
 
@@ -39,9 +39,6 @@ const RESUMING = "Resuming Run all";
 const STOPPING = "Stopping Run all";
 const SORTING = "Sorting open issues";
 const SAVING = "Saving Run all’s defaults";
-
-/** Next up's reasons for a task behind one still running: the computer's, and the simulator's. */
-const WAITING_TURN = ["Waiting for a prerequisite", "Waiting for an earlier task"];
 
 /** Where one of the run's fixes is. */
 type Stage = "working" | "waiting" | "stopped" | "needs" | "done" | "out";
@@ -147,7 +144,7 @@ export function RunAll({ project, view, take, unsorted, off }: {
   const head = pendingQueueItems(queue)[0];
   const asks = head?.state.state === "awaiting_start";
   const heldBy = active && !paused && head && !fixes.some((f) => f.task_id === head.task_id) && headTask
-    && (asks || (head.state.state === "blocked" && !WAITING_TURN.includes(head.state.reason))) ? headTask : null;
+    && (asks || (head.state.state === "blocked" && !waitsItsTurn(head.state.reason))) ? headTask : null;
   const heldByWriter = active && !paused && !working.length && waiting > 0 && writer?.task
     && !fixes.some((f) => f.task_id === writer.task!.task_id) ? writer : null;
 
@@ -204,7 +201,7 @@ export function RunAll({ project, view, take, unsorted, off }: {
           action={asks
             ? <Button size="sm" onClick={() => ui.push({ screen: "review", projectId: project.project_id, taskId: head.task_id, queueItemId: head.item_id })}>Review and start</Button>
             : <Button size="sm" onClick={() => ui.openTask(project.project_id, head.task_id)}>Open it</Button>}>
-          “{heldBy.title}” is first in Next up and {head.state.state === "blocked" ? head.state.reason.toLowerCase() : "waits for your go-ahead"}. The fixes start after it.
+          “{heldBy.title}” is first in Next up{head.state.state === "blocked" ? `. ${heldSaid(head.state.reason)}` : " and waits for your go-ahead"}. The fixes start after it.
         </Notice>
       )}
       {heldByWriter && (heldByWriter.waiting || heldByWriter.unresolved
@@ -220,6 +217,13 @@ export function RunAll({ project, view, take, unsorted, off }: {
         : off ? <p className="settings-meta" role="status">Turn GitHub on for this project first.</p>
         : fixBlocker && !active ? <p className="settings-meta" role="status">{fixBlocker}</p>
         : null}
+      {active && !paused && allowed && (
+        <p className="settings-meta">
+          {working.length
+            ? `Pause stops ${numbers(working)} where ${working.length === 1 ? "it is" : "they are"} and pauses Next up until you resume.`
+            : "Pause also pauses Next up until you resume."}
+        </p>
+      )}
       <div className="run-all__actions">
         {!active && <>
           {/* A Sort under way is a task like any other: it opens, to watch.

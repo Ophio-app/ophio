@@ -58,8 +58,10 @@ async fn message_after_boundary_before_exit_is_definitely_rejected() {
             .send_message(
                 MessageRef(protocol::CommandId::new()),
                 PromptInput {
+                    feedback: None,
                     text: "too late".into(),
-                    images: vec![]
+                    images: vec![],
+                    media: vec![],
                 },
                 MessageDelivery::NextTurn
             )
@@ -88,8 +90,10 @@ async fn queued_followup_runs_in_same_process_before_automatic_exit() {
             .send_message(
                 MessageRef(protocol::CommandId::new()),
                 PromptInput {
+                    feedback: None,
                     text: "later".into(),
-                    images: vec![]
+                    images: vec![],
+                    media: vec![],
                 },
                 MessageDelivery::NextTurn
             )
@@ -130,8 +134,10 @@ async fn send(
 ) -> (MessageRef, Result<DeliveryState, HarnessError>) {
     let message_ref = MessageRef(protocol::CommandId::new());
     let input = PromptInput {
+        feedback: None,
         text: text.into(),
         images: vec![],
+        media: vec![],
     };
     (
         message_ref,
@@ -339,8 +345,10 @@ async fn computer_steer_between_turns_never_joins_an_explicit_followup() {
             .steer_computer(
                 MessageRef(protocol::CommandId::new()),
                 PromptInput {
+                    feedback: None,
                     text: "late correction for the first turn".into(),
                     images: vec![],
+                    media: vec![],
                 },
                 first,
             )
@@ -827,8 +835,10 @@ async fn late_interrupt_acknowledgement_cannot_interrupt_the_next_turn() {
             .send_message(
                 MessageRef(protocol::CommandId::new()),
                 PromptInput {
+                    feedback: None,
                     text: "later".into(),
-                    images: vec![]
+                    images: vec![],
+                    media: vec![],
                 },
                 MessageDelivery::InterruptAndSend
             )
@@ -860,8 +870,10 @@ async fn process_exit_cannot_certify_an_undelivered_queued_turn() {
             .send_message(
                 MessageRef(protocol::CommandId::new()),
                 PromptInput {
+                    feedback: None,
                     text: "later".into(),
-                    images: vec![]
+                    images: vec![],
+                    media: vec![],
                 },
                 MessageDelivery::NextTurn
             )

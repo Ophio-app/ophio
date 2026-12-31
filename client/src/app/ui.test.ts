@@ -162,6 +162,56 @@ it("a task opened from another task goes back to that task; one opened from the 
   expect(ui.get()).toMatchObject({ tab: "talk", taskList: true });
 });
 
+it("Back unwinds a chain of task links all the way to its original project and screen, even after reload", () => {
+  const ui = new UiStore("task-chain");
+  ui.selectProject("project-a");
+  ui.selectTab("work");
+  ui.push({ screen: "agents" });
+  ui.openTask("project-b", "parent");
+  ui.openTask("project-b", "child");
+  ui.openTask("project-b", "child"); // The currently visible thread isn't another visit.
+  ui.push({ screen: "receipt", taskId: "child" });
+  ui.openTask("project-c", "other");
+  ui.retire();
+  const again = new UiStore("task-chain");
+  again.back("task");
+  expect(again.route()).toEqual({ screen: "receipt", taskId: "child" });
+  again.back();
+  expect(again.get()).toMatchObject({ tab: "talk", projectId: "project-b", taskByProject: { "project-b": "child" } });
+  again.leaveTask(true);
+  expect(again.get().taskByProject["project-b"]).toBe("parent");
+  again.back("task");
+  expect(again.get()).toMatchObject({ tab: "work", projectId: "project-a" });
+  expect(again.route()).toEqual({ screen: "agents" });
+});
+
+it("returns from Next up's task through Next up to the chat and its own caller", () => {
+  const ui = new UiStore("task-detour");
+  ui.selectTab("library");
+  ui.openTask("a", "chat");
+  ui.push({ screen: "next_up" }, "work");
+  ui.openTask("b", "other");
+  ui.back("task");
+  expect(ui.route()).toEqual({ screen: "next_up" });
+  ui.back();
+  expect(ui.get()).toMatchObject({ tab: "talk", taskList: false, projectId: "a", taskByProject: { a: "chat" } });
+  ui.leaveTask();
+  expect(ui.route()).toEqual({ screen: "library" });
+});
+
+it("returns to a conversation list or goal draft instead of inventing a new task", () => {
+  const ui = new UiStore("task-list");
+  ui.selectProject("p"); // Nothing selected means Chat initially shows the list.
+  ui.openTask("q", "task");
+  ui.back("task");
+  expect(ui.get()).toMatchObject({ tab: "talk", taskList: true, projectId: "p" });
+  expect(ui.canGoBack("list")).toBe(false);
+  ui.newGoal("p");
+  ui.openTask("p", "task");
+  ui.leaveTask(true);
+  expect(ui.get()).toMatchObject({ tab: "talk", taskList: false, conversing: true, goalProjectId: "p", taskByProject: { p: null } });
+});
+
 it("a screen pushed onto another tab goes back to the tab it came from, after its own steps back", () => {
   const ui = new UiStore("returns");
   ui.push({ screen: "github", projectId: "p" }, "work");

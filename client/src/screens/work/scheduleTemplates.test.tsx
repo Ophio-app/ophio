@@ -203,6 +203,7 @@ describe("on screen", () => {
   });
 
   it("opens the editor filled in from the template, and saves the template it came from", async () => {
+    window.__sim!.host.talk.put({ ...window.__sim!.host.talk.queue(ids.pHome), paused: true });
     const sheet = await chooser();
     fireEvent.click(sheet.getByRole("button", { name: "Set up Health check" })); await ready();
     expect(current()).toMatchObject({ screen: "schedule_editor", templateId: "health-check" });
@@ -210,7 +211,7 @@ describe("on screen", () => {
     expect(screen.getByText(/From a template that comes with/)).toBeTruthy();
     expect(screen.getByText(/never file names or contents/)).toBeTruthy();
     expect(screen.getByText("Runs on the whole computer: each run is a task in Home.")).toBeTruthy();
-    // Its runs follow Home's Next up, which the simulator starts paused.
+    // Its runs follow Home's Next up, paused here.
     expect(app.session.state.get().queues[ids.pHome]?.paused).toBe(true);
     expect(screen.getByText(/is paused, so this schedule’s times are skipped/).textContent).toContain("Home");
     // The editor's own Resume Next up, at once.

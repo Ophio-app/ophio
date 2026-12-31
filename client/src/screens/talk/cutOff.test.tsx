@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { showFull } from "../../dev/sim/showFull";
 //
 // A chat whose last reply was cut off, where the agent and what it started
 // under Ophio have stopped, is replied to like any other: one send, in the
@@ -61,10 +62,11 @@ describe("cut-off chats in the composer", () => {
     }
   });
 
-  it("never carries on a task, only a chat", () => {
+  it("carries on a task too, once nothing it started runs, whatever the computer lists for chats", () => {
     const work = chat({ conversation: false, mode: "work" });
-    expect(cutOff(work, run())).toBe(false);
-    expect(composerMode(work, run(), claude, null, "api", true).mode).toBe("reconcile");
+    expect(composerMode(work, run({ mode: "work" }), claude, null, "api", false)).toMatchObject({ mode: "ended", cutOff: true });
+    for (const r of [run({ nothing_running: false }), run({ cleanup_pending: true })])
+      expect(composerMode(work, r, claude, null, "api", true).mode).toBe("reconcile");
   });
 
   it("isn't held by its own cut-off reply, but is by another task's", () => {
@@ -237,18 +239,18 @@ describe("the message box for a cut-off chat", () => {
     view(<Receipt route={route} />, route);
     await tick();
     expect(screen.getByText(/The agent and what it started have stopped/)).toBeTruthy();
-    expect(screen.queryByText("The outcome needs your decision")).toBeNull();
+    expect(screen.queryByText("It stopped without saying whether it finished")).toBeNull();
     expect(screen.queryByRole("button", { name: "Mark failed" })).toBeNull();
     expect(screen.queryByRole("button", { name: "Mark completed" })).toBeNull();
+    showFull();
     expect(screen.getByRole("heading", { name: "Changed files" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Steps" })).toBeTruthy();
   });
 
-  it.each(["task", "unconfirmed", "helper", "cleanup", "older computer"])("keeps the receipt decision for %s", async (reason) => {
+  it.each(["unconfirmed", "helper", "cleanup", "older computer"])("keeps the receipt decision for %s", async (reason) => {
     const { task, run } = await shown(reason !== "unconfirmed");
     act(() => app.session.state.set((s) => ({
       ...s,
-      tasks: { ...s.tasks, [task.task_id]: { ...task, conversation: reason !== "task" } },
       runs: { ...s.runs, [run.run_id]: { ...run,
         cleanup_pending: reason === "cleanup",
         children: reason === "helper" ? [{ child_id: "unknown", native_ref: null, label: "Unknown helper", state: "unknown", started_at: now, ended_at: null, provenance: "native" }] : run.children,
@@ -257,7 +259,7 @@ describe("the message box for a cut-off chat", () => {
     })));
     const route = { screen: "receipt" as const, taskId: task.task_id };
     view(<Receipt route={route} />, route);
-    expect(screen.getByText("The outcome needs your decision")).toBeTruthy();
+    expect(screen.getByText("It stopped without saying whether it finished")).toBeTruthy();
     expect(screen.getByRole("button", { name: "Mark failed" })).toBeTruthy();
     expect(screen.getByRole("button", { name: "Mark completed" })).toBeTruthy();
   });
@@ -274,8 +276,9 @@ describe("the message box for a cut-off chat", () => {
     view(<Receipt route={route} />, route);
     await tick();
     expect(screen.getByText(new RegExp(`^Cut off, then carried on by ${otherDevice ? "a person" : "you"} in the next reply · .+ · its result isn’t known$`))).toBeTruthy();
-    expect(screen.queryByText("The outcome needs your decision")).toBeNull();
+    expect(screen.queryByText("It stopped without saying whether it finished")).toBeNull();
     expect(screen.queryByRole("button", { name: "Mark failed" })).toBeNull();
+    showFull();
     expect(screen.getByRole("heading", { name: "Changed files" })).toBeTruthy();
     expect(screen.getByRole("heading", { name: "Steps" })).toBeTruthy();
   });

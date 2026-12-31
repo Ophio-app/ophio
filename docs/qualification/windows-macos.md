@@ -1,11 +1,33 @@
 # Windows and macOS: current differences
 
-The 0.4.0 Windows 11 x86_64 and Apple-silicon Mac downloads are experimental.
+The 0.5.0 Windows 11 x86_64 and Apple-silicon Mac downloads are experimental.
 Windows programs are unsigned. Read the
 [Windows warning instructions](../../packaging/windows/INSTALL.md#windows-warnings-and-how-to-continue)
 before installing. The Mac programs are not notarized; read the
 [Mac install guide](../../packaging/macos/INSTALL.md) first. The beta targets
 Android phones and Linux computers. See [platform support](../../SUPPORT.md).
+
+## 0.5.0 checks
+
+Both downloads contain the same signed Android app as the standalone
+0.5.0 download. We checked the final archives for the expected files,
+software licences, checksums and private build details.
+
+The Windows programs were built on Linux. We did not run the programs or
+test installation, updates or rollback on Windows for this release.
+
+On one Apple-silicon Mac, we ran 113 selected automated tests on the same
+source. One, which checks that a runaway program is stopped, failed right
+after the build. All 113 passed when we ran them again, and that one passed
+20 more times by itself.
+
+Both programs from the final Mac archive started in an isolated folder, and
+`ophio --version` reported 0.5.0. Both passed ad hoc signature checks, but
+Gatekeeper rejected them. Neither has an Apple Developer ID signature or
+Apple notarization. These checks did not install a login service, test
+updates or use the screen, keyboard or clipboard.
+
+The results below are for older files and do not cover 0.5.0.
 
 ## 0.4.0 checks
 
@@ -35,7 +57,7 @@ processes, terminals, storage and desktop actions work on each system.
 
 | Area | Windows | macOS | Remaining qualification |
 | --- | --- | --- | --- |
-| Computer updates | Per-user installation, idle scheduling, journaled replacement, rollback and interrupted-update recovery through a stable launcher are implemented. Recovery checks the earlier version when interruption happened before replacement. | Per-user idle updates, a health check after restarting, automatic return to the earlier version when that fails, and `ophio update --rollback` are implemented. | The final 0.3.0 Windows ZIP passed update, rollback and re-update from a synthetic managed baseline. Locked-file recovery passed with an earlier 0.3.0 archive, not the final ZIP. Normal upgrade from an inherited-permission flat ZIP install, direct older-download downgrade and power-loss recovery remain unqualified. Earlier Mac update and rollback results do not cover the 0.4.0 download. |
+| Computer updates | Per-user installation, idle scheduling, journaled replacement, rollback and interrupted-update recovery through a stable launcher are implemented. Recovery checks the earlier version when interruption happened before replacement. | Per-user idle updates, a health check after restarting, automatic return to the earlier version when that fails, and `ophio update --rollback` are implemented. | The final 0.3.0 Windows ZIP passed update, rollback and re-update from a synthetic managed baseline. Locked-file recovery passed with an earlier 0.3.0 archive, not the final ZIP. Normal upgrade from an inherited-permission flat ZIP install, direct older-download downgrade and power-loss recovery remain unqualified. Earlier Mac update and rollback results do not cover the 0.5.0 download. |
 | Automatic preview discovery | A native adapter verifies the user, process lifetime, listener and working-folder identity before admitting a project server. | Local project servers can be discovered automatically. | Windows code passes cross-compilation checks; the connected native workflow checks manually registered previews, not automatic discovery end to end. |
 | Apps and windows | Native listing, focus, close and launch adapters exist. | Native listing, focus, close and launch are wired. | Real app activation, lock changes and permission changes still need desktop checks. |
 | Voice commands for named controls | Windows accessibility is wired. | A native accessibility adapter retains control identities and checks authority before acting. | Real controls, permission revocation and Stop during native activation remain unqualified. |
@@ -138,8 +160,8 @@ these permissions.
 
 ## The Mac download
 
-For 0.4.0, see the [current checks](#040-checks). The archive details below
-are for the older download. Do **not** use its checksum for a later release.
+For 0.5.0, see the [current checks](#050-checks). The archive details below
+are for an older download. Do **not** use its checksum for a later release.
 
 ### 0.3.0 Mac archive
 

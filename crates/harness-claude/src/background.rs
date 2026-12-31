@@ -7,7 +7,10 @@ use protocol::{
     model::{ChildLifetime, ChildState},
 };
 use serde_json::Value;
-use std::{collections::BTreeMap, time::Duration};
+use std::{
+    collections::{BTreeMap, BTreeSet, VecDeque},
+    time::Duration,
+};
 use tokio::sync::watch;
 
 /// Only native task-type evidence classifies background work.
@@ -29,6 +32,13 @@ pub(crate) struct Task {
 pub(crate) type Snapshot = BTreeMap<String, Task>;
 pub(crate) struct Background {
     tasks: Snapshot,
+    /// Tasks Claude Code has listed as background work. Helpers and commands
+    /// a turn itself waits for start and finish too, but are never listed.
+    listed: BTreeSet<String>,
+    /// Background work that finished and that the agent has not been told
+    /// about, oldest first. Claude Code tells it in the turn under way, else
+    /// in a turn it starts by itself. Stopped work is not answered.
+    unanswered: VecDeque<String>,
     updates: watch::Sender<Snapshot>,
 }
 impl Background {
@@ -37,6 +47,8 @@ impl Background {
         (
             Self {
                 tasks: Snapshot::new(),
+                listed: BTreeSet::new(),
+                unanswered: VecDeque::new(),
                 updates,
             },
             rx,
@@ -48,6 +60,37 @@ impl Background {
             .filter(|(_, task)| matches!(task.state, ChildState::Active | ChildState::Unknown))
             .map(|(id, _)| id.clone())
             .collect()
+    }
+    /// Whether Claude Code still owes finished background work an answer.
+    pub fn owes_answer(&self) -> bool {
+        !self.unanswered.is_empty()
+    }
+    /// Claude Code began a turn by itself, which answers the oldest finished
+    /// work. Of two that finish together, the first may get an empty turn.
+    pub fn answer_one(&mut self) {
+        self.unanswered.pop_front();
+    }
+    /// No answer is waited for any more.
+    pub fn forget_unanswered(&mut self) {
+        self.unanswered.clear();
+    }
+    /// A turn under way reads that background work finished.
+    fn told(&mut self, value: &Value) {
+        if self.unanswered.is_empty()
+            || value["type"] != "user"
+            || value["origin"]["kind"] != "task-notification"
+        {
+            return;
+        }
+        let content = &value["message"]["content"];
+        let texts: Vec<&str> = match content.as_array() {
+            Some(blocks) => blocks.iter().filter_map(|b| b["text"].as_str()).collect(),
+            None => content.as_str().into_iter().collect(),
+        };
+        self.unanswered.retain(|id| {
+            let named = format!("<task-id>{id}</task-id>");
+            !texts.iter().any(|text| text.contains(&named))
+        });
     }
     pub fn unrequested(&self) -> Vec<String> {
         self.tasks
@@ -70,6 +113,7 @@ impl Background {
     /// Validate the complete replacement before removing anything. Malformed
     /// updates cannot certify completion of work that was previously running.
     pub fn observe(&mut self, value: &Value) -> Result<Vec<HarnessEvent>, HarnessError> {
+        self.told(value);
         if value["type"] != "system" {
             return Ok(vec![]);
         }
@@ -114,6 +158,7 @@ impl Background {
                         };
                     }
                 }
+                self.listed.extend(replacement.keys().cloned());
                 for (id, (label, lifetime)) in replacement {
                     let stopping = next.get(&id).is_some_and(|t| {
                         t.stopping && matches!(t.state, ChildState::Active | ChildState::Unknown)
@@ -177,6 +222,17 @@ impl Background {
                 state: task.state,
             })
             .collect();
+        let live = |task: &Task| matches!(task.state, ChildState::Active | ChildState::Unknown);
+        for (id, task) in &next {
+            if matches!(task.state, ChildState::Completed | ChildState::Failed) {
+                if self.listed.contains(id) && self.tasks.get(id).is_some_and(live) {
+                    self.unanswered.push_back(id.clone());
+                }
+            } else {
+                // Stopped, or running again.
+                self.unanswered.retain(|finished| finished != id);
+            }
+        }
         self.tasks = next;
         Ok(events)
     }
@@ -268,6 +324,53 @@ mod tests {
                 .is_err()
         );
         assert_eq!(state.live(), ["c"]);
+    }
+
+    /// Only background work that finished by itself, and that no turn has
+    /// read about, is owed a turn.
+    #[test]
+    fn finished_background_work_is_owed_an_answer_until_a_turn_reads_it() {
+        let (mut state, _) = Background::new();
+        let set = |ids: &[&str]| json!({"type":"system","subtype":"background_tasks_changed","tasks":ids.iter().map(|id| json!({"task_id":id,"task_type":"local_bash"})).collect::<Vec<_>>()});
+        let ended = |id: &str, status: &str| json!({"type":"system","subtype":"task_notification","task_id":id,"status":status});
+        let told = |content: Value| json!({"type":"user","origin":{"kind":"task-notification"},"message":{"content":content}});
+        // A command its own turn waits for is never listed.
+        state
+            .observe(&json!({"type":"system","subtype":"task_started","task_id":"own","task_type":"local_bash"}))
+            .unwrap();
+        state.observe(&ended("own", "completed")).unwrap();
+        assert!(!state.owes_answer());
+
+        // Stopped work owes nothing, whichever way its end is reported.
+        state.observe(&set(&["a", "b"])).unwrap();
+        state.request("a").unwrap();
+        state.observe(&set(&["b"])).unwrap();
+        state.observe(&ended("b", "stopped")).unwrap();
+        state.observe(&set(&[])).unwrap();
+        assert!(!state.owes_answer());
+
+        // One finish is counted once, and one turn answers one of two.
+        state.observe(&set(&["c", "d"])).unwrap();
+        state.observe(&ended("c", "completed")).unwrap();
+        state.observe(&set(&["d"])).unwrap();
+        state.observe(&ended("d", "failed")).unwrap();
+        state.observe(&set(&[])).unwrap();
+        state.answer_one();
+        assert!(state.owes_answer());
+        // The other is read about by name, in either shape of content.
+        for content in [
+            json!("<task-id>other</task-id>"),
+            json!([{"type":"text","text":"<task-id>dd</task-id>"}]),
+        ] {
+            state.observe(&told(content)).unwrap();
+            assert!(state.owes_answer());
+        }
+        state
+            .observe(&told(
+                json!([{"type":"text","text":"<task-id>d</task-id>"}]),
+            ))
+            .unwrap();
+        assert!(!state.owes_answer());
     }
 }
 

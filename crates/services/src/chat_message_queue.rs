@@ -24,6 +24,18 @@ struct QueuedTurn {
     mode: TaskMode,
     text: String,
     bundle: Option<Box<AnnotationBundle>>,
+    /// It is being given to the agent whose reply ended while helpers still
+    /// run. From here it may have been written, so it is never sent again.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    handed: bool,
+}
+
+/// What a look over the waiting messages found to do once it has committed.
+#[derive(Default)]
+pub(crate) struct ChatTurns {
+    pub starts: Vec<(TaskId, RunId)>,
+    /// Messages an agent that is still running may take now.
+    pub joins: Vec<CommandId>,
 }
 
 impl CompanionHub {
@@ -108,6 +120,7 @@ impl CompanionHub {
                 mode: task.mode,
                 text: text.into(),
                 bundle: bundle.cloned().map(Box::new),
+                handed: false,
             },
         )?;
         // Retain this marker after draining: a late send worker must never
@@ -148,7 +161,7 @@ impl CompanionHub {
     ) -> store::Result<Option<(RunId, MessageRef)>> {
         Ok(r.list::<QueuedTurn>(QUEUED)?
             .into_iter()
-            .find(|m| m.task_id == task_id && m.seq == seq)
+            .find(|m| m.task_id == task_id && m.seq == seq && !m.handed)
             .map(|m| (m.run_id, MessageRef(m.command_id))))
     }
 
@@ -163,7 +176,7 @@ impl CompanionHub {
             .read()
             .list::<QueuedTurn>(QUEUED)?
             .into_iter()
-            .find(|m| m.task_id == task_id && m.seq == seq);
+            .find(|m| m.task_id == task_id && m.seq == seq && (revoked || !m.handed));
         if let Some(message) = message {
             self.settle_chat_turn(tx, &message, DeliveryState::Cancelled, false, revoked)?;
             return Ok(true);
@@ -227,14 +240,11 @@ impl CompanionHub {
 
     /// Called inside queue advancement's transaction. One turn per task is
     /// admitted, in message order, with current authority and readiness.
-    pub(crate) fn advance_chat_turns(
-        &self,
-        tx: &mut store::Write<'_>,
-    ) -> store::Result<Vec<(TaskId, RunId)>> {
+    pub(crate) fn advance_chat_turns(&self, tx: &mut store::Write<'_>) -> store::Result<ChatTurns> {
         let mut messages = tx.read().list::<QueuedTurn>(QUEUED)?;
         messages.sort_by_key(|m| m.seq);
         let mut visited = HashSet::new();
-        let mut starts = Vec::new();
+        let mut turns = ChatTurns::default();
         for message in messages {
             if tx
                 .read()
@@ -290,6 +300,29 @@ impl CompanionHub {
                     .ok_or_else(|| error(ErrorCode::Conflict, "No previous chat turn"))?,
             )?;
             if still_finishing(&previous) {
+                // Its agent may take the message beside the helpers. One it
+                // can't take now waits for them to end.
+                if !message.handed
+                    && original
+                        .as_ref()
+                        .is_some_and(|c| c.stage == CommandStage::Observed)
+                    && joins_running(&tx.read(), &task, &previous, &message)?
+                {
+                    turns.joins.push(message.command_id);
+                }
+                continue;
+            }
+            if message.handed {
+                // The process it was given to ended without saying it had it.
+                settle_chat_turn(
+                    tx,
+                    &message,
+                    DeliveryState::Unknown,
+                    false,
+                    false,
+                    self.inner.clock.now(),
+                )?;
+                visited.remove(&message.task_id);
                 continue;
             }
             if tx
@@ -386,7 +419,7 @@ impl CompanionHub {
                 Ok(run)
             });
             match started {
-                Ok(run) => starts.push((message.task_id, run)),
+                Ok(run) => turns.starts.push((message.task_id, run)),
                 Err(store::Error::Rule(reason)) => {
                     self.cancel_chat_turns(tx, message.task_id, false)?;
                     tx.emit(Event::TimelineAppended {
@@ -408,8 +441,261 @@ impl CompanionHub {
                 Err(e) => return Err(e),
             }
         }
-        Ok(starts)
+        Ok(turns)
     }
+
+    /// Gives waiting message `command_id` to its chat's agent, whose reply
+    /// has ended while helpers it started still run. The helpers go on. The
+    /// adapter's `TurnResumed` makes the run work again, in
+    /// [`turn_resumed`]; a message it doesn't take stays waiting.
+    pub(crate) async fn hand_to_running(&self, command_id: CommandId) -> Result<(), ProtocolError> {
+        let Some(message) = self.read(|r| r.get::<QueuedTurn>(QUEUED, command_id))? else {
+            return Ok(());
+        };
+        let Some(run_id) = self
+            .read(|r| r.require::<Task>("task", message.task_id))?
+            .current_run
+        else {
+            return Ok(());
+        };
+        // A change to what the chat may reach is applied to the running agent
+        // under this lock: before the message goes, or right after it.
+        let access = self.access_lock(message.task_id);
+        let _access = access.lock().await;
+        // Its process ending waits for this lock, so it never settles a
+        // message that is still on its way.
+        let lock = self.message_lock(run_id);
+        let _guard = lock.lock().await;
+        let control = self.inner.runs.lock().await.get(&run_id).cloned();
+        let Some(control) = control.filter(|c| c.can_resume_turn()) else {
+            return Ok(());
+        };
+        let mut input = self
+            .prompt_for(message.task_id, &message.text, message.bundle.as_deref())
+            .await?;
+        // Preparing it took time: who may send it, and whether the agent may
+        // still take it, count as they are now.
+        let goal = self.write(|tx| {
+            let r = tx.read();
+            let Some(mut message) = r.get::<QueuedTurn>(QUEUED, command_id)? else {
+                return Ok(None);
+            };
+            let allowed = Self::current_caller(
+                &r,
+                &Caller {
+                    principal: message.principal,
+                    grants: protocol::auth::Grants::owner(),
+                },
+            )
+            .is_ok_and(|caller| caller.grants.tasks);
+            let task: Task = r.require("task", message.task_id)?;
+            let run: Run = r.require("run", run_id)?;
+            if !allowed || message.handed || !joins_running(&r, &task, &run, &message)? {
+                return Ok(None);
+            }
+            if let Some(bundle) = message.bundle.as_deref() {
+                crate::results::link_bundle(tx, task.task_id, Some(run_id), bundle)?;
+            }
+            message.handed = true;
+            tx.put(QUEUED, command_id, &message)?;
+            Ok(Some(crate::goal::message_prompt(
+                &task,
+                message.started_by == RunStarter::Person,
+            )))
+        })?;
+        let Some(goal) = goal else {
+            return Ok(());
+        };
+        if let Some(goal) = goal {
+            input.text = format!("{goal}\n\n{}", input.text);
+        }
+        let result = tokio::time::timeout(Duration::from_secs(5), async {
+            if message.started_by == RunStarter::Person {
+                control.person_spoke();
+            }
+            control.resume_turn(MessageRef(command_id), input).await
+        })
+        .await;
+        match result {
+            // Nothing of it was written: it waits again.
+            Ok(Err(HarnessError::NotActive | HarnessError::Unsupported(_))) => self.write(|tx| {
+                if let Some(mut message) = tx.read().get::<QueuedTurn>(QUEUED, command_id)? {
+                    message.handed = false;
+                    tx.put(QUEUED, command_id, &message)?;
+                }
+                Ok(())
+            }),
+            Ok(Ok(_)) => Ok(()),
+            // It may have been written. `TurnResumed` says so, or the end of
+            // the process leaves it unknown.
+            Ok(Err(e)) => {
+                tracing::warn!(error = %e, "giving a message to a running agent failed");
+                Ok(())
+            }
+            Err(_) => {
+                tracing::warn!("giving a message to a running agent timed out");
+                Ok(())
+            }
+        }
+    }
+}
+
+/// Whether run `run`, whose reply has ended while helpers it started still
+/// run, may take `message` as its next turn. What was fixed when its process
+/// started must be what the message asks for: anything else needs a new one.
+/// What the chat may reach isn't: a change to that is applied as it runs.
+fn joins_running(
+    r: &store::Read<'_>,
+    task: &Task,
+    run: &Run,
+    message: &QueuedTurn,
+) -> store::Result<bool> {
+    let id = run.run_id;
+    let starter = message.started_by;
+    if !task.conversation
+        || task.kind == TaskKind::ComputerUse
+        || task.state != TaskState::Completed
+        || run.state != RunState::Completed
+        || !still_finishing(run)
+        || task.current_run != Some(id)
+        || task.checking.is_some()
+        || task.mode != message.mode
+        || run_mode(run, task) != task.mode
+        || task.launch_policy != run.launch_policy
+        || message.choice
+            != (AgentChoice {
+                harness: run.harness,
+                model: run.requested_model.clone(),
+                effort: run.requested_effort.clone(),
+            })
+        || r.get::<bool>("stopped", id)?.unwrap_or(false)
+        || r.get::<bool>("run_process_ended", id)?.unwrap_or(false)
+        || r.get::<TaskState>(SIDE_TURN, id)?.is_some()
+        || r.get::<RunIntent>("run_intent", id)?
+            .is_none_or(|intent| intent.side_turn != Some(false))
+        || crate::chat_report::is_turn(r, id)?
+        || r.get::<crate::check_lifecycle::DeferredEnd>(crate::check_lifecycle::HELPERS_END, id)?
+            .is_some()
+    {
+        return Ok(false);
+    }
+    if message
+        .bundle
+        .as_deref()
+        .is_some_and(|b| !b.files.is_empty() || b.feedback.is_some())
+        && r.get::<bool>(crate::attached::NO_FOLDER, id)?
+            .unwrap_or(false)
+    {
+        return Ok(false);
+    }
+    // Which tools a goal's turn has was fixed as well.
+    Ok(
+        crate::goal::message_prompt(task, starter == RunStarter::Person).is_none()
+            || crate::goal::is_turn(r, id)?,
+    )
+}
+
+/// The agent of run `id` is taking a message after its reply had ended: the
+/// run and its task work again, as one piece with what the run did before.
+/// Its helpers stay as they are.
+pub(crate) fn turn_resumed(
+    tx: &mut store::Write<'_>,
+    id: RunId,
+    message_ref: MessageRef,
+    now: protocol::time::Timestamp,
+) -> store::Result<bool> {
+    let message = tx.read().get::<QueuedTurn>(QUEUED, message_ref.0)?;
+    let mut run: Run = tx.read().require("run", id)?;
+    let mut task: Task = tx.read().require("task", run.task_id)?;
+    // A Stop that came first has settled the message, and ends the process.
+    if tx.read().get::<bool>("stopped", id)?.unwrap_or(false)
+        || run.ended_at.is_none()
+        || task.current_run != Some(id)
+    {
+        return Ok(false);
+    }
+    run.state = RunState::Working;
+    run.ended_at = None;
+    run.cleanup_pending = false;
+    run.failure = None;
+    let by_person = message
+        .as_ref()
+        .filter(|m| m.started_by == RunStarter::Person);
+    let from_person = by_person.is_some();
+    if let Some(message) = by_person {
+        crate::reported::answered(tx, &mut run, message.seq)?;
+    }
+    tx.put("run", id, &run)?;
+    tx.delete(LATE_TURN, id)?;
+    crate::run_struggle::admit(tx, id)?;
+    if let Some(message) = message {
+        tx.delete(QUEUED, message.command_id)?;
+        let mut messages: Vec<InFlightMessage> =
+            tx.read().get("message_delivery", id)?.unwrap_or_default();
+        messages.push(InFlightMessage {
+            message_ref: Some(message_ref),
+            seq: message.seq,
+            state: DeliveryState::HostAccepted,
+            undispatched: false,
+        });
+        tx.put("message_delivery", id, &messages)?;
+        tx.emit(Event::TimelineAppended {
+            task_id: task.task_id,
+            item: TimelineItem {
+                seq: 0,
+                at: now,
+                run_id: Some(id),
+                item: TimelineBody::Delivery {
+                    message_seq: message.seq,
+                    state: DeliveryState::HostAccepted,
+                    withdrawn_by_stop: false,
+                    withdrawn_by_revocation: false,
+                },
+            },
+        })?;
+    }
+    if from_person {
+        crate::proposals::person_turn(tx, id)?;
+        tx.delete(crate::more_access::DECLINED, id)?;
+    }
+    crate::goal::turn_resumed(tx, &mut task, id, message_ref.0, from_person, now)?;
+    // The reply that had ended is no longer the news: the end of this one is.
+    for mut item in tx.read().task_attention::<AttentionItem>(task.task_id)? {
+        if item.run_id == Some(id)
+            && item.child_id.is_none()
+            && item.approval_id.is_none()
+            && item.kind == AttentionKind::Completed
+            && item.resolved_at.is_none()
+        {
+            item.resolved_at = Some(now);
+            tx.put("attention", item.attention_id, &item)?;
+            tx.emit(Event::AttentionResolved {
+                attention_id: item.attention_id,
+            })?;
+        }
+    }
+    task.state = TaskState::Working;
+    task.updated_at = now;
+    task.revision += 1;
+    task.attention_count = blocking_attention_count(&tx.read(), task.task_id)?;
+    tx.put("task", task.task_id, &task)?;
+    tx.emit(Event::RunUpserted { run: Box::new(run) })?;
+    tx.emit(Event::TaskUpserted { task })?;
+    Ok(true)
+}
+
+/// Ophio stopped while these messages were being given to an agent: whether
+/// it had them can't be known, and none is sent again.
+pub(crate) fn settle_handed(
+    tx: &mut store::Write<'_>,
+    now: protocol::time::Timestamp,
+) -> store::Result<()> {
+    for message in tx.read().list::<QueuedTurn>(QUEUED)? {
+        if message.handed {
+            settle_chat_turn(tx, &message, DeliveryState::Unknown, false, false, now)?;
+        }
+    }
+    Ok(())
 }
 
 /// Restart and terminal command settlement must release the queued message,
@@ -433,6 +719,12 @@ fn settle_chat_turn(
     revoked: bool,
     now: protocol::time::Timestamp,
 ) -> store::Result<()> {
+    // Once it has been given to an agent, nothing can be said to have kept it
+    // from being read.
+    let (state, stopped, revoked) = match message.handed {
+        true => (DeliveryState::Unknown, false, false),
+        false => (state, stopped, revoked),
+    };
     tx.delete(QUEUED, message.command_id)?;
     tx.emit(Event::TimelineAppended {
         task_id: message.task_id,

@@ -19,6 +19,7 @@ import { Segmented, type SegmentOption } from "../../design/Chip";
 import { onIPhone } from "../../design/formFactor";
 import { ListRow, Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
+import { StatusMark } from "../../design/StatusMark";
 import { shallowEqual, useStore } from "../../state/store";
 import { LocalNetworkRecovery } from "../../platform/LocalNetworkAccess";
 import type { AlertStatus, AlertsState, HostProfile, PushStatus } from "../../host/link";
@@ -170,14 +171,14 @@ function backgroundDeliveryLimit({ state, error }: ReturnType<Alerts["get"]>): s
 }
 
 /** How the watcher's own connection to one computer stands, in a few words. */
-function statusLine(status: AlertStatus | undefined): { text: string; tone: "ok" | "wait" | "warn" } {
+function statusLine(status: AlertStatus | undefined): { text: string; tone: "ok" | "wait" | "warn"; mark?: "online" | "connecting" } {
   switch (status) {
-    case "watching": return { text: "Connected", tone: "ok" };
+    case "watching": return { text: "Connected", tone: "ok", mark: "online" };
     case "update_needed": return { text: "Needs an Øphio update to notify you", tone: "warn" };
     case "local_network_permission": return { text: "Local network access is off", tone: "warn" };
     case "unreachable": return { text: "Out of reach, trying again", tone: "wait" };
     case "not_allowed": return { text: "No longer accepts this phone. Pair it again.", tone: "warn" };
-    default: return { text: "Connecting…", tone: "wait" };
+    default: return { text: "Connecting…", tone: "wait", mark: "connecting" };
   }
 }
 
@@ -229,9 +230,9 @@ function ClosedAlerts({ watcher, openAway }: { watcher: Alerts; openAway: boolea
         {computers.map((p) => {
           const line = statusLine(state?.statuses[p.profileId]);
           return <li key={p.profileId} className={`notif-computers__row notif-computers__row--${line.tone}`}>
-            <span className="notif-computers__dot" aria-hidden />
+            {line.mark ? <StatusMark kind={line.mark} label={line.text} /> : <span className="notif-computers__dot" aria-hidden />}
             <bdi className="notif-computers__name">{p.name}</bdi>
-            <span className="notif-computers__state">{line.text}</span>
+            {!line.mark && <span className="notif-computers__state">{line.text}</span>}
           </li>;
         })}
       </ul>
@@ -320,8 +321,8 @@ function AwayAlerts({ watcher, push, pushPending, backgroundOn, backgroundPendin
 function awayStatusLine(status: PushStatus | undefined, name: string): ReactNode {
   const computer = <bdi>{name}</bdi>;
   switch (status) {
-    case "working": return <><strong>{computer}</strong>: Sends alerts when away</>;
-    case "waiting": return <><strong>{computer}</strong>: Setting up…</>;
+    case "working": return <><strong>{computer}</strong> <StatusMark kind="done" label="Sends alerts when away" /></>;
+    case "waiting": return <><strong>{computer}</strong> <StatusMark kind="starting" label="Setting up…" /></>;
     case "too_old": return <>{computer} needs an update before it can send alerts this way.</>;
     case "off": return <>Alerts when away are turned off on {computer}.</>;
     case "not_allowed": return <>{computer} won’t send to your push server. It sends only to public https servers, and its owner may have limited which ones.</>;
@@ -560,7 +561,7 @@ function HowTheyLook() {
           One notification per project
         </label>
         <p className="settings-meta" id={`${id}-bundle`}>
-          On {computer}: once a project has a second notification, they become one that counts them, such as “Website has 3 notifications”. Tapping it opens the project’s Needs you.
+          On {computer}: once a project has a second notification, they become one that counts them, such as “Website has 3 notifications”. Tapping it opens the project’s Needs you. Pull requests that need you become one even with this off.
         </p>
         <OldDefaults choices={choices} />
       </div>}

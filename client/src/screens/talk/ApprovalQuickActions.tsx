@@ -17,7 +17,7 @@ function QuickDecision({ approval }: { approval: Approval }) {
   const { profile } = useApp();
   const canDecide = useHost((s) => s.grants?.approvals === true);
   const agent = useHost((s) => s.harnesses.find((h) => h.kind === (s.runs[approval.run_id]?.harness ?? s.tasks[approval.task_id]?.harness))?.display_name ?? "The agent");
-  const { card } = useApprovalDecision(approval);
+  const { card } = useApprovalDecision(approval, true);
   return <div className="talk-quick-approval">
     <ApprovalCard approval={approval} agent={agent} myDeviceId={profile.deviceId} canDecide={canDecide && approval.state === "pending"} embedded {...card}
       // This row leaves the list once the computer updates it, so without a

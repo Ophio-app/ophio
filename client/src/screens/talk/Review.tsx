@@ -44,10 +44,10 @@ import { PRODUCT_NAME } from "../../brand";
 import { ModePicker, modeLabel } from "./ModePicker";
 import { accessHeld, describeAccess, heldAccess } from "./access";
 import { AccessBar } from "./AccessBar";
-import { CROSS_PROJECT_FEATURE, HEARS_BACK_FEATURE, REVIEWED_FEATURE, SETS_FEATURE } from "./workCards";
+import { CROSS_PROJECT_FEATURE, HEARS_BACK_FEATURE, REVIEWED_FEATURE, SETS_FEATURE, START_WAITS_FEATURE } from "./workCards";
 import { ModeSwitch } from "./ModeSwitch";
 import { LaunchLine } from "./LaunchLine";
-import { check, repeatable, resend, send, useAutoSettle, useSendBusy, type SendRequest } from "./send";
+import { check, repeatable, resend, send, useAutoSettle, useDoubt, useSendBusy, type SendRequest } from "./send";
 import { sendAsked, takeSendAsk } from "./sendOnOpen";
 import { QueueReview } from "./QueueReview";
 import { startSummary } from "./startSummary";
@@ -243,6 +243,7 @@ function RequestReview({ route }: RouteProps<"review">) {
   const independentChoiceNeeded = predecessorFailed && !!storedOrdered;
   const ordered = predecessorFailed ? null : storedOrdered;
   const orderedSupported = useHost((s) => !!s.capabilities?.features.includes(SETS_FEATURE) && !!s.capabilities?.features.includes(REVIEWED_FEATURE));
+  const startWaits = useHost((s) => !!s.capabilities?.features.includes(START_WAITS_FEATURE));
   const crossProjectSupported = useHost((s) => !!s.capabilities?.features.includes(CROSS_PROJECT_FEATURE));
   // Older computers can create the reviewed task, but cannot queue it
   // behind an unfinished task in a different project's Next up.
@@ -354,9 +355,11 @@ function RequestReview({ route }: RouteProps<"review">) {
     } else setDetails({ placement: p });
   };
   const { title, stopWhen: stop } = details;
-  // Reviewing any card never resumes a Next up the person paused.
+  // Reviewing any card never resumes a Next up the person paused. It waits
+  // there with its go-ahead, or on an older computer without it.
   const queuePaused = queue?.paused ?? !!cardOrigin;
-  const authorization = cardOrigin && queuePaused ? "ask_before_start" : details.authorization;
+  const cardAsks = !!cardOrigin && !startWaits;
+  const authorization = cardAsks && queuePaused ? "ask_before_start" : details.authorization;
   const setAuthorization = (a: QueueAuthorization) => setDetails({ authorization: a });
   const setTitle = (t: string) => setDetails({ title: t });
   const setStop = (t: string) => setDetails({ stopWhen: t });
@@ -413,6 +416,7 @@ function RequestReview({ route }: RouteProps<"review">) {
   useEffect(() => { takeSendAsk(projectId, taskId); }, [projectId, taskId]);
 
   useAutoSettle(projectId, taskId, draft?.attempt ?? null);
+  const doubt = useDoubt(projectId, taskId);
   const signInOn = useSignInOn();
 
   if (!project || (taskId && !task)) {
@@ -522,20 +526,21 @@ function RequestReview({ route }: RouteProps<"review">) {
           ? "Write what you want done first."
           : null;
   // An unresolved request must keep its command identity and original body.
-  // If that body would now resume paused Next up, only check its receipt;
+  // If an older computer would refuse that body while Next up is paused, only check its receipt;
   // once confirmed not received, a fresh send uses the current paused choice.
   const cardRetryBlocker = cardOrigin && unresolved
     ? predecessorFailed
       ? "The previous task didn’t succeed. Check whether the computer received this task before choosing independent work."
       : !online || !grants?.tasks || (storedOrdered && !orderedSupported) || waitForOtherProject ? newRequestBlocked
       : unresolved.body?.command === "create_task" && unresolved.body.placement.mode === "queue"
-        && unresolved.body.placement.authorization === "auto_start" && queuePaused
+        && unresolved.body.placement.authorization === "auto_start" && cardAsks && queuePaused
         ? "Next up is paused. Check whether the computer received this task before trying again."
         : null
     : null;
   const blocked = cardRetryBlocker ?? controlReason ?? (!online ? newRequestBlocked : unresolved
     ? !grants?.tasks
       ? newRequestBlocked
+      : doubt.stage === "asking" ? "Checking whether your last message arrived."
       : repeatable(unresolved, app.session)
         ? retryRecipient.blocked ? "Confirm the agent for the earlier request before repeating it." : null
         : `Check whether ${profile.name} received the last send first, or choose Send anyway.`
@@ -544,7 +549,7 @@ function RequestReview({ route }: RouteProps<"review">) {
   // Where, who, what access and when, beside the button that starts it.
   const summary = creates && agent ? startSummary({
     project: project.name, alone, agent: harness?.display_name ?? agent.harness, harness: agent.harness,
-    policy: agent.launchPolicy, mode, placement, authorization, paused: queue?.paused ?? false,
+    policy: agent.launchPolicy, mode, placement, authorization, paused: queue?.paused ?? false, fromCard: !!cardOrigin,
   }) : null;
   const primary = creates ? (placement === "queue" ? "Add to Next up" : "Start task") : carryingPlan ? "Start Work" : later ? "Put in Next up" : intent === "continue" ? "Continue" : intent === "interrupt_and_send" ? "Stop and send" : handingBack ? "Send and resume" : "Send";
 
@@ -570,7 +575,7 @@ function RequestReview({ route }: RouteProps<"review">) {
       // Whether Work gets its own pull request, as the person sent it, for a suggestion's card.
       if (!alone && mode === "work" && githubOn && (link === null || link.type === "new_pr")) rememberPr(profile.profileId, projectId, link?.type === "new_pr");
       const p: TaskPlacement = placement === "queue" ? { mode: "queue", position: null,
-        authorization: cardOrigin && app.session.state.get().queues[projectId]?.paused !== false ? "ask_before_start" : authorization,
+        authorization: cardAsks && app.session.state.get().queues[projectId]?.paused !== false ? "ask_before_start" : authorization,
       } : { mode: "start_now" };
       // On its own, the task's new project is named for it and made with it.
       const place: TaskPlace | null = alone ? { type: "one_off", name: title.trim() || firstLine(prompt, 60), date: localDate() } : null;
@@ -770,14 +775,14 @@ function RequestReview({ route }: RouteProps<"review">) {
           {ordered.after && <p>It waits for “{ordered.after}” to finish successfully.</p>}
         </Notice>}
         {!creates && <TaskRecipient recipient={taskRecipient} />}
-        {repeatable(attempt, app.session) && <TaskRecipient recipient={retryRecipient} retry />}
+        {repeatable(attempt, app.session) && !doubt.stage && <TaskRecipient recipient={retryRecipient} retry />}
         {taskChanged && task && <Notice tone="warn" title="The task changed" action={<Button onClick={() => { setReviewedTask(task); setReviewedRun(run); }}>Review current task</Button>}>
           {reviewedTask?.title !== task.title && <p>Title: {reviewedTask?.title} → {task.title}</p>}
           <p>Was {reviewedTask ? taskBadge(reviewedTask, reviewedRun).label : "not loaded"}; now {taskBadge(task, run).label}. {task.status_line}</p>
           <p>Your message is still here. Nothing will be sent until you choose Continue again.</p>
         </Notice>}
         {attempt && attempt.phase !== "rejected" && !sending && (
-          <AttemptNotice body={attempt?.body}
+          <AttemptNotice body={attempt?.body} doubt={doubt}
             phase={attempt.phase}
             detail={attempt.detail}
             update={attempt.update}
@@ -908,9 +913,10 @@ function RequestReview({ route }: RouteProps<"review">) {
                   {writesLink && ownWhenGreen === "leave" && githubOn && <span className="review__sub">You mark it ready and merge it.</span>}
                   {writesLink && !ownWhenGreen && githubView?.settings.mode === "through_merge" && githubView.settings.warning_answered && <span className="review__sub github-reminder">{reminderText(githubBranch)}</span>}
                   {writesLink && !ownWhenGreen && githubView?.settings.mode === "drafts" && <span className="review__sub">You mark it ready and merge it.</span>}
-                  {link && githubView?.settings.mode === "off" && (
-                    <Button size="sm" variant="quiet" onClick={() => ui.push({ screen: "github", projectId })}>Turn on GitHub</Button>
-                  )}
+                  {link && githubView?.settings.mode === "off" && <>
+                    <span className="review__sub">GitHub is off for this project.</span>
+                    <Button size="sm" variant="quiet" onClick={() => ui.push({ screen: "github", projectId })}>Open GitHub settings</Button>
+                  </>}
                 </dd>
               </div>
             )}
@@ -1147,15 +1153,15 @@ function RequestReview({ route }: RouteProps<"review">) {
                     onChange={setAuthorization}
                     options={[
                       { value: "ask_before_start", label: "Ask me first" },
-                      { value: "auto_start", label: "Start by itself", disabled: !!cardOrigin && queuePaused },
+                      { value: "auto_start", label: "Start by itself", disabled: cardAsks && queuePaused },
                     ]}
                   />
                 </div>
                 <p className="review__sub">
                   {authorization === "ask_before_start"
                     ? "When it reaches the front, you get a request on this device to start it."
-                    : `When it reaches the front, ${profile.name} starts it without asking again. This permission lasts a day.`}
-                  {queuePaused ? authorization === "auto_start" ? " Next up is paused in this project; adding this resumes it." : " Next up is paused in this project; nothing starts until you resume it." : ""}
+                    : `When it reaches the front, ${profile.name} starts it without asking again. This permission lasts a week.`}
+                  {queuePaused ? authorization === "auto_start" ? (cardOrigin ? " Next up is paused in this project; this starts once you resume it." : " Next up is paused in this project; adding this resumes it.") : " Next up is paused in this project; nothing starts until you resume it." : ""}
                 </p>
               </>
             )}

@@ -133,7 +133,7 @@ export function ProjectFolderBrowser({ onClose, footer }: {
     {!online && <Notice>Connect to {profile.name} to browse its folders.</Notice>}
     {review ? <>
       <h3>Review {choices.length} selected {choices.length === 1 ? "folder" : "folders"}</h3>
-      <p>Only these folders will be registered. Their files stay where they are. New project queues start paused; no task starts.</p>
+      <p>Only these folders will be registered. Their files stay where they are, and no task starts.</p>
       <ul className="project-folder-review">{choices.map(f => <li key={f.path}><strong>{f.name}</strong><PathText path={f.path} /></li>)}</ul>
       <Button disabled={pending} onClick={() => { setReview(false); setOutcome(null); }}>Back to folders</Button>
     </> : <>

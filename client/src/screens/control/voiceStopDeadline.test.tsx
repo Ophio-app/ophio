@@ -10,8 +10,9 @@ import VoiceSession from "./VoiceSession";
 let view: VoiceView;
 const command = vi.fn();
 const result = vi.fn();
+const session = { command, renewLease: vi.fn(), holdOpen: () => () => {} };
 vi.mock("../../app/context", () => ({
-  useApp: () => ({ session: { command, renewLease: vi.fn() }, platform: {}, profile: { profileId: "phone", name: "Test computer" }, ui: { push: vi.fn() } }),
+  useApp: () => ({ session, platform: {}, profile: { profileId: "phone", name: "Test computer" }, ui: { push: vi.fn() } }),
   useHost: <T,>(select: (s: HostState) => T) => select({ ...emptyHostState, grants: { view: true, control_input: true, admin: true, tasks: true, terminal: false, computer_use: true, approvals: false, library_read: true, library_write: false, transfers: false, accounts: false } }),
   useLink: () => ({ state: "online" }), describeError: (e: Error) => e.message,
 }));

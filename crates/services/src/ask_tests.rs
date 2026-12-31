@@ -39,6 +39,7 @@ fn ask(title: &str) -> WorkCall {
         agent: agent(HarnessKind::ClaudeCode),
         prompt: "Review the change on this branch.".into(),
         title: Some(title.into()),
+        files: vec![],
     }
 }
 
@@ -602,6 +603,7 @@ async fn an_agent_asks_only_agents_that_are_here_and_ten_at_most_in_a_run() {
         agent: agent(HarnessKind::Codex),
         prompt: "Review it.".into(),
         title: None,
+        files: vec![],
     };
     let e = f
         .hub
@@ -613,6 +615,7 @@ async fn an_agent_asks_only_agents_that_are_here_and_ten_at_most_in_a_run() {
         agent: agent(HarnessKind::ClaudeCode),
         prompt: "Review it.".into(),
         title: None,
+        files: vec![],
     };
     // An agent that can't answer read-only isn't started, and the
     // question doesn't count.
@@ -778,5 +781,289 @@ async fn an_answer_the_running_agent_refused_is_sent_again() {
         .count();
     assert_eq!(sent, 2, "{:?}", texts(&f));
     drop(guard);
+    f.close().await;
+}
+
+/// The fixture's agent takes `kinds` itself.
+fn takes(f: &Fixture, kinds: &[&str]) {
+    f.hub
+        .write(|tx| {
+            let mut infos: Vec<HarnessInfo> = tx.read().require("meta", crate::CATALOG)?;
+            let mut model = infos[0].models.first().cloned().unwrap_or_else(|| {
+                serde_json::from_value(serde_json::json!({
+                    "id": "listener", "label": "Listener", "is_default": true,
+                    "suggested_for_computer_use": false
+                }))
+                .unwrap()
+            });
+            model.is_default = true;
+            model.input_modalities = kinds.iter().map(|k| (*k).to_owned()).collect();
+            infos[0].models = vec![model];
+            tx.put("meta", crate::CATALOG, &infos)
+        })
+        .unwrap();
+}
+
+fn ask_with(title: &str, files: &[&str]) -> WorkCall {
+    WorkCall::Ask {
+        agent: agent(HarnessKind::ClaudeCode),
+        prompt: "How does it sound?".into(),
+        title: Some(title.into()),
+        files: files.iter().map(|f| (*f).to_owned()).collect(),
+    }
+}
+
+/// How many files are kept, sent or not.
+fn kept(f: &Fixture) -> usize {
+    f.hub
+        .read(|r| r.list::<protocol::model::ArtifactMeta>("artifact"))
+        .unwrap()
+        .len()
+}
+
+#[tokio::test]
+async fn a_judge_is_given_the_recording_and_the_video_themselves() {
+    use crate::media::tests::{mp3, mp4};
+    let f = Fixture::new().await;
+    let (_, caller, run_id) = asking(&f).await;
+    takes(&f, &["text", "image", "audio", "video"]);
+    let folder = f.project_dir();
+    std::fs::create_dir_all(folder.join("out")).unwrap();
+    std::fs::write(folder.join("out/mix.mp3"), mp3()).unwrap();
+    // Named as another program left it: what it holds decides.
+    let scratch = f.hub.scratch_dir(caller);
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::write(
+        scratch.join("render.tmp"),
+        mp4(b"isom", &[b"vide", b"soun"]),
+    )
+    .unwrap();
+    std::fs::write(folder.join("still.png"), b"\x89PNG\r\n\x1a\n....").unwrap();
+    let said = f
+        .hub
+        .work_request(
+            run_id,
+            &task(&f, caller),
+            ask_with(
+                "Judge the clip",
+                &[
+                    "out/mix.mp3",
+                    scratch.join("render.tmp").to_str().unwrap(),
+                    folder.join("still.png").to_str().unwrap(),
+                ],
+            ),
+        )
+        .await
+        .unwrap();
+    assert!(said.contains("It has your files."), "{said}");
+    assert!(!said.contains("doesn't take"), "{said}");
+    let helper = helpers(&f, caller).remove(0);
+    let helper_run = run_started(&f, helper.task_id).await;
+    let prompt = (f.harness.specs.lock().unwrap().iter())
+        .find(|s| s.run_id == helper_run)
+        .unwrap()
+        .prompt
+        .clone();
+    let media: Vec<_> = (prompt.media.iter())
+        .map(|m| (m.kind, m.name.as_str(), m.media_type.as_str()))
+        .collect();
+    assert_eq!(
+        media,
+        [
+            (ports::MediaKind::Sound, "mix.mp3", "audio/mpeg"),
+            (ports::MediaKind::Video, "render.tmp", "video/mp4"),
+        ]
+    );
+    assert_eq!(std::fs::read(&prompt.media[0].path).unwrap(), mp3());
+    assert!(prompt.media[1].path.to_string_lossy().ends_with(".mp4"));
+    // The picture is named with the rest, and none of it as the person's.
+    assert!(
+        prompt.text.contains("\"still.png\" (image/png"),
+        "{}",
+        prompt.text
+    );
+    assert!(
+        !prompt.text.contains("The person attached"),
+        "{}",
+        prompt.text
+    );
+
+    // The agent asked can pass on what it was given.
+    working(&f, helper_run).await;
+    let given = prompt.media[0].path.to_string_lossy().into_owned();
+    f.hub
+        .work_request(
+            helper_run,
+            &task(&f, helper.task_id),
+            ask_with("Listen too", &[&given]),
+        )
+        .await
+        .unwrap();
+    let nested = helpers(&f, helper.task_id).remove(0);
+    let nested_run = run_started(&f, nested.task_id).await;
+    {
+        let specs = f.harness.specs.lock().unwrap();
+        let nested = specs.iter().find(|s| s.run_id == nested_run).unwrap();
+        assert_eq!(nested.prompt.media.len(), 1);
+        assert_ne!(nested.prompt.media[0].path, prompt.media[0].path);
+    }
+    f.close().await;
+}
+
+#[tokio::test]
+async fn an_agent_hears_when_the_model_it_asked_takes_no_video() {
+    use crate::media::tests::mp4;
+    let f = Fixture::new().await;
+    let (_, caller, run_id) = asking(&f).await;
+    takes(&f, &["text", "image"]);
+    let agents = f
+        .hub
+        .work_request(run_id, &task(&f, caller), WorkCall::Agents)
+        .await
+        .unwrap();
+    assert!(agents.contains("; takes pictures"), "{agents}");
+    let clip = mp4(b"isom", &[b"vide", b"soun"]);
+    std::fs::write(f.project_dir().join("clip.mp4"), clip).unwrap();
+    let said = f
+        .hub
+        .work_request(
+            run_id,
+            &task(&f, caller),
+            ask_with("Watch it", &["clip.mp4"]),
+        )
+        .await
+        .unwrap();
+    assert!(said.contains("It has your file."), "{said}");
+    assert!(said.contains("doesn't take video itself"), "{said}");
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_question_carries_only_media_from_where_its_agent_works() {
+    use crate::media::tests::mp3;
+    let f = Fixture::new().await;
+    let (_, caller, run_id) = asking(&f).await;
+    let folder = f.project_dir();
+    let elsewhere = tempfile::tempdir().unwrap();
+    let outside = elsewhere.path().join("song.mp3");
+    std::fs::write(&outside, mp3()).unwrap();
+    std::fs::write(folder.join("ok.mp3"), mp3()).unwrap();
+    std::fs::write(folder.join(".env"), "TOKEN=abc").unwrap();
+    // Named as sound, and not.
+    std::fs::write(folder.join("notes.mp3"), "TOKEN=abc").unwrap();
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(&outside, folder.join("link.mp3")).unwrap();
+    let before = kept(&f);
+    for (bad, code) in [
+        (".env", ErrorCode::InvalidRequest),
+        ("notes.mp3", ErrorCode::InvalidRequest),
+        ("missing.mp3", ErrorCode::PathNotAllowed),
+        ("../song.mp3", ErrorCode::PathNotAllowed),
+        (outside.to_str().unwrap(), ErrorCode::PathNotAllowed),
+        #[cfg(unix)]
+        ("link.mp3", ErrorCode::PathNotAllowed),
+    ] {
+        let e = f
+            .hub
+            .work_request(
+                run_id,
+                &task(&f, caller),
+                ask_with("Listen", &["ok.mp3", bad]),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(e.code, code, "{bad}: {e:?}");
+        assert!(e.message.starts_with(bad), "{e:?}");
+    }
+    assert!(helpers(&f, caller).is_empty());
+    assert_eq!(kept(&f), before, "nothing is kept of a question not asked");
+
+    // A chat kept from its project's files can't send them either.
+    let mut limited = task(&f, caller);
+    limited.access = Some(protocol::access::ConversationAccess::default());
+    let e = f
+        .hub
+        .work_request(run_id, &limited, ask_with("Listen", &["ok.mp3"]))
+        .await
+        .unwrap_err();
+    assert_eq!(e.code, ErrorCode::PathNotAllowed, "{e:?}");
+    f.close().await;
+}
+
+/// An agent that can write to its scratch folder may be able to replace it,
+/// and Ophio reads more of this computer than that agent may.
+#[cfg(unix)]
+#[tokio::test]
+async fn a_scratch_folder_swapped_for_a_link_sends_nothing() {
+    use crate::media::tests::mp3;
+    let f = Fixture::new().await;
+    let (_, caller, run_id) = asking(&f).await;
+    let private = tempfile::tempdir().unwrap();
+    std::fs::write(private.path().join("song.mp3"), mp3()).unwrap();
+    let scratch = f.hub.scratch_dir(caller);
+    std::fs::create_dir_all(&scratch).unwrap();
+    std::fs::write(scratch.join("song.mp3"), mp3()).unwrap();
+    let ask = async || {
+        let path = scratch.join("song.mp3");
+        let question = ask_with("Listen", &[path.to_str().unwrap()]);
+        (f.hub.work_request(run_id, &task(&f, caller), question)).await
+    };
+    let before = kept(&f);
+    std::fs::rename(&scratch, scratch.with_extension("aside")).unwrap();
+    std::os::unix::fs::symlink(private.path(), &scratch).unwrap();
+    let e = ask().await.unwrap_err();
+    assert_eq!(e.code, ErrorCode::PathNotAllowed, "{e:?}");
+    assert_eq!(kept(&f), before);
+    // Its own folder back in place, the same question goes.
+    std::fs::remove_file(&scratch).unwrap();
+    std::fs::rename(scratch.with_extension("aside"), &scratch).unwrap();
+    ask().await.unwrap();
+    assert_eq!(kept(&f), before + 1);
+    f.close().await;
+}
+
+/// Cut off part way, a question would leave files nobody was sent.
+#[tokio::test]
+async fn a_question_is_asked_even_if_its_agent_stops_waiting_for_it() {
+    use crate::media::tests::mp3;
+    let f = Fixture::new().await;
+    let (_, caller, run_id) = asking(&f).await;
+    std::fs::write(f.project_dir().join("ok.mp3"), mp3()).unwrap();
+    let asking = task(&f, caller);
+    let question = f
+        .hub
+        .work_request(run_id, &asking, ask_with("Listen", &["ok.mp3"]));
+    let given_up = tokio::time::timeout(std::time::Duration::ZERO, question).await;
+    assert!(given_up.is_err(), "{given_up:?}");
+    tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        while helpers(&f, caller).is_empty() {
+            tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .unwrap();
+    f.close().await;
+}
+
+#[tokio::test]
+async fn files_of_a_question_that_was_refused_are_not_kept() {
+    use crate::media::tests::mp3;
+    let f = Fixture::new().await;
+    let (_, caller, run_id) = asking(&f).await;
+    std::fs::write(f.project_dir().join("ok.mp3"), mp3()).unwrap();
+    f.hub
+        .write(|tx| {
+            let mut infos: Vec<HarnessInfo> = tx.read().require("meta", crate::CATALOG)?;
+            infos[0].modes.retain(|m| m.mode != TaskMode::Ask);
+            tx.put("meta", crate::CATALOG, &infos)
+        })
+        .unwrap();
+    let before = kept(&f);
+    let refused = f
+        .hub
+        .work_request(run_id, &task(&f, caller), ask_with("Listen", &["ok.mp3"]))
+        .await;
+    assert!(refused.is_err(), "{refused:?}");
+    assert_eq!(kept(&f), before);
     f.close().await;
 }

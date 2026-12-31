@@ -1,122 +1,139 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
-# What's new in Øphio 0.4.0
+# What's new in Øphio 0.5.0
 
-This page introduces the main things added since 0.3.0, for anyone trying
+This page introduces the main things added since 0.4.0, for anyone trying
 Øphio for the first time or updating. [CHANGELOG.md](../CHANGELOG.md) also
 covers fixes and upgrade notes. If you already use Øphio, read
-[Updating to 0.4.0](upgrading.md#updating-to-040) before you update.
+[Updating to 0.5.0](upgrading.md#updating-to-050) before you update.
 
-Most new features need both the computer and the phone on 0.4.0. Update
+Most new features need both the computer and the phone on 0.5.0. Update
 the computer first, then the phone, before trying them.
 
-## Work that runs on a schedule
+## Talk to your agent with Live
 
-A schedule starts the same work again and again by itself: every morning, on
-weekdays, every Monday, or on any timing you write. Each run is an ordinary
-task with its own receipt, so you can read what it did and reply to it.
+Open **Live** in a chat or a coding task that has already started, and talk
+to the agent that is already working there. You can let a question include
+pictures of your screen or from the camera and, on Android, a few seconds of
+sound playing on the phone. The phone can read a short version of the reply
+aloud. Everything you say and send stays in the conversation, and the agent
+can still work and ask for approval.
 
-You can start a schedule in three ways:
+Live isn't a video call. Each question takes a small sample: up to four
+recent pictures and up to eight seconds of phone sound. Your speech is turned
+into words on your own computer, so the agent gets text rather than your
+voice.
 
-- **Repeat this…** on a task you were happy with, which fills in everything
-  but the timing.
-- **A template** on the new **Scheduled** screen, beside Next up in Tasks.
-  The templates include a morning briefing, a weekly health check of the
-  computer, a clean-up, a dependency update on a new branch, a security
-  check and several read-only reviews of a project. Most templates only read
-  and report; none runs until you set it up.
-- **A chat's suggestion.** Ask a chat for something regular, such as "check
-  our dependencies every Monday", and it offers a schedule for you to review
-  and save. If you keep asking for the same thing on a regular day, Øphio
-  offers to make it a schedule.
+Live needs Claude Code, Codex or Antigravity, signed in with a subscription
+or, for Antigravity, a Google account. It doesn't work with an API key. Your
+plan's limits apply, and Øphio can't check every billing setting, so check
+with your provider that paid extras are off. To talk rather than type,
+download the speech model on the computer first. Only some Codex models can
+hear the phone's sound itself. More in [Talk to your agent with
+Live](live.md).
 
-A run that goes fine stays quiet. Runs that finish overnight are gathered
-into one morning notification, such as "3 ran overnight, 1 needs you". A
-run that needs your answer still alerts at once, and a schedule that keeps
-failing pauses itself. Schedules run only while the computer is on and
-awake, one at a time, and every run that uses an agent counts toward that
-agent's usage. More in [Scheduled tasks](scheduled-tasks.md) and
-[Health check and Clean-up](health-check.md).
+## Show what went wrong with a recording
 
-## Antigravity, a third agent
+On Android, record a private preview, a picture, a file or a live view of the
+computer while you use it and talk. Play it back, add a note and send it to a
+chat or task. The agent gets timed pictures, chosen around your taps and what
+changed on screen. Codex models that can hear also get your voice. For other
+models, your computer can turn your speech into text first.
 
-Google's Antigravity coding agent can now run chats and tasks alongside
-Claude Code and Codex. Install it on the computer with Google's own
-installer, then sign it in from the phone under **Settings › Accounts**,
-with a Google account or a Gemini API key. Setup's **Agents** step still
-installs and signs in only Claude Code and Codex.
+The agent doesn't watch the whole video, but the computer keeps it with the
+conversation. A recording stops after five minutes, or sooner if the file
+gets too large. More in [Record feedback on Android](recorded-feedback.md).
 
-On a Linux computer with a Google sign-in, Antigravity can also be a
-read-only helper for a Claude Code or Codex model, and can answer **Show
-me** questions about the screen. Some of what Antigravity can do depends on
-the computer and on how it is signed in;
-[Accounts](accounts.md#antigravity) explains what Google's terms allow and
-what Øphio does with the sign-in.
+## See what needs you first
 
-## Choosing models and their helpers
+**Summary** is a shorter way to read a chat or task, and it is on by default.
+It keeps the conversation and leaves out the running commentary. When
+something needs you, it shows one thing at a time: a permission, a question,
+work that didn't finish, or a task to start. For the full history, open **⋯**
+and switch **Summary** off. The phone remembers your choice for chats and for
+tasks separately. More in [Summary mode](run-results.md#summary-mode).
 
-**Library › Models and helpers** lists the models each agent offers on this
-computer. You can hide ones you don't want in the model picker, and choose
-which helper models each one may start on its own, or turn its helpers off.
+Questions are easier to answer too. When an agent offers choices, tap one, in
+the conversation or under **Needs you**, instead of typing it. **Needs you**
+also lists questions an agent asked at the end of its reply.
 
-## Goals in Chat
+If other agents judge a chat's goal, **Summary** shows the latest round's
+scores and what each judge said. **Goal details** has them in full.
 
-Start a chat with **New goal** instead of **New conversation**, and its agent
-works on its own until it thinks the goal is done. It doesn't stop to ask
-questions or suggest tasks, though you still get its access requests. A line
-in the chat shows whether it is working, checking whether it is done, done,
-on hold or stopped, and **Stop goal** ends it.
+## Start several suggested tasks in order
 
-## Carrying on a conversation from the computer
+When a chat suggests several separate tasks, **Start all in order** puts up
+to eight of them in Next up. Each waits for the one before it to succeed, and
+your phone doesn't have to stay connected. Longer instructions now reach the
+task whole instead of being cut short. More in
+[Work a chat suggests](suggested-work.md#a-set-of-tasks-in-order).
 
-Chat now lists recent Claude Code and Codex conversations you had on the
-computer outside Øphio, under **On your computer**, including ones from the
-T3 Code app. Open one to read it, and write to carry it on from the phone.
-Øphio carries on with a copy, so if the conversation is still open on the
-computer, what is added there later won't appear in the phone's copy.
+**Start by itself** now lasts a week instead of a day, so work waiting behind
+a busy project doesn't ask you again as soon. A new project's Next up no
+longer starts paused. If you are updating, work already waiting there and
+schedules that 0.4.0 was skipping can start by themselves. Read
+[what to pause or remove first](upgrading.md#work-that-may-start-after-updating).
 
-## Chats that report back
+## Pick up where a restart left off
 
-When work started from a chat finishes, the chat's own agent reports on it
-in the chat, with each task's result under its reply. Pictures, clips and
-live pages a task shares appear in the chat as soon as they are ready. A
-chat can also start a set of tasks in order across several projects, each
-waiting for the one before it. More in
-[Work a chat suggests](suggested-work.md).
+If the computer restarts while a task is running, the task now offers one
+button, **Continue**. The agent goes back to its saved session, checks what
+is done and carries on. Nothing continues until you say so. When an agent
+fails to start or stops early, the task gives a short reason in plain words.
 
-## Help with the screen
+## Start a new project from the phone
 
-In **Control**, while you watch a display, **Show me** asks an agent where to
-click: you review a picture of the screen before it is sent, and the answer
-can circle the control. While an agent is working on the screen, you can
-type or dictate a correction to change its course. A correction doesn't
-pause what it is doing; **Pause**, **Take over** and **Stop** still do that. More in
-[Ask about a screen or correct an agent](desktop-help.md).
+In the project list, tap **New** beside the search field and give the project
+a name. Øphio makes an empty folder in the computer's Projects folder and
+adds it to the list, ready for a chat or task.
 
-## Alerts when you're away
+## Pictures, videos and downloads
 
-An Android phone that can't reach the computer directly, for example on
-mobile data without Tailscale, can still get Øphio's alerts through a push
-server you choose, such as the free public ntfy server or one you run
-yourself. The computer sends each alert locked, so the push server can't
-read it. It is off until you turn it on. More in
-[Alerts when away](alerts-when-away.md).
+- Swipe between pictures, and save pictures and videos to the phone.
+- A download button on a private preview's page now saves the file to the
+  phone, up to 1 GB. On Android it goes to **Downloads**.
+- When you're offline, a picture that hasn't loaded says which computer it is
+  waiting for.
+- Attach a recording and a Codex model that takes sound can listen to it.
+  Codex models that take video can also watch one, which sends it to OpenAI.
+  Other models are told where the file is. More in
+  [Files in Chat](chat-files.md#sound-and-video).
+
+## A faster start and steadier connection
+
+The app opens on the projects, tasks and conversations it already has, then
+asks the computer only for what changed. When a computer has several
+addresses, the phone tries them all instead of waiting on one that doesn't
+answer. A quick reconnect no longer flashes a warning. If an Android phone
+that watches for alerts in the background can't reach the computer for about
+a minute, it says so quietly. You can
+[turn that notice off](notifications.md#when-alerts-are-paused).
+
+## GitHub checks that can't run
+
+If GitHub won't start checks because of a billing problem, the pull request
+says **Checks not running**, and a notice under **Needs you** offers **Open
+GitHub billing**. Øphio no longer sends an agent to fix it. When GitHub had
+no machine for a job, Øphio can ask GitHub to run it again, once for each
+version of the code. Pull requests built on one another share one notice.
+More in [Watching a pull request](github.md#watching-a-pull-request).
 
 ## Smaller changes
 
-- A task's receipt says when many steps failed along the way, with the
-  failures that happened most; see
-  [What a run's result records](run-results.md#failed-steps-along-the-way).
-- When the phone and the computer need an update to work together, the
-  message says which one, and **Check updates** opens the right screen.
-- On Android 17 and later, Android asks whether Øphio may reach your local
-  network. Allow it if the phone reaches the computer over Wi‑Fi; with
-  Tailscale you can continue without it.
-- **Settings › Versions** has a way to star Øphio on GitHub, and the app may
-  invite you to do so. You can put the invitation off or turn it down.
+- When Claude Code has answered but helpers it started are still at work,
+  your next message goes to it without waiting for them. More in
+  [Choosing an agent for the next message](chat-agent-switching.md).
+- Claude Code no longer asks you about a request that your own settings
+  already allow.
+- You can change a message while it waits in Next up.
+- Read earlier messages in a sheet without losing your place, and hold a
+  colored status icon to see what it means.
+- An error that says something is too old has an **Open updates** button that
+  goes to the right screen.
+- An Antigravity chat that can only read can now open the files you attached.
 
 ## Where it runs
 
-0.4.0 has the same downloads as 0.3.0: Linux on an x86-64 PC and Android
-phones on 64-bit ARM are supported, and the Windows 11 and Apple silicon Mac
-downloads remain experimental. There is still no iPhone download.
-[SUPPORT.md](../SUPPORT.md) has the details.
+0.5.0 has the same downloads as 0.4.0. Linux on an x86-64 PC and Android
+phones on 64-bit ARM are the main beta downloads. The Windows 11 and Apple
+silicon Mac downloads remain experimental, and there is still no iPhone
+download. [SUPPORT.md](../SUPPORT.md) has the details.

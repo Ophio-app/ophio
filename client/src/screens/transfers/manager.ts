@@ -394,8 +394,8 @@ export class TransferManager extends Store<ManagerState> {
     return `${this.app.profile.profileId}:${id}`;
   }
   /** Drops bytes nothing reads again. A file the computer has verified is
-   * never sent again from this job: Send again is only for failed or
-   * cancelled uploads. Downloads keep theirs for Save to device. */
+   * never sent again from this job: Review and send again is only for failed
+   * or cancelled uploads. Downloads keep theirs for Save to device. */
   private release(ids: string[]) {
     if (!ids.length) return;
     for (const id of ids) this.memory.delete(id);
@@ -494,9 +494,10 @@ export class TransferManager extends Store<ManagerState> {
     if (this.runners.has(id) || this.cancelling.has(id) || this.reconcileJob(id)) return;
     const runner: Runner = { paused: false, promise: Promise.resolve() };
     this.runners.set(id, runner);
+    const allowPark = this.app.session.holdOpen();
     runner.promise = prepared
       .then(() => this.execute(id, runner))
-      .finally(() => this.runners.delete(id));
+      .finally(() => { this.runners.delete(id); allowPark(); });
   }
   /** Closing this side link pauses byte transfer; it never sends a cancellation frame. */
   private pausablePlatform(runner: Runner): Platform {
@@ -525,6 +526,7 @@ export class TransferManager extends Store<ManagerState> {
         const link: TransferLink = {
           send: (f) => !stopped && real.send(f),
           chunk: (b) => (stopped ? Promise.resolve(false) : real.chunk(b)),
+          queued: () => !stopped && !!real.queued?.(),
           close: () => {
             stopped = true;
             real.close();
@@ -721,6 +723,7 @@ export class TransferManager extends Store<ManagerState> {
   async cancel(id: string): Promise<void> {
     if (this.cancelling.has(id)) return;
     this.cancelling.add(id);
+    const allowPark = this.app.session.holdOpen();
     try {
       // Disable automatic and manual continuation until cancellation settles.
       this.patch(id, { interrupted: false });
@@ -772,6 +775,7 @@ export class TransferManager extends Store<ManagerState> {
       announce(job.phase === "reconciliation_required" ? `Cleared ${job.name}.` : `Cancelled ${job.name}.`);
     } finally {
       this.cancelling.delete(id);
+      allowPark();
     }
   }
 }

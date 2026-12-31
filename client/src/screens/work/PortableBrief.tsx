@@ -49,7 +49,7 @@ export default function PortableBrief({ task, evidenceComplete = false, onClose 
   }, [review, link.state, session, profile.name]);
   const ready = link.state === "online" && allowed && destination && !destination.active_writer && agent && text.trim() && saved && projectSaved && agentSaved;
   return (
-    <Sheet open size="full" title={review ? "New task from brief" : "Portable brief"} subtitle={task.title}
+    <Sheet open size="full" title={review ? "New task from this" : "Hand off to a new task"} subtitle={task.title}
       className="work-sheet brief-sheet" onClose={onClose}
       footer={<div className="work-sheet-primary"><Button variant="primary" disabled={review ? !ready : !text.trim() || !saved} onClick={() => {
         if (!review) { setReview(true); return; }
@@ -63,7 +63,7 @@ export default function PortableBrief({ task, evidenceComplete = false, onClose 
           review: { title: `Follow-up: ${task.title}`.slice(0, 120), stopWhen: "", placement: "start_now", authorization: "auto_start" },
         });
         if (!ui.persistNow()) { setError("The new draft could not be saved on this device. The brief is still here."); return; }
-        ui.selectTask(destination.project_id, null);
+        ui.openTask(destination.project_id, null);
         onClose();
         ui.push({ screen: "review", projectId: destination.project_id, taskId: null, intent: "new_task" }, "talk");
         announce("New task draft saved. Review it before starting.");
@@ -113,7 +113,7 @@ export default function PortableBrief({ task, evidenceComplete = false, onClose 
           {!agents.length && <Notice>No agent has reported that it can start Work on this computer.</Notice>}
           {destination && held && <Notice>{writerHoldText(held, destination.name)}</Notice>}
           {!allowed && <Notice>This device does not have permission to start tasks.</Notice>}
-          {occupied && <Notice title="A new-task draft is already waiting">Open and finish that draft first, or choose another project. Your portable brief is saved here.
+          {occupied && <Notice title="A new-task draft is already waiting">Open and finish that draft first, or choose another project. What you wrote here is kept.
             <Button onClick={() => { if (destination) { onClose(); ui.openTask(destination.project_id, null); } }}>Open saved draft</Button>
           </Notice>}
         </>}

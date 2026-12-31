@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-import type { Platform, LocalNotification, NotificationPermission } from "../host/link";
+import type { AlertsState, Platform, LocalNotification, NotificationPermission } from "../host/link";
 import type { HostSession, PendingCommand } from "../host/session";
 import type { AlertType, AttentionItem, HarnessKind, NotificationSettings, Tier } from "../protocol/types";
 import type { HostState } from "../state/projection";
 import type { UiStore } from "../app/ui";
 import { Store } from "../state/store";
 import { appLock } from "./lock";
+import { isGithubBilling } from "../app/githubBilling";
+import { isInboxReport, REPORTS_PROJECT, reportsTitle } from "../app/problemReports";
 import { SIGN_IN_ON_PHONE_FEATURE, shortService } from "../app/signInFeature";
 import { reportPlatformError } from "./errors";
 import { backgroundAlerts } from "./alerts";
-import { alertsFor, bundlesFor, itemTopic, notificationSettings } from "./notificationSettings";
+import { alertsFor, foldsFor, itemTopic, notificationSettings } from "./notificationSettings";
 import { ALERT_TYPES, ALERT_TYPES_FEATURE, alertTypeOf, tierFor, typeInfo } from "./alertTypes";
 import { deviceTiers } from "./deviceTiers";
 import { PRODUCT_NAME } from "../brand";
@@ -123,8 +125,9 @@ export function foldedNotification(
   const parts = [...(needsYou ? [`${needsYou} need you`] : []), ...(other ? [`${other} to look at`] : [])];
   return {
     id: foldedTag(computer.profileId, project.project_id),
-    title: `${project.name} has ${all.length} notification${all.length === 1 ? "" : "s"}`.slice(0, 256),
-    body: [computer.name, ...(parts.length ? [parts.join(", ")] : [])].join(" · ").slice(0, 2048),
+    title: project.project_id === REPORTS_PROJECT.project_id ? reportsTitle(all.length)
+      : `${project.name} has ${all.length} notification${all.length === 1 ? "" : "s"}`.slice(0, 256),
+    body: [computer.name, ...(parts.length && project.project_id !== REPORTS_PROJECT.project_id ? [parts.join(", ")] : [])].join(" · ").slice(0, 2048),
     category: needsYou ? "needs_you" : "finished",
     handles: all.map(m => m.id),
     ...(lead ? { alertType: lead.type, want: lead.tier, ...(lead.tier === "silent" ? { silent: true } : {}) } : {}),
@@ -180,6 +183,12 @@ export function notificationFor(
       : `${name} has new model options`;
     return { id: `${computer.profileId}/${item.attention_id}`, title, body: `${computer.name} · Tap to review agent updates.`, category: "finished", route: { kind: "agent_updates", profileId: computer.profileId } satisfies AgentUpdateRoute, ...typed };
   }
+  // One the owner's intake received, not news of the person's own report.
+  if (isInboxReport(item)) return item.resolved_at !== null ? null : {
+    id: `${computer.profileId}/${item.attention_id}`, title: item.title.trim().slice(0, 256) || "New problem report",
+    body: `${computer.name} · ${REPORTS_PROJECT.name}`.slice(0, 2048), category: "needs_you",
+    route: { kind: "attention", profileId: computer.profileId, attentionId: item.attention_id } satisfies AttentionRoute, ...typed,
+  };
   if (item.report_id && item.resolved_at === null && state.capabilities?.features.includes("reports_v1")) return { id: `${computer.profileId}/${item.attention_id}`, title: "Your problem report", body: "There’s an update on your report.", category: item.kind === "question" ? "needs_you" : "finished", route: { kind: "report", profileId: computer.profileId, reportId: item.report_id } satisfies ReportRoute, ...typed };
   if (item.new_version && !item.task_id) return state.capabilities?.features.includes("release_check_v1") && item.resolved_at === null
     ? { id: `${computer.profileId}/${item.attention_id}`, title: `${PRODUCT_NAME} ${item.new_version} is available`, body: `${computer.name} · Tap to see what’s new and how to update.`, category: "finished", route: { kind: "new_version", profileId: computer.profileId } satisfies NewVersionRoute, ...typed } : null;
@@ -187,6 +196,11 @@ export function notificationFor(
     const note = state.capabilities?.features.includes(SIGN_IN_ON_PHONE_FEATURE) ? signInNotification(item, computer) : null;
     return note && { ...note, ...typed };
   }
+  if (isGithubBilling(item) && item.resolved_at === null) return {
+    id: `${computer.profileId}/${item.attention_id}`, title: item.title.trim().slice(0, 256) || "GitHub checks paused",
+    body: `${computer.name} · Tap to see why checks aren’t running.`, category: "needs_you",
+    route: { kind: "attention", profileId: computer.profileId, attentionId: item.attention_id } satisfies AttentionRoute, ...typed,
+  };
   const task = item.task_id ? state.tasks[item.task_id] : undefined;
   const project = task ? state.projects[task.project_id] : undefined;
   if (item.resolved_at !== null || !project || !task) return null;
@@ -232,7 +246,7 @@ export function choose(item: AttentionItem, state: HostState, settings: Notifica
   if (!type) return null;
   const typed = state.capabilities?.features.includes(ALERT_TYPES_FEATURE) ?? false;
   if (!typed) {
-    if (item.account_id && !item.task_id) { if (settings.off.includes("needs_you")) return null; }
+    if ((item.account_id && !item.task_id) || isGithubBilling(item)) { if (settings.off.includes("needs_you")) return null; }
     else if (item.report_id && !item.task_id) { if (settings.off.includes("reports")) return null; }
     else {
       const topic = itemTopic(item);
@@ -329,6 +343,11 @@ export function watchAttention(
   // one note that counts them.
   const raised = new Map<string, Map<string, FoldMember>>();
   const folded = new Set<string>();
+  /** New problem reports, in no project, count together as if in one. */
+  const projectOf = (state: HostState, id: string) => id === REPORTS_PROJECT.project_id ? REPORTS_PROJECT : state.projects[id];
+  /** Of a project's alerts, those one note counts together. */
+  const counted = (projectId: string, members: Map<string, FoldMember>) =>
+    [...members.values()].filter((m) => foldsFor(settings.current(), projectId, m.choice.type));
   // Projects whose note was put away for having nothing left, so it isn't
   // cancelled again on every pass; one with something open again is taken out.
   const putAway = new Set<string>();
@@ -373,9 +392,11 @@ export function watchAttention(
   let walked: HostState["attention"] | null = null;
   let walkedResolved: HostState["resolvedAttention"] | null = null;
   let retryOnCatchUp = false;
+  let watcherReadFailed = false;
+  let checkingWatcher: Promise<AlertsState | null> | null = null;
   const changed = (again = false) => {
     const state = session.state.get();
-    if (!state.caughtUp || (!again && !retryOnCatchUp && state.attention === walked && state.resolvedAttention === walkedResolved)) return;
+    if (checkingWatcher || !state.caughtUp || (!again && !retryOnCatchUp && state.attention === walked && state.resolvedAttention === walkedResolved)) return;
     const retryDigests = retryOnCatchUp;
     retryOnCatchUp = false;
     walked = state.attention;
@@ -418,12 +439,12 @@ export function watchAttention(
       if (choice.type !== member.choice.type || choice.tier !== member.choice.tier) {
         members.set(id, { ...member, choice });
         recount.add(projectId);
-        const project = state.projects[projectId];
+        const project = projectOf(state, projectId);
         if (platform.nativeNotificationFolding && item && project) {
           const notification = notificationFor(item, state, here, lock.get().enabled ? "minimal" : notificationDetail.get(), choice);
           // Refresh the native member's routing without treating a setting
           // change as news or sending a page-local summary over native members.
-          if (notification) show({ ...notification, silent: true, ...(bundlesFor(settings.current(), projectId)
+          if (notification) show({ ...notification, silent: true, ...(foldsFor(settings.current(), projectId, choice.type)
             ? { fold: { projectId, project: project.name, computer } } : {}) }, project.name);
         }
       }
@@ -481,10 +502,10 @@ export function watchAttention(
       }
       // On screen the app shows it, and tells the watcher, which would
       // otherwise raise it once the app leaves the screen.
-      // Being on this computer's home isn't seeing its version notice or
-      // its schedule digest. While the watcher leaves this computer to the
+      // Being on Home isn’t seeing a computer-wide notice.
+      // While the watcher leaves this computer to the
       // app, the app raises these notices itself.
-      const computerNotice = !item.task_id && (!!item.new_version || !!item.schedule_digest);
+      const computerNotice = !item.task_id && (!!item.new_version || !!item.schedule_digest || isGithubBilling(item));
       // A reply is only seen in its exact conversation (handled above),
       // not merely because this computer's Home or another chat is open.
       const reply = alertTypeOf(item, !!(item.task_id && state.tasks[item.task_id]?.conversation)) === "reply";
@@ -499,16 +520,19 @@ export function watchAttention(
       if (appShows || initial || item.quiet) continue;
       // While on screen, the watcher leaves this computer to the app,
       // including replies outside the conversation currently open.
-      if (watcher?.covers(session.profileId) && !(visible && (computerNotice || reply))) continue;
+      const coverage = watcher?.get().state;
+      const needsPage = document.visibilityState === "hidden"
+        && (watcherReadFailed || coverage?.android.serviceRunning === false || coverage?.settings?.enabled === false);
+      if (!needsPage && watcher?.covers(session.profileId) && !(visible && (computerNotice || reply))) continue;
       const choice = choose(item, state, settings.current(), tiers);
       if (!choice) continue;
-      if (!item.task_id) {
-        // No project of its own: a sign-in notice or a problem report.
+      if (!item.task_id && !isInboxReport(item)) {
+        // A computer-wide notice with no project of its own.
         const notification = notificationFor(item, state, here, "minimal", choice);
         if (notification) show(notification, item.report_id ? "Problem report update" : notification.title);
         continue;
       }
-      const project = state.projects[state.tasks[item.task_id]?.project_id ?? ""];
+      const project = item.task_id ? state.projects[state.tasks[item.task_id]?.project_id ?? ""] : REPORTS_PROJECT;
       if (!project) continue;
       const notification = notificationFor(item, state, here, lock.get().enabled ? "minimal" : notificationDetail.get(), choice);
       if (!notification) continue;
@@ -516,35 +540,38 @@ export function watchAttention(
       const name = notification.body.startsWith(`${computer} · `) ? notification.body.slice(computer.length + 3) : notification.body;
       const members = raised.get(project.project_id) ?? new Map<string, FoldMember>();
       raised.set(project.project_id, members);
-      const others = [...members.keys()];
+      const folds = foldsFor(settings.current(), project.project_id, choice.type);
+      const others = counted(project.project_id, members);
       const needsYou = notification.category === "needs_you";
       members.set(item.attention_id, { id: notification.id, needsYou, choice });
       // Android's ledger owns both producers' membership. Never send it a
       // page-local summary: the watcher may have added members while hidden.
       if (platform.nativeNotificationFolding) {
-        show({ ...notification, ...(bundlesFor(settings.current(), project.project_id)
+        show({ ...notification, ...(folds
           ? { fold: { projectId: project.project_id, project: project.name, computer } } : {}) }, name);
         continue;
       }
-      if (!others.length || !bundlesFor(settings.current(), project.project_id)) { show(notification, name); continue; }
+      if (!others.length || !folds) { show(notification, name); continue; }
       // A second alert in a project whose alerts fold: one note counts them,
       // in place of their own, and alerts again only for what needs the person.
-      const note = foldedNotification(here, project, members.values());
+      const note = foldedNotification(here, project, counted(project.project_id, members));
       const was = folded.has(project.project_id);
       folded.add(project.project_id);
       recount.delete(project.project_id);
-      show({ ...note, silent: note.silent || (was && !needsYou) }, project.name, was ? (needsYou ? [note.id] : []) : others.map((id) => `${session.profileId}/${id}`));
+      show({ ...note, silent: note.silent || (was && !needsYou) }, project.name, was ? (needsYou ? [note.id] : []) : others.map((m) => m.id));
     }
     // A note that counts a project's alerts counts again as they're answered,
     // and goes once none is left.
     for (const projectId of recount) {
       const members = raised.get(projectId);
-      const project = state.projects[projectId];
+      const project = projectOf(state, projectId), counts = members ? counted(projectId, members) : [];
+      // Set to show each on its own since, the note stays for those it holds.
+      const left = counts.length || !members ? counts : [...members.values()];
       if (!members?.size) raised.delete(projectId);
       if (!folded.has(projectId)) continue;
       // Counting again isn't news: on iPhone a note posted again under its
       // id would otherwise sound and show its banner again.
-      if (members?.size && project) { show({ ...foldedNotification(here, project, members.values()), silent: true }, project.name); continue; }
+      if (left.length && project) { show({ ...foldedNotification(here, project, left), silent: true }, project.name); continue; }
       folded.delete(projectId);
       answered.push(foldedTag(session.profileId, projectId));
     }
@@ -552,12 +579,15 @@ export function watchAttention(
     // once nothing in the project is open and unhandled, its note goes
     // whoever posted it. The background watcher tags its notes the same way.
     const pending = new Set<string>();
+    let reports = false;
     for (const item of Object.values(state.attention)) {
+      const report = isInboxReport(item);
+      reports ||= report;
       if (item.resolved_at !== null || item.alert_handled_at || item.quiet || item.kind === "connection_issue") continue;
-      const projectId = item.task_id ? state.tasks[item.task_id]?.project_id : undefined;
+      const projectId = report ? REPORTS_PROJECT.project_id : item.task_id ? state.tasks[item.task_id]?.project_id : undefined;
       if (projectId) pending.add(projectId);
     }
-    for (const projectId of Object.keys(state.projects)) {
+    for (const projectId of [...Object.keys(state.projects), ...(reports ? [REPORTS_PROJECT.project_id] : [])]) {
       if (pending.has(projectId)) { putAway.delete(projectId); continue; }
       if (putAway.has(projectId) || folded.has(projectId)) continue;
       putAway.add(projectId);
@@ -570,6 +600,28 @@ export function watchAttention(
   };
   changed();
   const off = session.state.subscribe(() => changed());
+  // A page can wake while still hidden because Android stopped the watcher.
+  // Read the change before deciding who should post alerts from the replay.
+  let parked = session.link.get().state === "parked";
+  const offLink = watcher ? session.link.subscribe(() => {
+    const state = session.link.get().state;
+    if (state === "parked") {
+      parked = true;
+      checkingWatcher = null;
+      watcherReadFailed = false;
+    } else if (parked && (state === "connecting" || state === "online")) {
+      parked = false;
+      if (document.visibilityState !== "hidden") return;
+      const read = watcher.refresh();
+      checkingWatcher = read;
+      void read.then(status => {
+        if (checkingWatcher !== read) return;
+        checkingWatcher = null;
+        watcherReadFailed = status === null;
+        changed(true);
+      });
+    }
+  }) : undefined;
   const offChoices = settings.subscribe(() => changed(true));
   const offDeviceChoices = tiers.subscribe(() => changed(true));
   const onOpened = () => changed(true);
@@ -581,6 +633,10 @@ export function watchAttention(
     changed(true);
   });
   const onVisibility = () => {
+    if (document.visibilityState === "visible") {
+      checkingWatcher = null;
+      watcherReadFailed = false;
+    }
     // If the connection is catching up, retry against the next complete state.
     retryOnCatchUp = !!digestPosts && document.visibilityState === "visible";
     changed(true);
@@ -593,7 +649,8 @@ export function watchAttention(
     changed(true);
   });
   return () => {
-    off(); offChoices(); offDeviceChoices(); offLock(); offViewed(); openedChanged.delete(onOpened); document.removeEventListener("visibilitychange", onVisibility); offAccess(); offSettings(); offTiers();
+    checkingWatcher = null;
+    offLink?.(); off(); offChoices(); offDeviceChoices(); offLock(); offViewed(); openedChanged.delete(onOpened); document.removeEventListener("visibilitychange", onVisibility); offAccess(); offSettings(); offTiers();
     if (showing) watcher?.viewing(session.profileId, false);
     offWatcher?.();
   };

@@ -10,6 +10,7 @@ import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
 import { HostSession } from "../../host/session";
 import { RouteProvider } from "../../shell/Screen";
+import { resend } from "./send";
 import Talk from "./Talk";
 
 let app: App;
@@ -43,13 +44,14 @@ it("Send again refused after a computer restart leaves the composer usable and s
   await tick(200);
   await act(async () => window.__sim!.offline());
   await tick(600);
-  expect(screen.getByText("It may have arrived")).toBeTruthy();
+  expect(screen.getByText("Waiting for studio")).toBeTruthy();
 
-  // Send again: its outbox write is slow, and meanwhile the computer comes
+  // Sent again: its outbox write is slow, and meanwhile the computer comes
   // back as a new boot, so the repeat can no longer be deduplicated.
   let finish!: () => void;
   vi.spyOn(app.platform.outbox!, "put").mockImplementationOnce(() => new Promise<void>((resolve) => { finish = resolve; }));
-  fireEvent.click(screen.getByRole("button", { name: "Send again" }));
+  let refused: Error | undefined;
+  await act(async () => { resend(app, ids.pTide, ids.tDash, app.ui.draft(ids.pTide, ids.tDash)!.attempt!, "Send again").catch((e: Error) => { refused = e; }); });
   await tick(50);
   (host as { bootEpoch: string }).bootEpoch = "0192f7a1-0000-7000-8000-00000000b002";
   await act(async () => window.__sim!.online());
@@ -58,6 +60,7 @@ it("Send again refused after a computer restart leaves the composer usable and s
   await tick(600);
 
   // Nothing was repeated; the draft says why and the composer is usable.
+  expect(refused?.message).toContain("can’t be repeated safely");
   expect(app.ui.draft(ids.pTide, ids.tDash)?.attempt).toMatchObject({ phase: "unknown" });
   expect(screen.getByText("It may have arrived")).toBeTruthy();
   expect(screen.queryByText("Sending to studio")).toBeNull();

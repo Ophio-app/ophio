@@ -149,6 +149,8 @@ adb -s emulator-5562 shell am instrument -w app.ophio.device.test/app.ophio.devi
 `-e clips true` runs only the clipboard checks; `-e scan true` runs only the
 QR scanner's, which decode a pairing code drawn dark on light and light on
 dark, as a terminal on a dark theme shows it, and an empty frame.
+`-e preview downloads` taps the kinds of download button real pages have in a
+private preview, and reads what landed in Downloads.
 
 Platform extensions are optional. Consumers should subscribe to onPlatformError,
 onShared and onNotificationOpen once. Shared item ids support durable inbox

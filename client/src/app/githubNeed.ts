@@ -97,7 +97,7 @@ export function needOf(item: GithubItem, task: Task | null, alert: AttentionItem
     return {
       kind: "stuck", pill: "Stuck", headline: `The agent’s ${pr} is stuck`,
       saidBy: "Why it stopped", said: raised,
-      ask: "The agent stopped trying to get it to pass. Open its task to see what’s wrong, then merge it, close it, or tell the agent what to change.",
+      ask: "Open its task to see what’s wrong, then merge it, close it, or tell the agent what to change.",
     };
   }
   if (task && (item.status === "waiting_for_you" || task.attention_count > 0)) {

@@ -2,6 +2,7 @@
 import { useEffect, useState } from "react";
 import { Square } from "lucide-react";
 import { shallowEqual, useApp, useHost, useLink } from "../../app/context";
+import { StatusBadge } from "../../design/StatusMark";
 import { Age } from "../../design/Age";
 import { announce } from "../../design/Announcer";
 import { Button } from "../../design/Button";
@@ -40,22 +41,35 @@ export function AgentStopFeedback({ stopKey }: { stopKey: string }) {
     {intent.phase !== "sending" && intent.phase !== "refused" && <Button disabled={link.state !== "online"} onClick={() => void store.check(stopKey)}>Check Stop result</Button>}
   </div>;
 }
-function ChildRow({ child, run, task }: { child: ChildAgent; run: Run; task: Task }) {
+/** What to call it: a command left in the background is no helper. */
+const childKind = (c: ChildAgent) => c.lifetime === "separate_process" ? "command" : "helper";
+/** What to call a list of them. */
+const kinds = (list: { child: ChildAgent }[], one = false) => {
+  const commands = list.filter(({ child }) => childKind(child) === "command").length;
+  return !commands ? one ? "helper" : "helpers"
+    : commands === list.length ? one ? "background command" : "background commands"
+    : "helpers and commands";
+};
+export function ChildRow({ child, run, task }: { child: ChildAgent; run: Run; task: Task }) {
   const link = useLink();
   const granted = useHost(s => s.grants?.tasks === true);
   const key = `${run.run_id}:${child.child_id}`;
   const { store, pending } = useAgentStop(key);
-  const availability = child.stop ?? { state: "unsupported", reason: "This agent cannot stop this helper separately. Stop it in the agent’s terminal on the computer." };
+  const availability = child.stop ?? { state: "unsupported", reason: `This agent cannot stop this ${childKind(child)} separately. Stop it in the agent’s terminal on the computer.` };
   const canStop = availability.state === "available";
+  const stop = `Stop ${childKind(child)}`;
+  const state = child.state === "active" ? "Running" : child.state === "unknown" ? "Not known if it finished"
+    : child.state === "stopped" ? "Stopped" : child.state === "completed" ? "Completed" : "Failed";
   return <li className="agent-child" data-child-id={child.child_id}>
     <div className="work-stack">
       <h4>{child.label}</h4>
-      <p className="work-caption">{child.state === "active" ? link.state === "online" ? "Running" : "Last reported running" : child.state === "unknown" ? "State unknown" : child.state === "stopped" ? "Stopped" : child.state === "completed" ? "Completed" : "Failed"} · <Age at={child.ended_at ?? child.started_at} suffix=" ago" /></p>
-      <p className="work-caption">{childProvenance(child, run)}</p>
-      {liveChild(child) && (canStop ? <Button variant="stop-outline" className="agent-child-stop" icon={Square} aria-label={`${pending ? "Stop requested for" : "Stop helper ·"} ${child.label}`}
+      <p className="work-caption">
+        {child.state === "active" && link.state !== "online" ? "Last reported running" : <StatusBadge label={state} />} · {childProvenance(child, run)} · <Age at={child.ended_at ?? child.started_at} suffix=" ago" />
+      </p>
+      {liveChild(child) && (canStop ? <Button variant="stop-outline" className="agent-child-stop" icon={Square} aria-label={`${pending ? "Stop requested for" : `${stop} ·`} ${child.label}`}
         disabled={!granted || link.state !== "online" || pending}
-        onClick={() => { announce(`Stop requested for ${child.label}`); void store.request(key, { command: "stop_child", run_id: run.run_id, child_id: child.child_id }, task.revision, `Stop helper · ${child.label}`); }}>
-        {pending ? "Stop requested" : "Stop helper"}
+        onClick={() => { announce(`Stop requested for ${child.label}`); void store.request(key, { command: "stop_child", run_id: run.run_id, child_id: child.child_id }, task.revision, `${stop} · ${child.label}`); }}>
+        {pending ? "Stop requested" : stop}
       </Button> : <p className="work-caption">Stop unavailable. {availabilityText(availability).detail}</p>)}
       <AgentStopFeedback stopKey={key} />
     </div>
@@ -71,10 +85,13 @@ export function AgentChildren({ task }: { task: Task }) {
   const earlier = runs.reduce((count, run) => count + (run.earlier_children ?? 0), 0);
   const endedCount = ended.length + earlier;
   if (!live.length && !endedCount) return null;
-  return <section className="agent-children" aria-label="Known helpers">
-    {live.length > 0 && <><h3 className="work-caption">Known helpers</h3>
+  const known = `Known ${kinds([...live, ...ended])}`;
+  // The ones no longer listed may have been either.
+  const endedKinds = earlier && kinds(ended) !== "helpers" ? "helpers and commands" : kinds(ended, endedCount === 1);
+  return <section className="agent-children" aria-label={known}>
+    {live.length > 0 && <><h3 className="work-caption">{`Known ${kinds(live)}`}</h3>
       <ul>{live.map(({ run, child }) => <ChildRow key={`${run.run_id}:${child.child_id}`} child={child} run={run} task={task} />)}</ul></>}
-    {endedCount > 0 && <details open={showEnded} onToggle={event => setShowEnded(event.currentTarget.open)}><summary>{endedCount} ended {endedCount === 1 ? "helper" : "helpers"}</summary>{showEnded && <>
+    {endedCount > 0 && <details open={showEnded} onToggle={event => setShowEnded(event.currentTarget.open)}><summary>{endedCount} ended {endedKinds}</summary>{showEnded && <>
       <ul>{ended.map(({ run, child }) => <ChildRow key={`${run.run_id}:${child.child_id}`} child={child} run={run} task={task} />)}</ul>
       {earlier > 0 && <p className="work-caption">{earlierHelpers(earlier)}</p>}
     </>}</details>}

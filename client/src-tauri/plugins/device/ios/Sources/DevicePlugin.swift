@@ -24,9 +24,10 @@ final class DevicePlugin: Plugin {
   private let links = AppLinks()
   private let notifications = Notifications()
   private let microphone = Microphone()
-  private let downloads = Downloads()
+  private lazy var live = LiveMedia(microphone)
+  private let downloads: Downloads
   private let clips = ClipTrimmer()
-  private let previews = PreviewBrowser()
+  private let previews: PreviewBrowser
   private let reports = Reports()
   private lazy var windowLayout = WindowLayout { [weak self] in self?.send($0) }
   private var appLock: AppLock!
@@ -43,6 +44,8 @@ final class DevicePlugin: Plugin {
   private var scannerOpen = false
 
   override init() {
+    downloads = Downloads()
+    previews = PreviewBrowser(downloads)
     super.init()
     appLock = AppLock(
       emit: { [weak self] event in self?.lockChanged(event) },
@@ -51,13 +54,19 @@ final class DevicePlugin: Plugin {
 
   deinit {
     observers.forEach { NotificationCenter.default.removeObserver($0) }
+    if loaded { onMain { [live] in live.close() } }
   }
 
   private var foreground: Bool { state.sync { shown } }
 
   override func load(webview: WKWebView) {
-    onMain {
+    onMain { [self] in
       self.windowLayout.attach(webview)
+      self.live.attach(webview) { [weak self] in
+        guard let self = self else { return false }
+        return self.foreground && !self.appLock.isLocked && !self.scannerOpen
+          && self.manager.viewController?.presentedViewController == nil
+      }
       guard !self.loaded else { return }
       self.loaded = true
       self.state.sync { self.shown = UIApplication.shared.applicationState != .background }
@@ -74,11 +83,23 @@ final class DevicePlugin: Plugin {
       watch(UIApplication.didEnterBackgroundNotification) { [weak self] _ in self?.paused() }
       watch(UIApplication.willEnterForegroundNotification) { [weak self] _ in self?.resumed() }
       // Hidden from the app switcher whenever the app isn't active.
-      watch(UIApplication.willResignActiveNotification) { [weak self] _ in self?.appLock.cover() }
+      watch(UIApplication.willResignActiveNotification) { [weak self] _ in
+        self?.live.lostFocus()
+        self?.appLock.cover()
+      }
+      watch(UIApplication.protectedDataWillBecomeUnavailableNotification) { [weak self] _ in self?.live.close() }
+      watch(AVAudioSession.mediaServicesWereLostNotification) { [weak self] _ in self?.live.close() }
+      watch(AVAudioSession.routeChangeNotification) { [weak self] note in
+        let reason = (note.userInfo?[AVAudioSessionRouteChangeReasonKey] as? NSNumber)?.uintValue
+        if reason == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue {
+          self?.live.close()
+        }
+      }
       watch(UIApplication.didBecomeActiveNotification) { [weak self] _ in self?.appLock.uncover() }
       watch(AVAudioSession.interruptionNotification) { [weak self] note in
         let type = (note.userInfo?[AVAudioSessionInterruptionTypeKey] as? NSNumber)?.uintValue
         if type == AVAudioSession.InterruptionType.began.rawValue {
+          self?.live.close()
           self?.microphone.interrupt("The microphone was interrupted.")
         }
       }
@@ -86,6 +107,7 @@ final class DevicePlugin: Plugin {
   }
 
   private func paused() {
+    live.close()
     appLock.pause()
     state.sync { shown = false }
     microphone.interrupt("Recording stopped when the app left the foreground.")
@@ -120,7 +142,10 @@ final class DevicePlugin: Plugin {
   }
 
   private func lockChanged(_ event: JsonObject) {
-    if appLock.isLocked { previews.close() }
+    if appLock.isLocked {
+      live.close()
+      previews.close()
+    }
     send(event)
   }
 
@@ -228,6 +253,12 @@ final class DevicePlugin: Plugin {
       try Keys.delete(a.string("alias"))
       return .none
     }
+  }
+
+  // MARK: Live conversations
+
+  @objc func liveMedia(_ invoke: Invoke) {
+    onMain { self.live.run(invoke) }
   }
 
   // MARK: Microphone
@@ -480,6 +511,7 @@ final class DevicePlugin: Plugin {
   @objc func scan(_ invoke: Invoke) {
     onMain {
       guard !self.scannerOpen else { return invoke.reject("The camera scanner is already open.") }
+      self.live.close()
       self.scannerOpen = true
       switch AVCaptureDevice.authorizationStatus(for: .video) {
       case .authorized: self.startScanner(invoke)
@@ -551,12 +583,21 @@ final class DevicePlugin: Plugin {
       guard self.foreground, !self.appLock.isLocked else {
         return invoke.reject("Unlock the app before opening a preview.")
       }
+      self.live.close()
       self.previews.show(invoke, args, from: self.manager.viewController)
     }
   }
 
   @objc func previewClose(_ invoke: Invoke) {
     previews.close((try? Args(invoke))?.optString("id"))
+    invoke.resolve()
+  }
+
+  /// Whether the open preview can reach its page's server.
+  @objc func previewLink(_ invoke: Invoke) {
+    if let args = try? Args(invoke), let id = args.optString("id"), let state = args.optString("state") {
+      previews.link(id, state)
+    }
     invoke.resolve()
   }
 

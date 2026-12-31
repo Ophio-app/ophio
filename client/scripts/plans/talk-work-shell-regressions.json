@@ -468,6 +468,10 @@
       ],
       [
         "clickSel",
+        ".work-queue > li:has-text('Review keyboard navigation') button[aria-label='More']"
+      ],
+      [
+        "clickSel",
         ".work-queue > li:has-text('Review keyboard navigation') button:has-text('Remove…')"
       ],
       [

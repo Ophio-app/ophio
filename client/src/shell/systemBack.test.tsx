@@ -46,12 +46,17 @@ const conversing = () => act(() => {
   host.emit({ type: "task_upserted", task: dash });
 });
 
-it("Back collapses the Safety panel Chat's activity row opened, then shows the project's conversations, and only Back there leaves the app", async () => {
+it("Back collapses the Safety panel opened from Chat's row for a locked display, then shows the project's conversations, and only Back there leaves the app", async () => {
   conversing();
   await chatShown();
-  // Talk sums the rail up in a row under its header (D-054).
+  // Talk stows the rail (D-054); what else runs is behind its ⋯, so only a
+  // display that waits for the person has a row, which opens it.
   expect(rail().queryByRole("button", { name: /^Safety ·/ })).toBeNull();
-  fireEvent.click(within(document.querySelector<HTMLElement>(".app__main")!).getByRole("button", { name: /Show Stop and input controls/ }));
+  const main = within(document.querySelector<HTMLElement>(".app__main")!);
+  expect(main.queryByRole("button", { name: /Show input controls/ })).toBeNull();
+  act(() => window.__sim!.control.lock(true, window.__sim!.host.tasks.find((t) => t.task_id === ids.tDash)!.target_id!));
+  await act(async () => { await vi.advanceTimersByTimeAsync(500); });
+  fireEvent.click(main.getByRole("button", { name: /Show input controls/ }));
   expect(rail().getByRole("button", { name: /^Safety ·/ }).getAttribute("aria-expanded")).toBe("true");
   // Not a modal: the page behind stays in the accessibility tree.
   expect(document.querySelector(".app__main")!.closest("[inert], [aria-hidden='true']")).toBeNull();

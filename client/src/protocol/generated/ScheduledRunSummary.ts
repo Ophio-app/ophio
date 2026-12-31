@@ -2,8 +2,6 @@
 import type { CleanupRunReview } from "./CleanupRunReview";
 
 /**
- * SPDX-License-Identifier: Apache-2.0
- *
  * What a scheduled run found and did, as reported by its agent.
  */
 export type ScheduledRunSummary = { headline: string, findings: Array<string>, actions: Array<string>, 

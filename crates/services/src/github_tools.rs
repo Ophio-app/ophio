@@ -66,6 +66,7 @@ pub(crate) struct Posting {
 pub(crate) enum MergeResult {
     Merged(Option<String>),
     BaseChanged,
+    BillingBlocked,
 }
 
 impl Posting {
@@ -236,6 +237,8 @@ fn rest_summary(pr: &Value) -> Option<PrSummary> {
         },
         draft: pr["draft"].as_bool().unwrap_or(false),
         head: text(&pr["head"]["sha"]),
+        billing_blocked: false,
+        runner_unavailable: 0,
         passed: 0,
         failed: 0,
         pending: 0,
@@ -256,12 +259,34 @@ pub(crate) fn not_green(view: &GithubPrView, runs_checks: bool) -> Option<String
         .collect();
     let named = |state| {
         let names: Vec<String> = (considered.iter())
-            .filter(|c| c.state == state)
+            .filter(|c| c.state == state && !c.billing_blocked && !c.runner_unavailable)
             .map(|c| format!("`{}`", crate::github::span(&c.name, 100)))
             .collect();
         listed(&names)
     };
     let mut missing = Vec::new();
+    // Never ignore a blocked optional check merely because another check
+    // is required. Until GitHub can run it, automatic merging must wait.
+    if view.summary.billing_blocked {
+        missing.push("GitHub couldn’t start checks because of a billing problem".to_owned());
+    }
+    let no_runner: Vec<_> = view
+        .checks
+        .iter()
+        .filter(|c| c.runner_unavailable)
+        .map(|c| format!("`{}`", crate::github::span(&c.name, 100)))
+        .collect();
+    if !no_runner.is_empty() {
+        missing.push(format!(
+            "GitHub had no machine free for {}. The work was not tested by {}",
+            listed(&no_runner),
+            if no_runner.len() == 1 {
+                "that check"
+            } else {
+                "those checks"
+            }
+        ));
+    }
     let failed = named(CheckState::Failed);
     if !failed.is_empty() {
         missing.push(format!("failing: {failed}"));
@@ -1684,6 +1709,9 @@ impl CompanionHub {
             ));
         }
         from_fork(&repository, number)?;
+        if view.summary.billing_blocked {
+            return Err(error(ErrorCode::Conflict, crate::github_billing::ADVICE));
+        }
         if let Some(missing) = not_green(&view, p.repo.runs_checks != Some(false)) {
             return Err(error(ErrorCode::Conflict, missing));
         }
@@ -1729,7 +1757,10 @@ impl CompanionHub {
         p: &Posting,
         expected_head: &str,
     ) -> Result<String, ProtocolError> {
-        let number = self.mergeable(task, p, expected_head).await?;
+        let number = self
+            .mergeable(task, p, expected_head)
+            .await?
+            .ok_or_else(|| error(ErrorCode::Conflict, crate::github_billing::ADVICE))?;
         if !self.board(task.task_id, number)? {
             return Err(error(
                 ErrorCode::Conflict,
@@ -1760,7 +1791,9 @@ impl CompanionHub {
         {
             return Ok(MergeResult::BaseChanged);
         }
-        let number = number?;
+        let Some(number) = number? else {
+            return Ok(MergeResult::BillingBlocked);
+        };
         // The person may have withdrawn permission during the base read,
         // or a reviewer asked for their approval.
         self.still_allowed(task.task_id, p, number)?;
@@ -1791,13 +1824,14 @@ impl CompanionHub {
     }
 
     /// Whether the task's pull request may merge at `expected_head`, all of
-    /// it read as it is now: its number if so.
+    /// it read as it is now: its number if so. None means a billing
+    /// interruption, not a GitHub refusal to charge against this batch.
     async fn mergeable(
         &self,
         task: &Task,
         p: &Posting,
         expected_head: &str,
-    ) -> Result<u64, ProtocolError> {
+    ) -> Result<Option<u64>, ProtocolError> {
         let number = self.merging_allowed(task.task_id, p)?;
         // The repository the run was allowed on, whatever `origin` says by
         // now: what is read and what is changed are the same pull request.
@@ -1812,6 +1846,9 @@ impl CompanionHub {
             ));
         }
         from_fork(&repository, number)?;
+        if view.summary.billing_blocked {
+            return Ok(None);
+        }
         if view.summary.draft {
             return Err(error(
                 ErrorCode::Conflict,
@@ -1868,7 +1905,7 @@ impl CompanionHub {
             return Err(crate::review_gate::refused(need));
         }
         self.still_allowed(task.task_id, p, number)?;
-        Ok(number)
+        Ok(Some(number))
     }
 
     async fn cannot_reproduce(

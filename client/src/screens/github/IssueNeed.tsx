@@ -5,8 +5,8 @@
 // Closing it is one tap, in the person's name.
 
 import { useState, type ReactNode } from "react";
-import { useApp, useHost, useLink } from "../../app/context";
-import { expectItem, useGithubAct } from "../../app/github";
+import { describeError, useApp, useHost, useLink } from "../../app/context";
+import { expectItem } from "../../app/github";
 import { GITHUB_CLOSE_FEATURE } from "../../app/githubFeature";
 import type { Need } from "../../app/githubNeed";
 import { Button } from "../../design/Button";
@@ -15,6 +15,7 @@ import { Notice } from "../../design/Notice";
 import { toast } from "../../design/Toast";
 import type { GithubItem, GithubProjectView, Project } from "../../protocol/types";
 import { useMay } from "../../shell/NotAllowed";
+import { mayHaveHappened, useGithubSend } from "./outcome";
 
 /** Past this many characters, what the agent found is cut to a few lines until asked. */
 const LONG = 360;
@@ -41,26 +42,30 @@ const CLOSING = "Closing an issue";
 
 /**
  * Closes `item` on GitHub in the person's name, as done or as not planned.
- * It leaves the list at once and GitHub closes it after; if GitHub refuses,
- * it comes back with why. Where the computer can't yet, `supported` is
+ * It leaves the list at once and GitHub closes it after, and only then is it
+ * said to be closed; if GitHub refuses, it comes back with why, and if nobody
+ * could say, it comes back to be looked at. Where the computer can't yet, `supported` is
  * false and GitHub does it.
  */
 export function useCloseIssue(project: Project, view: GithubProjectView, item: GithubItem) {
-  const { session } = useApp();
+  const { session, profile, platform } = useApp();
   const online = useLink().state === "online";
   const allowed = useMay("tasks");
   const able = useHost((s) => !!s.capabilities?.features.includes(GITHUB_CLOSE_FEATURE));
-  const act = useGithubAct();
+  const send = useGithubSend();
   const repo = view.repo ? `${view.repo.owner}/${view.repo.name}` : null;
   const close = (done: boolean): boolean => {
     if (!repo) return false;
     const settled = expectItem(session, project.project_id, item.number, { closed: true });
-    toast(`Closed #${item.number}`);
-    act({ action: "close_issue", project_id: project.project_id, repo, number: item.number, done }, CLOSING).then(
-      () => settled(true),
+    const closing = toast(`Closing #${item.number}…`);
+    send({ action: "close_issue", project_id: project.project_id, repo, number: item.number, done }, CLOSING).then(
+      () => { settled(true); closing(); toast(`Closed #${item.number}`); },
       (e: unknown) => {
         settled(false);
-        toast(`#${item.number} is still open. ${e instanceof Error ? e.message : String(e)}`, { tone: "stop" });
+        closing();
+        if (mayHaveHappened(e)) toast(`Couldn’t confirm that #${item.number} closed. Check it on GitHub.`,
+          { tone: "stop", action: { label: "Open on GitHub", run: () => void platform.openExternal(item.url) } });
+        else toast(`#${item.number} is still open. ${describeError(e, profile.name)}`, { tone: "stop" });
       });
     return true;
   };

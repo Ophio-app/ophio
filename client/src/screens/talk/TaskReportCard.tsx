@@ -2,8 +2,9 @@
 import { SquareArrowOutUpRight } from "lucide-react";
 import { useEffect, useId, useRef, useState } from "react";
 import { shallowEqual, useApp, useHost, useLink } from "../../app/context";
-import { readOnlyLink } from "../../app/github";
+import { markSeen } from "../../app/putAway";
 import { Button } from "../../design/Button";
+import { StatusBadge } from "../../design/StatusMark";
 import { useScreenSeen } from "../../platform/handled";
 import type { ReportedRun } from "../../protocol/generated/ReportedRun";
 import type { Approval, Run, Task } from "../../protocol/types";
@@ -13,9 +14,10 @@ import { runOutcome, type Outcome } from "../work/outcome";
 import { OutcomeCard } from "../work/OutcomeCard";
 import { InlineApprovalDecision } from "../work/shared";
 import type { ChatResultHistory } from "./resultItems";
+import { reviewStatus } from "./reviewStatus";
 
 /** The results a chat's agent was asked to report, with the original work attached. */
-export function TaskReportCard({ reported, history }: { reported: ReportedRun[]; history: ChatResultHistory }) {
+export function TaskReportCard({ reported, history, summary }: { reported: ReportedRun[]; history: ChatResultHistory; summary?: boolean }) {
   const { platform, session } = useApp();
   const allowed = useHost(s => s.grants?.tasks === true);
   const online = useLink().state === "online";
@@ -64,9 +66,10 @@ export function TaskReportCard({ reported, history }: { reported: ReportedRun[];
     // live review state only for the current turn, never for an old receipt.
     const review = task?.current_run === ref.run_id && task.state === "completed"
       && (!outcome || (outcome.kind === "done" && !outcome.doubts.length)) ? reviewStatus(task) : null;
-    const status = review?.title ?? outcome?.title ?? fallback.title;
+    const live = review?.title ?? null;
+    const status = live ?? outcome?.title ?? fallback.title;
     const priority = requests.length ? 0 : review?.priority ?? (outcome ? outcomePriority(outcome) : fallback.priority);
-    return { ref, task, run, outcome, requests, status, priority, history };
+    return { ref, task, run, outcome, requests, live, status, priority, history, summary };
   }).sort((a, b) => a.priority - b.priority);
 
   return (
@@ -80,18 +83,21 @@ export function TaskReportCard({ reported, history }: { reported: ReportedRun[];
 }
 
 type Entry = {
+  summary?: boolean;
   ref: ReportedRun;
   history: ChatResultHistory;
   task?: Task;
   run?: Run;
   outcome: Outcome | null;
   requests: Approval[];
+  /** Where its pull request's review stands, when that is what it waits for. */
+  live: string | null;
   status: string | null;
   priority: number;
 };
 
 function ReportedTask({ entry, active }: { entry: Entry; active: boolean }) {
-  const { ref, task, run, outcome, requests, status } = entry;
+  const { ref, task, run, outcome, requests, live, status } = entry;
   const { session, ui } = useApp();
   const [row, inView, element] = useInView();
   const project = useHost(s => task ? s.projects[task.project_id] : undefined);
@@ -99,17 +105,19 @@ function ReportedTask({ entry, active }: { entry: Entry; active: boolean }) {
   const completions = useHost(s => Object.values(s.attention).filter(a =>
     a.task_id === ref.task_id && a.run_id === ref.run_id && a.resolved_at === null && !a.approval_id
     && (a.kind === "completed" || a.kind === "failure")), shallowEqual);
+  const online = useLink().state === "online";
   const sent = useRef(new Set<string>());
   useEffect(() => {
-    if (!active || !inView) return;
+    // One that didn't land is tried again when it is next looked at, or the
+    // computer connects.
+    if (!active || !inView || !online) { sent.current.clear(); return; }
     // Like opening a receipt, this clears result notifications, not questions or approvals.
     for (const a of completions) {
       if (sent.current.has(a.attention_id)) continue;
       sent.current.add(a.attention_id);
-      void session.command({ command: "acknowledge_attention", attention_id: a.attention_id }, { label: "Mark result reviewed" })
-        .catch(() => { sent.current.delete(a.attention_id); });
+      markSeen(session, a.attention_id, "Mark result reviewed").catch(() => {});
     }
-  }, [active, inView, completions, session]);
+  }, [active, inView, online, completions, session]);
 
   const conversation = () => { if (task) ui.openTask(task.project_id, task.task_id); };
   const open = () => {
@@ -123,14 +131,14 @@ function ReportedTask({ entry, active }: { entry: Entry; active: boolean }) {
   const compact = ref.followed;
   return (
     <li ref={row}>
-      {!compact && task && run && outcome && project ? <OutcomeCard task={task} run={run} outcome={{ ...outcome, title: statusLine ?? outcome.title }}
-        project={project} plan={null} writing={false} compact
+      {!compact && task && run && outcome && project ? <OutcomeCard task={task} run={run} outcome={outcome}
+        project={project} plan={null} writing={false} compact summary={entry.summary}
         onWrite={outcome.kind === "needs_you" && task.current_run === run.run_id && !requests.length && task.state !== "archived" ? conversation : undefined}
         chatReport={{
           history: entry.history,
           visible: active && (inView || typeof IntersectionObserver === "undefined"),
           canContinue: task.current_run === run.run_id && !isActiveTask(task) && task.state !== "archived" && !queued && !requests.length,
-          queued,
+          status: requestStatus ?? live,
           requests: pending,
           onOpenTask: open,
         }} /> : (
@@ -138,8 +146,8 @@ function ReportedTask({ entry, active }: { entry: Entry; active: boolean }) {
           <div className="task-report__line">
             <div>
               <h3>{task?.title ?? (completions[0]?.title || "Task result")}</h3>
-              {compact ? <p className="fine">{statusLine && `${statusLine} · `}You followed this in Tasks</p>
-                : statusLine && <p className="task-report__status">{statusLine}</p>}
+              {compact ? <p className="fine">{statusLine && <StatusBadge label={statusLine} />} You followed this in Tasks</p>
+                : statusLine && <p className="task-report__status"><StatusBadge label={statusLine} /></p>}
             </div>
             <Button size="sm" icon={SquareArrowOutUpRight} onClick={open}>Open task</Button>
           </div>
@@ -158,26 +166,10 @@ function ReportRequest({ approval, focusFallback }: { approval: Approval; focusF
   return <InlineApprovalDecision approval={approval} agent={agent} focusFallback={focusFallback} />;
 }
 
-function reviewStatus(task: Task) {
-  const g = task.github;
-  if (!g?.pr || g.pr.state !== "open" || readOnlyLink(g.link)) return null;
-  if (g.pr.conflict) return { title: "Merge conflict", priority: 0 };
-  if (g.pr.failed) return { title: "GitHub checks failed", priority: 0 };
-  if (g.review?.escalated) return { title: "Review needs you", priority: 0 };
-  switch (g.stage) {
-    case "not_reproduced": return { title: "Couldn’t reproduce the issue", priority: 0 };
-    case "checking": case "babysitting": return { title: "Still being checked", priority: 1 };
-    case "merging": return { title: "Waiting to merge", priority: 1 };
-    case "capped": return { title: "Review needs you", priority: 0 };
-    case "ready": return g.approval ? { title: "Approval needed to merge", priority: 0 } : null;
-    default: return null;
-  }
-}
-
 function outcomePriority(outcome: Outcome): number {
   if (outcome.doubts.length) return 0;
   switch (outcome.kind) {
-    case "waiting": case "needs_you": case "failed": return 0;
+    case "waiting": case "needs_you": case "failed": case "cut_off": return 0;
     case "stopped": case "unfinished": return 2;
     default: return 1;
   }

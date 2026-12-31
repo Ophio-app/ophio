@@ -122,7 +122,7 @@ it("keeps Versions in its usual order when there is nothing newer", async () => 
   const notices = screen.getByRole("button", { name: "Open-source notices" });
   expect(before(computer, facts)).toBe(true);
   expect(before(facts, notices)).toBe(true);
-  expect(screen.getByText(/This app is up to date with/)).toBeTruthy();
+  expect(screen.getByText(/has no newer version this app can install/)).toBeTruthy();
 });
 
 it("folds the protocol numbers and their note under Details for support", async () => {

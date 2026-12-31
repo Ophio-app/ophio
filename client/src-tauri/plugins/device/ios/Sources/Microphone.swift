@@ -17,17 +17,24 @@ final class Microphone {
   private static let queueLimit = 16
 
   private final class Recording {
-    let id: Int64
+    // A Live recording has no link ID, so link reads and stops can never
+    // consume its samples, even if both interfaces are open at once.
+    let id: Int64?
+    let live: LiveInput?
     let engine = AVAudioEngine()
     var chunks: [Data] = []
     var pending = Data()
     var error: String?
     var running = true
     var closed = false
-    init(id: Int64) { self.id = id }
+    init(id: Int64?, live: LiveInput?) {
+      self.id = id
+      self.live = live
+    }
   }
 
   private let condition = NSCondition()
+  private var speaking = false
   private var generation: Int64 = 0
   private var recording: Recording?
 
@@ -69,18 +76,69 @@ final class Microphone {
   }
 
   func start(_ id: Int64, expected: Int64) throws {
+    try start(Recording(id: id, live: nil), expected: expected)
+  }
+
+  func startLive(_ input: LiveInput) throws {
+    try start(Recording(id: nil, live: input), expected: prepare())
+  }
+
+  private func start(_ rec: Recording, expected: Int64) throws {
     condition.lock()
     defer { condition.unlock() }
     guard generation == expected else { throw Failure("This recording request was cancelled.") }
-    guard recording == nil else { throw Failure("The microphone is already in use.") }
-    let rec = Recording(id: id)
+    guard recording == nil, !speaking else { throw Failure("The microphone is already in use.") }
     try open(rec)
     recording = rec
   }
 
+  func stopLive(_ input: LiveInput) {
+    input.stop()
+    condition.lock()
+    guard let rec = recording, rec.live === input else {
+      condition.unlock()
+      return
+    }
+    rec.running = false
+    condition.unlock()
+    close(rec)
+    condition.lock()
+    if recording === rec { recording = nil }
+    condition.unlock()
+  }
+
+  /// iOS gives both recording paths and the synthesizer one audio session.
+  /// Never switch its category underneath an unrelated voice recording.
+  func beginReply() throws {
+    condition.lock()
+    defer { condition.unlock() }
+    guard recording == nil || recording?.live != nil else {
+      throw Failure("Finish the other recording before playing a reply.")
+    }
+    if recording == nil {
+      let audio = AVAudioSession.sharedInstance()
+      try audio.setCategory(.playback, mode: .spokenAudio)
+      try audio.setActive(true)
+    }
+    speaking = true
+  }
+
+  func endReply() {
+    condition.lock()
+    defer { condition.unlock() }
+    if speaking && recording == nil {
+      try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    }
+    speaking = false
+  }
+
   private func open(_ rec: Recording) throws {
     let audio = AVAudioSession.sharedInstance()
-    try audio.setCategory(.record, mode: .measurement, options: [])
+    if rec.live != nil {
+      try audio.setCategory(.playAndRecord, mode: .default, options: [.defaultToSpeaker])
+    } else {
+      try audio.setCategory(.record, mode: .measurement, options: [])
+    }
     try audio.setActive(true)
     let input = rec.engine.inputNode
     let format = input.outputFormat(forBus: 0)
@@ -127,6 +185,10 @@ final class Microphone {
     }
     guard status != .error, let samples = out.int16ChannelData, out.frameLength > 0 else { return }
     let bytes = Data(bytes: samples[0], count: Int(out.frameLength) * 2)
+    if let live = rec.live {
+      live.append(bytes, at: Double(monotonicNanos()) / 1e9)
+      return
+    }
     var overflow = false
     condition.lock()
     if recording === rec, rec.running, rec.error == nil {

@@ -77,10 +77,24 @@ it("chooses All from the menu, and choosing the computer on screen from All show
   expect(app.switchTo).toHaveBeenCalledWith("sim-studio");
 });
 
+it("keeps the computer name next to the sync mark while catching up, then replaces just the mark", async () => {
+  await start("?three-computers");
+  app.session.state.set(s => ({ ...s, caughtUp: false }));
+  render(<AppProvider app={app}><ContextHeader /></AppProvider>);
+  const pill = screen.getByRole("button", { name: "studio: Catching up. Choose a computer" });
+  expect(pill.querySelector(".computer-pill__name")?.textContent).toBe("studio");
+  expect(pill.querySelector('[data-status="syncing"] svg')).toBeTruthy();
+  act(() => app.session.state.set(s => ({ ...s, caughtUp: true })));
+  expect(pill.querySelector('[data-status="online"] svg')).toBeTruthy();
+  fireEvent.click(pill);
+  expect(within(menu()).getByRole("button", { name: /^studio/ }).querySelector('[data-status="online"]')).toBeTruthy();
+});
+
 it("shows each computer's own state, and All counts the ones offline", async () => {
   await start("?three-computers&computer-offline=spare", { all: true });
   render(<AppProvider app={app}><ContextHeader /></AppProvider>);
-  expect(screen.getByRole("button", { name: "All computers: 1 offline. Choose a computer" })).toBeTruthy();
+  const all = screen.getByRole("button", { name: "All computers: 1 offline. Choose a computer" });
+  expect(all.querySelector('[data-status="offline"] > span[aria-hidden]')?.textContent).toBe("1");
   fireEvent.click(screen.getByRole("button", { name: /Choose a computer/ }));
   expect(within(menu()).getByRole("button", { name: /^spare/ }).textContent).toMatch(/^spareOffline/);
   expect(within(menu()).getByRole("button", { name: /^laptop/ }).textContent).toBe("laptopConnected");

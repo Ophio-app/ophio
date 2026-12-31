@@ -11,7 +11,7 @@ Charges go to your own TypeSafe access and are separate from Claude and Codex su
 
 ## Using it
 
-Browser voice control needs Jev linked. Desktop voice control also needs the computer's desktop input (`ophio desktop enable`); it does not need the app in front to expose its controls. Each has its own switch in **Settings › Data and voice › Voice control**. Disconnecting Jev, or TypeSafe refusing the key, makes voice control unavailable until Jev is linked again. A slow, busy or unreadable answer fails only that command; the next one asks again.
+Browser voice control needs Jev linked. Desktop voice control also needs the computer's desktop input (`ophio desktop enable`); opening an app or pressing a key doesn't need the app in front to expose its controls, but clicking a control by name does. Each has its own switch in **Settings › Data and voice › Voice control**. Disconnecting Jev, or TypeSafe refusing the key, makes voice control unavailable until Jev is linked again. A slow, busy or unreadable answer fails only that command; the next one asks again.
 
 ### What you can say on the desktop
 
@@ -30,7 +30,7 @@ Commands are confirmed first when they could submit, close, quit or delete: Ente
 
 Only the finished command is interpreted: words still being spoken are shown on the phone and never sent to Jev or acted on.
 
-Open Control → Voice control and choose a target, or use Voice in a display's live desktop view. The start sheet explains the separate browser profile, computer takeover and data sharing. Preview mode is selected initially and sends no input. The local speech recognizer supplies text; a typed command is also available. Install a local speech model through Data and voice to enable speech. While voice control runs, the live desktop view only watches: touch input from that device is off, and leaving or hiding the view does not end the session. Stop voice returns touch and keyboard input.
+Open Control → Voice control and choose a target, or use Voice in a display's live desktop view. The start sheet explains the separate browser profile, computer takeover and data sharing. Preview mode is selected initially and sends no input. The local speech recognizer supplies text; a typed command is also available. Speech needs a local speech model on the computer; Settings → Data and voice shows whether it's ready and, if it isn't, the command to run there. The phone needs the Manage access permission to see this. While voice control runs, the live desktop view only watches: touch input from that device is off, and leaving or hiding the view does not end the session. Stop voice returns touch and keyboard input.
 
 Voice interpretation sends the transcript and the names, roles and identifiers of at most 100 controls to TypeSafe. It does not send screenshots, field values or general page text. Charges use the person's own Jev access. Transcripts, validated answers, actions, results and reported Jev usage are retained in the computer's session receipt; audio is not retained. Jev usage remains separate from agent usage.
 

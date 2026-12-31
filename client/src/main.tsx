@@ -11,10 +11,12 @@ import "./shell/shell.css";
 import "./screens/welcome/welcome.css";
 import "./screens/talk/talk.css";
 import "./design/material.css";
+import "./design/paneLayers.css";
 
 import { StrictMode } from "react";
 import { createRoot } from "react-dom/client";
 import { crashes, DiagnosticsBoundary } from "./diagnostics/crashes";
+import { startRecorder } from "./diagnostics/trouble";
 import { trail } from "./diagnostics/trail";
 import { reports } from "./diagnostics/reports";
 import { App } from "./app/App";
@@ -23,6 +25,7 @@ import { PRODUCT_NAME } from "./brand";
 import { startTouch } from "./design/touch";
 
 document.title = PRODUCT_NAME;
+if (__PERSONAL_BUILD__) startRecorder();
 crashes.install();
 trail.followLifecycle();
 reports.follow();

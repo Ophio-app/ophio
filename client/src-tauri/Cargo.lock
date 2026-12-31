@@ -4,7 +4,7 @@ version = 4
 
 [[package]]
 name = "accounts"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -596,7 +596,7 @@ dependencies = [
 
 [[package]]
 name = "browser"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -981,7 +981,7 @@ dependencies = [
 
 [[package]]
 name = "channels"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "futures-util",
@@ -1004,7 +1004,7 @@ dependencies = [
 
 [[package]]
 name = "check-runner"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cap-fs-ext",
  "cap-std 4.0.3",
@@ -1128,7 +1128,7 @@ dependencies = [
 
 [[package]]
 name = "companion"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "accounts",
  "async-trait",
@@ -1190,6 +1190,7 @@ dependencies = [
  "tracing-appender",
  "tracing-subscriber",
  "unicode-width",
+ "uuid",
  "voice-control",
  "zbus",
  "zeroize",
@@ -1197,7 +1198,7 @@ dependencies = [
 
 [[package]]
 name = "computer-mcp"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "containment",
@@ -1245,7 +1246,7 @@ dependencies = [
 
 [[package]]
 name = "containment"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "libc",
  "ports",
@@ -1912,7 +1913,7 @@ dependencies = [
 
 [[package]]
 name = "domain"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "protocol",
  "serde_json",
@@ -2226,12 +2227,11 @@ checksum = "64cd1e32ddd350061ae6edb1b082d7c54915b5c672c389143b9a63403a109f24"
 
 [[package]]
 name = "field-offset"
-version = "0.3.6"
+version = "0.3.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "38e2275cc4e4fc009b0669731a1e5ab7ebf11f469eaede2bab9309a5b4d6057f"
+checksum = "ad8997c5852f91b33ca373ba3682ce7bb3f17e42f92b801a138cd9ecec0b596c"
 dependencies = [
  "memoffset",
- "rustc_version",
 ]
 
 [[package]]
@@ -2902,7 +2902,7 @@ dependencies = [
 
 [[package]]
 name = "harness-acp"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2920,7 +2920,7 @@ dependencies = [
 
 [[package]]
 name = "harness-claude"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -2940,7 +2940,7 @@ dependencies = [
 
 [[package]]
 name = "harness-codex"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -3412,7 +3412,7 @@ dependencies = [
 
 [[package]]
 name = "intake"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "axum",
  "base64 0.22.1",
@@ -3559,7 +3559,7 @@ dependencies = [
 
 [[package]]
 name = "jev"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "protocol",
@@ -3831,7 +3831,7 @@ checksum = "b6d2cec3eae94f9f509c767b45932f1ada8350c4bdb85af2fcab4a3c14807981"
 
 [[package]]
 name = "library"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "cap-fs-ext",
@@ -3998,7 +3998,7 @@ checksum = "4facc753ae494aeb6e3c22f839b158aebd4f9270f55cd3c79906c45476c47ab4"
 
 [[package]]
 name = "media"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -4817,12 +4817,13 @@ dependencies = [
 
 [[package]]
 name = "phone-shell"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
  "bytes",
  "ed25519-dalek",
+ "flate2",
  "futures-util",
  "http-body-util",
  "hyper",
@@ -4906,7 +4907,7 @@ checksum = "f6b464fbc74e149a392436b17d523f769e057cb6877f6a5c4618bc6f11800548"
 
 [[package]]
 name = "platform-desktop"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "ports",
@@ -4916,7 +4917,7 @@ dependencies = [
 
 [[package]]
 name = "platform-linux"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ashpd",
  "async-trait",
@@ -4945,7 +4946,7 @@ dependencies = [
 
 [[package]]
 name = "platform-macos"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "block2",
@@ -4970,7 +4971,7 @@ dependencies = [
 
 [[package]]
 name = "platform-windows"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "platform-desktop",
@@ -5075,7 +5076,7 @@ dependencies = [
 
 [[package]]
 name = "ports"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -5215,7 +5216,7 @@ dependencies = [
 
 [[package]]
 name = "protocol"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "schemars 1.2.2",
  "serde",
@@ -5263,7 +5264,7 @@ checksum = "1d8f70e07b9c3962945a74e59ca1c511bba65b6419468acc217c457d93f3c740"
 
 [[package]]
 name = "push"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "base64 0.22.1",
  "p256",
@@ -5648,7 +5649,7 @@ checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
 name = "report-fixer"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "containment",
@@ -5669,7 +5670,7 @@ dependencies = [
 
 [[package]]
 name = "report-pipeline"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "ed25519-dalek",
  "getrandom 0.3.4",
@@ -5952,7 +5953,7 @@ dependencies = [
 
 [[package]]
 name = "sandbox"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "base64 0.22.1",
@@ -6300,7 +6301,7 @@ dependencies = [
 
 [[package]]
 name = "services"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "accounts",
  "async-trait",
@@ -6563,7 +6564,7 @@ dependencies = [
 
 [[package]]
 name = "speech"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "candle-core",
@@ -6621,7 +6622,7 @@ checksum = "a2eb9349b6444b326872e140eb1cf5e7c522154d69e7a0ffb0fb81c06b37543f"
 
 [[package]]
 name = "store"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "cap-std 4.0.3",
  "globset",
@@ -6841,9 +6842,9 @@ dependencies = [
 
 [[package]]
 name = "tao"
-version = "0.37.1"
+version = "0.37.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f37f381f4e048e6cdf038b5705f8cf14ad108279d46eb968140a7b291aba9400"
+checksum = "d5777b06fe6435126ae8d816eba269e050e1e10d302cf5461e9c49eccabc3548"
 dependencies = [
  "bitflags 2.13.2",
  "block2",
@@ -7207,7 +7208,7 @@ dependencies = [
 
 [[package]]
 name = "terminal"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -7947,7 +7948,7 @@ checksum = "0b928f33d975fc6ad9f86c8f283853ad26bdd5b10b7f1542aa2fa15e2289105a"
 
 [[package]]
 name = "voice-control"
-version = "0.4.0"
+version = "0.5.0"
 dependencies = [
  "async-trait",
  "jev",
@@ -9034,9 +9035,9 @@ dependencies = [
 
 [[package]]
 name = "zbus"
-version = "5.19.0"
+version = "5.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "5db4be7c075cb421e4b7ee645541604239bd243ba7c357511f4ff3a74b555907"
+checksum = "ab2f4ff70bd33dde7eeb4f4cc8d227d919fdbb45227c26ea72e4e343fb9ffd7b"
 dependencies = [
  "async-broadcast",
  "async-executor",
@@ -9070,9 +9071,9 @@ dependencies = [
 
 [[package]]
 name = "zbus_macros"
-version = "5.19.0"
+version = "5.19.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "2990635d09ade6df1868f72f8cac69a876a90981e8bd3c40b1be413f8dc88f40"
+checksum = "c7c03dd632319a517712c52b4839b3ea69b4fe702dc4d695886db808dc5307bd"
 dependencies = [
  "proc-macro-crate 3.5.0",
  "proc-macro2",
@@ -9229,9 +9230,9 @@ checksum = "29666d0abbfad1e3dc4dcf6144730dd3a3ab225bbbdac83319345b1b44ccfc1b"
 
 [[package]]
 name = "zvariant"
-version = "5.15.0"
+version = "5.15.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c1d34c27cc6cdd1f458427519dd6b8612f7b7e3f7b9a0b2355d041dda9869147"
+checksum = "e00fd8728c81d48b67a05acc60dae50faeefd3e22affd54593d1012f6d766346"
 dependencies = [
  "endi",
  "enumflags2",
@@ -9257,9 +9258,9 @@ dependencies = [
 
 [[package]]
 name = "zvariant_utils"
-version = "4.2.0"
+version = "4.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bad0294361a320b694a328460dc73add56c306150f5cb6bfafc44446120008a3"
+checksum = "4ffb822eb6f6c1e6270fb5b36ed350e44ac6ae864ac333f9e055d72007b507da"
 dependencies = [
  "proc-macro2",
  "quote",

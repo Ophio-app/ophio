@@ -4,7 +4,7 @@
 import type { ReactNode } from "react";
 import { useApp } from "../../app/context";
 import { Button } from "../../design/Button";
-import { Pill } from "../../design/Chip";
+import { StatusMark } from "../../design/StatusMark";
 import { ListRow } from "../../design/ListRow";
 import type { Checklist, ChecklistItem, QueueView, Task } from "../../protocol/types";
 import type { HostState } from "../../state/projection";
@@ -37,14 +37,16 @@ export function deriveAgentWork(state: HostState, projectId: string, list: Check
   const covered = new Set<string>();
   const add = (entry: AgentWorkEntryData) => { result.push(entry); covered.add(entry.taskId); };
 
-  // Use precisely the open decisions shown in Work's Needs you list. Opening
-  // the alert itself preserves approvals, questions, and queue go-aheads.
+  // The requests agents are held up by, as Tasks lists them under Needs you.
+  // The questions finished turns ended with stay there alone: they are
+  // answered in that list, and would bury the person's own to-dos here.
+  // Opening the alert itself preserves approvals, questions and go-aheads.
   for (const attention of listedAttention(state, projectId)) {
     const task = tasks[attention.task_id!];
     if (!task || covered.has(task.task_id)) continue;
     add({ id: `attention:${attention.attention_id}`, projectId, tier: 0,
       title: task.title, taskId: task.task_id, kind: "attention",
-      detail: attention.body ?? (attention.kind === "approval" ? "Approval needed" : attention.kind === "question" ? "Question waiting" : "Needs you"), attentionId: attention.attention_id,
+      detail: attention.body ?? (attention.kind === "approval" ? "Approval needed" : attention.kind === "question" ? "Question waiting" : ""), attentionId: attention.attention_id,
       feedback: task.state !== "accepted" && task.state !== "dispatching" });
   }
 
@@ -90,7 +92,11 @@ export function AgentWorkEntry({ entry, onChecklist, projectLabel }: {
   };
   return <li className="agent-work-entry">
     {projectLabel && <div className="agent-work-entry__project">{projectLabel}</div>}
-    <ListRow title={entry.title} subtitle={<><Pill tone={entry.kind === "attention" ? "neutral" : "accent"}>{entry.kind === "attention" ? "For you" : "For agent"}</Pill> {entry.detail}</>} chevron onClick={open} />
+    <ListRow title={entry.title} subtitle={entry.kind !== "next" && entry.detail}
+      meta={entry.kind === "attention" ? <StatusMark kind="attention" label="Needs you" />
+        : entry.kind === "next" ? <StatusMark kind="queued" label={`For agent · ${entry.detail}`} />
+        : <StatusMark kind="waiting" label="Agent waiting" />}
+      chevron onClick={open} />
     <div className="agent-work-entry__actions">
       {entry.feedback
         ? <Button size="sm" variant="quiet" onClick={() => ui.openTask(entry.projectId, entry.taskId)}>Send feedback</Button>

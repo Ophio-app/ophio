@@ -890,6 +890,23 @@ async fn through_merge_lets_the_run_merge_the_head_it_checked() {
     assert!(e.contains("found problems"), "{e}");
     (r.f.hub.write(|tx| tx.delete(HANDOVER, task.task_id))).unwrap();
 
+    // A refusal to start a check gives the agent local verification
+    // instructions, never permission to mark ready or merge.
+    r.gh.query(
+        "pullRequest(number",
+        super::github_billing_tests::blocked_read(&r),
+    );
+    for action in [
+        GithubCall::Ready,
+        GithubCall::Merge {
+            expected_head: "def".into(),
+        },
+    ] {
+        let e = call(&r.f, &binding, action).await.unwrap_err();
+        assert!(e.contains(crate::github_billing::ADVICE), "{e}");
+    }
+    assert_eq!(r.queried("markPullRequestReadyForReview"), 0);
+    assert!(r.gh.called("PUT /repos/octo/app/pulls/7/merge").is_none());
     // Not while a review thread is open.
     r.gh.query("pullRequest(number", pr_answer("abc", true, "DRAFT"));
     let e = call(&r.f, &binding, GithubCall::Ready).await.unwrap_err();
@@ -1414,6 +1431,8 @@ async fn a_task_worktrees_pr_ignores_a_dirty_shared_checkout_on_a_merged_branch(
         state: PrState::Merged,
         draft: false,
         head: old_sha.clone(),
+        billing_blocked: false,
+        runner_unavailable: 0,
         passed: 0,
         failed: 0,
         pending: 0,
@@ -1790,6 +1809,8 @@ async fn a_tasks_pull_request_is_never_another_tasks() {
             state: PrState::Open,
             draft: false,
             head: "1111111aaaa".into(),
+            billing_blocked: false,
+            runner_unavailable: 0,
             passed: 0,
             failed: 0,
             pending: 0,
@@ -1986,6 +2007,7 @@ async fn a_task_on_github_asks_another_agent_but_plans_no_work() {
             },
             prompt: "Is this fix complete?".into(),
             title: Some("Second opinion on #7".into()),
+            files: vec![],
         };
         let said = work(&r.f, &binding, ask).await.unwrap();
         assert!(

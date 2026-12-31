@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { showFull } from "../../dev/sim/showFull";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../../app/context";
@@ -179,7 +180,7 @@ it("starts the draft pull request suggestion as a new task from the scheduled re
   const suggested = suggestions[0]!;
   const section = within(screen.getByRole("heading", { name: "Suggested follow-ups" }).closest("section")!);
   expect(section.getByRole("heading", { name: /^1\.\s*Open a draft pull request$/ })).toBeTruthy();
-  expect(section.getByText(suggested.brief)).toBeTruthy();
+  expect(section.getByText((_, el) => el?.tagName === "P" && el.textContent === suggested.brief.replaceAll("`", ""))).toBeTruthy();
   expect(section.queryByRole("button", { name: /Start all|Do it here/ })).toBeNull();
   const send = vi.spyOn(app.session, "command");
   fireEvent.click(section.getByRole("button", { name: "Start" }));
@@ -318,7 +319,8 @@ it("shows the project, prompt, host time zone and waiting run, and opens its Rec
 it("explains why the computer paused a schedule and keeps the failed runs visible", async () => {
   await detail(paused);
   expect(screen.getByText("Paused after three runs in a row did not finish successfully.")).toBeTruthy();
-  expect(screen.getByText("Stopped because nobody answered within 4 hours")).toBeTruthy();
+  const runs = within(screen.getByRole("heading", { name: "Recent runs" }).closest("section")!);
+  expect(runs.getByText("Stopped because nobody answered within 4 hours")).toBeTruthy();
   expect(screen.getByRole("button", { name: "Resume" })).toBeTruthy();
 });
 
@@ -331,6 +333,8 @@ it("opens the exact quiet occurrence with details and a single reply field", asy
   expect(screen.getByRole("heading", { name: "Nothing new" })).toBeTruthy();
   expect(screen.queryByRole("heading", { name: "Suggested follow-ups" })).toBeNull();
   expect(screen.getByRole("textbox", { name: "Reply in Chat" })).toBeTruthy();
+  expect(screen.queryByText("Run details")).toBeNull();
+  showFull();
   expect(screen.getByText("Run details").closest("details")!.open).toBe(false);
 });
 
@@ -341,6 +345,8 @@ it("shows findings, actions and questions in order, and leaves follow-ups unsent
   await ready();
   const originalReceipt = current();
   const summary = screen.getByRole("heading", { name: "One failing check needs a closer look" }).closest(".scheduled-summary")! as HTMLElement;
+  expect(within(summary).getAllByRole("heading", { level: 2 })[0]?.textContent).toBe("Needs you");
+  showFull();
   const headings = within(summary).getAllByRole("heading", { level: 2 }).map(h => h.textContent);
   expect(headings).toEqual(["What it found", "What it did", "Needs you"]);
   expect(screen.getByRole("heading", { name: "Suggested follow-ups" })).toBeTruthy();
@@ -372,6 +378,7 @@ it.each([[0, false], [1, true]])("shows failed steps on a scheduled receipt that
   const struggle = { failed_calls: 3, failures: [{ label: "Run the retry test", count: 3 }] };
   await act(async () => app.session.state.set(s => ({ ...s, runs: { ...s.runs,
     [runId]: { ...s.runs[runId]!, outcome: { ...s.runs[runId]!.outcome!, struggle } } } })));
+  showFull();
   const line = screen.getByText(/3 steps failed along the way/).closest("details.run-struggle")!;
   expect(line.parentElement!.closest("details.scheduled-summary__details") !== null).toBe(folded);
 });
@@ -384,7 +391,10 @@ it("marks only the tapped scheduled suggestion as starting while the computer an
   const start = screen.getAllByRole("button", { name: "Start" })[0]!;
   const send = vi.spyOn(app.session, "command");
   fireEvent.click(start);
-  expect(screen.getByText("Starting")).toBeTruthy();
+  const first = screen.getByRole("heading", { name: /^1\.\s*Trace the retry-test timeout$/ }).closest(".work-card-item")!;
+  const second = screen.getByRole("heading", { name: /^2\.\s*Add timing to the retry test$/ }).closest(".work-card-item")!;
+  expect(first.querySelector('[data-status="starting"] .visually-hidden')?.textContent).toBe("Starting");
+  expect(second.querySelector('[data-status="starting"]')).toBeNull();
   await ready();
   expect(send.mock.calls.flatMap(([body]) => body.command === "create_task" ? [body.origin] : [])).toEqual([expect.objectContaining({ index: 0 })]);
   expect(screen.getByRole("heading", { name: /^2\.\s*Add timing to the retry test$/ })).toBeTruthy();
@@ -408,15 +418,17 @@ it("resumes a paused Next up from the notice at once, and puts the notice back i
   const notice = () => screen.queryByText((_, el) => !!el?.classList.contains("notice__body")
     && el.textContent === "Next up in tidewater-api is paused, so this schedule’s times are skipped until you resume it there.");
   expect(notice()).toBeTruthy();
+  // Next up's own card, lower down, has the same button.
+  const resume = () => within(notice()!.closest<HTMLElement>(".notice")!).getByRole("button", { name: "Resume Next up" });
   const refused = refuse();
-  fireEvent.click(screen.getByRole("button", { name: "Resume Next up" }));
+  fireEvent.click(resume());
   expect(notice()).toBeNull();
   expect(refused.mock.calls.at(-1)?.[0]).toEqual({ command: "queue_resume", project_id: ids.pTide });
   await ready(); stopped();
   expect(app.session.state.get().queues[ids.pTide]?.paused).toBe(true);
   expect(notice()).toBeTruthy();
   refused.mockRestore();
-  fireEvent.click(screen.getByRole("button", { name: "Resume Next up" }));
+  fireEvent.click(resume());
   expect(notice()).toBeNull();
   await ready();
   expect(app.session.state.base().queues[ids.pTide]?.paused).toBe(false);
@@ -485,7 +497,7 @@ it("removes a schedule at once, restores it if refused, then leaves the detail i
   };
   const refused = refuse();
   remove();
-  expect(screen.getByText("Schedule removed from the list.")).toBeTruthy();
+  expect(screen.getByText("Deleting schedule…")).toBeTruthy();
   expect(screen.queryByRole("heading", { name: daily })).toBeNull();
   await ready(); stopped();
   expect(screen.getByRole("heading", { name: daily })).toBeTruthy();

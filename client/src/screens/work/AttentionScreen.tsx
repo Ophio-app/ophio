@@ -4,12 +4,17 @@ import { ReportAttention } from "../../reports/Questions";
 import { useLayoutEffect, useRef, useState } from "react";
 import { useApp, useHost, useLink, useCommand, shallowEqual } from "../../app/context";
 import type { UiStore, Route } from "../../app/ui";
+import { isGithubBilling } from "../../app/githubBilling";
+import { isInboxReport } from "../../app/problemReports";
+import { BillingNotice } from "./ComputerNotices";
+import { putAway } from "../../app/putAway";
 import { ApprovalCard } from "../../design/ApprovalCard";
 import { Button } from "../../design/Button";
 import { Notice } from "../../design/Notice";
 import { Age } from "../../design/Age";
 import { useNow } from "../../design/time";
 import { Screen, useRoute } from "../../shell/Screen";
+import { useConnectionWarning } from "../../shell/connectionWarning";
 import type { HostState } from "../../state/projection";
 import type { RouteProps } from "../types";
 import type { Approval, AttentionItem, DeclineReason, InboxReportCode, ReportVerdict, Task } from "../../protocol/types";
@@ -28,6 +33,7 @@ import { NotNowButton, SignInAgainButton } from "../settings/SignInAgain";
 
 type Destination =
   | { kind: "inbox" }
+  | { kind: "github_billing" }
   | { kind: "report_fix"; task: Task }
   | { kind: "receipt"; task: Task; runId?: string }
   | { kind: "request"; approval: Approval }
@@ -37,11 +43,6 @@ type Destination =
   | { kind: "agent_update" }
   | { kind: "schedule_digest" }
   | { kind: "missing"; reason: string };
-
-/** A problem report someone sent to the owner's intake, for the owner to read. */
-function isInboxItem(item: AttentionItem): boolean {
-  return !!item.report_id && !item.task_id && item.kind === "waiting_for_you";
-}
 
 /** Never substitute the task's newest run for the immutable alert reference. */
 export function attentionDestination(item: AttentionItem | undefined, state: Pick<HostState, "tasks" | "runs" | "approvals" | "caughtUp"> & Partial<Pick<HostState, "grants">>, now: number): Destination {
@@ -68,7 +69,8 @@ export function attentionDestination(item: AttentionItem | undefined, state: Pic
     if (approval.expires_at !== null && approval.expires_at <= now) return { kind: "missing", reason: "This request’s deadline has passed. It can no longer be answered here." };
     return { kind: "request", approval };
   }
-  if (isInboxItem(item)) return { kind: "inbox" };
+  if (isGithubBilling(item)) return { kind: "github_billing" };
+  if (isInboxReport(item)) return { kind: "inbox" };
   const task = item.task_id ? state.tasks[item.task_id] : undefined;
   if (item.report_id && task?.github?.pr && task.github.repo) return { kind: "report_fix", task };
   if (!task) return { kind: "missing", reason: "The task this alert refers to is no longer available." };
@@ -103,7 +105,7 @@ export default function Attention({ route }: RouteProps<"attention">) {
   const { ui, platform, profile } = useApp();
   const { active } = useRoute();
   const state = useHost((s) => ({ attention: s.attention, tasks: s.tasks, runs: s.runs, approvals: s.approvals, projects: s.projects, caughtUp: s.caughtUp, grants: s.grants }), shallowEqual);
-  const link = useLink();
+  const warn = useConnectionWarning(useLink());
   const now = useNow();
   const item = state.attention[route.attentionId];
   const task = item?.task_id ? state.tasks[item.task_id] : undefined;
@@ -135,16 +137,18 @@ export default function Attention({ route }: RouteProps<"attention">) {
       placeAttention(ui, route.attentionId, kind === "receipt" && taskId ? { screen: "receipt", taskId, taskEntry: true, ...(runId ? { runId } : {}) } : route);
     }
   }, [ui, route, active, kind, taskId, projectId, runId, queueItemId]);
+  if (item && kind === "github_billing") return <Screen title="GitHub checks" className="work-screen">
+    <BillingNotice item={item} onDismiss={() => ui.finish(["attention"])} />
+  </Screen>;
   if (item && isSignInItem(item)) return <Screen title="Sign in again" className="work-screen"><SignInAttention item={item} reason={destination.kind === "missing" ? destination.reason : null} /></Screen>;
-  if (item && isInboxItem(item)) return <Screen title="Problem report" className="work-screen"><InboxReport item={item} /></Screen>;
+  if (item && isInboxReport(item)) return <Screen title="Problem report" className="work-screen"><InboxReport item={item} /></Screen>;
   // A fix waiting for review carries its report too; only status updates open the report.
   if (item?.report_id && kind !== "report_fix") return <Screen title="Report update"><ReportAttention reportId={item.report_id} /></Screen>;
   const request = destination.kind === "request" ? destination.approval : null;
   return (
     <Screen title={request ? request.kind === "question" ? "Question" : "Approval" : "Task update"} className="work-screen">
       <div className="work-stack">
-        {link.state !== "online" ? <Notice tone="unknown">Connect to the computer to check this item’s current state.</Notice>
-          : !state.caughtUp && item && <Notice tone="unknown">Checking this item’s current state with the computer…</Notice>}
+        {warn && <Notice tone="unknown">Connect to the computer to check this item’s current state.</Notice>}
         {queuedTask && <Notice>{queueError ?? (queue ? "This queue item no longer needs a go-ahead at the front of Next up." : "Loading the queued request…")}</Notice>}
         {destination.kind === "missing" && <Notice>{destination.reason}</Notice>}
         {request ? <AttentionApproval key={`${request.approval_id}:${request.requested_at}:${request.kind}`} approval={request} task={task} agent={task ? harnessLabel(task.harness) : "The agent"} /> : item && <>
@@ -167,13 +171,16 @@ export default function Attention({ route }: RouteProps<"attention">) {
  * chooses Carry out this plan; the computer, not this screen, writes its
  * prompt, with the reporter's words fenced as data. */
 function InboxReport({ item }: { item: AttentionItem }) {
-  const online = useLink().state === "online";
+  const { session } = useApp();
+  const link = useLink();
+  const online = link.state === "online";
+  const warn = useConnectionWarning(link);
   const canAct = useHost((s) => s.grants?.tasks === true);
   const send = useCommand();
   const open = item.resolved_at === null;
   return <div className="work-stack">
-    {!online && <Notice tone="unknown">Connect to the computer to check this report’s current state.</Notice>}
-    {!open && <Notice>You’ve put this report away.</Notice>}
+    {warn && <Notice tone="unknown">Connect to the computer to check this report’s current state.</Notice>}
+    {!open && <Notice>This report no longer waits for you.</Notice>}
     <h2 className="work-card-title">{item.title}</h2>
     <p className="work-caption">Received <Age at={item.created_at} suffix=" ago" /></p>
     {item.body && <p className="work-report-detail">{item.body}</p>}
@@ -184,17 +191,17 @@ function InboxReport({ item }: { item: AttentionItem }) {
       line === "Look into it can't use it: its code can't be read safely enough to show an agent." ||
       line === "Look into it can't use it: it has a string longer than 256 bytes, which no agent is shown.") && <LookIntoReport reportId={item.report_id} />}
     {item.report_id && <ReportTask reportId={item.report_id} open={open} />}
-    {open && <Button aria-label="Put this report away" disabled={!online || !canAct} onClick={() => void send({ command: "acknowledge_attention", attention_id: item.attention_id }, { label: "Put problem report away" })}>Done</Button>}
+    {open && <Button aria-label="Put this report away" disabled={!online || !canAct} onClick={() => void putAway(session, item.attention_id, () => send({ command: "acknowledge_attention", attention_id: item.attention_id }, { label: "Put problem report away" }))}>Done</Button>}
   </div>;
 }
 
 /** An agent the computer says isn't signed in: its words, and the way back in. */
 function SignInAttention({ item, reason }: { item: AttentionItem; reason: string | null }) {
   const { ui } = useApp();
-  const online = useLink().state === "online";
+  const warn = useConnectionWarning(useLink());
   const able = usePhoneSignIn();
   return <div className="work-stack">
-    {!online && <Notice tone="unknown">Connect to the computer to check this item’s current state.</Notice>}
+    {warn && <Notice tone="unknown">Connect to the computer to check this item’s current state.</Notice>}
     {reason && <Notice>{reason}</Notice>}
     <h2 className="work-card-title">{item.title}</h2>
     <p className="work-caption">Received <Age at={item.created_at} suffix=" ago" /></p>
@@ -309,7 +316,7 @@ function LookIntoReport({ reportId }: { reportId: string }) {
 }
 
 function ReportFixDecision({ item, task }: { item: AttentionItem; task: Task }) {
-  const { platform } = useApp();
+  const { platform, session } = useApp();
   const online = useLink().state === "online";
   const canAct = useHost((s) => s.grants?.tasks === true);
   const { busy, run } = useGithubRun();
@@ -320,7 +327,7 @@ function ReportFixDecision({ item, task }: { item: AttentionItem; task: Task }) 
   return <>
     <PrChip task={task} />
     <Button disabled={!online || !canAct || !!busy || pr.state !== "open"} onClick={() => void run({ action: "merge_pr", project_id: task.project_id, repo, number: pr.number, expected_head: pr.head, method: "merge" }, "Merging report fix", "Report fix merged", () => unlockFor(platform, "Merge report fix"))}>Merge</Button>
-    <Button aria-label="Close report fix request" disabled={!online || !canAct || !!busy} onClick={() => void send({ command: "acknowledge_attention", attention_id: item.attention_id }, { label: "Close report fix request" })}>Close</Button>
+    <Button aria-label="Close report fix request" disabled={!online || !canAct || !!busy} onClick={() => void putAway(session, item.attention_id, () => send({ command: "acknowledge_attention", attention_id: item.attention_id }, { label: "Close report fix request" }))}>Close</Button>
   </>;
 }
 

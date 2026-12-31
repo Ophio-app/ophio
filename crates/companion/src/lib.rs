@@ -47,6 +47,8 @@ pub mod server;
 pub mod setup;
 mod side;
 pub mod started;
+#[cfg(ophio_personal_signing)]
+mod trouble;
 pub mod update;
 mod wire;
 

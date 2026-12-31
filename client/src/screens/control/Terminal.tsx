@@ -343,6 +343,7 @@ export default function Terminal({ route }: RouteProps<"terminal">) {
       return;
     }
     const terminalLink = platform.terminal(profile.profileId);
+    const allowPark = session.holdOpen();
     link.current = terminalLink;
     let disposed = false,
       sent = false;
@@ -390,6 +391,7 @@ export default function Terminal({ route }: RouteProps<"terminal">) {
             setError(null);
             session.state.set(s => ({ ...s, terminals: s.terminals.filter(t => t.terminal_id !== route.terminalId) }));
           } else if (e.state.state === "offline" || e.state.state === "failed") {
+            if (e.state.state === "failed") allowPark();
             setAttachment("offline");
             const reason = e.state.state === "offline" ? e.state.reason : e.state.detail;
             setError(reason && /^(connection failed|connection interrupted|offline)$/i.test(reason.trim())
@@ -428,6 +430,7 @@ export default function Terminal({ route }: RouteProps<"terminal">) {
               ],
             }));
             ended.current = f.terminal.state.state === "exited";
+            if (ended.current) allowPark();
             setAttachment(ended.current ? "exited" : "attached");
             const term = terminal.current;
             if (term && !ended.current)
@@ -451,6 +454,7 @@ export default function Terminal({ route }: RouteProps<"terminal">) {
           clearTimeout(timer);
           session.state.set(s => ({ ...s, terminals: s.terminals.map(t => t.terminal_id === route.terminalId ? { ...t, state: { state: "exited", code: f.code } } : t) }));
           terminalLink.close();
+          allowPark();
           setAttachment("exited");
           setError(
             f.code === null
@@ -483,6 +487,7 @@ export default function Terminal({ route }: RouteProps<"terminal">) {
       stop();
       if (!ended.current) terminalLink.send({ type: "detach" });
       terminalLink.close();
+      allowPark();
       link.current = null;
     };
   }, [

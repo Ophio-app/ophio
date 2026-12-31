@@ -1,0 +1,42 @@
+/* SPDX-License-Identifier: Apache-2.0
+ *
+ * Previous messages, in a sheet over the chat.
+ */
+
+/* Scrolls from its end: it opens at the latest message, a short list sits at
+   the bottom like the chat it came from, and what loads above never moves
+   what is being read. The list alone scrolls on a short screen too, where
+   other sheets scroll as one page, and still makes way for the urgent
+   controls when they are opened up. */
+dialog.sheet.previous-sheet > .sheet__panel:not(:has(> .sheet__urgent .safety-rail--expanded)) > .sheet__main {
+  display: contents;
+}
+dialog.sheet.previous-sheet > .sheet__panel:not(:has(> .sheet__urgent .safety-rail--expanded)) > .sheet__main > .sheet__body {
+  display: flex;
+  flex-direction: column-reverse;
+  flex: 1 1 0;
+  min-height: 0;
+  max-height: none;
+  overflow-y: auto;
+}
+.previous {
+  flex: none;
+  display: grid;
+  gap: var(--s4);
+  min-width: 0;
+}
+.previous__more {
+  display: flex;
+  justify-content: center;
+}
+.previous__note,
+.previous__time {
+  font-size: var(--text-sm);
+  color: var(--ink-2);
+  text-align: center;
+}
+.previous__time {
+  font-size: var(--text-xs);
+  font-weight: 600;
+  color: var(--ink-3);
+}

@@ -79,6 +79,7 @@ pub(crate) mod tests {
                 github: false,
                 checks: false,
                 check_names: vec![],
+                added: None,
                 checklist_answers: false,
                 read_only: false,
                 chat: false,

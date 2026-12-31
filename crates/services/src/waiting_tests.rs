@@ -148,6 +148,9 @@ async fn starting_a_task_again_ends_its_wait_on_the_person() {
 async fn putting_a_task_in_next_up_ends_its_wait_on_the_person() {
     let f = Fixture::new().await;
     let (task_id, _) = finished(&f).await;
+    // Paused, so Next up doesn't ask for this one's go-ahead instead.
+    let project = task(&f, task_id).project_id;
+    super::schedules_tests::set_next_up(&f, project, true).await;
     let asked = ask(&f, task_id);
     f.clock.advance(Duration::from_secs(60));
     let queue = Command::QueueContinuation {

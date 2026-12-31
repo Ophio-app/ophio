@@ -16,7 +16,7 @@ use async_trait::async_trait;
 use ports::*;
 use protocol::{
     command::{ApprovalDecision, MessageDelivery},
-    model::{ActivityStatus, DeliveryState, TaskMode, UsageSummary},
+    model::{ActivityStatus, DeliveryState, ProgressState, ProgressStep, TaskMode, UsageSummary},
     time::Timestamp,
 };
 use serde_json::{Value, json};
@@ -149,6 +149,7 @@ pub(crate) fn start(launch: Launch) -> Result<RunStarted, HarnessError> {
             authenticated: false,
             instructions,
             initial: Some(initial),
+            hears: false,
             bridge: bridge_server,
             sequence: 0,
             pending: HashMap::new(),
@@ -161,6 +162,7 @@ pub(crate) fn start(launch: Launch) -> Result<RunStarted, HarnessError> {
             listed_modes: Vec::new(),
             current_mode: None,
             setup: Setup::default(),
+            planned: false,
             turn: None,
             turn_exit: None,
             cancelled_before_start: false,
@@ -471,6 +473,8 @@ struct Actor {
     authenticated: bool,
     instructions: Option<String>,
     initial: Option<Vec<Value>>,
+    /// agy takes sound blocks, as it says when it starts.
+    hears: bool,
     bridge: Option<Value>,
     sequence: i64,
     pending: HashMap<i64, (Instant, Pending)>,
@@ -487,6 +491,8 @@ struct Actor {
     listed_modes: Vec<String>,
     current_mode: Option<String>,
     setup: Setup,
+    /// The task shows a plan of its steps.
+    planned: bool,
     turn: Option<Turn>,
     turn_exit: Option<RunExit>,
     cancelled_before_start: bool,
@@ -515,6 +521,23 @@ fn bounded(text: &str, max: usize) -> String {
         end -= 1;
     }
     format!("{}…", &text[..end])
+}
+
+fn plan_step(entry: &Value) -> Option<ProgressStep> {
+    let state = match entry["status"].as_str()? {
+        "pending" => ProgressState::Pending,
+        "in_progress" => ProgressState::Working,
+        "completed" => ProgressState::Done,
+        _ => return None,
+    };
+    let text: String = entry["content"]
+        .as_str()?
+        .trim()
+        .chars()
+        .take(160)
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect();
+    (!text.trim().is_empty()).then_some(ProgressStep { text, state })
 }
 
 fn error_text(error: &Value) -> String {
@@ -632,6 +655,7 @@ impl Actor {
             ));
         }
         let capabilities = &result["agentCapabilities"];
+        self.hears = catalog::Takes::of(capabilities).audio;
         if self.instructions.is_some()
             && capabilities
                 .pointer("/_meta/antigravity/systemPrompt/append")
@@ -816,8 +840,11 @@ impl Actor {
     async fn start_turn(
         &mut self,
         message_ref: Option<MessageRef>,
-        prompt: Vec<Value>,
+        mut prompt: Vec<Value>,
     ) -> Result<(), HarnessError> {
+        if !self.hears {
+            prompt.retain(|block| block["type"] != adapter::SOUND_BLOCK);
+        }
         self.turn_exit = None;
         self.usage_limited = false;
         self.signed_out = false;
@@ -1325,6 +1352,14 @@ impl Actor {
                     text: "This chat’s internet is off, so Antigravity’s request to reach it was declined".into(),
                 });
             }
+            if self.spec.mode != TaskMode::Work
+                && let Some(attached) = &self.spec.attached
+                && protect::opens_attached(approval.call(), &self.spec.cwd, attached)
+                && let Ok(result) = approval.response(&ApprovalDecision::Allow)
+            {
+                // The person handed it these files to look at.
+                return self.answer(&approval.id, result).await;
+            }
             let asked = match results::kind(approval.call()) {
                 "execute" => Some("to run a command"),
                 "edit" | "delete" | "move" => Some("to change files"),
@@ -1437,6 +1472,16 @@ impl Actor {
                     self.message_chunk(text)?;
                 }
             }
+            "plan" => {
+                if let Some(entries) = update["entries"].as_array() {
+                    let steps: Vec<_> = entries.iter().filter_map(plan_step).take(20).collect();
+                    // An empty plan drops the one before it, if there was one.
+                    if !steps.is_empty() || (entries.is_empty() && self.planned) {
+                        self.planned = !steps.is_empty();
+                        self.emit(HarnessEvent::PlanUpdated { steps })?;
+                    }
+                }
+            }
             "tool_call" | "tool_call_update" => {
                 let call = self.results.merge(update);
                 // Even if the receipt has reached its step limit, check new updates.
@@ -1481,7 +1526,7 @@ impl Actor {
                 self.flush_message()?;
                 self.settle(true)?;
             }
-            // Thinking, plans and agy's own lists aren't shown, as Codex's
+            // Thinking and agy's own lists aren't shown, as Codex's
             // reasoning isn't.
             _ => {}
         }

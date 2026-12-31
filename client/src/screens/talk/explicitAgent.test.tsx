@@ -9,12 +9,13 @@ import { HostSession } from "../../host/session";
 import { RouteProvider } from "../../shell/Screen";
 import { createTaskCommand, resolveAgent } from "./intent";
 import { uuidv7 } from "../../protocol/ids";
+import { PATIENCE_MS } from "./send";
 import Review from "./Review";
 import Talk from "./Talk";
 
 let app: App;
 const astra = { harness: "codex" as const, model: "gpt-6-astra", effort: "high" };
-const tick = async () => act(async () => { await vi.advanceTimersByTimeAsync(900); });
+const tick = async (ms = 900) => act(async () => { await vi.advanceTimersByTimeAsync(ms); });
 /** Opens Review's folded sections, as a person taps them open. */
 const unfold = () => document.querySelectorAll<HTMLButtonElement>('.fold__head[aria-expanded="false"]').forEach((b) => fireEvent.click(b));
 beforeEach(async () => {
@@ -130,7 +131,7 @@ it("retries the original flags, not edited draft flags, only after confirmation"
   app.ui.saveDraft(ids.pTide, null, { text: "Inspect parser", agent: { ...astra, launchPolicy: "bypass_permissions" }, attempt: {
     phase: "unknown", at: Date.now(), commandId, historyId: app.session.commandHistory, text: "Inspect parser", detail: "Answer lost", body,
   } });
-  window.__sim!.latency(5000); view();
+  window.__sim!.latency(10_000); view(); await tick(PATIENCE_MS);
   expect(screen.getByText("The earlier request uses a different permission setting")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Send again" })); await tick();
   expect(app.session.commands.get()[commandId]).toBeUndefined();
@@ -289,8 +290,9 @@ it.each(["talk", "review"] as const)("does not replay an earlier Claude start un
   app.ui.saveDraft(ids.pTide, null, { text: "Read the git history", agent: astra, mode: "ask", attempt: {
     phase: "unknown", at: Date.now(), commandId, historyId: app.session.commandHistory, text: "Read the git history", detail: "The connection closed before the answer.", body,
   } });
-  window.__sim!.latency(5000);
+  window.__sim!.latency(10_000);
   view(place === "talk" ? { screen: "talk" } : { screen: "review", projectId: ids.pTide, taskId: null, intent: "new_task" });
+  await tick(PATIENCE_MS);
   // Deliberately unresolved, but safe to replay under the same id; only the
   // recipient changed. The receipt checker must not manufacture a new send.
   fireEvent.click(screen.getByRole("button", { name: "Send again" })); await tick();
@@ -308,10 +310,11 @@ it.each(["talk", "review"] as const)("uses the saved command’s recipient, not 
   app.ui.saveDraft(ids.pTide, task.task_id, { agent: astra, attempt: {
     phase: "unknown", at: Date.now(), commandId, historyId: app.session.commandHistory, text: "Read the git history", detail: "The answer was lost.", body,
   } });
-  window.__sim!.latency(5000);
+  window.__sim!.latency(10_000);
   // Talk/Continue now names the old Claude conversation, but the pending
   // request really creates a separate Codex task. It must not ask to keep Claude.
   view(place === "talk" ? { screen: "talk" } : { screen: "review", projectId: ids.pTide, taskId: task.task_id, intent: "continue" });
+  await tick(PATIENCE_MS);
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send again" }).disabled).toBe(false);
   fireEvent.click(screen.getByRole("button", { name: "Send again" })); await tick();
   expect(app.session.commands.get()[commandId]?.body).toEqual(body);
@@ -323,8 +326,9 @@ it("does not replay a Claude continuation hidden behind a new Codex task review"
   app.ui.saveDraft(ids.pTide, task.task_id, { agent: astra, attempt: {
     phase: "unknown", at: Date.now(), commandId, historyId: app.session.commandHistory, text: body.text, detail: "The answer was lost.", body, expectedRevision: task.revision,
   } });
-  window.__sim!.latency(5000);
+  window.__sim!.latency(10_000);
   view({ screen: "review", projectId: ids.pTide, taskId: task.task_id, intent: "next_up" });
+  await tick(PATIENCE_MS);
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send again" }).disabled).toBe(true);
   expect(screen.getByText("The earlier request uses a different agent or model")).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "Add to Next up" })); await tick();

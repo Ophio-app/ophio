@@ -1,0 +1,125 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Summary mode's steps: where the person is on the path, what they need to
+   know, and the one thing to settle. */
+.path {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s4);
+  padding-block: var(--s3) var(--s5);
+}
+.path__head {
+  display: grid;
+  gap: var(--s2);
+}
+.path__label {
+  display: flex;
+  justify-content: space-between;
+  align-items: baseline;
+  gap: var(--s3);
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  font-weight: 600;
+}
+.path__label:focus { outline: none; }
+.path__count { font-weight: 500; }
+.path__bar {
+  display: flex;
+  gap: 4px;
+}
+.path__bar > span {
+  flex: 1;
+  height: 4px;
+  border-radius: 2px;
+  background: var(--line);
+}
+.path__bar > .is-done { background: var(--accent); opacity: 0.45; }
+.path__bar > .is-now { background: var(--accent); }
+.path__step {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s4);
+  animation: path-in var(--dur-2) var(--ease);
+}
+@keyframes path-in {
+  from { opacity: 0; transform: translateY(8px); }
+}
+.path__from {
+  display: inline-flex;
+  align-items: center;
+  justify-self: start;
+  gap: var(--s1);
+  min-height: var(--target);
+  margin-block: calc(-1 * var(--s2));
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  text-align: start;
+  overflow-wrap: anywhere;
+}
+.path__from svg {
+  flex: none;
+  width: 1.1em;
+  height: 1.1em;
+}
+.path__under { justify-self: start; }
+.path__evidence:focus { outline: none; }
+.path__card {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s3);
+  padding: var(--s4);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  background: var(--surface-raised);
+}
+.path__title { font-weight: 600; }
+.path__note {
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+}
+.path__foot {
+  display: flex;
+  margin-block-start: calc(-1 * var(--s2));
+  justify-content: space-between;
+  gap: var(--s2);
+}
+.path__foot:empty { display: none; }
+.path__skip { margin-inline-start: auto; }
+/* Nothing left to settle: said once, in the middle of an empty screen. */
+.path-done {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: center;
+  justify-items: center;
+  gap: var(--s2);
+  min-height: min(26rem, 60vh);
+  padding-block: var(--s5);
+  text-align: center;
+}
+.path-done__mark {
+  width: 2.5rem;
+  height: 2.5rem;
+  color: var(--ok);
+}
+.path-done__title {
+  font-size: var(--text-lg);
+  font-weight: 650;
+}
+.path-done__title:focus { outline: none; }
+.path-done__line { color: var(--ink-2); }
+.path-done > .btn { margin-block-start: var(--s3); }
+.path-done__next {
+  display: -webkit-box;
+  overflow: hidden;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+}
+/* Above the message box: the way back to the steps. */
+.path-bar {
+  display: grid;
+  justify-items: center;
+  padding: var(--s2) var(--s3) 0;
+}
+@media (prefers-reduced-motion: reduce) {
+  .path__step { animation: none; }
+}

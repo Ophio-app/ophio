@@ -12,6 +12,7 @@ import { useStore } from "../../state/store";
 import { Age } from "../../design/Age";
 import { Button } from "../../design/Button";
 import { Empty, ListRow, Section } from "../../design/ListRow";
+import { StatusMark } from "../../design/StatusMark";
 import type { Project, SearchHit } from "../../protocol/types";
 import {
   agentFileGroups,
@@ -194,13 +195,13 @@ export function LibraryFiles({ scope }: { scope: Project | null }) {
                   title={r.label}
                   subtitle={
                     <>
-                      <span>
-                        {rootLabel[r.kind]} ·{" "}
-                        {r.writable ? "Read and write" : "Read only"}
-                      </span>
+                      <span>{rootLabel[r.kind]}</span>
                       <span className="lib-path mono">{r.host_path}</span>
                     </>
                   }
+                  meta={r.writable
+                    ? <StatusMark kind="writable" label="Read and write" />
+                    : <StatusMark kind="readOnly" label="Read only" />}
                   onClick={() =>
                     ui.push({
                       screen: "folder",

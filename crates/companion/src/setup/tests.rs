@@ -3976,6 +3976,7 @@ fn did(summary: &str, status: ActivityStatus, key: Option<&str>) -> TimelineBody
         summary: summary.into(),
         status,
         detail: None,
+        detail_bytes: None,
         key: key.map(Into::into),
         not_run: None,
     }

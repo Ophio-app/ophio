@@ -3,20 +3,13 @@ import { fromChatLine, useFromChat } from "../talk/fromChat";
 import { unsentAnswers } from "../talk/previewAnswers";
 import { HandBack } from "../talk/HandBack";
 import { handBackReason, handBackTarget } from "../../state/handBack";
-import { besideBadge, taskActivity, taskAttentionReason, taskStatus } from "./taskActivity";
-import {
-  Archive,
-  CircleCheck,
-  CircleHelp,
-  CircleX,
-  Clock,
-  MessageCircleQuestion,
-  MessagesSquare,
-  ShieldAlert,
-} from "lucide-react";
-import { useState, type ReactNode } from "react";
+import { besideBadge, taskActivity, taskAttention, taskAttentionReason, taskStatus } from "./taskActivity";
+import { MessagesSquare } from "lucide-react";
+import { StatusBadge, StatusMark } from "../../design/StatusMark";
+import { memo, useState, type ReactNode } from "react";
 import { useHandledWhenSeen } from "../../platform/handled";
 import { useOnScreen } from "../../shell/Screen";
+import { useConnectionWarning } from "../../shell/connectionWarning";
 import {
   describeError,
   shallowEqual,
@@ -28,7 +21,6 @@ import { useLastHeard } from "../../app/lastHeard";
 import { Age } from "../../design/Age";
 import { Button } from "../../design/Button";
 import { ApprovalQuickActions } from "../talk/ApprovalQuickActions";
-import { listedEverywhere } from "../../app/fleet";
 import { useApprovalWayButtons } from "../talk/ApprovalWayButtons";
 import { uuidv7 } from "../../protocol/ids";
 import type { HostSession, PendingCommand } from "../../host/session";
@@ -42,8 +34,9 @@ import { NotAllowed } from "../../shell/NotAllowed";
 import { Sheet } from "../../design/Sheet";
 import { StateLine } from "../../design/StateLine";
 import { announce } from "../../design/Announcer";
+import { toast } from "../../design/Toast";
 import { useStore } from "../../state/store";
-import { isActiveTask, openAttention, reviewAttention, type HostState } from "../../state/projection";
+import { isActiveTask, isTaskRunning, openAttention, type HostState } from "../../state/projection";
 import type {
   Approval,
   ApprovalDecision,
@@ -52,15 +45,20 @@ import type {
   Task,
 } from "../../protocol/types";
 import { StopTask, StopStatus, useStopIntent } from "../control/StopTask";
-import { attentionGroups, resultLabel } from "./attention";
+import { attentionGroups, isPrNeed, prsNeedYou, resultLabel } from "./attention";
 import { useLocalText } from "./local";
-import { harnessLabel, latestRun, modelLabel } from "./logic";
+import { needsYouIn, resultsToSee, useNeeds } from "./needsYou";
+import { harnessLabel, latestRun, reportLabel } from "./logic";
+import { HelpersMark } from "./HelpersMark";
 import { startedLabel } from "../../app/launchers";
 import { taskRowBadge } from "../talk/TaskBar";
-import { useMayDo } from "../talk/MayDoLine";
-import { mayDo } from "../talk/mayDo";
-import { accessHeld } from "../talk/access";
+import { StandingLine, useStanding } from "./Standing";
 import { QuestionReply } from "./QuestionReply";
+import { currentStep } from "./stand";
+import { queueHold } from "./useQueue";
+import { alertSaid, isGoAhead } from "./alerts";
+import { ContinueCutOff } from "./ContinueCutOff";
+import { cutOffTask, firstLine, HOLDER_TITLE, writerHoldState } from "../talk/intent";
 
 /** Tasks the computer has from before those this device holds, read a page
  * at a time when the person reaches the end of a list. */
@@ -93,9 +91,10 @@ export function EarlierTasks({ projectId }: { projectId: string }) {
 }
 export function ConnectionNote() {
   const link = useLink();
-  const lastHeard = useLastHeard(link.state !== "online");
-  const heard = link.state === "online" ? null : lastHeard;
-  if (link.state === "online") return null;
+  const warning = useConnectionWarning(link);
+  const visible = useOnScreen();
+  const heard = useLastHeard(link.state !== "online");
+  if (!visible || !warning) return null;
   return (
     <Notice
       tone={link.state === "failed" ? "stop" : "unknown"}
@@ -104,7 +103,7 @@ export function ConnectionNote() {
           ? "Access unavailable"
           : link.state === "offline"
             ? link.noTailscale ? "Tailscale off" : "Offline"
-            : "Connecting…"
+            : "Still trying to connect"
       }
     >
       {link.state === "failed"
@@ -145,21 +144,6 @@ export function useOpenTask() {
     } else ui.push({ screen: "receipt", taskId: task.task_id, taskEntry: true });
   };
 }
-function taskIcon(task: Task, reason: string | null) {
-  return task.conversation && !reason
-    ? MessagesSquare
-    : task.state === "archived"
-    ? Archive
-    : task.state === "completed"
-    ? CircleCheck
-    : task.state === "failed"
-      ? CircleX
-      : task.state === "reconciliation_required"
-        ? CircleHelp
-        : task.state === "awaiting_decision" || (task.state === "working" && reason)
-          ? MessageCircleQuestion
-          : Clock;
-}
 /** Where an item is, in All's lists: its computer, isolated so no name can
  * turn the text beside it around, and its project. */
 function WhereLine({ projectId }: { projectId: string | undefined }) {
@@ -175,27 +159,44 @@ export function FromChatMark({ task }: { task: Task }) {
   return from && <MessagesSquare className="work-row-from" role="img" aria-label={fromChatLine(from.title)} />;
 }
 
-/** A task in a list. `where` names its computer and project, as All does. */
-export function TaskRow({ task, where = false }: { task: Task; where?: boolean }) {
+/** How far a running task is through the steps its agent set out, and what
+ * comes after the one it is on. */
+function stepLine(s: HostState, task: Task): string | null {
+  const p = task.progress;
+  if (!p || p.run_id !== task.current_run || p.steps.length < 2 || !isTaskRunning(s, task)) return null;
+  const now = currentStep(p.steps);
+  return now && `Step ${now.at} of ${p.steps.length}${now.next ? ` · Next: ${firstLine(now.next.text)}` : ""}`;
+}
+
+/** A task in a list. `where` names its computer and project, as All does.
+ * `why` is what it needs the person for, where its own state doesn't say. */
+export const TaskRow = memo(function TaskRow({ task, where = false, why }: { task: Task; where?: boolean; why?: string | null }) {
   const stop = useStopIntent(task);
-  const attentionCount = useHost(s => openAttention(s).filter(a => a.task_id === task.task_id).length);
+  const online = useLink().state === "online";
+  const attentionCount = useHost(s => taskAttention(s, task.task_id)?.count ?? 0);
   const run = useHost((s) => latestRun(task, s.runs));
-  const queue = useHost((s) => s.queues[task.project_id]);
-  const harnesses = useHost((s) => s.harnesses);
+  const queue = useHost((s) => task.state === "accepted" ? s.queues[task.project_id] : undefined);
   const status = useHost(s => taskStatus(task, run, s.control[task.target_id ?? ""]));
   const reason = useHost(s => taskAttentionReason(s, task));
-  const activity = useHost((s) => reason ? undefined : taskActivity(s, task));
+  const activityAt = useHost((s) => reason ? undefined : taskActivity(s, task)?.at);
+  const standing = useStanding(task);
   const input = useHost((s) =>
     task.target_id ? s.control[task.target_id] : undefined,
   );
+  const step = useHost((s) => stepLine(s, task));
   const open = useOpenTask();
-  const badge = stop?.phase === "not_running" ? "Not running · result being checked" : taskRowBadge(task, run, queue, reason).label;
-  const line = task.state === "working" && task.checking ? "Ophio is checking the agent’s work." : besideBadge(reason ?? activity?.text ?? status, badge);
-  // Whether it is a chat or a task, and what it may do; the row opens it.
-  const may = useMayDo(task);
+  const badge = stop?.phase === "not_running"
+    ? { label: "Not running · result being checked", tone: "neutral" as const }
+    // A question left on purpose no longer needs the person.
+    : standing?.kind !== "blocked" && standing && !standing.asking && reportLabel(task, run) === "Needs you" ? { label: "Finished", tone: "ok" as const }
+    : taskRowBadge(task, run, queue, reason);
+  const countLabel = `${attentionCount} ${attentionCount === 1 ? "needs" : "need"} attention`;
+  const counted = badge.label === "Needs you" && attentionCount > 0;
+  // Where it stands, without what its state word already says.
+  const said = task.state === "working" && task.checking ? null : besideBadge(standing?.text ?? status, badge.label);
+  const line = said === null ? null : standing ? { ...standing, text: said } : { kind: "now" as const, text: said, more: 0, asking: false };
   return (
     <ListRow
-      icon={taskIcon(task, reason)}
       title={task.title}
       chevron
       onClick={() => open(task)}
@@ -203,26 +204,25 @@ export function TaskRow({ task, where = false }: { task: Task; where?: boolean }
         <>
           <span className="work-row-state">
             <FromChatMark task={task} />
-            {badge} · {modelLabel(run, harnesses, task)}{task.start ? ` · ${startedLabel(task.start)}` : ""} ·{" "}
-            <Age at={activity?.at ?? task.updated_at} suffix=" ago" />
+            {counted ? <StatusMark kind="attention" label={countLabel} count={attentionCount} />
+              : <StatusBadge {...badge} muted={!online && badge.tone === "accent"} />}
+            {stop?.phase !== "not_running" && <HelpersMark task={task} run={run} beside={badge.label} muted={!online} />}{task.start ? ` · ${startedLabel(task.start)}` : ""} ·{" "}
+            <Age at={activityAt ?? task.updated_at} suffix=" ago" />
+            {attentionCount > 0 && !counted && <> <StatusMark kind="attention" count={attentionCount} label={countLabel} /></>}
           </span>
           {where && <WhereLine projectId={task.project_id} />}
-          <span className="work-row-may">{may}</span>
           <StopStatus task={task} />
-          {line && <span className="work-row-line">{line}</span>}
+          {why && <span className="work-row-line">{why}</span>}
+          {line && !why && <span className="work-row-line"><StandingLine standing={line} /></span>}
+          {step && <span className="work-row-line work-row-step">{step}</span>}
           {input?.input_state === "agent" && (
             <span className="work-row-line">Agent is in control of the screen</span>
-          )}
-          {attentionCount > 0 && (
-            <span className="work-row-line">
-              {attentionCount} {attentionCount === 1 ? "needs" : "need"} attention
-            </span>
           )}
         </>
       }
     />
   );
-}
+});
 /** A command is in doubt while it is on its way, or while its outcome can
  * still be learned. A computer that restarted can't say what it received
  * before; what it reports now is what the person acts on. */
@@ -306,28 +306,37 @@ export function useUnconfirmedCommand(match: (command: Command, pending: Pending
  * with `review` under To look at, approvals first, as the attention list
  * shows them. */
 export function listedAttention(s: HostState, projectId: string | null, review = false): AttentionItem[] {
-  return (projectId === null ? listedEverywhere(s, review) : (review ? reviewAttention(s) : openAttention(s))
-    .filter((a) => !!a.task_id && s.tasks[a.task_id]?.project_id === projectId))
+  return (review
+    ? resultsToSee(s).filter((a) => { const t = a.task_id ? s.tasks[a.task_id] : undefined; return !!t && (projectId === null ? !!s.projects[t.project_id] : t.project_id === projectId); })
+    : [...needsYouIn(s, projectId).requests])
     .sort((a, b) => Number(!!b.approval_id) - Number(!!a.approval_id) || b.priority - a.priority);
+}
+
+/** What a request says of itself where its title and kind don't tell the
+ * person what to do: a task waiting for its go-ahead, or one that stopped
+ * with nobody knowing how it ended. */
+function askLine(s: HostState, a: AttentionItem): string | null {
+  const task = a.task_id ? s.tasks[a.task_id] : undefined;
+  if (!task) return null;
+  if (isGoAhead(a, task)) {
+    const hold = queueHold(s, task.project_id, task.task_id);
+    return hold ? `Can’t start yet · ${writerHoldState(hold)}` : "Next in line · Waits for your OK to start";
+  }
+  if (a.kind !== "reconciliation_required") return null;
+  const said = alertSaid(s, a, task);
+  return `${said.title}. ${said.note}`;
 }
 
 /** `lead` sets the first of the list's groups apart, outlined, as the one to
  * answer first; `quiet` says nothing when the list is empty, for a list that
- * says it once elsewhere. */
-export function AttentionList({ projectId, review = false, lead = false, quiet = false, where = false }: { projectId: string | null; review?: boolean; lead?: boolean; quiet?: boolean; where?: boolean }) {
+ * says it once elsewhere; `unfold` starts the pull requests open, where they
+ * are all there is. */
+export function AttentionList({ projectId, review = false, lead = false, quiet = false, where = false, unfold = false }: { projectId: string | null; review?: boolean; lead?: boolean; quiet?: boolean; where?: boolean; unfold?: boolean }) {
   const { session, ui } = useApp();
-  const attention = useHost((s) => listedAttention(s, projectId, review), shallowEqual);
+  const attention = useNeeds((s) => listedAttention(s, projectId, review), shallowEqual);
   const approvalDetails = useHost(s => s.approvals);
   const results = useHost(s => Object.fromEntries(attention.filter(a => a.kind === "completed" || a.kind === "failure").map(a => [a.attention_id, resultLabel(s, a)])), shallowEqual);
-  // Whether each is a chat or a task, and what it may do: a chat waiting
-  // here is still a chat.
-  const mayLines = useHost(s => {
-    const held = accessHeld(s.capabilities);
-    return Object.fromEntries(attention.flatMap(a => {
-      const t = a.task_id ? s.tasks[a.task_id] : undefined;
-      return t ? [[a.attention_id, mayDo(t, held, s.projects)]] : [];
-    }));
-  }, shallowEqual);
+  const lines = useHost(s => Object.fromEntries(attention.map(a => [a.attention_id, askLine(s, a)])), shallowEqual);
   const [chosen, setChosen] = useState<string | null>(null);
   const [handBackId, setHandBackId] = useState<string | null>(null);
   const handBackTask = useHost(s => handBackId ? s.tasks[handBackId] : undefined);
@@ -337,18 +346,28 @@ export function AttentionList({ projectId, review = false, lead = false, quiet =
     approval ? s.tasks[approval.task_id] : undefined,
   );
   const open = useOpenTask();
-  const groups = attentionGroups(attention);
+  const groups = attentionGroups(attention, session.state.get().tasks);
   const shown = (group: AttentionItem[]) => {
     const a = group[0];
     if (!a) return null;
     const state = session.state.get();
     const waitingTask = a.task_id ? state.tasks[a.task_id] : undefined;
-    const queueGoAhead = a.kind === "waiting_for_you" && waitingTask?.state === "accepted" && !a.run_id;
+    const queueGoAhead = isGoAhead(a, waitingTask);
     const waitingTarget = waitingTask && a.kind === "waiting_for_you" ? handBackTarget(state, waitingTask) : undefined;
+    const cut = a.kind === "reconciliation_required" && !a.child_id && waitingTask && cutOffTask(waitingTask, state.runs[waitingTask.current_run ?? ""]) ? waitingTask : undefined;
+    if (group.length > 1 && isPrNeed(a)) return <details className="work-attention-group" key={`pr/${waitingTask?.project_id}`} open={(unfold && groups.length === 1) || undefined}>
+      <summary>{prsNeedYou(group.length)}{where && <WhereLine projectId={waitingTask?.project_id} />}</summary>
+      {group.map(item => {
+        const t = state.tasks[item.task_id!];
+        // The line above already says they need the person.
+        const pr = item.title.replace(/ needs you$/, "");
+        return <SeenRow key={item.attention_id} ids={[item.attention_id]}><ListRow title={t ? `${pr} · ${t.title}` : pr}
+          subtitle={item.body} chevron onClick={() => { const now = session.state.get().tasks[item.task_id!]; if (now) open(now); }} /></SeenRow>;
+      })}
+    </details>;
     if (group.length > 1) return <details className="work-attention-group" key={a.attention_id}>
       <summary>{group.length} {a.kind === "approval" ? "approvals" : "requests"} · {a.task_id ? session.state.get().tasks[a.task_id]?.title : a.title}
-        {where && <WhereLine projectId={waitingTask?.project_id} />}
-        {mayLines[a.attention_id] && <span className="work-row-may">{mayLines[a.attention_id]}</span>}</summary>
+        {where && <WhereLine projectId={waitingTask?.project_id} />}</summary>
       {group.map(item => {
         const asked = item.approval_id ? approvalDetails[item.approval_id] : undefined;
         return <SeenRow key={item.attention_id} ids={[item.attention_id]}><ListRow title={asked?.headline || item.title}
@@ -358,26 +377,22 @@ export function AttentionList({ projectId, review = false, lead = false, quiet =
     </details>;
     return <SeenRow key={a.attention_id} ids={[a.attention_id]} className="work-attention-item">
     <ListRow
-      icon={
-        a.approval_id
-          ? ShieldAlert
-          : a.kind === "completed"
-            ? CircleCheck
-            : CircleHelp
-      }
       title={a.title}
       subtitle={
         <>
-          {queueGoAhead ? "Next up · Review and start" : waitingTarget ? handBackReason(waitingTarget) : a.kind === "reconciliation_required"
-            ? "Outcome unknown"
-            : results[a.attention_id] ?? (a.kind === "approval"
-              ? "Approval needed"
-              : a.kind.replaceAll("_", " "))}{" "}
-          · <Age at={a.created_at} suffix=" ago" />
+          {queueGoAhead ? lines[a.attention_id] : waitingTarget ? handBackReason(waitingTarget) : a.kind === "reconciliation_required"
+            ? <StatusBadge label={cut ? "Cut off" : "Outcome unknown"} />
+            : results[a.attention_id] ? <StatusBadge label={results[a.attention_id]!} />
+            : a.kind === "question" ? <StatusMark kind="question" label="question" />
+            : a.kind === "approval" ? <StatusMark kind="attention" label="Approval needed" />
+            : a.kind === "waiting_for_you" ? <StatusMark kind="waiting" label="waiting for you" />
+            : a.kind.replaceAll("_", " ")} · <Age at={a.created_at} suffix=" ago" />
           {where && <WhereLine projectId={waitingTask?.project_id} />}
+          {a.kind === "reconciliation_required" && lines[a.attention_id] && <span className="work-row-line">{lines[a.attention_id]}</span>}
           {a.approval_id && approvalDetails[a.approval_id]?.kind === "question" && <span className="work-row-line">{approvalDetails[a.approval_id]?.detail}</span>}
+          {isPrNeed(a) && a.body && <span className="work-row-line">{a.body}</span>}
           {/* Answers to a preview's questions, left here to send later. */}
-          {a.task_id && unsentAnswers(a.task_id) && <span className="work-row-line">Your answers about its preview aren’t sent yet</span>}
+          {a.task_id && unsentAnswers(a.task_id, state.runs[waitingTask?.current_run ?? ""]?.admitted_at) && <span className="work-row-line">Your answers about its preview aren’t sent yet</span>}
         </>
       }
       chevron
@@ -392,10 +407,8 @@ export function AttentionList({ projectId, review = false, lead = false, quiet =
         }
       }}
     />
-    {/* What the task may do, on its card but under its button, so at large
-        text the first request still fits on the first screen. */}
-    {mayLines[a.attention_id] && <p className="work-attention-may">{mayLines[a.attention_id]}</p>}
     {a.approval_id && <ApprovalQuickActions approvalId={a.approval_id} />}
+    {cut && <ContinueCutOff task={cut} />}
     </SeenRow>;
   };
   return (
@@ -403,7 +416,7 @@ export function AttentionList({ projectId, review = false, lead = false, quiet =
       {lead && groups[0] && <div className="group work-lead">{shown(groups[0])}</div>}
       <div className="group">{(lead ? groups.slice(1) : groups).map(shown)}</div>
       {!attention.length && !quiet && (
-        <p className="work-muted">{review ? "Nothing ready to review in this project." : "Nothing waiting for you in this project."}</p>
+        <p className="work-muted">{review ? "Nothing ready to review in this project." : "Nothing needs you right now."}</p>
       )}
       {handBackTask && <HandBack task={handBackTask} reviewOnly onClose={() => setHandBackId(null)} />}
       <Sheet
@@ -458,8 +471,20 @@ export const APPROVALS_NOT_GRANTED = "This device was not granted approvals, so 
 // The host request time is an identity, not a clock to compare with this device.
 const approvalInstances = new WeakMap<HostSession, Map<string, string>>();
 
-export function useApprovalDecision(approval: Approval) {
+/** @param listed the request is answered in a list, which it leaves at once:
+ * what comes of the answer is then shown, with a way to the task. In a chat
+ * or on its own screen the request stays and shows that itself. */
+export function useApprovalDecision(approval: Approval, listed = false) {
   const { session, profile, platform } = useApp();
+  const open = useOpenTask();
+  const tell = (said: string, plain: string, without = false) => {
+    const s = session.state.get(), task = s.tasks[approval.task_id];
+    if (!listed || !task) return announce(plain);
+    const name = `“${firstLine(task.title, HOLDER_TITLE)}”`;
+    const more = openAttention(s).filter((a) => a.task_id === task.task_id && a.approval_id && a.approval_id !== approval.approval_id).length;
+    toast(`${said} ${more ? `${name} waits for ${more} more ${more === 1 ? "answer" : "answers"}.` : `${name} carries on${without ? " without it" : ""}.`}`,
+      { passing: true, action: { label: "Open", run: () => open(session.state.get().tasks[task.task_id] ?? task) } });
+  };
   const online = useLink().state === "online";
   // Caught up, so the request shown is the computer's current one.
   const caughtUp = useHost((s) => s.caughtUp);
@@ -506,7 +531,8 @@ export function useApprovalDecision(approval: Approval) {
     const no = refusalWord(approval);
     await send({ command: "resolve_approval", approval_id: approval.approval_id, decision }, decision.decision === "deny" ? no : DECISION_LABEL[decision.decision], approval.revision);
     setText("");
-    announce(decision.decision === "deny" ? DENIED[no] : DECIDED[decision.decision]);
+    if (decision.decision === "deny") tell(`${REFUSED[no]}.`, `${REFUSED[no]}. The agent carries on without it.`, true);
+    else tell(DECIDED[decision.decision], DECIDED[decision.decision]);
   };
   const onCode = async (code: string) => {
     await send({ command: "agent_login", action: { action: "answer_code", approval_id: approval.approval_id, code } }, "Code");
@@ -550,10 +576,10 @@ const DECIDED: Record<Exclude<ApprovalDecision["decision"], "deny">, string> = {
   answer: "Answer sent.",
 };
 /** Said once no is sent, in the word its button used. */
-const DENIED: Record<ReturnType<typeof refusalWord>, string> = {
-  Reject: "Rejected. The agent carries on without it.",
-  Decline: "Declined. The agent carries on without it.",
-  "Not now": "Not now. The agent carries on without it.",
+const REFUSED: Record<ReturnType<typeof refusalWord>, string> = {
+  Reject: "Rejected",
+  Decline: "Declined",
+  "Not now": "Not now",
 };
 const DECISION_LABEL: Record<Exclude<ApprovalDecision["decision"], "deny">, string> = {
   allow: "Allow",

@@ -1,14 +1,18 @@
 // SPDX-License-Identifier: Apache-2.0
 use crate::{BINARY_NAME, BridgeError, PERMISSION_TOOL, framing, socket};
 use ports::bridge::{
-    ACCESS_TOOL, ANSWER_TOOLS, ASK_TOOL, ASK_TOOLS, BROWSER_TOOLS, BridgeFile, BridgePointer,
-    BridgeRequest, BridgeResponse, BrowserAction, CHECKS_PROPOSE_TOOL, CHECKS_READ_TOOL,
-    DELEGATE_HELPER_TOOL, GITHUB_TOOLS, GOAL_TOOL, GithubCall, HUMAN_TOOL, HelperExposure,
-    MAX_HELPER_PROMPT, OPEN_APP_TOOL, PERSON_TOOLS, PROPOSE_TOOL, PersonCall, ProposalExposure,
-    QUESTIONS_TOOL, RUN_TOKEN_ENV, SCHEDULES_TOOL, SOCKET_ENV, WAKE_TOOL, WORK_TOOLS, WorkCall,
-    valid_helper_prompt,
+    ACCESS_TOOL, ANSWER_TOOLS, ASK_TOOL, ASK_TOOLS, AddedListing, BROWSER_TOOLS, BridgeFile,
+    BridgePointer, BridgeRequest, BridgeResponse, BrowserAction, CHECKS_PROPOSE_TOOL,
+    CHECKS_READ_TOOL, DELEGATE_HELPER_TOOL, GITHUB_TOOLS, GOAL_TOOL, GithubCall, HUMAN_TOOL,
+    HelperExposure, MAX_BRIEF, MAX_HELPER_PROMPT, OPEN_APP_TOOL, PERSON_TOOLS, PROPOSE_TOOL,
+    PersonCall, ProposalExposure, QUESTIONS_TOOL, RUN_TOKEN_ENV, SCHEDULES_TOOL, SOCKET_ENV,
+    WAKE_TOOL, WORK_TOOLS, WorkCall, valid_helper_prompt,
 };
 use protocol::control::TargetPoint;
+use protocol::model::{
+    JudgeScore, JudgeVerdict, MAX_GOAL_JUDGES, MAX_JUDGE_FEEDBACK, MAX_JUDGE_NAME, MAX_JUDGE_SCORE,
+    MAX_JUDGE_SCORES,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{
@@ -67,6 +71,7 @@ pub async fn run_stdio(bridge_file: Option<&Path>) -> Result<(), BridgeError> {
                 checks,
                 helper_exposure,
                 proposal_exposure,
+                added,
                 ..
             } => Ok((
                 computer_use,
@@ -77,6 +82,7 @@ pub async fn run_stdio(bridge_file: Option<&Path>) -> Result<(), BridgeError> {
                 checks,
                 helper_exposure,
                 proposal_exposure,
+                added,
             )),
             _ => Err(BridgeError::Authentication),
         }
@@ -90,6 +96,7 @@ pub async fn run_stdio(bridge_file: Option<&Path>) -> Result<(), BridgeError> {
         checks,
         helper_exposure,
         proposal_exposure,
+        added,
     ) = tokio::time::timeout(Duration::from_secs(5), handshake)
         .await
         .map_err(|_| BridgeError::Timeout)??;
@@ -103,6 +110,7 @@ pub async fn run_stdio(bridge_file: Option<&Path>) -> Result<(), BridgeError> {
         checks,
         helper_exposure,
         proposal_exposure,
+        added,
         observation: None,
     };
     serve(tokio::io::stdin(), tokio::io::stdout(), client).await
@@ -123,6 +131,8 @@ struct Client<R, W> {
     checks: bool,
     helper_exposure: HelperExposure,
     proposal_exposure: ProposalExposure,
+    /// A tool the companion adds, passed on as it is.
+    added: Option<AddedListing>,
     observation: Option<(u32, u32, u64)>,
 }
 
@@ -169,6 +179,13 @@ fn refusal(name: &str, computer_use: bool, browser: bool, github: bool) -> Optio
     }
 }
 
+impl<R, W> Client<R, W> {
+    /// The companion's own tool, in a run that takes one.
+    fn added(&self) -> Option<&AddedListing> {
+        (self.added.as_ref()).filter(|_| !self.computer_use && !self.checklist_answers)
+    }
+}
+
 impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
     /// One request at a time. Keep the connection only after a complete reply:
     /// a late reply must never be read as the answer to a later action.
@@ -195,6 +212,9 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
     async fn call(&mut self, id: &Value, name: &str, mut args: Value) -> Value {
         if self.connection.is_none() {
             return tool_error(&BridgeError::Disconnected.to_string());
+        }
+        if self.added().is_some_and(|added| added.name == name) {
+            return self.call_added(args).await;
         }
         let checking = name == CHECKS_READ_TOOL || name == CHECKS_PROPOSE_TOOL;
         let delegating = name == DELEGATE_HELPER_TOOL;
@@ -360,6 +380,21 @@ impl<R: AsyncRead + Unpin, W: AsyncWrite + Unpin> Client<R, W> {
                 self.connection = None;
                 tool_error("unexpected bridge response; reconnect requires a new run binding")
             }
+        }
+    }
+
+    async fn call_added(&mut self, arguments: Value) -> Value {
+        let request = BridgeRequest::Added { arguments };
+        match self.exchange(&request, CALL_TIMEOUT).await {
+            Ok(BridgeResponse::AddedResult { text }) => text_result(&text),
+            Ok(BridgeResponse::Refused { reason } | BridgeResponse::Error { message: reason }) => {
+                tool_error(&reason)
+            }
+            Ok(_) => {
+                self.connection = None;
+                tool_error("unexpected bridge response; reconnect requires a new run binding")
+            }
+            Err(error) => tool_error(&error.to_string()),
         }
     }
 
@@ -699,6 +734,15 @@ fn listed_tools<R, W>(bridge: &Client<R, W>) -> Vec<Value> {
             &[],
         ));
     }
+    if let Some(added) = bridge.added() {
+        let required: Vec<&str> = added.required.iter().map(String::as_str).collect();
+        result.push(tool(
+            &added.name,
+            &added.description,
+            added.properties.clone(),
+            &required,
+        ));
+    }
     result
 }
 
@@ -926,6 +970,8 @@ struct Ask {
     prompt: String,
     #[serde(default)]
     title: Option<String>,
+    #[serde(default)]
+    files: Vec<String>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1026,7 +1072,24 @@ struct Invite {
 #[serde(deny_unknown_fields)]
 struct GoalReport {
     status: String,
-    note: String,
+    #[serde(default)]
+    note: Option<String>,
+    #[serde(default)]
+    round: Option<u32>,
+    #[serde(default)]
+    judges: Vec<Judge>,
+}
+/// One judge as the agent passes it on, before its words are checked.
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Judge {
+    name: String,
+    #[serde(default)]
+    score: Option<String>,
+    satisfied: bool,
+    feedback: String,
+    #[serde(default)]
+    scores: Vec<JudgeScore>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1219,13 +1282,16 @@ fn person_call(name: &str, args: Value) -> Result<PersonCall, &'static str> {
             let p: GoalReport = parse(args)?;
             const NOTE: &str =
                 "say in note what you did, or exactly what you need, up to 2000 characters";
-            PersonCall::Goal {
-                done: match p.status.as_str() {
-                    "done" => true,
-                    "unable" => false,
-                    _ => return Err("status is done or unable"),
+            match p.status.as_str() {
+                "judged" => PersonCall::GoalJudged {
+                    round: p.round,
+                    judges: judged(p.judges)?,
                 },
-                note: words(Some(p.note), MAX_GOAL_NOTE, NOTE)?.ok_or(NOTE)?,
+                "done" | "unable" => PersonCall::Goal {
+                    done: p.status == "done",
+                    note: words(p.note, MAX_GOAL_NOTE, NOTE)?.ok_or(NOTE)?,
+                },
+                _ => return Err("status is judged, done or unable"),
             }
         }
         // Ophio checks what a checklist holds as it keeps it, and says
@@ -1377,6 +1443,8 @@ fn agent_choice(agent: Option<Agent>) -> Result<Option<ports::bridge::AgentChoic
 const MAX_ASK: usize = 60_000;
 /// The longest title of a question an agent asks another.
 const MAX_ASK_TITLE: usize = 80;
+/// The longest path of a file sent with one.
+const MAX_ASK_PATH: usize = 4096;
 
 /// What a planning tool asks for.
 fn work_call(name: &str, args: Value) -> Result<WorkCall, &'static str> {
@@ -1417,10 +1485,18 @@ fn work_call(name: &str, args: Value) -> Result<WorkCall, &'static str> {
             if title.as_ref().is_some_and(|t| t.contains('\n')) {
                 return Err(TITLE);
             }
+            if p.files.len() > protocol::annotation::MAX_ATTACHED_FILES
+                || p.files.iter().any(|f| {
+                    f.trim().is_empty() || f.chars().count() > MAX_ASK_PATH || f.contains('\0')
+                })
+            {
+                return Err("files is up to 10 paths of 1 to 4096 characters");
+            }
             WorkCall::Ask {
                 agent: agent_choice(Some(p.agent))?.ok_or("agent is required")?,
                 prompt: p.prompt,
                 title,
+                files: p.files,
             }
         }
         "github_new_issue" => {
@@ -1838,12 +1914,12 @@ fn propose_tool(exposure: ProposalExposure) -> Value {
     let description = if scheduled {
         "Save follow-up task suggestions on this scheduled run’s receipt for the person to review. Nothing starts automatically; only the person can choose to start a suggestion. Give each task a title, a self-contained brief, a mode (work changes files on a branch, plan and ask are read-only), and only the extra access it needs. Set project only when a task belongs to another project on this computer: it runs there, in any mode. For project and read, use the project name as shown in Ophio, or the absolute path to its folder."
     } else {
-        "Offer one card the person can start with a tap: a task, an ordered set, or every open issue. Nothing starts until they tap Start, unless they let this project start what you propose. Give each task a title, a self-contained brief, a mode (work changes files on a branch, plan and ask are read-only), an issue number if fixing one, and only the extra access it needs. Set project only when a task belongs to another project on this computer: it runs there, in any mode. For project and read, use the project name as shown in Ophio, or the absolute path to its folder. Set in_order to wait for each previous task. Set all_issues, without tasks, to fix the issues in Agent can take it one by one, with the person's usual fixer and reviewer. Set schedule alone to suggest a schedule, or a change to one of this project's, after reading ophio_schedules: nothing is set up or changed until the person taps the card."
+        "Offer one card the person can start with a tap: a task, an ordered set, or every open issue. Nothing starts until they tap Start, unless they let this project start what you propose. Give each task a title, a self-contained brief, a mode (work changes files on a branch, plan and ask are read-only), an issue number if fixing one, and only the extra access it needs. Set project only when a task belongs to another project on this computer: it runs there, in any mode. For project and read, use the project name as shown in Ophio, or the absolute path to its folder. List tasks in the recommended order, prerequisites first. Set in_order to true if each must wait for the previous task to succeed. Set all_issues, without tasks, to fix the issues in Agent can take it one by one, with the person's usual fixer and reviewer. Set schedule alone to suggest a schedule, or a change to one of this project's, after reading ophio_schedules: nothing is set up or changed until the person taps the card."
     };
     let mut properties = json!({
             "tasks":{"type":"array","maxItems":8,"items":{"type":"object","properties":{
                 "title":{"type":"string","description":"Short name for the task."},
-                "brief":{"type":"string","description":"Full instructions the task's agent gets."},
+                "brief":{"type":"string","description":format!("Full instructions the task's agent gets, at most {MAX_BRIEF} characters.")},
                 "mode":{"type":"string","enum":["work","plan","ask"]},
                 "issue":{"type":"integer","description":"GitHub issue number to fix, or to plan a fix for in plan mode."},
                 "project":{"type":"string","description":"Where the task runs, plans and questions too. Omit for this project, or if it only reads another."},
@@ -1891,14 +1967,67 @@ fn schedule_property() -> Value {
 /// The longest summary or reason `ophio_goal` takes.
 const MAX_GOAL_NOTE: usize = 2000;
 
-/// How a chat's agent working toward a goal says it is done, or that it
-/// can't go on without the person ([`GOAL_TOOL`]).
+/// The judges' verdicts of one round, each with its words checked.
+fn judged(judges: Vec<Judge>) -> Result<Vec<JudgeVerdict>, &'static str> {
+    if !(1..=MAX_GOAL_JUDGES).contains(&judges.len()) {
+        return Err("give 1 to 8 judges in judges");
+    }
+    let score = |text: String| {
+        const SCORE: &str = "a score is short text such as 8.3 or 17 of 20, up to 32 characters";
+        words(Some(text), MAX_JUDGE_SCORE, SCORE)
+    };
+    (judges.into_iter())
+        .map(|judge| {
+            const NAME: &str = "give each judge a name, up to 60 characters";
+            const FEEDBACK: &str =
+                "say in feedback what the judge said, the most important first, up to 2000 characters";
+            const PART: &str = "say in up to 60 characters what each of scores is for";
+            if judge.scores.len() > MAX_JUDGE_SCORES {
+                return Err("a judge has at most 16 scores");
+            }
+            Ok(JudgeVerdict {
+                name: words(Some(judge.name), MAX_JUDGE_NAME, NAME)?.ok_or(NAME)?,
+                score: judge.score.map(score).transpose()?.flatten(),
+                satisfied: judge.satisfied,
+                feedback: words(Some(judge.feedback), MAX_JUDGE_FEEDBACK, FEEDBACK)?
+                    .ok_or(FEEDBACK)?,
+                scores: (judge.scores.into_iter())
+                    .map(|mark| {
+                        Ok(JudgeScore {
+                            name: words(Some(mark.name), MAX_JUDGE_NAME, PART)?.ok_or(PART)?,
+                            score: score(mark.score)?.ok_or("each of scores needs its score")?,
+                        })
+                    })
+                    .collect::<Result<_, &'static str>>()?,
+            })
+        })
+        .collect()
+}
+
+/// How a chat's agent working toward a goal passes on what its judges said,
+/// says it is done, or that it can't go on without the person
+/// ([`GOAL_TOOL`]).
 fn goal_tool() -> Value {
+    let score = |about: &str| json!({"type":"string","minLength":1,"maxLength":MAX_JUDGE_SCORE,"description":about});
     tool(
         GOAL_TOOL,
-        "Report on the goal this chat works toward. status done: the goal is fully done; note is a short summary of what you did, in plain words for the person. status unable: you truly can't make progress without the person; note says exactly what you need from them. Call it once, then end your turn. Never call it to ask a question you could decide yourself.",
-        json!({"status":{"type":"string","enum":["done","unable"]},"note":{"type":"string","minLength":1,"maxLength":MAX_GOAL_NOTE}}),
-        &["status", "note"],
+        "Report on the goal this chat works toward. status judged: someone other than you (another agent, a test with a score) judged the work; the person sees the latest round's scores and feedback in the chat. Send it as soon as a judge answers, every round, with the same round number for judges of the same round, then carry on: it doesn't end your turn or the goal. status done: the goal is fully done; note is a short summary of what you did, in plain words for the person. status unable: you truly can't make progress without the person; note says exactly what you need from them. After done or unable, end your turn. Never call it to ask a question you could decide yourself.",
+        json!({
+            "status":{"type":"string","enum":["judged","done","unable"]},
+            "note":{"type":"string","minLength":1,"maxLength":MAX_GOAL_NOTE,"description":"For done and unable."},
+            "round":{"type":"integer","minimum":1,"maximum":u32::MAX,"description":"For judged: which round of judging this is."},
+            "judges":{"type":"array","minItems":1,"maxItems":MAX_GOAL_JUDGES,"description":"For judged.","items":{"type":"object","properties":{
+                "name":{"type":"string","minLength":1,"maxLength":MAX_JUDGE_NAME,"description":"Who judged, such as the model's name: the same every round, and different for each judge."},
+                "score":score("Its overall score in its own terms: 8.3, 17 of 20, or 8.3 vs 8.9 against a rival. Leave out if it gave none; never make one up."),
+                "satisfied":{"type":"boolean","description":"Whether the work is good enough for this judge."},
+                "feedback":{"type":"string","minLength":1,"maxLength":MAX_JUDGE_FEEDBACK,"description":"What it said, faithfully and in plain words, the most important first."},
+                "scores":{"type":"array","maxItems":MAX_JUDGE_SCORES,"description":"The marks behind its overall score, if it gave any.","items":{"type":"object","properties":{
+                    "name":{"type":"string","minLength":1,"maxLength":MAX_JUDGE_NAME},
+                    "score":score("The mark.")
+                },"required":["name","score"],"additionalProperties":false}}
+            },"required":["name","satisfied","feedback"],"additionalProperties":false}}
+        }),
+        &["status"],
     )
 }
 
@@ -2148,13 +2277,13 @@ fn person_tools() -> Vec<Value> {
     vec![
         tool(
             "show_person",
-            "Send an image, screenshot or video clip as a media preview in Ophio Chat or a task. Use a project or scratch file: PNG, JPEG, WebP, GIF, MP4, WebM or MOV up to 20 MiB. Caption what it shows. Only report it sent if this tool succeeds. view_image is for your inspection. Markdown and sandbox: links don't send it. With invite \"draw\", their next message includes labelled marks (A, B…) at normalized coordinates with comments. With invite \"talk\" on a video, each comment comes with its time span (0:12–0:15) and a still.",
+            "Send a captioned image, screenshot or video clip in Chat or a task. Project or scratch file up to 20 MiB: PNG, JPEG, WebP, GIF, MP4, WebM or MOV. For phones prefer MP4 with H.264 (yuv420p, not 4:4:4) and AAC audio. Only report sent on success. view_image, Markdown and sandbox: links don't send it. Invite \"draw\" for labelled marks (A, B…) with normalized coordinates and comments in their next message, or \"talk\" for video comments with time spans and stills.",
             json!({"path":{"type":"string","description":"The file, relative to the project folder, or an absolute path inside it or your scratch folder."},"caption":note,"invite":{"type":"string","enum":["draw","talk"],"description":"What to ask them to do with it: draw on a picture, or talk over a video."}}),
             &["path"],
         ),
         tool(
             "show_preview",
-            "Show a live page you serve on this computer on the person's phone over their private network. For an image or video file use show_person instead. Give the address you reach it at here: http://127.0.0.1:PORT/ or http://localhost:PORT/, with a path if you like. A server started in the project's folder usually joins its previews in Control by itself; this brings it up in Chat with a button to open it, adding it to Control if it isn't there. Your server stops when your turn ends, so give start, the command that starts it from the project's folder: if nothing answers when they open the preview, Ophio offers to run it there until the page answers. They can take a still from the preview and draw on it, which comes back like a drawn-on picture. Ask what you want to know about the page in questions rather than in your reply: they answer beside the page as they try it and send the answers as their next message, so end your turn instead of waiting.",
+            "Show a live page you serve on this computer on the person's phone over their private network. For an image or video file use show_person instead. Give the address you reach it at here: http://127.0.0.1:PORT/ or http://localhost:PORT/, with a path if you like. A server started in the project's folder usually joins its previews in Control by itself; this brings it up in Chat with a button to open it, adding it to Control if it isn't there. Your server stops when your turn ends, so give start, the command that starts it from the project's folder: if nothing answers when they open the preview, Ophio runs it there and opens the page once it answers. They can take a still from the preview and draw on it, which comes back like a drawn-on picture. Ask what you want to know about the page in questions rather than in your reply: they answer beside the page as they try it and send the answers as their next message, so end your turn instead of waiting.",
             json!({"url":{"type":"string","description":"The page's address on this computer: loopback only."},"questions":{"type":"array","maxItems":MAX_QUESTIONS,"description":"What you'd like them to tell you about the page, asked beside it in the preview. Leave out options for a question they answer in their own words.","items":{"type":"object","properties":{
                 "question":{"type":"string","minLength":1,"maxLength":MAX_NOTE},
                 "header":{"type":"string","maxLength":MAX_HEADER,"description":"A short label for it, like \"Layout\"."},
@@ -2272,11 +2401,12 @@ fn work_tools(proposal_exposure: ProposalExposure) -> Vec<Value> {
         propose_tool(proposal_exposure),
         tool(
             ASK_TOOL,
-            "Ask another agent on this computer to review or help with your work: Codex from Claude Code, Claude Code from Codex, or a model your own subagent tool can't run. Øphio runs it as a task of its own beside yours: it reads the project and changes nothing, and can't see this conversation or, for some agents, run commands, so put everything it needs in prompt: what you did and why, the commits or the diff, and which files to read. Returns at once; its final message comes back to you from Øphio. Keep working meanwhile, or end your turn if you need the answer first: Øphio starts your next turn with it. Don't wait or poll for it.",
+            "Ask another agent on this computer to review or help with your work: Codex from Claude Code, Claude Code from Codex, or a model your own subagent tool can't run. Øphio runs it as a task of its own beside yours: it reads the project and changes nothing, and can't see this conversation or, for some agents, run commands, so put everything it needs in prompt: what you did and why, the commits or the diff, and which files to read. To have a recording, video or picture judged, send the original in files, not stills or a transcript, to a model that takes that kind, as ophio_agents says. Returns at once; its final message comes back to you from Øphio. Keep working meanwhile, or end your turn if you need the answer first: Øphio starts your next turn with it. Don't wait or poll for it.",
             json!({
                 "agent":agent("Who to ask, from ophio_agents. Name the model you want when it isn't the agent's default."),
                 "prompt":{"type":"string","minLength":1,"maxLength":MAX_ASK,"description":"What to ask, with everything it needs to answer: it can't see this conversation."},
-                "title":{"type":"string","minLength":1,"maxLength":MAX_ASK_TITLE,"description":"A few words for its task in Øphio, like \"Review the login fix\"."}
+                "title":{"type":"string","minLength":1,"maxLength":MAX_ASK_TITLE,"description":"A few words for its task in Øphio, like \"Review the login fix\"."},
+                "files":{"type":"array","maxItems":protocol::annotation::MAX_ATTACHED_FILES,"items":{"type":"string","minLength":1,"maxLength":MAX_ASK_PATH},"description":"Paths of sound, video or pictures to give it, up to 100 MB each, in this project, your scratch folder or this conversation's attached files. Convert any that aren't MP3, M4A, WAV, Ogg, MP4 or WebM first."}
             }),
             &["agent", "prompt"],
         ),
@@ -2500,6 +2630,7 @@ mod isolation_tests {
                 checks: false,
                 helper_exposure: Default::default(),
                 proposal_exposure: exposure,
+                added: None,
                 observation: None,
             };
             let names: Vec<String> = listed_tools(&client)
@@ -2574,7 +2705,59 @@ mod isolation_tests {
             person_call(GOAL_TOOL, json!({"status":"unable","note":"Need a key"})),
             Ok(PersonCall::Goal { done: false, .. })
         ));
+        // A round of judging, whole and with only what a judge must say.
+        let round = json!({"status":"judged","round":3,"judges":[
+            {"name":" Opus ","score":"8.3 vs 8.9","satisfied":false,"feedback":"Kicks slide.",
+             "scores":[{"name":"Motion","score":"7"}]},
+            {"name":"Tests","satisfied":true,"feedback":"All pass."},
+        ]});
+        assert_eq!(
+            person_call(GOAL_TOOL, round.clone()),
+            Ok(PersonCall::GoalJudged {
+                round: Some(3),
+                judges: vec![
+                    JudgeVerdict {
+                        name: "Opus".into(),
+                        score: Some("8.3 vs 8.9".into()),
+                        satisfied: false,
+                        feedback: "Kicks slide.".into(),
+                        scores: vec![JudgeScore {
+                            name: "Motion".into(),
+                            score: "7".into(),
+                        }],
+                    },
+                    JudgeVerdict {
+                        name: "Tests".into(),
+                        score: None,
+                        satisfied: true,
+                        feedback: "All pass.".into(),
+                        scores: vec![],
+                    },
+                ],
+            })
+        );
+        let with = |key: &str, value: Value| {
+            let mut round = round.clone();
+            round["judges"][0][key] = value;
+            round
+        };
         for bad in [
+            json!({"status":"judged"}),
+            json!({"status":"judged","judges":[]}),
+            json!({"status":"judged","judges":vec![round["judges"][1].clone(); MAX_GOAL_JUDGES + 1]}),
+            with("name", json!(" ")),
+            with("score", json!("9".repeat(MAX_JUDGE_SCORE + 1))),
+            with("feedback", json!("")),
+            with("feedback", json!("x".repeat(MAX_JUDGE_FEEDBACK + 1))),
+            with("scores", json!([{"name":"Motion","score":""}])),
+            with(
+                "scores",
+                json!(vec![
+                    json!({"name":"Motion","score":"7"});
+                    MAX_JUDGE_SCORES + 1
+                ]),
+            ),
+            with("surprise", json!(1)),
             json!({"status":"maybe","note":"x"}),
             json!({"status":"done","note":"  "}),
             json!({"status":"done"}),
@@ -2614,6 +2797,7 @@ mod isolation_tests {
                         checks: on(5),
                         helper_exposure,
                         proposal_exposure: exposure,
+                        added: None,
                         observation: None,
                     };
                     for tool in listed_tools(&client) {
@@ -2668,6 +2852,7 @@ mod isolation_tests {
                 checks: false,
                 helper_exposure: Default::default(),
                 proposal_exposure: exposure,
+                added: None,
                 observation: None,
             };
             let tools = listed_tools(&client);
@@ -3045,6 +3230,9 @@ mod isolation_tests {
             for cue in [
                 "image",
                 "video clip",
+                "H.264",
+                "yuv420p",
+                "AAC",
                 "Chat",
                 "view_image",
                 "20 MiB",
@@ -3467,6 +3655,7 @@ mod isolation_tests {
                     },
                     prompt: question.into(),
                     title: Some("Review the fix".into()),
+                    files: vec![],
                 }
             }
         );
@@ -3490,9 +3679,24 @@ mod isolation_tests {
             json!({"agent":{"agent":"codex"},"prompt":"Why?","title":"t".repeat(81)}),
             json!({"agent":{"agent":"someone"},"prompt":"Why?"}),
             json!({"agent":{"agent":"codex"},"prompt":"Why?","project":"elsewhere"}),
+            json!({"agent":{"agent":"codex"},"prompt":"Why?","files":"clip.mp4"}),
+            json!({"agent":{"agent":"codex"},"prompt":"Why?","files":[" "]}),
+            json!({"agent":{"agent":"codex"},"prompt":"Why?","files":["a\u{0}b"]}),
+            json!({"agent":{"agent":"codex"},"prompt":"Why?","files":["x".repeat(MAX_ASK_PATH + 1)]}),
+            json!({"agent":{"agent":"codex"},"prompt":"Why?","files":vec!["clip.mp4"; 11]}),
         ] {
             assert!(tool_request(ASK_TOOL, bad.clone(), None).is_err(), "{bad}");
         }
+        assert!(matches!(
+            tool_request(
+                ASK_TOOL,
+                json!({"agent":{"agent":"codex"},"prompt":"How does it sound?","files":["out/mix.mp3"]}),
+                None
+            ),
+            Ok(BridgeRequest::Work {
+                action: WorkCall::Ask { files, .. }
+            }) if files == ["out/mix.mp3"]
+        ));
         assert!(
             tool_request(
                 ASK_TOOL,
@@ -3747,9 +3951,11 @@ mod isolation_tests {
     /// Naming the project a suggested task runs in, so a plan for another
     /// project doesn't start in this one, 21.55k. Offering Antigravity
     /// wherever an agent is chosen, as `ophio_agents` lists it, 21.6k.
+    /// Sending an asked agent the recording or video itself, 22k and
+    /// 16.95k.
     #[test]
     fn the_tool_list_stays_within_its_budget() {
-        for (github, budget) in [(false, 21_600), (true, 16_650)] {
+        for (github, budget) in [(false, 22_000), (true, 16_950)] {
             let size = serde_json::to_string(&tools(false, false, github, ProposalExposure::Chat))
                 .unwrap()
                 .len();
@@ -3783,6 +3989,7 @@ mod checks_tests {
                 checks: true,
                 helper_exposure: Default::default(),
                 proposal_exposure: Default::default(),
+                added: None,
                 observation: None,
             },
             peer,
@@ -3829,6 +4036,78 @@ mod checks_tests {
                         }
                     }
                 }
+            }
+        }
+    }
+
+    /// The bridge offers whatever the companion adds, and only passes it on.
+    #[tokio::test]
+    async fn an_added_tool_is_listed_and_forwarded_only_where_a_run_takes_one() {
+        for (offered, special) in [
+            (false, "ordinary"),
+            (true, "ordinary"),
+            (true, "read only"),
+            (true, "computer"),
+            (true, "checklist"),
+        ] {
+            let (mut client, peer) = client();
+            client.read_only = special == "read only";
+            client.computer_use = special == "computer";
+            client.checklist_answers = special == "checklist";
+            client.added = offered.then(|| AddedListing {
+                name: "fixture_tool".into(),
+                description: "A fixture.".into(),
+                properties: json!({"text": {"type": "string"}}),
+                required: vec!["text".into()],
+            });
+            let takes = offered && matches!(special, "ordinary" | "read only");
+            let listed = listed_tools(&client);
+            let found = listed.iter().find(|tool| tool["name"] == "fixture_tool");
+            assert_eq!(found.is_some(), takes, "{offered} {special}");
+            if let Some(tool) = found {
+                assert_eq!(tool["inputSchema"]["required"], json!(["text"]));
+                assert_eq!(tool["inputSchema"]["additionalProperties"], false);
+            }
+            let answers = [
+                BridgeResponse::AddedResult {
+                    text: "Done.".into(),
+                },
+                BridgeResponse::Error {
+                    message: "Say less".into(),
+                },
+            ];
+            let companion = tokio::spawn(async move {
+                let (read, mut write) = tokio::io::split(peer);
+                let mut read = BufReader::new(read);
+                let mut asked = Vec::new();
+                for answer in answers {
+                    let Some(line) = framing::line(&mut read).await.unwrap() else {
+                        break;
+                    };
+                    asked.push(serde_json::from_slice(&line).unwrap());
+                    framing::write(&mut write, &answer).await.unwrap();
+                }
+                asked
+            });
+            let id = json!(1);
+            let first = client
+                .call(&id, "fixture_tool", json!({"text": "One"}))
+                .await;
+            let second = client.call(&id, "fixture_tool", json!({"other": 2})).await;
+            drop(client);
+            let asked: Vec<BridgeRequest> = companion.await.unwrap();
+            assert_eq!(second["isError"], true);
+            assert_eq!(first["isError"], !takes, "{offered} {special}: {first}");
+            if takes {
+                assert_eq!(first["content"][0]["text"], "Done.");
+                assert_eq!(second["content"][0]["text"], "Say less");
+                let sent = |arguments| BridgeRequest::Added { arguments };
+                assert_eq!(
+                    asked,
+                    [sent(json!({"text": "One"})), sent(json!({"other": 2}))]
+                );
+            } else {
+                assert!(asked.is_empty(), "{offered} {special}");
             }
         }
     }

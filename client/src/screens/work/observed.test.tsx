@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { showFull } from "../../dev/sim/showFull";
 import { act, cleanup, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../../app/context";
@@ -68,6 +69,7 @@ async function receipt(taskId: string, outcome: Partial<NonNullable<Run["outcome
   host.emit({ type: "run_upserted", run: ended });
   const route = { screen: "receipt", taskId } as const;
   render(<AppProvider app={app}><RouteProvider value={{ tab: "work", depth: 1, active: true, route }}><Receipt route={route} /></RouteProvider></AppProvider>);
+  showFull();
   await act(async () => { await vi.advanceTimersByTimeAsync(900); });
   return ended;
 }
@@ -77,8 +79,8 @@ it("says what the steps show when the outcome reports no files or checks", async
   const [edits, commands] = [...document.querySelectorAll<HTMLElement>(".work-observed")];
   expect(within(edits!).getByText(/The agent hasn’t reported changed files\. Steps show 1 edit:/)).toBeTruthy();
   expect(within(edits!).getByRole("listitem").textContent).toBe("Edited src/retry.rs, tests/retry.rs");
-  expect(within(commands!).getByText(/The agent hasn’t reported checks\. Steps show 1 command, 1 failed:/)).toBeTruthy();
-  expect(within(commands!).getByRole("listitem").textContent).toBe("cargo test -p payments-client retries_on_503Failed");
+  expect(within(commands!).getByText(/The agent didn’t say how it checked this work\. It ran 1 command, 1 failed:/)).toBeTruthy();
+  expect(within(commands!).getByRole("listitem").textContent).toBe("Failedcargo test -p payments-client retries_on_503");
   expect(screen.queryByText("No changed files reported.")).toBeNull();
   expect(screen.queryByText("No checks reported.")).toBeNull();
 });
@@ -91,11 +93,11 @@ it("counts commands that never ran by why, in neutral words, not as failed", asy
       item: { kind: "activity", key: `never-${n}`, tool: "Bash", summary: "Bash finished", status: "failed", not_run, detail: JSON.stringify({ command: `rm -r build-${n}` }) } } });
   await receipt(ids.tFlaky, {});
   const commands = [...document.querySelectorAll<HTMLElement>(".work-observed")][1]!;
-  expect(within(commands).getByText(/Steps show 3 commands, 1 failed, 1 denied by you, 1 not run \(stopped\):/)).toBeTruthy();
+  expect(within(commands).getByText(/It ran 1 command, 1 failed; 1 denied by you, 1 not run \(stopped\):/)).toBeTruthy();
   expect(within(commands).getAllByRole("listitem").map(li => li.textContent)).toEqual([
-    "cargo test -p payments-client retries_on_503Failed", "rm -r build-1Denied by you", "rm -r build-2Not run (stopped)",
+    "Failedcargo test -p payments-client retries_on_503", "rm -r build-1Denied by you", "rm -r build-2Not run (stopped)",
   ]);
-  expect(commands.querySelectorAll(".work-observed__failed")).toHaveLength(1);
+  expect(commands.querySelectorAll('[data-status="failed"]')).toHaveLength(1);
   const counts = [...document.querySelectorAll(".talk-steps__count")].map(c => c.textContent);
   expect(counts.at(-1)).toMatch(/ · 1 denied by you · 1 not run \(stopped\)$/);
   expect(counts.join()).not.toMatch(/[2-9] failed/);

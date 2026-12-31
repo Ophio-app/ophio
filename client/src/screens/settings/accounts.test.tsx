@@ -76,7 +76,7 @@ afterEach(async () => {
 it("lists the computer's accounts with who each is signed in as, never a key", async () => {
   render(<Accounts route={route} />, { wrapper });
   await advance(1000);
-  expect(row("Claude Code")).toBeTruthy();
+  expect(screen.getByRole("button", { name: /^Claude Code.*Active/ }).querySelector('[data-status="active"]')).toBeTruthy();
   expect(screen.getByText("sam@example.com")).toBeTruthy();
   // Codex is signed in, as its agent app says.
   expect(row("Codex").textContent).toContain("sam@example.org");
@@ -116,6 +116,7 @@ it("Pause all pauses every active account and says so", async () => {
   await advance(1000);
   expect(account("claude").state.state).toBe("paused");
   expect(account("github").state.state).toBe("paused");
+  expect(row("Claude Code").querySelector('[data-status="paused"]')?.textContent).toBe("Paused");
   expect(screen.getByText("All accounts paused")).toBeTruthy();
   expect(screen.getByRole("button", { name: "Pause all" })).toHaveProperty("disabled", true);
 });
@@ -420,9 +421,12 @@ it("the Desktop strip shows the code, types it when in control and returns to Ac
   expect(screen.getByText("Signing in to GitHub")).toBeTruthy();
   expect(screen.getByText("WDJB-MJHT")).toBeTruthy();
   expect(screen.getByText("Take over to type it, or type it with the keyboard.")).toBeTruthy();
-  expect(screen.getByRole("button", { name: "Type it" })).toHaveProperty("disabled", true);
+  expect(screen.getByRole("button", { name: "Type code" })).toHaveProperty("disabled", true);
+  expect(screen.queryByText(/^Select the code box/)).toBeNull();
   rerender(<SignInStrip send={send} canType />);
-  fireEvent.click(screen.getByRole("button", { name: "Type it" }));
+  // It types into whatever is selected there, so that comes first.
+  expect(screen.getByText(/^Select the code box on .+, then tap Type code\.$/)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Type code" }));
   expect(sent).toEqual([{ action: "text", text: "WDJB-MJHT" }]);
   fireEvent.click(screen.getByRole("button", { name: "Cancel" }));
   await advance(1000);

@@ -210,6 +210,7 @@ impl CompanionHub {
         run_id: RunId,
         task_id: TaskId,
         harness: HarnessKind,
+        live: bool,
     ) -> Result<(RunEnv, Vec<PathBuf>), ProtocolError> {
         let Some(accounts) = self.inner.accounts.clone() else {
             // Agent logins alone still need the run masked, for the codes
@@ -223,14 +224,20 @@ impl CompanionHub {
             }
             return Ok(Default::default());
         };
+        let mut without = Vec::new();
         // Scheduled tasks and their Ask helpers don't get the GitHub account.
-        let without: &[&str] = if self.read(|r| crate::asking::held_as_scheduled(r, task_id))? {
-            &["github"]
-        } else {
-            &[]
-        };
+        if self.read(|r| crate::asking::held_as_scheduled(r, task_id))? {
+            without.push("github");
+        }
+        if live {
+            // Gmail's credentials file can also select a Google Cloud billing
+            // route. Neither it nor an OpenRouter key belongs in a Live launch.
+            // Withhold the services before files, variables or renewal are given.
+            // Antigravity's separate native Google login is unaffected.
+            without.extend(["google", "openrouter"]);
+        }
         let mut given = accounts
-            .for_run_without(harness, task_id, run_id, without)
+            .for_run_without(harness, task_id, run_id, &without)
             .await
             .map_err(account_error)?;
         // Lets `ophio token` inside the run renew what the run was given,

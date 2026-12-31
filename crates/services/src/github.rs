@@ -546,7 +546,12 @@ pub(crate) fn recorded_open(tasks: &[Task], here: &str) -> BTreeSet<u64> {
 pub(crate) fn item_status(task: &Task) -> Option<ItemStatus> {
     let stage = task.github.as_ref().and_then(|g| g.stage);
     match (task.state, stage) {
-        (_, Some(PrStage::Ready | PrStage::Merging)) => Some(ItemStatus::Green),
+        (_, Some(PrStage::Ready | PrStage::Merging)) => (!task
+            .github
+            .as_ref()
+            .and_then(|g| g.pr.as_ref())
+            .is_some_and(|pr| pr.billing_blocked))
+        .then_some(ItemStatus::Green),
         (_, Some(PrStage::Capped | PrStage::NotReproduced)) => Some(ItemStatus::WaitingForYou),
         (TaskState::Accepted, _) if task.current_run.is_none() => Some(ItemStatus::Queued),
         (TaskState::Interrupted, _) => Some(ItemStatus::Stopped),
@@ -627,6 +632,7 @@ fn listed_item(node: &Value, pr: bool, login: &str) -> Option<GithubItem> {
         triage_note: None,
         triage_pick: None,
         grouped_by_you: false,
+        billing_blocked: false,
         checks: pr.then(|| rollup(node)).flatten(),
         merge: pr.then(|| merge_state(node)).flatten(),
         head: (node["headRefOid"].as_str())
@@ -658,7 +664,7 @@ fn merge_state(node: &Value) -> Option<MergeState> {
 }
 
 /// What is read of a pull request numbered `{n}`.
-pub(crate) const PR_FIELDS: &str = "{id number title url body state isDraft isCrossRepository headRefName baseRefName headRefOid autoMergeRequest{enabledAt} reportCommits:commits(first:100){totalCount nodes{commit{oid}}} authorAssociation author{__typename login} mergeable mergeStateStatus reviewThreads(first:100){totalCount nodes{id isResolved path line comments(first:1){nodes{authorAssociation author{__typename login} body url}} latest:comments(last:1){nodes{authorAssociation author{__typename login} body url}}}} commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){totalCount nodes{__typename ... on CheckRun{name status conclusion detailsUrl isRequired(pullRequestNumber:{n})} ... on StatusContext{context state targetUrl isRequired(pullRequestNumber:{n})}}}}}}}}";
+pub(crate) const PR_FIELDS: &str = "{id number title url body state createdAt isDraft isCrossRepository headRefName baseRefName headRefOid autoMergeRequest{enabledAt} reportCommits:commits(first:100){totalCount nodes{commit{oid}}} authorAssociation author{__typename login} mergeable mergeStateStatus reviewThreads(first:100){totalCount nodes{id isResolved path line comments(first:1){nodes{authorAssociation author{__typename login} body url}} latest:comments(last:1){nodes{authorAssociation author{__typename login} body url}}}} commits(last:1){nodes{commit{statusCheckRollup{contexts(first:100){totalCount nodes{__typename ... on CheckRun{name status conclusion detailsUrl resourcePath startedAt completedAt checkSuite{app{databaseId}} isRequired(pullRequestNumber:{n})} ... on StatusContext{context state targetUrl isRequired(pullRequestNumber:{n})}}}}}}}}";
 
 /// What is read of a repository with its pull requests.
 pub(crate) const REPO_FIELDS: &str = "squashMergeAllowed mergeCommitAllowed rebaseMergeAllowed";
@@ -696,6 +702,8 @@ fn check(node: &Value) -> Option<PrCheck> {
         _ => return None,
     };
     Some(PrCheck {
+        billing_blocked: false,
+        runner_unavailable: false,
         name: text(name),
         state,
         required: node["isRequired"].as_bool().unwrap_or(false),
@@ -719,6 +727,8 @@ pub(crate) fn pr_view(repository: &Value) -> Option<GithubPrView> {
         (contexts["totalCount"].as_u64()).map_or(0, |total| total.saturating_sub(read as u64));
     if unread > 0 {
         checks.push(PrCheck {
+            billing_blocked: false,
+            runner_unavailable: false,
             name: format!("{unread} more not read here"),
             state: CheckState::Pending,
             required: true,
@@ -784,6 +794,8 @@ pub(crate) fn pr_view(repository: &Value) -> Option<GithubPrView> {
             state,
             draft: pr["isDraft"].as_bool().unwrap_or(false),
             head: text(&pr["headRefOid"]),
+            billing_blocked: false,
+            runner_unavailable: 0,
             passed: count(CheckState::Passed),
             failed: count(CheckState::Failed),
             pending: count(CheckState::Pending),
@@ -1160,6 +1172,23 @@ impl CompanionHub {
             if let Some(task) = linked_task(&tasks, &here, item.number, pr) {
                 item.task_id = Some(task.task_id);
                 item.status = item_status(task);
+                // The list only has a rollup. Reuse the last detailed read
+                // for that exact revision; don't fan out a read per row.
+                if pr
+                    && let Some(summary) = task.github.as_ref().and_then(|g| g.pr.as_ref())
+                    && summary.billing_blocked
+                    && summary.number == item.number
+                    && item.head.as_ref().is_none_or(|head| head == &summary.head)
+                    && matches!(item.checks, None | Some(CheckState::Failed))
+                {
+                    item.billing_blocked = true;
+                    if summary.failed == 0 {
+                        item.checks = Some(CheckState::Pending);
+                    }
+                    if item.merge == Some(MergeState::Ready) {
+                        item.merge = Some(MergeState::Blocked);
+                    }
+                }
             }
             let triaged = (triage.iter()).find(|t| t.pr == pr && t.number == item.number);
             // An agent found it couldn't make the issue happen, and its task
@@ -1214,12 +1243,28 @@ impl CompanionHub {
             .await
             .map_err(github_error)?;
         let repository = data["repository"].take();
-        let view = pr_view(&repository).ok_or_else(|| {
+        let mut view = pr_view(&repository).ok_or_else(|| {
             error(
                 ErrorCode::NotFound,
                 format!("{owner}/{name} has no pull request #{number}"),
             )
         })?;
+        crate::github_evidence::classify(
+            &*gh,
+            (owner, name),
+            &repository["pullRequest"],
+            &mut view,
+            &self.inner.github_evidence,
+        )
+        .await;
+        crate::github_runner::classify(
+            &*gh,
+            (owner, name),
+            &repository["pullRequest"],
+            &mut view,
+            &self.inner.github_runner,
+        )
+        .await;
         Ok((repository, view))
     }
 
@@ -1291,7 +1336,13 @@ impl CompanionHub {
                 number,
                 task_id: linked_task(&changed, &here, number, true).map(|t| t.task_id),
             })?;
-            Ok(())
+            let over = (changed.iter())
+                .filter_map(|t| t.github.as_deref()?.pr.as_ref())
+                .any(|p| p.number == number && p.state != PrState::Open);
+            match over {
+                true => crate::pr_notices::over(tx, project_id, &here, number, now),
+                false => Ok(()),
+            }
         })
     }
 
@@ -1585,6 +1636,13 @@ impl CompanionHub {
                         format!("Pull request #{number} is a draft. Mark it ready first."),
                     ));
                 }
+                // Also protect a tap on an older or already-open phone.
+                if view.summary.billing_blocked {
+                    return Err(error(
+                        ErrorCode::Conflict,
+                        "GitHub couldn't run checks because of billing. Wait for the checks to run before merging.",
+                    ));
+                }
                 if !merge_allowed(&repository, *method) {
                     return Err(error(
                         ErrorCode::InvalidRequest,
@@ -1860,6 +1918,8 @@ impl CompanionHub {
                     state: PrState::Open,
                     draft: pr["draft"].as_bool().unwrap_or(false),
                     head: text(&pr["head"]["sha"]),
+                    billing_blocked: false,
+                    runner_unavailable: 0,
                     passed: 0,
                     failed: 0,
                     pending: 0,

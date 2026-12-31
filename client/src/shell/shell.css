@@ -294,7 +294,6 @@
 /* ---- Connection status ---------------------------------------------------- */
 
 .status {
-  --dot: var(--ink-3);
   display: inline-flex;
   align-items: center;
   justify-content: center;
@@ -311,38 +310,12 @@
 .status:active {
   background: var(--surface-pressed);
 }
-.status__label {
-  white-space: nowrap;
-}
-.status__dot {
-  position: relative;
-  width: 0.5rem;
-  height: 0.5rem;
-  border-radius: 50%;
-  background: var(--dot);
-  flex: none;
-}
-.status--ok {
-  --dot: var(--ok);
-}
-.status--warn {
-  --dot: var(--warn);
-  color: var(--warn-text);
-}
-.status--stop {
-  --dot: var(--stop);
+.status__fault {
   color: var(--stop-text);
-}
-.status--neutral .status__dot {
-  background: transparent;
-  box-shadow: inset 0 0 0 1.5px var(--ink-3);
+  overflow-wrap: anywhere;
 }
 .status--compact {
   padding: 0;
-}
-.status--compact .status__dot {
-  width: 0.625rem;
-  height: 0.625rem;
 }
 
 /* ---- Screen bar (pushed destinations) ------------------------------------- */
@@ -350,14 +323,17 @@
 .bar {
   flex: none;
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
   gap: var(--s1);
   min-height: calc(3.5rem + var(--safe-top));
   padding: var(--safe-top) max(var(--s1), var(--safe-right)) 0 max(var(--s1), var(--safe-left));
   background: var(--bg);
 }
+/* Let the actual controls trigger a new line before they squeeze the
+   heading to a few letters, even on a phone above the narrow cutoff. */
 .bar__titles {
-  flex: 1;
+  flex: 1 1 7rem;
   min-width: 0;
   padding: 0 var(--s1);
 }
@@ -376,11 +352,27 @@
   overflow: hidden;
   text-overflow: ellipsis;
 }
-.bar__actions {
+.bar__actions,
+.bar__tools {
   display: flex;
+  flex-wrap: wrap;
   align-items: center;
+  justify-content: flex-end;
   gap: 2px;
-  flex: none;
+  min-width: 0;
+  margin-inline-start: auto;
+}
+/* Receipts have a short label. Fit it next to Close first, then safety
+   and the computer, then the tools, in the same order as keyboard focus. */
+.bar--toolbar > .bar__titles { flex-basis: max-content; }
+@container pane (max-width: 36rem) {
+  .bar--toolbar { --target: 48px; }
+  .bar__tools:has(> :nth-child(2)) { flex: 1 0 100%; }
+  .bar__tools > .summary-toggle { margin-inline-end: auto; gap: var(--s1); }
+  /* Keep the switch artwork compact at double text, not the text or tap area. */
+  .bar__tools > .summary-toggle > span { width: 36px; }
+  .bar__tools > .summary-toggle > span::after { width: 16px; height: 16px; }
+  .bar--toolbar .status--named { max-width: min(12rem, 55cqi); }
 }
 /* Cramped, the bar keeps to the height of its buttons and the subtitle follows
    the title where it fits, so the screen below keeps its content. */
@@ -528,14 +520,15 @@
   min-height: calc(var(--target) + var(--safe-top));
 }
 
-/* Narrow for the text size (large text on a phone; see keyboard.ts): a
-   screen bar keeps Back and its actions on one row and gives the title the
-   full width below, and the attention entry stacks its time under the
-   chevron beside the label. */
-:is(:root:not(:has(.pane)), .pane).app-narrow .bar {
-  flex-wrap: wrap;
+/* With the keyboard up, let the receipt yield space to the draft before
+   making the whole screen scroll to reveal the message box. */
+.pane.kb-open .bar--toolbar + .screen__body {
+  min-height: min(3rem, 20%);
 }
-:is(:root:not(:has(.pane)), .pane).app-narrow .bar__titles {
+
+/* Narrow for the text size: without a separate toolbar, give long screen
+   titles the full width below Back and its actions. */
+:is(:root:not(:has(.pane)), .pane).app-narrow :where(.bar:not(.bar--toolbar)) > .bar__titles {
   flex: 1 0 100%;
   order: 2;
   padding: 0 var(--s3) var(--s2);
@@ -547,8 +540,8 @@
   white-space: normal;
   overflow-wrap: break-word;
 }
-:is(:root:not(:has(.pane)), .pane).app-narrow .bar__actions {
-  margin-left: auto;
+:where(:root:not(:has(.pane)), .pane).app-narrow :where(.bar:not(.bar--toolbar)) > .bar__actions {
+  flex: 1 1 0;
 }
 
 /* In the scroll, the footer is the end of the content rather than a bar. */
@@ -781,28 +774,13 @@
 /* A project's counts stay together: on a narrow screen they move under the
    name as one line instead of stacking one pill per line at the right. */
 .row__pills--counts {
+  gap: var(--s2);
   max-width: 100%;
   justify-content: flex-start;
 }
 .row__check {
   width: 1.25rem;
   height: 1.25rem;
-  color: var(--accent-text);
-}
-.row__icon--warn {
-  background: var(--warn-soft);
-  color: var(--warn-text);
-}
-.row__icon--stop {
-  background: var(--stop-soft);
-  color: var(--stop-text);
-}
-.row__icon--ok {
-  background: var(--ok-soft);
-  color: var(--ok-text);
-}
-.row__icon--accent {
-  background: var(--accent-soft);
   color: var(--accent-text);
 }
 
@@ -833,13 +811,6 @@
 
 :root[data-reduce-motion="true"] .toast {
   animation: none;
-}
-.row__subtitle--clip {
-  font-family: var(--font-mono);
-  font-size: var(--text-xs);
-  white-space: nowrap;
-  overflow: hidden;
-  text-overflow: ellipsis;
 }
 
 /* Device failures remain reachable above either pairing or the connected shell. */
@@ -970,6 +941,27 @@
   width: 1.125rem;
   height: 1.125rem;
 }
+
+/* The Projects picker keeps search, creation, and Close in reach together. */
+/* Short screens scroll the whole sheet. Keep the picker header visible
+   unless the keyboard leaves too little room for a project row under it. */
+@container pane (min-height: 340px) {
+  .sheet__main:has(> .sheet__header > .project-search) { scroll-padding-top: calc(var(--target) + 2 * var(--s2)); }
+  .sheet__header:has(> .project-search) { position: sticky; top: 0; z-index: 1; background: var(--surface); }
+}
+.project-search .field__input { font-size: calc(10px + .375rem); padding-inline: var(--s2); }
+.project-new { flex: none; gap: var(--s1); padding-inline: var(--s3); font-size: calc(6px + .5rem); }
+.project-create .sheet__header { align-items: center; }
+.project-create .sheet__titles { padding-top: 0; }
+.project-create .sheet__title { font-size: calc(8px + .75rem); }
+.project-create .sheet__subtitle { font-size: calc(5px + .5rem); overflow-wrap: anywhere; }
+/* In landscape put the action beside the name rather than pinning it
+   over the field or an error when there's very little height. */
+.project-create__entry { display: flex; flex-wrap: wrap; align-items: flex-start; gap: var(--s3); }
+.project-create__entry > .field { flex: 3 1 250px; min-width: 0; }
+.project-create__entry > .btn { flex: 1 1 auto; }
+.project-create .btn { font-size: calc(8px + .5rem); }
+.project-create .btn--quiet { margin-top: var(--s2); font-size: calc(6px + .5rem); }
 
 /* A one-off's row, with its delete button beside it. */
 .project-row { display: flex; align-items: center; padding-inline-end: var(--s1); }

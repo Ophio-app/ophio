@@ -177,7 +177,9 @@ async fn timeline_pages_fit_one_frame_and_together_hold_every_item() {
     }
     let (mut before, mut seen) = (None, 0);
     loop {
+        store::take_read_cost();
         let data = page(before).await;
+        let (decoded, bytes) = store::take_read_cost();
         let size = serde_json::to_vec(&ServerFrame::QueryResult(QueryResult {
             query_id: QueryId::new(),
             result: Ok(data.clone()),
@@ -189,12 +191,86 @@ async fn timeline_pages_fit_one_frame_and_together_hold_every_item() {
         let QueryData::TaskTimeline { items, has_more } = data else {
             unreachable!()
         };
+        // One task lookup, the page itself, and at most one item that didn't fit.
+        eprintln!(
+            "timeline: returned {}, read {decoded} rows ({bytes} bytes)",
+            items.len()
+        );
+        assert!(decoded <= items.len() + 2);
         if !has_more {
             break;
         }
         before = Some(items[0].seq);
     }
     assert_eq!(seen, 80);
+    f.close().await;
+}
+
+// A long goal is thousands of steps between a few messages: they are read
+// without the steps, however far back, a bounded look at a time.
+#[tokio::test]
+async fn messages_are_found_behind_more_steps_than_one_answer_looks_through() {
+    let f = Fixture::new().await;
+    let project = f.project().await;
+    let (task, _) = f
+        .task(
+            project,
+            TaskPlacement::StartNow,
+            &Caller::local_owner(),
+            false,
+        )
+        .await;
+    let run = run_started(&f, task).await;
+    f.hub
+        .write(|tx| {
+            for n in 0..2500 {
+                tx.emit(Event::TimelineAppended {
+                    task_id: task,
+                    item: TimelineItem {
+                        seq: 0,
+                        at: Timestamp(0),
+                        run_id: Some(run),
+                        item: TimelineBody::Activity {
+                            tool: "Read".into(),
+                            summary: format!("Read {n}"),
+                            status: ActivityStatus::Succeeded,
+                            detail: None,
+                            detail_bytes: None,
+                            key: None,
+                            not_run: None,
+                            call: None,
+                        },
+                    },
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+    let (mut before_seq, mut found, mut asked) = (None, Vec::new(), 0);
+    loop {
+        let query = Query::TimelineMessages {
+            task_id: task,
+            before_seq,
+            limit: 40,
+        };
+        let data = f.hub.query(&Caller::local_owner(), query).await.unwrap();
+        let QueryData::TimelineMessages { items, next } = data else {
+            panic!("{data:?}")
+        };
+        asked += 1;
+        found.splice(0..0, items);
+        let Some(next) = next else { break };
+        before_seq = Some(next);
+    }
+    assert_eq!(asked, 3);
+    assert!(matches!(found[0].item, TimelineBody::UserMessage { .. }));
+    assert!(
+        !(found.iter()).any(|i| matches!(
+            i.item,
+            TimelineBody::Activity { .. } | TimelineBody::RunStarted { .. }
+        )),
+        "{found:?}"
+    );
     f.close().await;
 }
 

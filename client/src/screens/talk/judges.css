@@ -1,0 +1,164 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* A round of judging: one card in the chat, plain rows in the goal's sheet. */
+
+.judges {
+  container: judges / inline-size;
+  min-width: 0;
+  margin-block: var(--s4) var(--s2);
+  padding: var(--s3) var(--s3) 0;
+  background: var(--surface-raised);
+  border: 1px solid var(--line);
+  border-radius: var(--r-lg);
+  overflow-wrap: anywhere;
+}
+.judges__head {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: 0 var(--s3);
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+}
+.judges .judges__title {
+  margin: 0;
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  font-weight: 650;
+}
+.judges__age { color: var(--ink-3); }
+.judges__list {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+/* Closed, the whole row is the button's. Open, only its top is, so the
+   feedback can be selected and its links followed. */
+.judge {
+  position: relative;
+  padding-block: var(--s1) var(--s3);
+}
+.judge + .judge { border-top: 1px solid var(--line); }
+.judge__head {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  width: 100%;
+  min-height: 2.5rem;
+  padding: var(--s2) 0;
+  color: inherit;
+  text-align: start;
+}
+button.judge__head { min-height: var(--target); }
+button.judge__head::after {
+  content: "";
+  position: absolute;
+  inset: 0 calc(var(--s2) * -1);
+  border-radius: var(--r-sm);
+}
+button.judge__head[aria-expanded="true"]::after { bottom: auto; height: calc(var(--target) + var(--s1)); }
+button.judge__head:focus-visible { outline: none; box-shadow: none; }
+button.judge__head:focus-visible::after { box-shadow: var(--focus-ring); }
+.judge:has(> button.judge__head:active) .judge__name { color: var(--accent-text); }
+.judge__who {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 0 var(--s2);
+  line-height: 1.3;
+}
+.judge__name { min-width: 0; font-weight: 650; }
+.judge__verdict {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.3em;
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+}
+/* Scores line up whether or not their judge has more to open. */
+.judges__list:has(button.judge__head) div.judge__head { padding-inline-end: calc(1rem + var(--s2)); }
+.judge__verdict .status-mark { --mark-size: clamp(15px, 1rem, 24px); }
+.judge__score {
+  flex: 0 1 auto;
+  max-width: 45%;
+  color: var(--ink);
+  font-size: var(--text-lg);
+  font-weight: 700;
+  font-variant-numeric: tabular-nums;
+  line-height: 1.2;
+  text-align: end;
+}
+.judge__chev {
+  flex: none;
+  width: 1rem;
+  height: 1rem;
+  color: var(--ink-3);
+  transition: transform var(--dur-2) var(--ease);
+}
+.judge__head[aria-expanded="true"] .judge__chev { transform: rotate(180deg); }
+
+.judges .judge__short {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+  line-clamp: 3;
+  overflow: hidden;
+  margin: 0;
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  white-space: normal;
+}
+/* A full panel keeps to two lines each, so it is still one card. */
+.judges__list:has(> :nth-child(4)) .judge__short { -webkit-line-clamp: 2; line-clamp: 2; }
+.judge__feedback {
+  user-select: text;
+  -webkit-user-select: text;
+}
+/* Its lists are the feedback's own, not ones within the list of judges. */
+.judge__feedback > ul { list-style-type: disc; }
+.judge__scores {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(100%, 14rem), 1fr));
+  gap: var(--s1) var(--s5);
+  margin: var(--s3) 0 0;
+  font-size: var(--text-sm);
+}
+.judge__scores > div {
+  display: flex;
+  align-items: baseline;
+  justify-content: space-between;
+  gap: var(--s3);
+  min-width: 0;
+}
+.judge__scores dt { min-width: 0; color: var(--ink-2); }
+.judge__scores dd {
+  flex: 0 1 auto;
+  max-width: 50%;
+  margin: 0;
+  color: var(--ink);
+  font-weight: 650;
+  font-variant-numeric: tabular-nums;
+  text-align: end;
+}
+/* Narrow for the text size: a long score takes its own line under the name
+   rather than squeezing it to a few letters. */
+@container judges (max-width: 15rem) {
+  .judge__head { flex-wrap: wrap; }
+  .judge__who { flex: 1 1 100%; }
+  .judge__score { flex: 1; max-width: none; text-align: start; }
+}
+
+/* In the goal's sheet the rows sit on the sheet itself. */
+.judges--full {
+  margin-block: 0 var(--s4);
+  padding: 0;
+  background: none;
+  border: 0;
+  border-radius: 0;
+}
+.judges--full .judge:last-child { padding-bottom: 0; }
+.goal-details .sheet__body .judge__feedback p { white-space: normal; margin-bottom: 0; }
+.goal-details .sheet__body .judge__feedback > * + p { margin-top: 0.7em; }

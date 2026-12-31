@@ -8,6 +8,8 @@
 // nothing has not proved the change right, and passing checks are not a
 // review. The phone only words them; it decides nothing.
 
+import { BILLING_REASON, CHECKS_NOT_RUNNING } from "./githubBilling";
+import { NO_HOSTED_MACHINE, checksNotRun, runningChecks } from "./githubChecks";
 import { useHost } from "./context";
 import type {
   ApprovalNeed, EvidenceKind, FindingDisposition, FindingVerdict, PrReview, PrSummary, ReviewFinding, ReviewRulesUsed, SensitiveArea, Task,
@@ -129,7 +131,7 @@ export const unchecked = (f: ReviewFinding): boolean => !f.verdict && !setAside(
 export const findingWhere = (f: ReviewFinding): string | null => (f.path ? `${f.path}${f.line ? `:${f.line}` : ""}` : null);
 
 /** The pull request's checks on GitHub, as its summary counts them. */
-export type ChecksCount = Pick<PrSummary, "passed" | "failed" | "pending">;
+export type ChecksCount = Pick<PrSummary, "passed" | "failed" | "pending" | "billing_blocked" | "runner_unavailable">;
 
 export type FactTone = "ok" | "warn" | "stop" | "neutral" | "accent";
 export interface Fact {
@@ -198,17 +200,37 @@ function foundSentences(findings: ReviewFinding[]): string[] {
   });
 }
 
+function unavailableChecksDetails(checks: ChecksCount): string {
+  const details = [`${checksNotRun(checks.runner_unavailable ?? 0)}. ${NO_HOSTED_MACHINE}`];
+  const running = runningChecks(checks);
+  if (checks.billing_blocked) details.push(billingDetails(checks.failed));
+  else {
+    if (checks.failed) details.push(`${cap(counted(checks.failed, "other check"))} failed.`);
+    if (running) details.push(`${cap(counted(running, "other check"))} ${running === 1 ? "is" : "are"} still running.`);
+  }
+  return details.join(" ");
+}
+
 function checksFact(checks: ChecksCount | null): Fact {
   if (!checks) return { word: "Unknown", tone: "neutral", text: "Its checks on GitHub haven’t been read yet." };
-  if (checks.failed) return { word: checks.failed === 1 ? "One failed" : `${cap(numberWord(checks.failed))} failed`, tone: "stop", text: `${cap(counted(checks.failed, "check"))} on GitHub ${checks.failed === 1 ? "has" : "have"} failed.` };
+  if (checks.failed) return { word: checks.failed === 1 ? "One failed" : `${cap(numberWord(checks.failed))} failed`, tone: "stop", text: checks.runner_unavailable ? unavailableChecksDetails(checks) : `${cap(counted(checks.failed, "check"))} on GitHub ${checks.failed === 1 ? "has" : "have"} failed.` };
+  if (checks.runner_unavailable) return { word: "Didn’t run", tone: "warn", text: unavailableChecksDetails(checks) };
+  if (checks.billing_blocked) return { word: "Not running", tone: "warn", text: "After fixing billing, choose Re-run failed jobs in GitHub Actions." };
   if (checks.pending) return { word: "Running", tone: "accent", text: "Its checks on GitHub are still running." };
   if (checks.passed) return { word: "Passed", tone: "ok", text: checks.passed === 1 ? "Its one check on GitHub passed." : checks.passed === 2 ? "Both of its checks on GitHub passed." : `All ${numberWord(checks.passed)} of its checks on GitHub passed.` };
   return { word: "None", tone: "neutral", text: "It has no checks on GitHub." };
 }
 
+/** The pause isn't a failed check. Keep any separate failure explicit. */
+export function billingDetails(failed: number): string {
+  return failed ? `${BILLING_REASON} ${cap(counted(failed, "other check"))} failed.` : BILLING_REASON;
+}
+
 /** What the checks sentence in the headline says, with the corrections when there are some. */
 function checksSentence(checks: ChecksCount | null, corrected: boolean): string | null {
   const lead = corrected ? "The corrections were reviewed" : null;
+  if (checks?.runner_unavailable) return `${lead ? `${lead}. ` : ""}${unavailableChecksDetails(checks)}`;
+  if (checks?.billing_blocked) return `${lead ? `${lead}. ` : ""}${CHECKS_NOT_RUNNING}. ${billingDetails(checks.failed)}`;
   if (!checks || (!checks.failed && !checks.pending && !checks.passed)) return lead && `${lead}.`;
   if (checks.failed) {
     const failed = `${counted(checks.failed, "check")} on the pull request ${checks.failed === 1 ? "has" : "have"} failed`;
@@ -268,7 +290,8 @@ export function reviewResult({ review, approval, head, checks, state, sensitiveR
 
   const headline: string[] = [];
   if (!done) {
-    headline.push(reviewing ? "A review of this change is under way." : "No review of this change has been recorded.");
+    headline.push(reviewing ? "A review of this change is under way."
+      : rounds ? "A review of this change was started, but it doesn’t count toward merging." : "No review of this change has been recorded.");
   } else {
     if (!sure.length && !waiting) {
       headline.push(asideCount
@@ -293,7 +316,8 @@ export function reviewResult({ review, approval, head, checks, state, sensitiveR
       ? { word: "Under way", tone: "accent", text: `Reviewing commit ${shortCommit(reviewing)}${rounds >= 1 ? `, after ${counted(rounds, "round")} so far` : ""}.` }
       : done
         ? { word: "Done", tone: "ok", text: `Reviewed up to commit ${shortCommit(reviewed!)}. That took ${counted(rounds || 1, "round")} of at most ${numberWord(most)}.${unreviewed ? " Newer commits haven’t been reviewed." : ""}` }
-        : { word: "Not yet", tone: "neutral", text: "No review of it has been recorded." };
+        : rounds ? { word: "Doesn’t count", tone: "neutral", text: "A reviewer started on it, but what it wrote doesn’t count toward merging." }
+          : { word: "Not yet", tone: "neutral", text: "No review of it has been recorded." };
 
   const approvalFact: Fact = !open
     ? { word: state === "merged" ? "Merged" : "Closed", tone: "neutral", text: state === "merged" ? "It has merged." : "It was closed without merging." }
@@ -327,7 +351,7 @@ export function taskReviewInput(task: Task, pr?: PrSummary | null, sensitiveRoun
     review: github.review ?? null,
     approval: github.approval ?? null,
     head: summary?.head ?? null,
-    checks: summary ? { passed: summary.passed, failed: summary.failed, pending: summary.pending } : null,
+    checks: summary,
     state: summary?.state ?? "open",
     sensitiveRounds,
   };

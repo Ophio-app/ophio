@@ -19,15 +19,18 @@ the ways the person answers:
   live preview to open and draw on, and adds it to the project's previews in
   Control if it isn't there. Everything a run starts stops when it ends, the
   page's server too, so the agent gives **start**, the one command line that
-  starts that server from the project's folder. When the person opens the
-  preview and nothing answers, Ophio shows them that command, and if they
-  tap Start server, it runs it in a terminal titled "Preview: *label*" in the
-  project's folder (reused while it stays open, closed from Control like any
-  other), waits up to a minute for the page to answer, then opens it. Only a
-  device that may open terminals as well as run tasks can start it; another
-  is shown the command to run itself. The command is refused if it holds a
-  key or token the run was given, a control character or more than 1000
-  characters. The agent can also ask up to six **questions** about the page,
+  starts that server from the project's folder. The preview shows that command
+  beside **Open**. When the person taps Open and nothing answers, Ophio runs it
+  in a terminal titled "Preview: *label*" in the project's folder (reused while
+  the command still runs in it, closed from Control like any other), waits up to
+  a minute for the page to answer, then opens it. If the command ends before the
+  page answers, Ophio says so and names the terminal that shows why. A command
+  that a Chat held to what it may use could have given is asked about first (see
+  below). Only a device that may open terminals as well as run tasks can start
+  it; another is shown the command to run itself. The command is refused if it
+  holds a key or token the run was given, a control character or more than 1000
+  characters. An open preview stays open while the phone reconnects to the
+  computer, and when the page's server stops. The agent can also ask up to six **questions** about the page,
   each with up to eight options to choose from or none, for the person to
   answer beside it as they try it (see below).
 - **invite_person** offers a button to **capture** the computer's screen and
@@ -62,14 +65,14 @@ turn in a sandbox, and its tools keep to what the person gave it:
 
 - A page the agent serves inside the sandbox can't be reached from the
   computer itself, so while the turn lasts, its preview is opened through the
-  sandbox. Once the turn ends the server stops with it, and the preview's
-  **Start server** runs the command in a terminal on the computer, outside the
-  sandbox, as for any other preview. Because that command, and the project
-  files it runs, may be the sandboxed agent's work, the computer marks a
-  preview whose command such an agent gave, or that such an agent showed
-  again, and the phone says beside **Start server** that it will run with the
-  person's full access, outside the chat's limits. A preview from a computer
-  that didn't record this gets a warning too.
+  sandbox. Once the turn ends the server stops with it, and starting it again
+  runs the command in a terminal on the computer, outside the sandbox, as for
+  any other preview. Because that command, and the project files it runs, may
+  be the sandboxed agent's work, the computer marks a preview whose command
+  such an agent gave, or that such an agent showed again. For those, **Open**
+  doesn't start the server by itself: the phone offers **Start server** and says
+  beside it that the command will run with the person's full access, outside the
+  chat's limits. A preview from a computer that didn't record this asks too.
 - Filing an issue or starting a review goes to GitHub, so it needs the
   conversation's **Internet**.
 - What it plans for the project's Next up waits for the person to start it,
@@ -98,7 +101,9 @@ come to more than 10 GiB, finished tasks' folders go sooner, the longest
 finished first. A task that is running, waiting on the person or queued keeps
 its folder whatever its size. This includes a finished, failed or interrupted
 task with a continuation waiting in Next up, even while the queue is paused
-or waiting for permission to start. Deleting never follows a link or goes into a
+or waiting for permission to start. A task that a restart cut off keeps its
+folder until you continue it or mark how it ended; archived instead, it is kept
+like a finished one's, so you have two days to bring it back. Deleting never follows a link or goes into a
 drive mounted inside, and a folder whose task Ophio doesn't know is left an hour
 first. What the person was shown is kept in Chat and the capture inbox for a
 week after they last open it (see below); anything worth keeping belongs in
@@ -152,8 +157,8 @@ from (what the agent showed says so however far back its message is, and
 only the agent can mark a picture as shown). A picture can't be deleted once a
 message carries it; what the person sent stays with their message.
 
-What an agent made for the person to look at goes a week after they last
-open it: the pictures and videos it showed, the screenshots it took of the
+What a task's agent made for the person to look at goes a week after they last
+open it, except in a chat, as described below: the pictures and videos it showed, the screenshots it took of the
 computer and the pages it showed. The week counts from the latest of when it
 was made, when its task finished and when the phone last fetched it, which
 is whenever its picture shows in Chat or the capture inbox, or it is opened
@@ -162,6 +167,13 @@ showed it or the person last opened it. Once an hour Ophio forgets each
 picture, video and page whose week is up, and a picture's bytes go once
 nothing else has them. Chat still shows where it was, with a note that it was
 removed, and nothing to do over it.
+
+A picture or video shown in a chat, or by a task the chat started, is part of
+what was said there and stays while the chat does, whether or not it was ever
+opened. Its week starts when the chat is archived, like that of a file the
+person attached. **View previous messages** in the chat finds it again however
+much has been said since. Screenshots the agent only took for itself still go
+after their week.
 
 Tasks' capture inbox lists, for the project picked in Tasks, what agents
 showed in it, newest first, from every task however long ago it ended, with
@@ -355,6 +367,7 @@ loopback addresses (`127.0.0.1`, `[::1]`, `127.0.0.2`) are different previews;
 `localhost` is `127.0.0.1`. Each project still holds at most its usual
 number of previews.
 
-Finding previews works on Linux and macOS. Windows does not yet have an
-automatic discovery adapter, so add previews there by hand. Opening a preview
+Finding previews works on Linux and macOS. Windows can find them too, but we
+haven't tested that from start to finish there. If one doesn't appear, add it
+by hand. Opening a preview
 that was added by the person or an agent is separate from discovering it.

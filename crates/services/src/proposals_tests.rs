@@ -27,6 +27,7 @@ pub(super) fn outcome(work: Vec<NewWork>) -> RunOutcome {
         unknowns: vec![],
         usage: None,
         report: Some(RunReport {
+            question_options: Vec::new(),
             scheduled: None,
             status: ReportStatus::Done,
             questions: vec![],
@@ -175,6 +176,56 @@ async fn proposed_work_leads_the_report_and_survives_an_empty_outcome() {
 }
 
 #[tokio::test]
+async fn long_instructions_are_proposed_whole_and_too_long_ones_go_back_to_the_agent() {
+    let f = Fixture::new().await;
+    let project = f.project().await;
+    let (chat, run) = chat(&f, project).await;
+    let brief = format!("{}Then remove the old one.", "Copy one table. ".repeat(900));
+    let one = |brief: &str| {
+        propose(
+            vec![serde_json::json!({"title":"Move", "brief":brief})],
+            false,
+        )
+    };
+    suggest(&f, chat, run, one(&brief)).await.unwrap();
+    // Nothing is kept of a call that is refused: the agent writes it again.
+    let over = "x".repeat(crate::reported::MAX_BRIEF + 5);
+    let said = suggest(&f, chat, run, one(&over)).await.unwrap_err();
+    assert_eq!(said.code, ErrorCode::LimitExceeded);
+    assert!(
+        said.message.contains("20,005") && said.message.contains("20,000"),
+        "{}",
+        said.message
+    );
+    f.hub.finish_run(run, RunState::Completed, None).unwrap();
+    let kept = reported(&f, run);
+    assert_eq!(kept.len(), 1);
+    assert_eq!(kept[0].brief, brief);
+    // The task it becomes is given every word.
+    let origin = TaskOrigin {
+        chat,
+        run,
+        index: 0,
+        after: None,
+        auto: false,
+        reviewed: false,
+    };
+    let queue = TaskPlacement::Queue {
+        position: None,
+        authorization: QueueAuthorization::AskBeforeStart,
+    };
+    let made = CommandEnvelope::new(card(project, origin, &kept[0], queue));
+    let made = f.hub.submit(&Caller::local_owner(), made).await;
+    let Some(CommandResult::TaskCreated { task_id, .. }) = made.result else {
+        panic!("{made:?}")
+    };
+    type Prompt = (String, Option<Box<protocol::annotation::AnnotationBundle>>);
+    let prompt: Prompt = f.hub.read(|r| r.require("prompt", task_id)).unwrap();
+    assert_eq!(prompt.0, brief);
+    f.close().await;
+}
+
+#[tokio::test]
 async fn proposals_refuse_non_chats_invalid_tasks_and_excess_work() {
     let f = Fixture::new().await;
     let project = f.project().await;
@@ -281,6 +332,7 @@ async fn ordered_cards_wait_for_the_previous_task_and_phone_cannot_claim_auto_st
         chat,
         run,
         index,
+        after: None,
         auto: false,
         reviewed: false,
     };
@@ -347,6 +399,88 @@ async fn ordered_cards_wait_for_the_previous_task_and_phone_cannot_claim_auto_st
     let previous = items.items.iter().find(|i| i.task_id == first_id).unwrap();
     let follower = items.items.iter().find(|i| i.task_id == second_id).unwrap();
     assert_eq!(follower.depends_on, vec![previous.item_id]);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_person_can_chain_independent_suggestions_but_cannot_replace_a_prerequisite() {
+    let f = Fixture::new().await;
+    let project = f.project().await;
+    let (chat, run) = chat(&f, project).await;
+    let cards = vec![
+        work("First"),
+        work("Second"),
+        NewWork {
+            after: Some(1),
+            ..work("Third")
+        },
+    ];
+    f.hub
+        .finish_run(run, RunState::Completed, Some(outcome(cards.clone())))
+        .unwrap();
+    let owner = Caller::local_owner();
+    let queue = TaskPlacement::Queue {
+        position: None,
+        authorization: QueueAuthorization::AskBeforeStart,
+    };
+    let send = |index: u32, after, placement| {
+        let origin = TaskOrigin {
+            chat,
+            run,
+            index,
+            after,
+            auto: false,
+            reviewed: false,
+        };
+        f.hub.submit(
+            &owner,
+            CommandEnvelope::new(card(project, origin, &cards[index as usize], placement)),
+        )
+    };
+    assert_eq!(
+        send(1, Some(0), queue).await.error.unwrap().code,
+        ErrorCode::Conflict
+    );
+    for (index, after, placement) in [
+        (0, 1, queue),
+        (1, 1, queue),
+        (1, 0, TaskPlacement::StartNow),
+        (
+            1,
+            0,
+            TaskPlacement::Queue {
+                position: Some(0),
+                authorization: QueueAuthorization::AskBeforeStart,
+            },
+        ),
+        (2, 0, queue),
+    ] {
+        assert_eq!(
+            send(index, Some(after), placement)
+                .await
+                .error
+                .unwrap()
+                .code,
+            ErrorCode::InvalidRequest
+        );
+    }
+    let mut previous = None;
+    for (index, after) in [(0, None), (1, Some(0)), (2, None)] {
+        let receipt = send(index, after, queue).await;
+        let Some(CommandResult::TaskCreated {
+            task_id,
+            queue_item_id: Some(item),
+        }) = receipt.result
+        else {
+            panic!("{receipt:?}");
+        };
+        let task: Task = f.hub.read(|r| r.require("task", task_id)).unwrap();
+        assert_eq!(task.origin.unwrap().after, after);
+        let q: QueueView = f.hub.read(|r| r.require("queue", project)).unwrap();
+        let queued = q.items.iter().find(|i| i.item_id == item).unwrap();
+        assert_eq!(queued.depends_on, previous.as_slice());
+        previous = Some(item);
+    }
     f.close().await;
 }
 
@@ -530,14 +664,14 @@ async fn automatic_work_waits_when_the_person_has_not_allowed_it() {
             assert_eq!(receipt.error, None, "{reason}: {receipt:?}");
         }
         let (chat, run) = chat(&f, project).await;
-        if reason != "paused" {
+        if reason == "paused" {
             let q: QueueView = f.hub.read(|r| r.require("queue", project)).unwrap();
             let receipt = f
                 .hub
                 .submit(
                     &owner,
                     edit(
-                        Command::QueueResume {
+                        Command::QueuePause {
                             project_id: project,
                         },
                         q.revision,
@@ -1001,6 +1135,7 @@ async fn cross_project_proposals_wait_for_each_prior_step() {
             chat,
             run: turn,
             index: index as u32,
+            after: None,
             auto: false,
             reviewed,
         };
@@ -1109,6 +1244,7 @@ async fn a_cross_project_step_cannot_start_now_while_its_predecessor_is_running(
         chat,
         run: first_run,
         index: 1,
+        after: None,
         auto: false,
         reviewed: true,
     };
@@ -1451,6 +1587,7 @@ async fn a_failed_step_prunes_its_successor_in_another_project() {
                 chat: proposal_chat,
                 run: first_run,
                 index: 1,
+                after: None,
                 auto: false,
                 reviewed: true,
             };
@@ -1593,6 +1730,7 @@ async fn a_failed_step_lets_go_of_the_rest_of_its_set_in_next_up() {
         chat,
         run,
         index,
+        after: None,
         auto: false,
         reviewed: false,
     };
@@ -1654,6 +1792,11 @@ async fn a_failed_step_lets_go_of_the_rest_of_its_set_in_next_up() {
 
 #[tokio::test]
 async fn a_step_the_person_took_out_lets_go_of_what_follows_it() {
+    check_removed_step(true).await;
+    check_removed_step(false).await;
+}
+
+async fn check_removed_step(order_from_agent: bool) {
     let f = Fixture::new().await;
     let project = f.project().await;
     let (chat, run) = chat(&f, project).await;
@@ -1667,7 +1810,7 @@ async fn a_step_the_person_took_out_lets_go_of_what_follows_it() {
                 serde_json::json!("Second"),
                 serde_json::json!("Third"),
             ],
-            true,
+            order_from_agent,
         ),
     )
     .await
@@ -1682,6 +1825,11 @@ async fn a_step_the_person_took_out_lets_go_of_what_follows_it() {
             chat,
             run,
             index: index as u32,
+            after: if order_from_agent {
+                None
+            } else {
+                (index as u32).checked_sub(1)
+            },
             auto: false,
             reviewed: false,
         };
@@ -1863,6 +2011,7 @@ async fn scheduled_proposal_bridge_handles_work_and_ask_and_refuses_ordinary_tas
             chat: task,
             run,
             index: 0,
+            after: None,
             auto: false,
             reviewed: false,
         };
@@ -1956,6 +2105,7 @@ async fn converting_a_scheduled_source_cannot_make_its_proposals_automatic_or_ba
         chat: task_id,
         run: run_id,
         index: 0,
+        after: None,
         auto: true,
         reviewed: false,
     };
@@ -1986,6 +2136,21 @@ async fn converting_a_scheduled_source_cannot_make_its_proposals_automatic_or_ba
     assert_eq!(
         refused.error.unwrap().message,
         crate::work_card_binding::SCHEDULED_TAP
+    );
+    let manual_order = TaskOrigin {
+        after: Some(0),
+        ..origin.clone()
+    };
+    let refused = f
+        .hub
+        .submit(
+            &owner,
+            CommandEnvelope::new(card(project, manual_order, &independent, queue())),
+        )
+        .await;
+    assert_eq!(
+        refused.error.unwrap().message,
+        crate::work_card_binding::SCHEDULED_BATCH
     );
     let ordered_origin = TaskOrigin {
         index: 1,
@@ -2067,5 +2232,276 @@ async fn a_proposal_names_its_project_and_hears_when_this_computer_has_none_by_t
     );
     assert!(cards[1].refused.is_some());
     assert_eq!((changes(2), &cards[2].refused), (None, &None));
+    f.close().await;
+}
+
+/// Run `run` says `said`, the last thing its turn wrote, and ends.
+async fn turn_says(f: &Fixture, run: RunId, said: &str) {
+    let mut result = outcome(vec![]);
+    result.summary = Some(said.into());
+    result.report = None;
+    for event in [
+        ports::HarnessEvent::Results { outcome: result },
+        ports::HarnessEvent::ParentEnded {
+            exit: ports::RunExit::Completed,
+        },
+    ] {
+        f.hub.harness_event(run, event).await.unwrap();
+    }
+}
+
+fn block(report: serde_json::Value) -> String {
+    format!("Looked at it.\n\n```ophio-outcome\n{report}\n```")
+}
+
+/// An agent carries on by itself after its turn. What it asked and suggested
+/// stays on its card while helpers work and until it says something newer,
+/// and a suggestion never changes its place: a tap starts it by that.
+#[tokio::test]
+async fn what_an_agent_asked_and_suggested_stays_while_it_carries_on() {
+    let f = Fixture::new().await;
+    let project = f.project().await;
+    let (chat, run) = chat(&f, project).await;
+    suggest(
+        &f,
+        chat,
+        run,
+        propose(
+            vec![
+                serde_json::json!({"title":"First", "brief":"One"}),
+                serde_json::json!({"title":"Second", "brief":"Two"}),
+            ],
+            true,
+        ),
+    )
+    .await
+    .unwrap();
+    let helper = |state| ports::HarnessEvent::Child {
+        lifetime: Some(protocol::model::ChildLifetime::InProcess),
+        native_ref: "helper".into(),
+        label: "Helper".into(),
+        state,
+    };
+    for event in [ports::HarnessEvent::TurnStarted, helper(ChildState::Active)] {
+        f.hub.harness_event(run, event).await.unwrap();
+    }
+    let asks = block(serde_json::json!({
+        "status": "needs_you", "questions": ["Keep the old page?"], "new_work": ["Third"],
+    }));
+    turn_says(&f, run, &asks).await;
+    let report = |f: &Fixture| -> RunReport {
+        let run: Run = f.hub.read(|r| r.require("run", run)).unwrap();
+        run.outcome.unwrap().report.unwrap()
+    };
+    let titles =
+        |r: &RunReport| -> Vec<String> { (r.new_work.iter()).map(|w| w.title.clone()).collect() };
+    let first = report(&f);
+    assert_eq!(titles(&first), ["First", "Second", "Third"]);
+    assert_eq!(first.questions, ["Keep the old page?"]);
+
+    // Its helper works on, and it answers with nothing new to report.
+    let mut working = outcome(vec![]);
+    working.report = None;
+    for event in [
+        ports::HarnessEvent::Results { outcome: working },
+        helper(ChildState::Completed),
+        ports::HarnessEvent::LateTurnStarted,
+    ] {
+        f.hub.harness_event(run, event).await.unwrap();
+        assert_eq!(report(&f), first);
+    }
+    turn_says(&f, run, "The helper found nothing.").await;
+    assert_eq!(report(&f), first);
+
+    // What it reports next stands, and its suggestions follow.
+    f.hub
+        .harness_event(run, ports::HarnessEvent::LateTurnStarted)
+        .await
+        .unwrap();
+    let done = block(serde_json::json!({
+        "status": "done", "new_work": ["Fourth", " second "],
+    }));
+    turn_says(&f, run, &done).await;
+    let last = report(&f);
+    assert_eq!(last.status, ReportStatus::Done);
+    assert!(last.questions.is_empty());
+    assert_eq!(titles(&last), ["First", "Second", "Third", "Fourth"]);
+    assert_eq!(last.new_work[..3], first.new_work);
+
+    // Its process ends, and nothing of this is kept beside the run.
+    f.hub
+        .harness_event(
+            run,
+            ports::HarnessEvent::Exited {
+                exit: ports::RunExit::Completed,
+                outcome: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert_eq!(report(&f), last);
+    assert_eq!(
+        f.hub
+            .read(|r| crate::reported::earlier_work(r, run))
+            .unwrap(),
+        0
+    );
+    f.close().await;
+}
+
+/// The person writes while helpers of the reply still run, and the same agent
+/// takes it. What it suggested before keeps its place and isn't started; what
+/// it suggests in answer follows, and starts by itself only where the agent
+/// was told so.
+#[tokio::test]
+async fn suggestions_of_a_turn_the_person_joined_follow_the_earlier_ones() {
+    for allowed in [false, true] {
+        let f = Fixture::new().await;
+        let project = f.project().await;
+        let (chat, run) = chat(&f, project).await;
+        while !f.hub.inner.runs.lock().await.contains_key(&run) {
+            tokio::time::sleep(Duration::from_millis(5)).await;
+        }
+        f.harness
+            .controls
+            .resumable
+            .store(true, std::sync::atomic::Ordering::SeqCst);
+        suggest(
+            &f,
+            chat,
+            run,
+            propose(vec![serde_json::json!("First")], false),
+        )
+        .await
+        .unwrap();
+        for event in [
+            ports::HarnessEvent::TurnStarted,
+            ports::HarnessEvent::Child {
+                lifetime: Some(protocol::model::ChildLifetime::InProcess),
+                native_ref: "helper".into(),
+                label: "Helper".into(),
+                state: ChildState::Active,
+            },
+        ] {
+            f.hub.harness_event(run, event).await.unwrap();
+        }
+        let second = serde_json::json!({"status": "done", "new_work": ["Second"]});
+        turn_says(&f, run, &block(second)).await;
+        if allowed {
+            let limits = AutoStart {
+                per_reply: 4,
+                at_once: 4,
+            };
+            let command = Command::SetAutoStart {
+                project_id: project,
+                auto_start: Some(limits),
+            };
+            let receipt = (f.hub)
+                .submit(&Caller::local_owner(), CommandEnvelope::new(command))
+                .await;
+            assert_eq!(receipt.error, None, "{receipt:?}");
+        }
+
+        let message = CommandEnvelope::new(Command::SendMessage {
+            task_id: chat,
+            text: "Go on".into(),
+            bundle: None,
+            delivery: protocol::command::MessageDelivery::NextTurn,
+            harness: None,
+            model: None,
+            effort: None,
+        });
+        let message_ref = ports::MessageRef(message.command_id);
+        let receipt = f.hub.submit(&Caller::local_owner(), message).await;
+        assert_eq!(receipt.error, None, "{receipt:?}");
+        tokio::time::timeout(Duration::from_secs(10), async {
+            while f
+                .harness
+                .controls
+                .resumed
+                .load(std::sync::atomic::Ordering::SeqCst)
+                == 0
+            {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await
+        .expect("the message goes to the agent");
+        f.hub
+            .harness_event(run, ports::HarnessEvent::TurnResumed { message_ref })
+            .await
+            .unwrap();
+        let said = suggest(
+            &f,
+            chat,
+            run,
+            propose(vec![serde_json::json!("Third")], false),
+        )
+        .await
+        .unwrap();
+        assert_eq!(said.contains("may start by itself"), allowed, "{said}");
+        turn_says(&f, run, "Suggested one more.").await;
+        let titles: Vec<String> = (reported(&f, run).into_iter()).map(|w| w.title).collect();
+        assert_eq!(titles, ["First", "Second", "Third"]);
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let started = auto_started(&f, run).await;
+        let started: Vec<_> = (started.iter())
+            .map(|t| (t.title.as_str(), t.origin.as_ref().unwrap().index))
+            .collect();
+        assert_eq!(started, if allowed { vec![("Third", 2)] } else { vec![] });
+        f.close().await;
+    }
+}
+
+/// Suggestions of a later turn follow those of the one before it, in their
+/// own order, and only they may start by themselves.
+#[tokio::test]
+async fn later_suggestions_follow_earlier_ones_in_their_own_order() {
+    let f = Fixture::new().await;
+    let project = f.project().await;
+    let (_, run) = chat(&f, project).await;
+    let after = |title: &str, after: u32| NewWork {
+        after: Some(after),
+        ..work(title)
+    };
+    let mut result = Some(outcome(vec![
+        work("One"),
+        after("Two", 0),
+        work("Said"),
+        work("four"),
+    ]));
+    let told = f
+        .hub
+        .write(|tx| {
+            let before = outcome(vec![work("One"), after("Two", 0)]).report;
+            crate::reported::remember(tx, run, before.as_ref())?;
+            tx.put(
+                crate::proposals::PROPOSED,
+                run,
+                &vec![work("TWO"), after("Three", 0), after("Four", 1)],
+            )?;
+            tx.put(
+                crate::proposals::PROPOSED_ALONE,
+                run,
+                &vec![true, true, false],
+            )?;
+            crate::proposals::merge(tx, run, &mut result)
+        })
+        .unwrap();
+    let cards = result.unwrap().report.unwrap().new_work;
+    assert_eq!(
+        (cards.iter())
+            .map(|w| (w.title.as_str(), w.after))
+            .collect::<Vec<_>>(),
+        [
+            ("One", None),
+            ("Two", Some(0)),
+            ("Three", Some(1)),
+            ("Four", Some(2)),
+            ("Said", None),
+        ]
+    );
+    // "Two" was suggested before: that card is what starts it.
+    assert_eq!(told, [false, false, true, false]);
     f.close().await;
 }

@@ -122,7 +122,7 @@ export function blockerFor(code: ContributionCode | string, f: Facts): Blocker {
     case "freshness_unknown":
       return {
         heading: "Check it again",
-        body: `Your check that this came from Clankerhub is more than 5 minutes old, or this phone’s clock and ${f.computer}’s disagree. ${nothing(f)}`,
+        body: `Your check that this came from Clankerhub no longer counts, or this phone’s clock and ${f.computer}’s disagree. ${nothing(f)}`,
         primary: { label: "Check again", remedy: "check" },
         tone: "warn",
       };

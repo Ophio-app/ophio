@@ -40,18 +40,30 @@ it("keeps one default agent for new work, and says when it isn't ready", async (
   render(<LaunchDefaults />, { wrapper });
   await advance(100);
   const group = within(screen.getByRole("radiogroup", { name: "Default agent" }));
-  expect(group.getByRole("radio", { name: /First ready agent/ }).getAttribute("aria-checked")).toBe("true");
+  expect(group.getByRole("radio", { name: /First available agent/ }).getAttribute("aria-checked")).toBe("true");
   // Each option carries a mark, not only a tint, so the chosen one is plain.
   expect(group.getAllByRole("radio").every((r) => r.querySelector(".row__radio"))).toBe(true);
   fireEvent.click(group.getByRole("radio", { name: /^Codex/ }));
   expect(prefs.get().defaultAgent).toBe("codex");
   expect(JSON.parse(localStorage.getItem("prefs")!)).toMatchObject({ defaultAgent: "codex" });
   expect(resolveAgent({ ...projects(1000)[0]!, default_harness: null }, harnesses, null)?.harness).toBe("codex");
-  expect(screen.queryByText(/isn’t ready on/)).toBeNull();
+  expect(screen.queryByText(/new work there/i)).toBeNull();
   // A default saved on another computer stays chosen where it can't run, and says so.
   act(() => prefs.set(p => ({ ...p, defaultAgent: "pi" })));
   expect(group.getByRole("radio", { name: /^Pi/ }).getAttribute("aria-checked")).toBe("true");
-  expect(screen.getByText(/Pi isn’t ready on .*, so new work there starts with the first ready agent\./)).toBeTruthy();
+  expect(screen.getByText(/Pi can’t start work on .*, so new work there goes to the first agent that can\./)).toBeTruthy();
+});
+it("doesn't say a signed-out default is passed over when new work still goes to it", async () => {
+  render(<LaunchDefaults />, { wrapper });
+  await advance(100);
+  act(() => prefs.set(p => ({ ...p, defaultAgent: "codex" })));
+  const account = (state: "signed_out" | "unknown") => act(() => app.session.state.set(s => ({ ...s,
+    harnesses: s.harnesses.map(h => h.kind === "codex" ? { ...h, account: { state } as typeof h.account } : h) })));
+  account("signed_out");
+  expect(screen.getByText(/^Codex is signed out on .*\. New work there still goes to it\.$/)).toBeTruthy();
+  expect(resolveAgent({ ...projects(1000)[0]!, default_harness: null }, app.session.state.get().harnesses, null)?.harness).toBe("codex");
+  account("unknown");
+  expect(screen.getByText(/^Codex may not be signed in on .*\. New work there still goes to it\.$/)).toBeTruthy();
 });
 it("offers independent persistent defaults and preserves task overrides", () => {
   render(<LaunchDefaults />, { wrapper });

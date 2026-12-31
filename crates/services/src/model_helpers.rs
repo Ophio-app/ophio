@@ -207,6 +207,35 @@ impl CompanionHub {
         Ok(())
     }
 
+    /// Run `id`'s turn is ending while its process goes on. Its helpers stop
+    /// with the turn; what it may start is kept for a message that resumes it.
+    pub(crate) fn rest_model_helpers(&self, id: RunId) {
+        let Some(scope) = self.inner.model_helpers.lock().unwrap().get(&id).cloned() else {
+            return;
+        };
+        let rested = Arc::new(ParentHelpers {
+            task: scope.task,
+            harness: scope.harness,
+            sandboxed: scope.sandboxed,
+            parent_policy: scope.parent_policy,
+            cwd: scope.cwd.clone(),
+            choices: scope.choices.clone(),
+            unavailable: scope.unavailable.clone(),
+            runs: HelperRunSet::new(id, scope.choices.clone()),
+        });
+        (self.inner.resting_helpers.lock().unwrap()).insert(id, rested);
+    }
+
+    /// Run `id` works again: it may start the helpers it could before.
+    pub(crate) fn resume_model_helpers(&self, id: RunId) {
+        let Some(scope) = self.inner.resting_helpers.lock().unwrap().remove(&id) else {
+            return;
+        };
+        (self.inner.model_helpers.lock().unwrap())
+            .entry(id)
+            .or_insert(scope);
+    }
+
     pub(crate) async fn run_model_helper(
         &self,
         id: RunId,
@@ -406,6 +435,7 @@ impl CompanionHub {
             },
             cwd,
             prompt: PromptInput {
+                feedback: None,
                 text: format!(
                     "{instruction} Never ask for approval, start tools outside this run, or expose credentials. Put your complete answer in your final reply.\n\n{prompt}",
                     instruction = if edit.is_some() {
@@ -415,6 +445,7 @@ impl CompanionHub {
                     }
                 ),
                 images: Vec::new(),
+                media: vec![],
             },
             model: Some(choice.model.clone()),
             effort: choice.effort.clone(),

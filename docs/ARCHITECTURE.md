@@ -91,8 +91,8 @@ adapter containment is complete. Starting a new session or moving a local shell
 command into the background does not escape a Linux cgroup. Unknown helper
 lifetimes (including the helpers Codex currently reports) are never inferred
 ended. A run with unconfirmed cleanup at startup, a helper still active or of
-unknown state, or only an unconfirmed process group to go on keeps the review,
-and so does every Task. Without a restart, an adapter's confirmed exit settles
+unknown state, or only an unconfirmed process group to go on keeps the review.
+Without a restart, an adapter's confirmed exit settles
 local helpers by the same rule only with complete containment and no outcome
 entries still active or unknown. The reply is an ordinary
 `resume_task` with the person's new words and no mode change. As soon as the
@@ -121,6 +121,34 @@ such as a systemd unit started with `systemd-run --user`, may still be running
 it either. So the phone says only that the agent and what it started have
 stopped, and the carry-on turn tells the agent that its last reply was cut off
 and that anything it started outside the session may still be running.
+
+A task cut off by a restart is settled the same way at the next start, on the
+same proof: `nothing_running` is set on its run, its recorded helpers are
+settled, and the project's writer is let go. A task already stuck from before
+is settled at the first start that can prove it. The task stays
+`reconciliation_required`, since its result is unknown and it is not finished.
+One `ReconciliationRequired` item says the restart cut it off, that its work so
+far is saved, and what Continue does; an older item asking how the run went is
+answered by it, and a restart never raises it twice. Continue is the ordinary
+`resume_task`, or `queue_continuation` while something else holds the project,
+and only the person's own command carries a task on: an agent's or Ophio's is
+refused. A message written to the task does the same. The next turn resumes the
+native session and is told first that a restart cut the last one off, and to
+check what is already done before going on. A read-only question asked beside a
+task, cut off the same way, is asked again as a question and never as work. A
+task whose agent was seen to end with an unknown result, or that may still have
+something running, keeps the review.
+
+Freeing the writer does not start what waited behind the task. While work in a
+project stands cut off, Next up starts no Work item by itself there, because an
+item approved to start by itself was approved to follow finished work and not
+files left half changed. The person can still start any of them, and an item
+that waits for a go-ahead can be given one. A continuation goes to the front of
+Next up. Continuing the task, marking how it ended, or archiving it lets the
+rest go on. A cut-off task that hasn't been continued also keeps its scratch
+folder, however old it is and however full the disk; it may hold the only copy
+of its work, and archiving it keeps the folder for as long as a finished
+task's.
 
 Streamed reply text is not a replayable live event. Masked deltas reach the
 phone immediately and stay in separate per-message buffers within each run.
@@ -165,6 +193,27 @@ it does not recover text already lost by an older version or text an agent never
 sent, nor does it guarantee how much an abruptly killed native agent saved in
 its own session.
 
+A Chat reply can end while helpers it started still work. Claude Code keeps its
+process for them, so a message sent meanwhile goes to that process at once and
+the same run works again: the adapter reports `TurnResumed`, and the run's next
+end is a second `run_ended` on its timeline. The computer advertises
+`chat_reply_beside_helpers_v1` for this. The message is admitted and stored
+first, exactly like one held for the next turn, and who sent it and what they
+may do are checked again as it is handed over. It stays held, as before, where
+the running process can't serve it: the message changes the agent, model, effort
+or mode, the run is read-only, a report back or a computer-use task, the agent
+is about to exit, or the agent is Codex or Antigravity. A message marked as
+handed over is never given to another run; if Ophio stops before the agent
+confirms it, its delivery is unknown and nothing is sent again.
+
+A person's message that joins a run this way answers everything the run asked
+before it: the questions and things left in its report, and the questions beside
+pages it showed. `Run::answered_by` is the message's place on the timeline, and
+only what comes after it can still wait for the person. Work it suggested keeps
+its position. A message from another agent settles nothing. The phone keeps what
+was answered or skipped by run and `answered_by` together, or by the run alone
+where the field is absent.
+
 Helper answers waiting for delivery are separate from admitted messages. Stop
 removes those queued answers and outstanding consultations in its admission
 transaction; each helper's original answer stays in that helper's task. A delivery
@@ -185,8 +234,8 @@ domain     pure state machines: task/run lifecycle, approvals, leases,
 ports      traits: HarnessAdapter, DesktopBackend, TerminalHost,
            SpeechEngine, LibraryFs, MediaEncoder, Clock
    ↑
-store      SQLite (WAL, synchronous=FULL): journal, projections, command
-           dedupe, devices, artifacts
+store      SQLite (WAL, one flush shared by waiting writers): journal,
+           projections, command dedupe, devices, artifacts
 services   admission, dispatch, control arbitration, library, transfers,
            notifications, readiness
    ↑
@@ -292,18 +341,128 @@ signature cannot be replayed on another TLS session or connection kind.
 | transfer | resumable upload/download chunks |
 | speech | PCM audio up, revisable transcript segments down |
 
+### Loading fast (`fast_load_v1`)
+
+A phone often reaches its computer through a relay, where each round trip costs
+a tenth of a second or more. A companion that advertises `fast_load_v1` lets a
+control connection do the same work in fewer trips and bytes. Each part is
+optional to both sides, and nothing here changes what the signature covers.
+
+- **Hello with the upgrade.** The phone puts its `hello` in the WebSocket
+  request (`x-ophio-hello`) and the companion answers with the `challenge` in
+  its response (`x-ophio-challenge`), both base64url JSON. Without the answer
+  header, an older companion's case, the phone sends `hello` as a frame. A
+  header that isn't a sound `hello` fails as that frame would.
+- **Opening frames.** The phone may send its first queries and its `subscribe`
+  directly behind `authenticate`. It does so only when the challenge names the
+  boot it last talked to, which is known to understand them, and never sends a
+  command that way. The companion reads none of them before the signature and
+  the device's grants have been checked. When it refuses the sign-in it says
+  so, then discards what is still arriving, up to 512 KiB and three seconds,
+  because closing on unread bytes can lose the refusal.
+- **`resume`.** Instead of a whole snapshot the phone names the boot and the
+  journal position it kept. Tasks and runs that haven't changed since come back
+  as ids only. The companion keeps, in memory and since it started, the
+  sequence at which each task and run last changed. Everything comes whole
+  when the boot differs, when the sequence is one this process can't vouch
+  for, and when the device's grants have changed since it started. A record
+  written without an event, or read differently from how it was last sent, is
+  sent whole as well. The phone replaces its lists with the answer, so a task
+  that is gone is simply not named. Library roots come without the paths in
+  their `only` lists, whose presence is all the phone uses.
+- **Brief steps.** `timeline_brief` and `subscribe { brief }` leave out a
+  step's `detail` past 512 bytes and give its size in `detail_bytes`;
+  `timeline_details` reads the whole steps when a person opens them. A brief
+  subscriber's replay also carries each task and run at its first and latest
+  record only. Full copies of the ones in between were the bulk of it. A brief
+  subscriber that falls behind is caught up with another such replay and
+  another `caught_up`, rather than being closed.
+- **Deflate.** With `hello { deflate }`, a `query_result` or `event` of 1 KiB
+  or more may arrive as a binary frame: a tag byte (1), then raw deflate. Each
+  message is compressed alone. The text inside keeps the frame limit, and the
+  phone stops inflating at that limit. No other frame is ever compressed.
+
+**Reading back through a conversation (`timeline_messages_v1`).** A long goal
+has thousands of steps to a few hundred messages, so paging its whole timeline
+to find an earlier picture is hopeless. `timeline_messages` answers only what
+was said and shown: messages, what became of each one sent, what the agent
+showed and how each run ended. One answer looks through at most 1,000 items and
+carries the same 768 KiB as any page. `next` says where to go on from, even when
+an answer found nothing; without it the conversation starts there. A phone
+reads older computers through ordinary pages instead and leaves the steps out.
+
+On a control connection commands run one at a time, in order. Queries run
+beside them, up to eight at once, so a slow one holds up nothing else. A query
+waits for the commands sent before it, so a phone reads its own writes; it may
+also see a command sent after it. It waits as well for a `snapshot` or `resume`
+sent before it to be read, so it is never older than those lists. Answers come in the order they are ready, and
+one over 32 KiB waits until the smaller ones have gone. Receipts, pongs and
+grant changes go before all of them.
+
+**What the page asks first.** The page decides this before a connection exists
+and hands it to the link, which sends it with the sign-in when the computer
+answers in the boot it was made for. Otherwise the page sends the same
+requests, or a whole snapshot, itself.
+
+| The page holds | It asks for | It subscribes from |
+|---|---|---|
+| everything up to a position, for under 20 s | nothing more | that position, in the opening |
+| the same, for longer | `resume` from there, to update the lists in one step while the replay arrives | that position, in the opening |
+| a saved view with a position | `resume` from there | the head of the answer |
+| a view without a position | `snapshot` | the head of the answer |
+
+Its place in the journal moves only with a whole answer or with the replay, so
+a `resume` shown early skips no event, and applying the replay over it changes
+nothing back: the replay isn't shown in part before it reaches the head the
+lists already show, and if the connection goes before that, the part that came
+is dropped and asked for again. If the page no longer holds something a `resume` calls the
+same, it asks for a whole snapshot.
+
+The brief newest page of each chat on screen follows in the opening. The
+companion reads nothing asked for after the lists until it has read the lists,
+so such a page is never older than the answer the page subscribes from. One asked for before that
+answer's request is read again. Other chats show what was kept and read their
+newest page when opened. Once nothing else is being asked for, the page also
+reads the few chats most likely to be opened next, one at a time.
+
+**The saved view.** The app opens on what the phone kept, before anything
+native or on the network answers. The view is saved in parts (lists, tasks,
+runs, recent chats) when the app is idle and at once when it is hidden, only
+the parts that changed, and within a size limit that drops the oldest first. An
+index written last names the parts it belongs with. The boot and journal
+position are saved only when the view holds everything up to that position, and
+are ignored when a part comes from another write. Capability features are kept
+so a screen can be laid out; grants, leases, approvals and pending actions
+never are.
+
+After a network change a phone opens a new control connection before the old one
+closes. A preview's streams belong to the connection that opened them, so the
+old one closing, however late, ends only its own.
+
 The phone pings on the control connection every 15 s and the companion answers
 each ping at once. The companion closes a control connection that has said
 nothing for 30 s. The phone treats a computer that has sent nothing for 45 s as
 unreachable, even while the connection still looks open (a computer that is
 asleep or frozen). It counts bytes rather than whole messages, so a large
 message arriving slowly keeps a working link, and it keeps counting while the
-phone itself sleeps, so on waking it finds such a computer within seconds.
-It then shows the computer as
-offline and reconnects with backoff, starting near 4 s and doubling to at most
-30 s. Until the computer answers again, a retry that times out is the same
-silence, so the phone keeps saying the computer is unreachable and when it was
-last heard.
+phone itself sleeps.
+
+That silence is only the last resort. When the app comes back to the front, or
+the phone changes networks, the link is asked for a check (`link_check`): it
+sends one ping of its own and, when no sign of life comes within four round
+trips (one to three seconds), makes another connection beside the quiet one.
+The old one is given up only once the new one has signed in, or four seconds
+after the ping when none could be made. A phone may therefore hold two control
+connections for a moment, and what belongs to the phone (its previews, its
+place in a session) outlives either of them.
+
+The phone tries its computer's addresses beside each other. The one that worked
+last starts, another joins every 150 ms or as soon as one fails, and the first
+to prove it holds the pinned certificate is used. Each has four seconds. A
+connection that had lasted ten seconds is made again at once when it ends;
+after that the phone waits longer each time, up to 30 s. Until the computer
+answers again, a retry that times out is the same silence, so the phone keeps
+saying the computer is unreachable and when it was last heard.
 
 ## Journal
 
@@ -314,6 +473,37 @@ position was compacted away, or an event after it is too large for one frame,
 the server sends `journal_gap` and the client reloads a snapshot and shows the
 gap. Streaming agent text is sent as
 non-durable `live` events and superseded by the journaled final message.
+
+A sequence only ever rises, and the numbers a client sees have holes: an event
+its grants don't cover, or one a brief replay passed over, is left out without
+a word. A client stores the last sequence it applied and must not take a hole
+for a loss. Only `journal_gap` means one.
+
+A write returns to whoever asked for it once it is on disk, and nobody else
+waits for that. The store lets go of its one connection after the commit has
+been appended to the log, tells subscribers, and only then waits for the disk;
+writers waiting together share one flush. A phone can therefore hear of a
+change a moment before it is durable. If the power fails in that moment the
+change may be gone, and the sequence is given out again; the new boot epoch
+makes the phone load everything afresh rather than carry on from its last
+sequence. If the disk refuses a flush, the log is copied into the database and
+flushed there before anything more is written, and a write that still can't be
+kept is reported as failed. The log is copied back every 10 s or so while there
+are writes, on a connection of its own.
+
+So nobody gives up their own copy of something because of an event alone. A
+command's receipt says it is kept, and comes only after its own flush. A repeat
+of the command and `command_status` say the same, so they wait for everything
+written before them. A phone keeps a message it isn't sure of until one of them
+answers, even with the message already in its transcript. A command that
+everyone can see but the disk refused is still admitted: it is tried again
+until it is kept, and only then answered and started.
+
+A record that hasn't changed is not journaled again. A step of a run used to
+repeat the whole run and its task, which made most of the journal. A task whose
+time of last activity is all that moved is journaled at most every 30 s, so
+`updated_at` is right to within that while its run works, and exact when
+anything else about it changes.
 
 The phone shows a replay in one step. It holds what arrives between its
 subscribe and `caught_up` and applies it together, so after time away a
@@ -333,8 +523,21 @@ The conversation screen retains its pages until it unmounts. In-flight history
 queries retain their timeline too, so even a large burst of events arriving
 before an initial query's answer cannot be lost to trimming or eviction.
 These readers are local to the session and are never saved in the offline cache.
-`node client/scripts/replay-benchmark.mjs` measures projection-only replay on
-the local Node runtime; item-visit regressions run with the client tests.
+A replay copies each changed task, run, approval, attention or command table
+once, on its first write. The rest of the synchronous batch can update that
+private copy, never a published table or a shared row. Between batches, task
+lists are grouped by project and sorted only when requested. Live text does
+not invalidate these lists. On the computer, routine blocker and alert reads
+select unresolved records; a history page stops decoding at its byte budget
+and leaves the next item for the next page.
+
+`node client/scripts/replay-benchmark.mjs` measures timeline replay, mixed
+reconnect events and the task lists read during streaming on the local Node
+runtime. It reports the median of nine runs after three warm-ups, plus counts
+of retained results. Use the same script and Node version on both revisions.
+These measurements exclude rendering, network time and device performance.
+The client tests compare replay to individual updates and count visits to
+records so the checks do not depend on the speed of the test machine.
 
 A snapshot fits one frame however long the history. It carries everything
 live (unfinished tasks and their runs, pending approvals, Next up and whatever
@@ -516,6 +719,111 @@ sweep removes a conversation's copies and records a week after it is archived,
 and the originals unless another conversation's file, a message picture, an
 agent's shown item or a waiting request still uses them. See
 [chat-files.md](chat-files.md).
+
+### An open preview and its connection
+
+An open preview outlives the control connection it was opened through
+(`client/src-tauri/src/preview/follow.rs`). When that connection ends, the phone
+moves the preview to the app's next one, and a request the page makes meanwhile
+waits up to 12 seconds for it. A request that had already begun fails, as it
+would on any network. The computer checks the phone's permission for every
+stream, on every connection. The phone asks every five seconds whether the
+preview still opens: a page whose own server has stopped stays, and says so. The
+preview closes when the computer refuses the phone for 12 seconds, when the
+phone is unpaired or the preview or computer is removed, when the app locks, and
+after five minutes without use.
+
+### Files a private preview offers
+
+A preview's address works only inside the app and only with its HttpOnly
+cookie, so the phone's own download manager can't fetch from it. The Android
+app fetches the file itself, from its own relay on 127.0.0.1 with the page's
+cookie, and streams it into Downloads (`PreviewFetch`, `PreviewDownloads`).
+It follows redirects only within the preview, and saves at most 1 GB.
+
+Only the page can read a `blob:` or `data:` file. A document-start script in
+the preview's exact origin and main frame hands those over in 192 KiB pieces
+(`PreviewPageFiles`), and keeps a clicked link's file when the page withdraws
+its address straight away. The script also passes on a click on a
+`download` link, because WebView drops one the server refuses without saying
+so. What the page says can only name and fill the file it was asked for.
+
+One touch starts at most one download. Anything the page starts by itself
+asks first, and only one download runs at a time. While a file the page made
+is being saved, up to three more it makes wait, each asked about in turn.
+Closing the preview asks before it stops a download, and a stopped one leaves
+nothing behind.
+
+WebView reports a download's address but not the form that was posted to get
+it, so the app remembers which addresses were posted to and refuses those
+rather than fetch something else. When the computer drops a response that
+gave no length, the relay ends its own with an error, so a cut-off file never
+looks complete.
+
+### Recorded feedback
+
+[Record video](recorded-feedback.md) requires `recorded_feedback_v1`, tasks
+and transfers grants, and a native recording provider. Only the packaged
+Android app provides one. Its own confirmation starts `PixelCopy` on one
+foreground `Window`, never a device capture. The private preview has no
+Tauri bridge. A separate non-focusable window holds the timer and Stop.
+One microphone stream supplies AAC for playback and mono 16 kHz PCM for
+speech. Transcription sends the recorded PCM over the authenticated speech
+connection without opening the microphone again or retaining a second copy.
+Temporary recordings have opaque process-local handles, not filesystem paths.
+
+The phone samples up to 24 JPEGs from the same frames used for encoding,
+prioritizing taps and visual changes. It reads and declares at most four parts
+ahead, and streams pictures and any WAV through one transfer connection. Each
+part has its own offset, digest and receipt. `feedback_part` asks the host to
+accept another part; the last uses ordinary `upload`. The server accepts at
+most 25 parts per connection. Only reviewed `send_message` and `resume_task`
+requests can include `AnnotationBundle.feedback`. The host checks ownership,
+timing, sizes and model support. The model's `input_modalities` reflect what
+both the installed tool and the model accept. Audio requires explicit support;
+ordinary annotation speech is never promoted to native audio. The model gets
+timed images, an optional transcript and, where supported, native audio. The
+movie itself arrives after the message, as a file.
+
+A file attached to a message, or sent with `ask_agent`, is given to a model
+that reports it takes that kind of file. `services::media::identify` goes by
+the content, not the name, and the copy gets the matching extension, because
+Codex reads only the extension. `PromptInput.media` then carries each sound and
+video to the adapter, which asks the running model's `input_modalities` what
+to do with it. No code names a model, so a new one needs no change here.
+
+- **Codex** sends MP3, M4A, WAV, Ogg and WebM sound as `localAudio`, up to
+  40 MB a message. Its protocol has no video input, so a model that lists
+  `video` is told to watch with `video_view`, OpenAI's viewer, which takes MP4
+  and WebM and uploads the file to OpenAI. `catalog::watchable` drops `video`
+  from the list when the installed Codex doesn't offer the viewer. Outside Work
+  runs the viewer is the only connected app Ophio leaves on, though one the
+  person turned on by name in their own Codex settings stays on too.
+  Sandboxed, managed and computer-use runs don't get the viewer.
+- **Antigravity** sends an `audio` block once `agy` reports
+  `promptCapabilities.audio`; it doesn't yet. Its protocol has no video block.
+- **Claude Code** reports neither.
+
+A model that takes neither still has the file's name and path. One that could
+have taken it, but wasn't able to here, is told so and asked to say so.
+A new agent program needs its adapter to read `media` once.
+
+Admission binds the declared movie transfer to that exact task and annotation
+revision and reserves its attachment quota. The prompt can go out immediately
+with a computer-chosen path. The movie, up to 90 MB and five minutes, uses a
+separate resumable upload after message acceptance. Only the sender can supply
+the bytes. Its verified receipt and artifact link are committed together, then
+the normal attachment code makes a read-only copy. A repeated Finish can repair
+placement. Cancellation, failure or abandonment releases the reservation.
+While review stays open a retry reuses the same message ID if its outcome is
+unknown. After acceptance, `retry_feedback_video` looks up the original
+recording, checks sender, size and digest, then returns the current upload
+or its completed receipt. Only a failed or cancelled upload gets a fresh
+transfer and quota reservation, keeping the same path and artifact. An
+unconfirmed publication still requires review. Closing the review or losing
+the Android process does not create a durable recording draft.
+
+### Conversation continuation
 
 Continuation admission preserves the last native session and its original mode
 in the durable run intent. If a launch fails before reporting a native session,

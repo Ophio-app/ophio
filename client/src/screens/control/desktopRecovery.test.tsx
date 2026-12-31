@@ -509,6 +509,9 @@ it("computer-use review renders plain actions without developer tool identifiers
   await advance(150);
   const actions = screen.getByText("What the agent can do").closest("section");
   expect(actions?.textContent).toContain("See the screen");
+  // Driving the apps on a desktop reaches files and commands, so it says so.
+  expect(actions?.textContent).toContain("Through the apps there, it can still run commands and change files, as you could.");
+  expect(actions?.textContent).not.toMatch(/can.t run|cannot run/);
   expect(document.body.textContent).not.toMatch(/observe_target|pointer_action|key_action|type_text|request_human/);
 });
 

@@ -100,8 +100,10 @@ async fn native_parent_delegates_seven_tools_child_identity_and_late_call_is_fen
         cwd: dir.path().into(),
         mode: protocol::model::TaskMode::Work,
         prompt: PromptInput {
+            feedback: None,
             text: "delegate-computer".into(),
             images: Vec::new(),
+            media: vec![],
         },
         model: None,
         effort: None,
@@ -131,6 +133,7 @@ async fn native_parent_delegates_seven_tools_child_identity_and_late_call_is_fen
             read_only: false,
             chat: false,
             check_names: vec![],
+            added: None,
         }),
         project_settings: false,
         env: Default::default(),

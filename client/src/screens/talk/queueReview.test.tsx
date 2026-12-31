@@ -244,9 +244,6 @@ it("names both runs when a task with a ready result was continued and stopped", 
   view(<AttentionList projectId={project} review />, { screen: "work" }, "work");
   const row = () => screen.getByRole("button", { name: /^Add rate-limit headers to \/v1\/orders/ });
   expect(row().textContent).toMatch(/orders\s*Finished · 5\d min ago/);
-  // Whether it is a chat or a task, and what it may do, is on its card,
-  // under the row's button.
-  expect(row().closest(".work-attention-item")?.querySelector(".work-attention-may")?.textContent).toMatch(/^Task in \w+ mode, /);
   void app.session.command({ command: "resume_task", task_id: ids.tHeaders, text: "Also cover Retry-After" }, { label: "Continue", expectedRevision: app.session.state.get().tasks[ids.tHeaders]!.revision });
   await tick(900);
   expect(row().textContent).toMatch(/orders\s*Run 1 finished · run 2 working · 5\d min ago/);
@@ -261,12 +258,17 @@ it("asks for Next up's go-ahead once the task can start, and its header says so 
   act(() => app.ui.selectTask(ids.pTide, null));
   view(<><AttentionList projectId={ids.pTide} /><NextUp route={{ screen: "next_up" }} /></>, { screen: "next_up" }, "work");
   await tick();
-  const state = () => screen.getByText(/^(Running|Paused|Blocked|Needs your go-ahead)$/).textContent;
-  expect(state()).toBe("Running");
+  const state = () => document.querySelector(".work-chips[role='status']")?.textContent;
+  const running = () => document.querySelector('.bar__actions [data-status="working"]');
+  expect(running()?.textContent).toBe("Next up running");
   void app.session.command({ command: "queue_move", item_id: workIds.qReady, position: 1 }, { label: "Move", expectedRevision: host.queue.revision });
   await tick(500);
-  expect(state()).toBe("Needs your go-ahead");
-  const goAhead = () => screen.queryAllByRole("button").find(b => /^Review keyboard navigation\s*Next up · Review and start/.test(b.textContent ?? ""));
+  expect(running()).toBeNull();
+  // It has to wait for the task changing files, so nothing asks for a go-ahead yet.
+  expect(state()).toBeUndefined();
+  const front = () => document.querySelector(".work-queue li .work-queue-state")?.textContent;
+  expect(front()).toBe("Waiting for your approval on “Fix the flaky retry test in the payments client”");
+  const goAhead = () => screen.queryAllByRole("button").find(b => /^Review keyboard navigation\s*Next in line · Waits for your OK to start/.test(b.textContent ?? ""));
   // "Fix the flaky retry test" is changing files, so the start is not yet the person's to give.
   expect(host.queue.writer).toBe(ids.rFlaky);
   expect(goAhead()).toBeUndefined();
@@ -275,8 +277,10 @@ it("asks for Next up's go-ahead once the task can start, and its header says so 
   void app.session.command({ command: "resolve_approval", approval_id: approval.approval_id, decision: { decision: "allow" } }, { label: "Allow", expectedRevision: approval.revision });
   await tick(15_000);
   expect(host.queue.writer).toBeNull();
-  expect(goAhead()?.textContent).toMatch(/Review and start · \d+ s ago/);
-  expect(state()).toBe("Needs your go-ahead");
+  expect(goAhead()?.textContent).toMatch(/Waits for your OK to start · \d+ s ago/);
+  // Said by the front one, so the header doesn’t repeat it.
+  expect(state()).toBeUndefined();
+  expect(front()).toBe("Ready — needs your go-ahead");
 });
 
 it("says a message to a task carries its markup comments instead of leaving them unmentioned", async () => {

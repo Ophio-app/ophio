@@ -10,7 +10,7 @@ import type { AnnotationBundle, Command, ContinueOutside, ConversationAccess, Ha
 import { reportedDefaultModelId } from "./catalog";
 import { createTaskCommand } from "./intent";
 import type { SendRequest } from "./send";
-import { taskRowBadge } from "./TaskBar";
+import { helpersBadge, taskRowBadge } from "./TaskBar";
 
 /** Whether the computer can hold a conversation and carry it into Work. */
 export const CONVERSATIONS_FEATURE = "conversations_v1";
@@ -30,12 +30,18 @@ function conversationAtRest(t: Task, reason: string | null): boolean {
 }
 
 /** How a conversation stands, where that's worth a word: nothing between
- * messages, Replying… while a reply is under way, and otherwise what went
+ * messages unless helpers it started still work, Replying… while a reply is under way, and otherwise what went
  * wrong or what it waits for. */
 export function conversationBadge(t: Task, run: Run | undefined, queue: QueueView | undefined, reason: string | null): { label: string; tone: Tone } | null {
-  if (conversationAtRest(t, reason)) return null;
+  if (conversationAtRest(t, reason)) return t.state === "archived" ? null : helpersBadge(t, run);
   if (!reason && (t.state === "accepted" || t.state === "dispatching" || t.state === "working")) return { label: "Replying…", tone: "accent" };
   return taskRowBadge(t, run, queue, reason);
+}
+
+/** Only bare, routine progress repeats the live icon. Never match a prefix
+ * of an agent's activity, an explanation, or the text of a message. */
+export function routineActivity(text: string): boolean {
+  return text === "Working" || text === "Starting" || text === "Running" || text === "Replying…";
 }
 
 /** A conversation starts at once, in Ask, with the person's first message,

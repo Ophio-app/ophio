@@ -254,6 +254,7 @@ export function useControl(
   // only voice control ends it.
   const voice = ours && !!hold && (hold.leaseId === null || hold.leaseId === lease.lease_id);
   const mine = ours && !voice;
+  useEffect(() => visible && ours ? session.holdOpen() : undefined, [visible, ours, session]);
   useKeepAwake(platform, visible && online && mine);
   const isFresh =
     picture.current.connected &&

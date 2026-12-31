@@ -1,8 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// The chat a task came from, one tap back to it: on the task's heading and
-// on its receipt. Plain words once the chat is gone.
+// The chat a task came from, one tap back to it: a small mark on the task's
+// heading, its name in ⋯ and on its receipt. Plain words once the chat is gone.
 
+import { MessageSquareReply } from "lucide-react";
 import { useApp } from "../../app/context";
 import type { Task } from "../../protocol/types";
 import { fromChatLine, useFromChat } from "./fromChat";
@@ -19,6 +20,21 @@ export function FromChatLink({ task, className, short = false }: { task: Task; c
     <button type="button" className={className} onClick={() => ui.openTask(projectId, chatId)}
       aria-label={`${fromChatLine(title)}. Open the chat`}>
       <span className={`${className}-text`}>{short ? "From chat" : fromChatLine(title)}</span>
+    </button>
+  );
+}
+
+/** The way back to its chat as one mark, for a heading; nothing once the
+ * chat is gone. */
+export function FromChatMark({ task, className }: { task: Task; className: string }) {
+  const { ui } = useApp();
+  const from = useFromChat(task);
+  if (!from?.title || !from.projectId) return null;
+  const { chatId, title, projectId } = from;
+  return (
+    <button type="button" className={className} onClick={() => ui.openTask(projectId, chatId)}
+      aria-label={`${fromChatLine(title)}. Open the chat`}>
+      <MessageSquareReply aria-hidden strokeWidth={2.1} />
     </button>
   );
 }

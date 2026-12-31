@@ -1,0 +1,93 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* A question the agent asks: what it is about, the question itself, what the
+   agent would do, and the answers to tap. */
+.ask {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s4);
+}
+.ask__question {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  gap: var(--s2);
+  overflow-wrap: anywhere;
+}
+.ask__question + .ask__question {
+  padding-top: var(--s4);
+  border-top: 1px solid var(--line);
+}
+.ask__context,
+.ask__advice {
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+}
+.ask__ask {
+  display: flex;
+  gap: var(--s2);
+  font-weight: 600;
+  line-height: var(--leading-tight);
+}
+/* More than one thing left for the person keeps a line each. */
+.ask__lines {
+  display: grid;
+  gap: var(--s2);
+  min-width: 0;
+}
+.ask__number { flex: none; color: var(--ink-2); }
+.ask__advice {
+  display: flex;
+  gap: var(--s2);
+}
+.ask__advice svg {
+  flex: none;
+  width: 1em;
+  height: 1em;
+  margin-top: 0.15em;
+  color: var(--ink-3);
+}
+.ask__answers {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  margin-top: var(--s1);
+}
+.ask__answers .btn { min-width: 4.5rem; }
+.ask__answers--stacked { flex-direction: column; }
+.ask__answers--stacked .btn {
+  justify-content: flex-start;
+  /* Room for an answer that takes a few lines, still a pill on one. */
+  padding-block: var(--s2);
+  border-radius: calc(var(--target) / 2);
+  text-align: start;
+}
+.ask__pick {
+  margin-inline-start: 0.4em;
+  font-size: var(--text-xs);
+  font-weight: 500;
+  opacity: 0.8;
+}
+.ask__pick::before { content: "· "; }
+.ask__own {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr) auto;
+  gap: var(--s2);
+  align-items: end;
+}
+.ask__sent {
+  display: flex;
+  gap: var(--s2);
+  font-weight: 600;
+  overflow-wrap: anywhere;
+}
+.ask__sent:focus { outline: none; }
+.ask__sent svg {
+  flex: none;
+  width: 1.2em;
+  height: 1.2em;
+  margin-top: 0.1em;
+  color: var(--ok);
+}
+.ask__error {
+  color: var(--error-text);
+  font-size: var(--text-sm);
+}

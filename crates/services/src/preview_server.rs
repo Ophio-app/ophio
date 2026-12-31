@@ -5,7 +5,12 @@
 use crate::{CompanionHub, api::Caller, error, unsupported};
 use ports::TerminalEvent;
 use protocol::{model::*, terminal::TerminalState, *};
-use std::{collections::HashSet, path::PathBuf, sync::Arc, time::Duration};
+use std::{
+    collections::HashSet,
+    path::PathBuf,
+    sync::{Arc, Weak},
+    time::Duration,
+};
 use tokio::time::Instant;
 
 /// How long a started server has to answer.
@@ -16,11 +21,21 @@ const ASKED_EVERY: Duration = Duration::from_millis(500);
 const PROMPTED: Duration = Duration::from_secs(5);
 /// Quiet this long after it has shown something, a shell is taken to wait.
 const SETTLED: Duration = Duration::from_millis(300);
+/// Nothing left running in its terminal this long, a server started there
+/// earlier has stopped.
+const ENDED: Duration = Duration::from_secs(3);
+/// The same for a command only just typed: one such as `docker compose up -d`
+/// hands its server on and ends before the page answers.
+const HANDED_ON: Duration = Duration::from_secs(15);
+
+/// The terminal one preview's server was started in, and whether the request
+/// that started it is still waiting for its page.
+pub type Slot = Arc<tokio::sync::Mutex<Option<(TerminalId, Weak<()>)>>>;
 
 impl CompanionHub {
     /// Starts the preview's server with its command in a terminal in the
-    /// project's folder, unless the terminal it was started in before is
-    /// still open, and waits for the page to answer.
+    /// project's folder, unless the terminal it was started in before still
+    /// runs it, and waits for the page to answer.
     pub(crate) async fn start_preview_server(
         &self,
         caller: &Caller,
@@ -86,34 +101,44 @@ impl CompanionHub {
                 Arc::strong_count(slot) > 1
                     || slot
                         .try_lock()
-                        .is_ok_and(|id| id.is_some_and(|id| running.contains(&id)))
+                        .is_ok_and(|held| held.as_ref().is_some_and(|(id, _)| running.contains(id)))
             });
             servers.entry(p.preview_id).or_default().clone()
         };
-        let id = {
+        // Held while this request waits for a server it started, so that one
+        // sharing it waits as long, rather than starting it a second time.
+        let mut waiting: Option<Arc<()>> = None;
+        // The terminal the server runs in, and whether its command was only
+        // just typed, by this request or one still waiting. `ended` is one whose command is over: that server is started
+        // again in a new shell, as the old one may be in another folder or
+        // hold a line half typed.
+        let mut shell = async |ended: Option<TerminalId>| {
             let mut recorded = slot.lock().await;
-            let open = match *recorded {
-                Some(id) => (terminal.info(id).await)
-                    .is_some_and(|t| t.state == TerminalState::Running)
-                    .then_some(id),
-                None => None,
-            };
-            match open {
-                Some(id) => id,
-                None => {
-                    let id = self
-                        .open_project_shell(caller, command, p.project_id, &title)
-                        .await?;
-                    *recorded = Some(id);
-                    if let Err(e) = Self::type_line(terminal.as_ref(), id, start).await {
-                        *recorded = None;
-                        let _ = terminal.close(id).await;
-                        return Err(e);
-                    }
-                    id
+            if let Some((id, starter)) = &*recorded
+                && let id = *id
+                && (terminal.info(id).await).is_some_and(|t| t.state == TerminalState::Running)
+            {
+                // Another request may have replaced the one that ended.
+                if ended != Some(id) {
+                    return Ok((id, starter.strong_count() > 0));
                 }
+                let _ = terminal.close(id).await;
             }
+            *recorded = None;
+            let id = self
+                .open_project_shell(caller, command, p.project_id, &title)
+                .await?;
+            let starter = waiting.insert(Arc::new(()));
+            *recorded = Some((id, Arc::downgrade(starter)));
+            if let Err(e) = Self::type_line(terminal.as_ref(), id, start).await {
+                *recorded = None;
+                let _ = terminal.close(id).await;
+                return Err(e);
+            }
+            Ok((id, true))
         };
+        let (mut id, mut started) = shell(None).await?;
+        let mut idle: Option<Instant> = None;
         let until = Instant::now() + STARTING;
         loop {
             let answered = tokio::time::timeout(Duration::from_secs(5), checker.check(url)).await;
@@ -127,6 +152,27 @@ impl CompanionHub {
                     ErrorCode::TemporarilyUnavailable,
                     format!("The terminal “{title}” closed before {} answered", p.url),
                 ));
+            }
+            // A command that ends leaves its shell open, and a server started
+            // there earlier may have stopped since.
+            match terminal.has_running_children(id).await {
+                Ok(Some(false)) => {
+                    let over = if started { HANDED_ON } else { ENDED };
+                    if idle.get_or_insert_with(Instant::now).elapsed() >= over {
+                        if started {
+                            return Err(error(
+                                ErrorCode::TemporarilyUnavailable,
+                                format!(
+                                    "The command that starts {} ended before the page answered. The terminal “{title}” in Control shows why.",
+                                    p.label
+                                ),
+                            ));
+                        }
+                        (id, started) = shell(Some(id)).await?;
+                        idle = None;
+                    }
+                }
+                _ => idle = None,
             }
             if Instant::now() >= until {
                 return Err(error(

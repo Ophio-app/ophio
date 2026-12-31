@@ -3,6 +3,7 @@ import { PRODUCT_NAME } from "../../brand";
 import { useEffect, useRef, useState } from "react";
 import { Eye, Square } from "lucide-react";
 import { describeError, useApp, useHost, useLink } from "../../app/context";
+import { StatusMark } from "../../design/StatusMark";
 import { Age } from "../../design/Age";
 import { announce } from "../../design/Announcer";
 import { Button } from "../../design/Button";
@@ -90,8 +91,9 @@ export function OutsideRow({ row, refresh, onReview, observationFailed = false }
   const canStop = link.state === "online" && !!grants?.tasks && !!grants.terminal && !pending && !stale;
   return <article className="work-card work-stack" data-observed-id={row.observed_id}>
     <h3 className="work-card-title">{harnessLabel(row.harness)}{row.process_id !== null ? ` · ${row.process_id}` : " session record"}</h3>
-    <p>{ended ? "Process group ended" : row.running ? link.state === "online" && !stale ? "Running outside the app" : "Last observed running outside the app" : row.process_id !== null ? "Process no longer running" : "Running state not known"}</p>
-    <p className="work-caption">{project ? `Project: ${project.name}` : "No project match"} · Observed <Age at={row.observed_at} suffix=" ago" /></p>
+    <p className="work-caption"><span>{ended ? "Process group ended" : row.running ? link.state === "online" && !stale
+      ? <StatusMark kind="working" label="Running outside the app" /> : "Last observed running outside the app"
+      : row.process_id !== null ? "Process no longer running" : "Running state not known"}</span> · {project ? `Project: ${project.name}` : "No project match"} · Observed <Age at={row.observed_at} suffix=" ago" /></p>
     <dl className="agent-outside__metadata">
       <div><dt>Working directory</dt><dd className="mono">{row.cwd ?? "Not available"}</dd></div>
       {row.executable && <div><dt>Executable</dt><dd className="mono">{row.executable}</dd></div>}

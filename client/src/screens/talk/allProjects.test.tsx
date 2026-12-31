@@ -11,6 +11,7 @@ import { RouteProvider } from "../../shell/Screen";
 import { stopStore } from "../control/stops";
 import { appLock, unavailableLock } from "../../platform/lock";
 import type { Task } from "../../protocol/types";
+import { bringBack, resetSetAside, setAside } from "../work/setAside";
 import Talk from "./Talk";
 
 let app: App;
@@ -21,7 +22,7 @@ const archiveId = "0192f7a1-0000-7000-8000-00000000aaac";
 let otherProject: string;
 
 beforeEach(async () => {
-  localStorage.clear(); vi.useFakeTimers();
+  localStorage.clear(); resetSetAside(); vi.useFakeTimers();
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
   HTMLDialogElement.prototype.showModal = function () { this.open = true; };
@@ -57,22 +58,34 @@ it("defaults to all conversations once loaded and sorts their project names toge
   await view();
   expect(screen.getByRole("heading", { level: 1, name: "All projects" })).toBeTruthy();
   expect(rows().map(r => r.querySelector(".row__title")?.textContent)).toEqual(["Newest conversation", "Earlier conversation"]);
-  expect(rows().map(r => r.querySelector(".talk-conversation-project")?.textContent)).toEqual([
+  expect(rows().map(r => r.querySelector(".standing__where bdi")?.textContent)).toEqual([
     app.session.state.get().projects[otherProject]!.name, app.session.state.get().projects[ids.pTide]!.name,
   ]);
   expect(screen.queryByRole("button", { name: /Project to-dos/ })).toBeNull();
 });
 
-it("keeps All metadata to project and agent while preserving the full accessible name", async () => {
+it("says where each conversation stands, after its project in All, and not which model it uses", async () => {
+  const host = window.__sim!.host;
+  const task = host.tasks.find(t => t.task_id === otherId)!;
+  const run = { ...host.runs[0]!, run_id: "0192f7a1-0000-7000-8000-00000000aaad", task_id: otherId, state: "completed" as const, ended_at: 3000,
+    outcome: { summary: "The menu page is ready.", changed_files: [], checks: [], still_active: [], unknowns: [], usage: null,
+      report: { status: "needs_you" as const, questions: ["Shall I publish it tonight?", "Who should know?"], remaining: [], new_work: [] } } };
+  act(() => { host.emit({ type: "run_upserted", run }); host.emit({ type: "task_upserted", task: { ...task, current_run: run.run_id, revision: task.revision + 1 } }); });
   await view();
-  const row = rows()[0]!;
-  const line = row.querySelector(".talk-conversation-line")!;
-  expect(line.textContent).toBe(`${app.session.state.get().projects[otherProject]!.name}·Claude Code`);
-  expect(line.textContent).not.toContain("Opus");
-  expect(screen.getByRole("button", { name: /Newest conversation.*Claude Code.*Opus 5.5.*High/ })).toBeTruthy();
+  const name = app.session.state.get().projects[otherProject]!.name;
+  const line = () => rows()[0]!.querySelector(".row__subtitle")!;
+  expect(line().textContent).toBe(`Asks you ${name} · Shall I publish it tonight? and 1 more question`);
+  expect(line().querySelector('[data-status="question"]')).toBeTruthy();
+  expect(rows()[0]!.textContent).not.toMatch(/Claude|Opus/);
   act(() => app.ui.selectTalkProject(otherProject));
   await tick();
-  expect(rows()[0]!.querySelector(".row__subtitle")?.textContent).toBe("Claude Code · Opus 5.5 · High");
+  expect(line().textContent).toBe("Asks you Shall I publish it tonight? and 1 more question");
+  // Skipped, it no longer asks for anything.
+  act(() => setAside([run.run_id]));
+  expect(line().textContent).toBe("You skipped: Shall I publish it tonight?");
+  expect(line().querySelector('[data-status="question"]')).toBeNull();
+  act(() => bringBack([run.run_id]));
+  expect(line().querySelector('[data-status="question"]')).toBeTruthy();
 });
 
 it("opens the row's own project and returns to All at its prior scroll position", async () => {
@@ -190,10 +203,28 @@ it("asks for a project without Home and starts there without leaving All", async
   expect(screen.getByRole("heading", { name: "tidewater-api" })).toBeTruthy();
 });
 
+it("continues a new conversation in a newly created project without sending anything", async () => {
+  app.ui.set(s => ({ ...s, projectId: null, talkAll: true }));
+  app.session.state.set(s => ({ ...s, projects: Object.fromEntries(Object.entries(s.projects).filter(([,p]) => !p.home)) }));
+  const host = window.__sim!.host;
+  const count = host.tasks.length;
+  await view();
+  fireEvent.click(screen.getByRole("button", { name: /^New conversation/ }));
+  await tick();
+  fireEvent.click(screen.getByRole("button", { name: "New project" }));
+  fireEvent.change(screen.getByRole("textbox", { name: "Project name" }), { target: { value: "Planting" } });
+  fireEvent.click(screen.getByRole("button", { name: "Create project" }));
+  await tick(600);
+  const added = host.projects.find(p => p.name === "Planting")!;
+  expect(app.ui.get()).toMatchObject({ conversing: true, projectId: added.project_id, talkAll: true });
+  expect(screen.getByRole("heading", { name: "Planting" })).toBeTruthy();
+  expect(host.tasks).toHaveLength(count);
+});
+
 it("reads drafts in each conversation's own project", async () => {
   app.ui.saveDraft(otherProject, otherId, { text: "Keep this unsent" });
   await view();
-  expect(rows()[0]!.textContent).toContain("Draft");
+  expect(rows()[0]!.querySelector("[data-status='draft'] .visually-hidden")?.textContent).toBe("Draft");
   expect(rows()[1]!.textContent).not.toContain("Draft");
 });
 
@@ -202,7 +233,7 @@ it("marks only an opened conversation's unread reply read, not the whole All lis
   app.session.state.set(s => ({ ...s, attention: { ...s.attention, [item.attention_id]: item } }));
   const command = vi.spyOn(app.session, "command");
   await view();
-  expect(rows()[0]!.textContent).toContain("New reply");
+  expect(rows()[0]!.querySelector("[data-status='unread'] .visually-hidden")?.textContent).toBe("New reply");
   const read = () => command.mock.calls.filter(([c]) => c.command === "acknowledge_attention");
   expect(read()).toHaveLength(0);
   fireEvent.click(screen.getByRole("button", { name: /^Newest conversation/ }));

@@ -264,6 +264,10 @@ impl HarnessAdapter for FakeHarness {
             },
         }
     }
+    async fn start_live_run(&self, spec: RunSpec) -> Result<RunStarted, HarnessError> {
+        spec.require_live_route()?;
+        self.start_run(spec).await
+    }
     async fn start_run(&self, spec: RunSpec) -> Result<RunStarted, HarnessError> {
         self.specs.lock().expect("fake mutex").push(spec.clone());
         self.starts.fetch_add(1, Ordering::SeqCst);
@@ -312,6 +316,15 @@ pub struct FakeRunControl {
     pub delivery: Mutex<DeliveryState>,
     pub hold_message: AtomicBool,
     pub refuse_message: AtomicBool,
+    /// The agent takes a message after its reply ended while helpers run:
+    /// each is counted here, and in `texts` and `message_refs`. A test sends
+    /// the `TurnResumed` that follows itself.
+    pub resumable: AtomicBool,
+    pub resumed: AtomicU64,
+    pub refuse_resume: AtomicBool,
+    /// The write fails part-way, so it may have reached the agent.
+    pub break_resume: AtomicBool,
+    pub hold_resume: AtomicBool,
     pub message_entered: Semaphore,
     pub message_gate: Semaphore,
     pub hold_resolution: AtomicBool,
@@ -346,6 +359,11 @@ impl Default for FakeRunControl {
             delivery: Mutex::new(DeliveryState::NativeDelivered),
             hold_message: AtomicBool::new(false),
             refuse_message: AtomicBool::new(false),
+            resumable: AtomicBool::new(false),
+            resumed: AtomicU64::new(0),
+            refuse_resume: AtomicBool::new(false),
+            break_resume: AtomicBool::new(false),
+            hold_resume: AtomicBool::new(false),
             message_entered: Semaphore::new(0),
             message_gate: Semaphore::new(0),
             hold_resolution: AtomicBool::new(false),
@@ -422,6 +440,36 @@ impl RunControl for FakeRunControl {
             return Err(HarnessError::NotActive);
         }
         Ok(*self.delivery.lock().expect("fake mutex"))
+    }
+    fn can_resume_turn(&self) -> bool {
+        self.resumable.load(Ordering::SeqCst)
+    }
+    async fn resume_turn(
+        &self,
+        message_ref: MessageRef,
+        input: PromptInput,
+    ) -> Result<DeliveryState, HarnessError> {
+        self.resumed.fetch_add(1, Ordering::SeqCst);
+        if self.refuse_resume.load(Ordering::SeqCst) {
+            return Err(HarnessError::NotActive);
+        }
+        self.texts.lock().expect("fake mutex").push(input.text);
+        self.message_refs
+            .lock()
+            .expect("fake mutex")
+            .push(message_ref);
+        self.message_entered.add_permits(1);
+        if self.hold_resume.load(Ordering::SeqCst) {
+            self.message_gate
+                .acquire()
+                .await
+                .expect("message gate")
+                .forget();
+        }
+        if self.break_resume.load(Ordering::SeqCst) {
+            return Err(HarnessError::Protocol("Synthetic broken pipe".into()));
+        }
+        Ok(DeliveryState::HostAccepted)
     }
     async fn interrupt(&self) -> Result<(), HarnessError> {
         self.interrupts.fetch_add(1, Ordering::SeqCst);

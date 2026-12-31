@@ -1,12 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useApp, useHost } from "../../app/context";
 import { Age } from "../../design/Age";
-import { Pill } from "../../design/Chip";
+import { StatusMark } from "../../design/StatusMark";
 import { ListRow } from "../../design/ListRow";
 import { useNow } from "../../design/time";
 import type { OutsideConversation } from "../../protocol/types";
 import { isOutsideAgent, outsideSourceName, outsideTitle } from "./outside";
 import { useOutsidePreview } from "./useOutside";
+import "../work/standing.css";
 
 export function outsideRows(conversations: OutsideConversation[], projectId: string | null, since = -Infinity) {
   return conversations.filter(c => isOutsideAgent(c.harness) && c.last_activity >= since
@@ -25,12 +26,10 @@ export function OutsideRow({ conversation: c, showProject = false }: { conversat
   return <ListRow
     title={title}
     subtitle={<>
+      {c.status === "waiting_for_you" && <span className="standing standing--asks"><StatusMark kind="attention" label="Needs you" /> Waits for you on the computer</span>}
       {showProject && project && <><bdi>{project}</bdi> · </>}{outsideSourceName(c.source)} · {agent} · {elapsed >= day && elapsed < 2 * day ? "yesterday" : <Age at={c.last_activity} suffix=" ago" />}
-      <span className="outside-row__markers">
-        {c.busy && <Pill>Open on the computer</Pill>}
-        {c.status === "waiting_for_you" && <Pill>Waits for you on the computer</Pill>}
-      </span>
     </>}
+    trailing={c.busy && <StatusMark kind="desktop" label="Open on the computer" />}
     onClick={() => ui.push({ screen: "carry_on", harness: c.harness, nativeSession: c.native_session })}
   />;
 }

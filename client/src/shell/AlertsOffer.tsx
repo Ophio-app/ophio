@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { Bell, BellOff } from "lucide-react";
 import { useEffect, useState } from "react";
+import { PRODUCT_NAME } from "../brand";
 import { useApp, useHost } from "../app/context";
 import { ALERT_TYPES_FEATURE } from "../platform/alertTypes";
 import type { Task } from "../protocol/types";
@@ -51,20 +52,35 @@ function BellOffer({ projectId, task }: { projectId: string; task: Task }) {
   const offer = taskAlertsOffer(session);
   const context = useStore(offer, (s) => s);
   const bell = useTaskBell(task);
-  const [told, setTold] = useState(false);
+  const { permission, pending } = useNotificationAccess();
+  // Said as done only once the computer has it.
+  const [told, setTold] = useState<"asking" | "on" | null>(null);
+  const tell = () => {
+    setTold("asking");
+    offer.dismiss("bell");
+    void bell.set(true).then((ok) => setTold(ok ? "on" : null), () => setTold(null));
+  };
   const shown = active && bell.shown && !bell.on && context?.projectId === projectId && context.taskId === task.task_id;
   useEffect(() => {
     if (!shown) return;
     offer.shown("bell");
     announce(`Tell you when this ${bell.noun} is done? Choose Tell me or Not now.`);
   }, [offer, shown, bell.noun]);
-  if (active && told && bell.on) return <p className="alerts-offer" role="status">We’ll tell you when it’s done. The bell at the top turns this off.</p>;
+  if (active && told && bell.on) {
+    if (told === "asking" || pending) return <p className="alerts-offer" role="status">Turning this on…</p>;
+    // The task's bell is on, but this phone shows none of the app's alerts.
+    if (permission === "blocked" || permission === "promptable") return <div className="alerts-offer" role="status">
+      <p>This is on, but this phone isn’t showing {PRODUCT_NAME}’s alerts, so you won’t hear when it’s done.</p>
+      <div className="alerts-actions"><AlertPermissionAction /></div>
+    </div>;
+    return <p className="alerts-offer" role="status">We’ll tell you when it’s done. The ⋯ menu turns this off.</p>;
+  }
   if (!shown) return null;
   return <aside className="alerts-offer" aria-label="Task alerts">
     <p className="alerts-offer__title"><Bell aria-hidden /><span>Tell you when this {bell.noun} is done?</span></p>
     <p className="settings-meta">Finished work waits in the app unless you ask. What needs you still notifies you.</p>
     <div className="alerts-actions">
-      <Button size="sm" disabled={!bell.can} onClick={() => { setTold(true); offer.dismiss("bell"); void bell.set(true); }}>Tell me</Button>
+      <Button size="sm" disabled={!bell.can} onClick={tell}>Tell me</Button>
       <Button size="sm" variant="quiet" onClick={() => offer.dismiss("bell")}>Not now</Button>
     </div>
   </aside>;

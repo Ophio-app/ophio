@@ -14,6 +14,7 @@ import { useEffect, useLayoutEffect, useRef, useState } from "react";
 import { Button } from "../../design/Button";
 import { announce } from "../../design/Announcer";
 import { useBackLayer } from "../../design/back";
+import type { UrgentExcept } from "../../design/urgent";
 import type { ControlTarget, Task, TargetControlView } from "../../protocol/types";
 import { releaseHuman } from "./useControl";
 import { isTaskRunning, runningTasks } from "../../state/projection";
@@ -158,7 +159,7 @@ export function SafetyActions({
  * in the rail while the screen shows only that task's Stop. `displays`
  * leaves every display to a screen that shows each one's input; this
  * device's own control still keeps Leave control in the rail. */
-type Except = { targetId?: string; taskId?: string; keepDisplay?: boolean; displays?: boolean };
+type Except = UrgentExcept & { keepDisplay?: boolean; displays?: boolean };
 
 /** What the rail holds: each running task's Stop, and the displays whose
  * input someone or something holds or that need checking. */
@@ -173,7 +174,7 @@ export function useRail(except?: Except) {
   });
   const targets = useHost((s) => s.targets);
   const controls = useHost((s) => Object.values(s.control), shallowEqual);
-  const included = running.filter((t) => t.task_id !== except?.taskId && !(stops[t.task_id]?.phase === "not_running" && stops[t.task_id]?.runId === t.current_run));
+  const included = running.filter((t) => (except?.listsAllBut ? t.task_id === except.listsAllBut : t.task_id !== except?.taskId) && !(stops[t.task_id]?.phase === "not_running" && stops[t.task_id]?.runId === t.current_run));
   const excluded = running.find(t => t.task_id === except?.taskId);
   const views = controls.filter((v) => v.target_id !== except?.targetId && !except?.displays &&
     (!excluded || except?.keepDisplay || taskDisplayId(excluded, controls) !== v.target_id || included.some(t => taskDisplayId(t, controls) === v.target_id)) &&
@@ -246,7 +247,7 @@ export default function SafetyStrip({
   const leaveView = windowConfirmation ? activeHuman : human;
   const leaving = useLeaving(session, leaveView?.lease);
   const online = useLink().state === "online";
-  const stopped = useStopped(except?.taskId);
+  const stopped = useStopped(expanded, except?.taskId);
   const openTask = useOpenTask();
   const all = expanded;
   const shown = tasks.length > 0 || relevant.length > 0 || (windowConfirmation && !!leaveView) || (all && stopped.length > 0);
@@ -362,11 +363,14 @@ const STOPPED_MS = 10_000;
  * then shows that receipt briefly and lets it go. Unlike other safety
  * receipts, it outlasts the task and control changes the Stop itself causes. */
 type StoppedRow = { task: Task; outcome: string | null; until: number };
-function useStopped(except?: string): StoppedRow[] {
+function useStopped(expanded: boolean, except?: string): StoppedRow[] {
   const { session } = useApp();
-  const asked = useStore(session.commands, (all) => Object.values(all).filter((c) => c.body.command === "stop_task"), shallowEqual);
-  const [now, setNow] = useState(Date.now);
-  const rows = useHost((s) => Object.values(s.tasks).flatMap((task): StoppedRow[] => {
+  // Live Stop controls always update. Only the expanded rail shows historical
+  // receipts; don't walk every finished task per word while it's closed.
+  const asked = useStore(session.commands, (all) => expanded ? Object.values(all).filter((c) => c.body.command === "stop_task") : [], shallowEqual);
+  const [, tick] = useState(0);
+  const now = Date.now();
+  const rows = useHost((s) => !expanded || (!asked.length && !s.interventions.length) ? [] : Object.values(s.tasks).flatMap((task): StoppedRow[] => {
     if (task.task_id === except || isTaskRunning(s, task)) return [];
     const record = s.interventions.findLast((r) => r.taskId === task.task_id && r.receipt.kind === "stop_task");
     if (record && now - record.at < STOPPED_MS) return [{ task, outcome: record.receipt.summary, until: record.at + STOPPED_MS }];
@@ -379,7 +383,7 @@ function useStopped(except?: string): StoppedRow[] {
   const next = Math.min(...rows.map((row) => row.until));
   useEffect(() => {
     if (!Number.isFinite(next)) return;
-    const timer = setTimeout(() => setNow(Date.now()), Math.max(0, next - Date.now()));
+    const timer = setTimeout(() => tick(n => n + 1), Math.max(0, next - Date.now()));
     return () => clearTimeout(timer);
   }, [next]);
   return rows;

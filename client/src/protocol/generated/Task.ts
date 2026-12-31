@@ -19,6 +19,7 @@ import type { TaskId } from "./TaskId";
 import type { TaskKind } from "./TaskKind";
 import type { TaskMode } from "./TaskMode";
 import type { TaskOrigin } from "./TaskOrigin";
+import type { TaskProgress } from "./TaskProgress";
 import type { TaskReport } from "./TaskReport";
 import type { TaskReview } from "./TaskReview";
 import type { TaskState } from "./TaskState";
@@ -145,7 +146,7 @@ attention_count: number,
 /**
  * Most recent human-readable status line from the harness.
  */
-status_line: string | null, 
+status_line: string | null, progress?: TaskProgress, 
 /**
  * "Tell me when it's done": the task's finish, failure or reply alerts
  * on every phone, whatever their choice for those types. Advertised

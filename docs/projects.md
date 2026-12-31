@@ -31,8 +31,10 @@ update.
    you are inside. **Already added** folders cannot be selected again.
 4. Select several folders, or **Select folders on this page**, then choose
    **Review selection**. Check the full computer-side paths before confirming.
-5. Choose **Add projects**. Files stay where they are and each new project's
-   queue starts paused. Adding a project does not start a task.
+5. Choose **Add projects**. Files stay where they are, and adding a project
+   does not start a task. Its Next up isn't paused: a task you start there runs
+   as soon as the project is free. On an older computer it starts paused, and you
+   resume it first.
 
 Adding a parent folder does not register all its children as separate projects.
 To add several existing projects, open their common parent and select the child

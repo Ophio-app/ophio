@@ -33,6 +33,7 @@ import { TextArea } from "../../design/Field";
 import { Empty, ListRow, Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
+import { StatusMark } from "../../design/StatusMark";
 import { toast } from "../../design/Toast";
 import { commandResult } from "../../host/commandResult";
 import type {
@@ -45,11 +46,12 @@ import { projectTasks } from "../../state/projection";
 import { AgentSheet } from "../talk/AgentSheet";
 import { agentLabel, createTaskCommand, writerHold, writerHoldText } from "../talk/intent";
 import { TaskRow, useOpenTask } from "../work/shared";
-import { pendingQueueItems, useQueue } from "../work/useQueue";
+import { ResumesNextUpNotice } from "../work/NextUpPausedNotice";
+import { heldSaid, pendingQueueItems, useQueue } from "../work/useQueue";
 import type { RouteProps } from "../types";
 import {
-  Gate, type GithubSettingsControl, ItemRow, MergeWarnings, type Run, ThroughMergeWarning, TurnOn, agentBlocker, agentSent, answerWarning, asAgent, asLaunch,
-  nextUp, startOrQueue, useDraftGithub, useGithubRun, useGithubSettings, useRole, useStartTask, withDirection,
+  CheckingGithub, Gate, type GithubSettingsControl, ItemRow, MergeWarnings, type Run, ThroughMergeWarning, TurnOn, agentBlocker, agentSent, answerWarning, asAgent, asLaunch,
+  nextUp, queuedWords, startOrQueue, useDraftGithub, useGithubRun, useGithubSettings, useRole, useStartTask, withDirection,
 } from "./common";
 import { Changing } from "../../design/StateLine";
 import { EXPLAIN, GithubSheet, SettingsSheet } from "./GithubSettings";
@@ -249,7 +251,7 @@ function IssuesView({ project, view, off }: { project: Project; view: GithubProj
         {groups.take.length > 0 && <Section title={GROUP_WORDS.agent_can_take}>{rows(groups.take)}</Section>}
         {groups.rest.length > 0 && <Section title={groups.take.length || groups.needs.length ? "Not sorted" : "Open"}>{rows(groups.rest)}</Section>}
         {items.truncated && <p className="settings-meta">More are open than are listed here. See them all on GitHub.</p>}
-        {loading && <p className="settings-meta" role="status">Checking GitHub…</p>}
+        {loading && <CheckingGithub />}
       </>)}
     {shown && <IssueSheet key={shown.number} item={shown} project={project} view={view} off={off} onClose={() => setOpen(null)} />}
   </>;
@@ -314,7 +316,6 @@ function IssueSheet({ item, project, view, off, onClose }: { item: GithubItem; p
     }
   };
   const disabled = !online || !!blocker || !!sending || unanswered;
-  const now = startOrQueue(waits);
   // A task already on it is opened, not started again.
   const on = task && going(task) ? task : null;
   const closes = !!need && CLOSES.includes(need.kind);
@@ -325,8 +326,8 @@ function IssueSheet({ item, project, view, off, onClose }: { item: GithubItem; p
   const closeButton = (variant: "primary" | "secondary", size?: "sm") => (closer.supported
     ? <Button variant={variant} size={size} disabled={closer.disabled || off} onClick={() => close(need?.kind === "fixed")}>Close issue</Button>
     : <Button variant={variant} size={size} icon={ExternalLink} onClick={() => void platform.openExternal(item.url)}>Close on GitHub</Button>);
-  const ask = !need ? "" : retrying && closes ? "Say how to make it happen below, then tap Start. The agent reads it with the issue and what the last agent found."
-    : retrying ? "Add anything the agent should know below, then tap Start."
+  const ask = !need ? "" : retrying && closes ? "Say how to make it happen below, then start it. The agent reads it with the issue and what the last agent found."
+    : retrying ? "Add anything the agent should know below, then start it."
     : need.ask;
   const cardAction = retrying ? <Button variant="quiet" size="sm" onClick={() => setRetrying(false)}>Never mind</Button>
     : need?.kind === "checked_before" ? <Button variant="secondary" size="sm" icon={ExternalLink} onClick={() => void platform.openExternal(item.url)}>Read its comment on GitHub</Button>
@@ -342,12 +343,13 @@ function IssueSheet({ item, project, view, off, onClose }: { item: GithubItem; p
       <Button variant="primary" onClick={() => open(task)}>{need?.kind === "question" ? "Answer it" : "Open its task"}</Button>
     </>
     : <>
-      <Button variant="secondary" disabled={disabled} pending={sending === QUEUEING}
-        onClick={() => void send(nextUp(), QUEUEING, `#${item.number} is in Next up`)}>
+      {/* While the project is busy a start is a place in Next up, so there is one button for it, not two that do the same. */}
+      {!waits && <Button variant="secondary" disabled={disabled} pending={sending === QUEUEING}
+        onClick={() => void send(nextUp(), QUEUEING, queuedWords(`#${item.number}`, false))}>
         Add to Next up
-      </Button>
+      </Button>}
       <Button variant="primary" disabled={disabled} pending={sending === STARTING}
-        onClick={() => void send(now, STARTING, waits ? `#${item.number} starts when the project is free` : `Started on #${item.number}`)}>
+        onClick={() => void send(startOrQueue(waits), STARTING, waits ? queuedWords(`#${item.number}`, true) : `Started on #${item.number}`)}>
         {waits ? "Start when free" : "Start"}
       </Button>
     </>;
@@ -391,12 +393,13 @@ function IssueSheet({ item, project, view, off, onClose }: { item: GithubItem; p
           <ReviewerPick project={project} reviewer={reviewer} />
           {!stranger && <WhenGreenPick choice={whenGreen} disabled={off} />}
           {blocker ? <p className="settings-meta" role="status">{blocker}</p>
-            : unanswered ? <p className="settings-meta" role="status">Start and Add to Next up wait for your answer above.</p> : <>
+            : unanswered ? <p className="settings-meta" role="status">It can’t start until you answer above.</p> : <>
             <p className="settings-meta">
               {mode === "work" ? "It makes a branch, fixes the issue and opens a draft pull request that says “Closes” only if the fix covers it." : "It plans the fix without changing files."}
             </p>
             {/* What it waits for is its own note, apart from what it does. */}
             {waits && writer && <p className="settings-meta" role="status">{writerHoldText(writer, project.name)} Start when free starts it then.</p>}
+            <ResumesNextUpNotice projectId={project.project_id} button={waits ? "Start when free" : "Add to Next up"} />
           </>}
         </>}
         {!folded && <MoveItem item={item} project={project} off={off} />}
@@ -464,7 +467,7 @@ function Waiting({ task, project, onClose }: { task: Task; project: Project; onC
   const { queue } = useQueue(project.project_id);
   const [sending, setSending] = useState(false);
   const item = pendingQueueItems(queue).find((i) => i.task_id === task.task_id);
-  if (task.state !== "accepted") return <Notice tone="info" title="An agent is on it">{task.status_line ?? "Working"}</Notice>;
+  if (task.state !== "accepted") return <Notice tone="info" title="An agent is on it">{task.status_line ?? <StatusMark kind="working" label="Working" />}</Notice>;
   if (!item || !queue) return <Notice tone="info" title="Starting">It starts as soon as the computer gets to it.</Notice>;
   const first = pendingQueueItems(queue)[0]?.item_id === item.item_id;
   const asks = item.state.state === "awaiting_start" || item.authorization !== "auto_start";
@@ -483,7 +486,7 @@ function Waiting({ task, project, onClose }: { task: Task; project: Project; onC
           onClick={() => { onClose(); ui.push({ screen: "review", projectId: project.project_id, taskId: task.task_id, queueItemId: item.item_id }); }}>Review and start</Button>
         <Button size="sm" variant="primary" disabled={!online || !allowed} pending={sending} onClick={() => void letGo()}>Let it start by itself</Button>
       </div>}>
-      {item.state.state === "blocked" ? item.state.reason
+      {item.state.state === "blocked" ? `${heldSaid(item.state.reason)}.`
         : asks ? `It’s ${first ? "first" : `number ${pendingQueueItems(queue).indexOf(item) + 1}`} in Next up and starts once you say so${first ? "; nothing after it starts until then" : ""}.`
         : first ? "It starts by itself as soon as the project is free." : "It starts by itself when the ones before it are done."}
     </Notice>

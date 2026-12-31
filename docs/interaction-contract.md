@@ -12,6 +12,31 @@ did.
 | **Safety** | What a conversation's agent may reach and what new chats in a project start with, a permission this device lacks, permission and skip-prompt defaults, GitHub on or off, voice control, app lock, taking over and handing back | The control keeps showing what is in force. A change that takes more than a moment shows as **Changing…** beside it, until the computer says the change is in force. | The control never showed the change, so nothing goes back; a toast says what didn't change and why. |
 | **Destructive** | Delete a Library file (it goes to Recently deleted, so its toast has Undo), close an issue, archive | Where the computer can undo it, the change happens at once with **Undo** in a toast. Otherwise a confirmation names what will be lost. | As for instant. |
 
+## Reading status icons
+
+Hold a status icon to see what it means without opening the row. A short tap
+still opens the row, and you can scroll past the icon. Screen readers get the
+words and any count together.
+
+- A blue pulse means work is in progress. A light travels along the line
+  while the status is live and visible. The line stays still for last-reported
+  work or when reduced motion is on. Blue arrows beside the computer name
+  mean the phone is catching up.
+- A blue robot with a number means that many helpers are working: other
+  agents this one started. The light on its antenna glows while the status is
+  live. It stands alone when the agent's own turn has ended and its helpers
+  carry on, and beside the pulse when both are at work. Commands left running
+  in the background aren't counted.
+- A gold bell needs your attention. A question bubble asks for an answer.
+- Violet marks waiting, queued or paused work. The clock, numbered list and
+  pause bars distinguish them.
+- Green marks a connection or a confirmed result. A single check on a message
+  means it reached the computer. Two green checks mean it reached the agent.
+- A coral cross marks a failure. A crossed-out connection means offline.
+
+The icon replaces a routine label, not the reason something stopped or what
+needs a decision. An unknown outcome is never shown as success.
+
 ## In the code
 
 `useCommandControl` (`client/src/app/commandControl.ts`) is the instant and
@@ -26,7 +51,8 @@ and how to describe a refusal, and shows what it returns:
   longer than `CHANGING_AFTER_MS`, so a quick change doesn't flicker.
 - `set(next, note)` makes a change. Taps made while one is on its way wait
   for it and then send only the latest choice, so a setting saved against a
-  revision is never sent twice against the same one. `note` names the change
+  revision is never sent twice against the same one. If the latest choice is
+  the one just confirmed, no second write is necessary. `note` names the change
   for the computer's command history (`label`), for a refusal ("Couldn’t
   change *what*"), for a screen reader once it lands (`said`) and, where a
   toast should confirm it, for that (`done`). It resolves to whether the
@@ -50,10 +76,31 @@ another, each against the revision the one before it leaves, so a quick run
 of moves never trips over itself; a change queued behind a refused one goes
 back too.
 
-Action buttons (Send, Start, Pause, Save on a sheet, Confirm) aren't choice
-controls: they may show their own request with a spinner until the computer
-answers. Sheets that draft a change and save it with one button (project
-defaults, a stage change, a connection) keep that shape.
+## What can happen before a reply
+
+- A reply in an existing Chat appears as **Sending**. The message box is
+  free for the next draft. The original and the follow-up are saved separately:
+  a refusal brings back the original and leaves the follow-up in Saved drafts.
+  Attachment and message settings wait until the send finishes, so they can't
+  change what a retry sends. A new file or drawing arriving from another pane
+  belongs with the follow-up, never the retry. Seeing a matching message in
+  the conversation hides the preview, but doesn't discard the draft.
+- A checklist question or feedback appears immediately as **Sending**. It
+  follows the item across views and folds. A refusal restores the exact text.
+  Only the computer's notes say that a question has been sent.
+- A task or conversation title changes across screens while the computer
+  checks the old title. A refusal restores the computer's title and keeps
+  the edit. Reordering Next up shows the new order. Every screen, including
+  an open task in a second pane, keeps the last confirmed start permission
+  and expiry until the computer reports the updated queue.
+- In the Library, a person can type a new name, choose a destination or read
+  the delete warning while the phone checks the file. The action still needs
+  the computer's revision and write permission. Drafts follow a move only
+  after confirmation; **Undo** requires a confirmed entry in the trash.
+
+Other action buttons (Start, Pause, Save on a sheet, Confirm) can show a
+request in progress until the computer answers. A pending action is not a
+claim that a task has started or stopped or a permission has changed.
 
 Start on work a chat suggested is an action that flips at once: the card's row
 says **Starting** on the tap, then **Started**, or **In Next up** when the
@@ -75,6 +122,41 @@ A control may still be disabled for a reason that holds before the tap: the
 device lacks the permission, the computer is offline, or the computer is too
 old for the feature. It is never disabled only because its own request is on
 the way.
+
+## What needs you, and what comes next
+
+Everything that waits for the person is under **Needs you**, and one function,
+`needsYou` (`client/src/screens/work/needsYou.ts`), decides what that is. The
+tab bar's count, the headline and each project's count read the same answer
+the list does, so a number is never more or less than what is listed. A task
+listed there isn't listed under Running as well: Running names it and says it
+waits above.
+
+- A question an agent ended with is answered where it is listed, without
+  opening the chat. It leaves the count at the tap, and its row stays in
+  place, saying what was answered and what happens next, until the person
+  leaves the screen. A refusal puts the question and the answer back.
+- **Skip** takes a question off the list at once, on this device, with
+  **Undo**. It sends nothing to the agent, and the chat keeps the question.
+- Questions older than three days fold away and leave the count. They can
+  still be answered.
+- An approval answered in a list says what comes of it in a toast ("Allowed.
+  “…” carries on."), with **Open**. The list keeps its place; only a keyboard
+  has the next request scrolled to.
+- Several pull requests in one project that need the person are one line that
+  opens to each with its reason, and new problem reports are one line that
+  opens their list. In that list, each counts as the one line it is.
+- A task whose pull request waits for the person says so and why. It never
+  says "Nothing needed from you."
+- A row says where a chat or task stands: what it is doing and its next step,
+  what it asks, what it came to, or why it stopped.
+
+Next up never calls a task ready while something else holds the project's
+files. When a task stopped without a known result, that is the one blocker:
+it is said once, with **Check how it went**, and it is the only lit action on
+the screen. For a task a restart cut off, the one action is **Continue**
+instead. Otherwise the front task's **Review and start** is lit once it can
+start.
 
 ## Dialogs and navigation
 

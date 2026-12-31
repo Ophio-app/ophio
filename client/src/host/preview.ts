@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { Channel, invoke as nativeInvoke } from "@tauri-apps/api/core";
+import type { FeedbackRecording } from "./feedback";
 import type { Picked } from "../design/ApprovalQuestions";
 import type { ApprovalQuestion } from "../protocol/types";
 
@@ -25,6 +26,10 @@ async function invoke<T>(
 }
 export type PreviewState =
   | { state: "open"; connected_address: string }
+  /** Still open. The phone has lost the computer and is finding it again. */
+  | { state: "reconnecting" }
+  /** Still open. The computer answers, and the page's own server doesn't. */
+  | { state: "server_stopped" }
   | { state: "closed"; reason: string };
 export interface PreviewPicture {
   id?: string;
@@ -118,6 +123,8 @@ export async function nativePreview(
   changed: (state: PreviewState) => void,
   taskId?: string | null,
   ask?: PreviewAsk,
+  feedback?: (result: FeedbackRecording | Error) => void,
+  recordAgain = false,
 ): Promise<PreviewHandle> {
   const source = new URL(sourceUrl);
   const events = new Channel<PreviewState>();
@@ -131,7 +138,14 @@ export async function nativePreview(
   return {
     close: () => invoke<void>("preview_close", { id }),
     async show() {
-      const result = await invoke<{ pictures: PictureDescriptor[]; annotate?: string | null; answers?: unknown; submitted?: boolean } | PictureDescriptor | null>("preview_show", {
+      const result = await invoke<{
+        pictures: PictureDescriptor[];
+        annotate?: string | null;
+        answers?: unknown;
+        submitted?: boolean;
+        recording?: FeedbackRecording;
+        recordingError?: string;
+      } | PictureDescriptor | null>("preview_show", {
         id,
         profileId,
         previewId,
@@ -139,7 +153,13 @@ export async function nativePreview(
         taskId: taskId ?? null,
         questions: ask?.questions.length ? ask.questions : null,
         answers: ask?.questions.length ? ask.answers : null,
+        feedback: !!feedback,
+        recordAgain: !!feedback && recordAgain,
       });
+      if (feedback && result && "pictures" in result) {
+        if (result.recording) feedback(result.recording);
+        else if (result.recordingError) feedback(new Error(result.recordingError));
+      }
       const answers = ask && result && "pictures" in result ? pickedFrom(result.answers, ask.questions) : null;
       if (ask && answers) ask.answered(answers, result && "pictures" in result ? result.submitted === true : false);
       const pictures = !result ? [] : "pictures" in result ? result.pictures : [result];

@@ -42,3 +42,7 @@ it("keeps a name given on this device per computer, and goes back to the number 
   expect(store.get().targets.map((t) => t.label)).toEqual(["Screen 1 (HDMI-A-1)", "Screen 2 (DP-1)"]);
   expect(prefs.get().screenNames).toEqual({});
 });
+
+it("leaves the connector out where there is only one screen to mean", () => {
+  expect(nameScreens([whole, dp, win], () => undefined).map((t) => t.label)).toEqual(["Entire desktop", "Screen 1", "Firefox — Staging dashboard"]);
+});

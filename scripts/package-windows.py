@@ -10,7 +10,10 @@ import tempfile
 import time
 import zipfile
 
-from release_common import ReleaseError, identity, manifest, phone_app_bytes, require_executable_trust, require_licences
+from release_common import (
+    ReleaseError, identity, manifest, personal_signing, phone_app_bytes,
+    require_executable_trust, require_licences, require_standard,
+)
 
 
 def assemble(repo: Path, target: Path, epoch: int) -> Path:
@@ -57,6 +60,8 @@ def assemble(repo: Path, target: Path, epoch: int) -> Path:
                 raise ValueError(f"expected a Windows x64 PE executable: {name}")
         if name == "ophio.exe":
             require_executable_trust(data, repo)
+        elif name != "ophio.apk" and not personal_signing():
+            require_standard(data)
         contents[name] = data
     contents["SHA256SUMS"] = "".join(
         f"{hashlib.sha256(data).hexdigest()}  {name}\n"

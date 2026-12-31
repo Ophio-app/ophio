@@ -27,8 +27,10 @@ fn spec(project: PathBuf, disabled: Disabled, text: &str) -> RunSpec {
         mode: TaskMode::Work,
         cwd: project,
         prompt: PromptInput {
+            feedback: None,
             text: text.into(),
             images: vec![],
+            media: vec![],
         },
         model: Some(std::env::var("OPHIO_LIVE_MODEL").unwrap_or_else(|_| "gpt-5.6-luna".into())),
         effort: Some("low".into()),

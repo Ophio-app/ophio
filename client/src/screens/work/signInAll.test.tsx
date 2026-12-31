@@ -52,7 +52,7 @@ it("shows each computer's sign-in notice under its name, and Sign in again opens
   act(() => spare.state.set((s) => ({ ...s, attention: { ...s.attention, [item.attention_id]: item } })));
   render(<AppProvider app={app}><RouteProvider value={{ tab: "work", route: { screen: "work" }, depth: 0, active: true }}><AllWork /></RouteProvider></AppProvider>);
   const notice = screen.getByText("Codex isn’t signed in on spare").closest(".notice") as HTMLElement;
-  expect(screen.queryByText("Nothing waiting for you on any computer.")).toBeNull();
+  expect(screen.queryByText("Nothing needs you right now.")).toBeNull();
   fireEvent.click(within(notice).getByRole("button", { name: "Sign in again" }));
   await advance(0);
   // Nothing moved on the computer on screen; the spare is switched to first.

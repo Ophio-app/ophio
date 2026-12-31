@@ -29,6 +29,7 @@ import { AgentSheet } from "../talk/AgentSheet";
 import { LaunchLine } from "../talk/LaunchLine";
 import { agentLabel, createTaskCommand, writerHold, writerHoldText } from "../talk/intent";
 import { agentBlocker, agentSent, startOrQueue, asLaunch, draftedWords, useRole, useStartTask } from "../github/common";
+import { ResumesNextUpNotice } from "../work/NextUpPausedNotice";
 import type { RouteProps } from "../types";
 import "../settings/settings.css";
 import "../github/github.css";
@@ -128,6 +129,8 @@ function NewFindingsForm({ project, fix }: { project: Project; fix: boolean }) {
     } catch (e) { toast(e instanceof Error ? e.message : describeError(e, profile.name), { tone: "stop" }); }
   };
   const label = reviewed ? "Add the fix to Next up" : waits ? "Start review when free" : "Start review";
+  // What goes into Next up to start by itself resumes it: the review while the project is busy, and its fix.
+  const resumes = (waits && !reviewed) || (fix && then === "auto_start");
   return <>
     {reviewed && (
       <Notice tone="info" title="The review started">Its fix didn’t get into Next up. Try again to add it; the review won’t start twice.</Notice>
@@ -188,13 +191,14 @@ function NewFindingsForm({ project, fix }: { project: Project; fix: boolean }) {
               ? `The fix waits in Next up and starts once the review is done. It checks each finding is real, fixes and tests it, then ticks it.${checked ? " It fixes only the ones the second agent confirmed." : ""}`
               : "The fix waits in Next up until you start it, so you can read the findings first."}
             {` When every box is ticked, it asks before deleting ${FINDINGS_FILE}.`}
-            {paused && " Next up is paused, so nothing in it starts until you resume it."}
+            {paused && !resumes && " Next up is paused, so nothing in it starts until you resume it."}
           </p>
         </div>
       </Section>
     )}
     {blocker && <p className="settings-meta" role="status">{blocker}</p>}
     {!blocker && waits && writer && !reviewed && <p className="settings-meta" role="status">{writerHoldText(writer, project.name)} The review starts then.</p>}
+    {resumes && <ResumesNextUpNotice projectId={project.project_id} button={label} />}
     <div className="github-list__actions">
       <Button variant="primary" icon={reviewed ? Wrench : Search} disabled={!online || !!blocker || !!folderError || !!sending}
         pending={!!sending} onClick={() => void begin()}>{label}</Button>

@@ -88,7 +88,6 @@
   content: "−" / "";
 }
 .work-row-line,
-.work-row-may,
 .work-row-state {
   display: block;
 }
@@ -102,8 +101,7 @@
   margin-inline-end: 0.4em;
   color: var(--ink-3);
 }
-.work-row-line,
-.work-row-may {
+.work-row-line {
   margin-top: var(--s1);
 }
 .work-task-row {
@@ -172,6 +170,9 @@
   display: flex;
   flex-wrap: wrap;
   gap: var(--s2);
+}
+.notice__body > p + .work-actions {
+  margin-top: var(--s2);
 }
 .work-actions > .work-repeat-offer {
   flex-basis: 100%;
@@ -284,8 +285,12 @@
 }
 .work-queue-heading {
   display: flex;
+  flex-wrap: wrap;
   align-items: baseline;
-  gap: var(--s3);
+  gap: var(--s1) var(--s3);
+}
+.work-queue-heading h2 {
+  flex: 1 1 8rem;
 }
 .work-position {
   flex: none;
@@ -294,12 +299,25 @@
   font-size: var(--text-sm);
   font-variant-numeric: tabular-nums;
 }
+/* Reading one leads; moving it and the rest stay beside it, small. */
+.work-queue-actions {
+  display: flex;
+  align-items: center;
+  gap: var(--s1);
+}
+.work-queue-actions > .btn {
+  margin-inline-end: auto;
+}
+.work-row-step {
+  color: var(--ink-3);
+}
 .work-queue-state {
   font-size: var(--text-sm);
   font-weight: 550;
 }
 .work-chips {
   display: flex;
+  align-items: center;
   flex-wrap: wrap;
   gap: var(--s2);
 }
@@ -308,13 +326,22 @@
   display: grid;
   gap: var(--s3);
 }
+.work-receipt-title {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: var(--s1) var(--s2);
+}
 .work-receipt-head h1 {
+  min-width: 0;
+  flex: 1 1 10rem;
   font-size: var(--text-2xl);
   line-height: var(--leading-tight);
   letter-spacing: -0.02em;
   font-weight: 650;
 }
 .work-receipt-state {
+  max-width: 100%;
   font-size: var(--text-md);
   color: var(--ink-2);
 }
@@ -379,6 +406,7 @@ button.work-receipt-from:focus-visible { outline: none; box-shadow: var(--focus-
   border-radius: var(--r-lg);
 }
 .receipt-outcome--waiting,
+.receipt-outcome--cut_off,
 .receipt-outcome--needs_you { --outcome-edge: var(--warn); }
 .receipt-outcome--watching,
 .receipt-outcome--unfinished,
@@ -395,6 +423,8 @@ button.work-receipt-from:focus-visible { outline: none; box-shadow: var(--focus-
 .receipt-outcome__detail {
   color: var(--ink-2);
   font-size: var(--text-sm);
+  /* What is left for the person keeps a line each. */
+  white-space: pre-line;
 }
 .receipt-outcome__items {
   display: grid;
@@ -442,9 +472,12 @@ button.work-receipt-from:focus-visible { outline: none; box-shadow: var(--focus-
   font-weight: 600;
   overflow-wrap: anywhere;
 }
-.receipt-new-work__brief {
-  color: var(--ink-2);
+.receipt-new-work__refused {
+  padding-top: var(--s2);
+  border-top: 1px solid var(--line);
+  color: var(--ink);
   font-size: var(--text-sm);
+  font-weight: 600;
   overflow-wrap: anywhere;
 }
 .work-mark-head {
@@ -502,12 +535,6 @@ button.work-receipt-from:focus-visible { outline: none; box-shadow: var(--focus-
   font-weight: 600;
   flex: 1 1 8rem;
 }
-.work-check-title svg {
-  width: 1.2rem;
-  height: 1.2rem;
-  flex: none;
-  color: var(--ink-3);
-}
 .work-check-output pre {
   font-family: var(--font-mono);
   white-space: pre-wrap;
@@ -542,14 +569,11 @@ button.work-receipt-from:focus-visible { outline: none; box-shadow: var(--focus-
   grid-template-columns: auto minmax(0, 1fr);
   gap: var(--s1) var(--s2);
 }
-.work-observed__command svg {
+.work-observed__command > svg {
   width: 1.1rem;
   height: 1.1rem;
   margin-top: 0.1rem;
   color: var(--ink-3);
-}
-.work-observed__command .work-observed__failed {
-  color: var(--stop-text);
 }
 .work-observed__command .work-caption {
   grid-column: 2;
@@ -626,6 +650,7 @@ button.work-inbox-picture-button {
   width: 100%;
 }
 
+.work-attention-group > ul > li, .work-attention-group > div { border-top: 1px solid var(--line); }
 .work-attention-group > summary { min-height: var(--target); padding: var(--s3) var(--s4); cursor: pointer; overflow-wrap: break-word; }
 
 /* How the run went: models, account, time and usage, closed until asked for. */
@@ -720,14 +745,18 @@ button.work-inbox-picture-button {
 .work-attention-item {
   container: work-attention / inline-size;
 }
-/* What its task may do, under the request's button, aligned with its words. */
-.work-attention-may {
-  margin: calc(-1 * var(--s2)) 0 0;
-  /* As .work-screen .row: its padding, a 1.5rem icon and the gap. */
-  padding: 0 var(--s4) var(--s3) calc(var(--s4) + 1.5rem + var(--s3));
-  font-size: var(--text-sm);
-  color: var(--ink-3);
-  overflow-wrap: break-word;
+/* The one thing to do about the row above it. */
+.work-continue {
+  display: grid;
+  justify-items: start;
+  gap: var(--s2);
+  padding: var(--s1) var(--s4) var(--s3);
+}
+.group > * + .work-continue {
+  border-top: 0;
+}
+.work-continue .fine {
+  margin: 0;
 }
 /* Wide, Decline and Allow sit at the top right, beside what the agent asks,
    rather than below it: on a phone on its side the first answer then shows
@@ -805,4 +834,9 @@ button.work-inbox-picture-button {
   padding: 0;
   background: none;
   border: 0;
+}
+/* How many things need the person, beside Needs you: the tab bar's number. */
+.work-needs-count {
+  color: var(--ink-2);
+  font-size: var(--text-sm);
 }

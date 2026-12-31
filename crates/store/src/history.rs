@@ -66,6 +66,11 @@ const LIVE: &str = "SELECT id FROM documents INDEXED BY task_history_live WHERE 
     UNION SELECT json_extract(json,'$.task_id') FROM documents INDEXED BY approval_history_live WHERE kind='approval' AND json_extract(json,'$.state')='pending'
     UNION SELECT json_extract(json,'$.task_id') FROM documents INDEXED BY attention_history_live WHERE kind='attention' AND json_extract(json,'$.resolved_at') IS NULL AND json_extract(json,'$.kind') NOT IN ('completed','failure')";
 
+const TASK_BLOCKERS: &str = "SELECT json FROM documents INDEXED BY attention_history_live
+    WHERE kind='attention' AND json_extract(json,'$.resolved_at') IS NULL
+    AND json_extract(json,'$.kind') NOT IN ('completed','failure')
+    AND json_extract(json,'$.task_id')=?1 ORDER BY id";
+
 // A finished attempt belongs to the window in which it ended, not the
 // one in which it started. For a live attempt, use its admission time.
 const BRIEFING_RUN_WINDOW: &str = "SELECT json FROM history_runs INDEXED BY history_runs_briefing_window WHERE task_id=?1
@@ -237,6 +242,16 @@ impl Read<'_> {
         } else {
             self.history_query("SELECT json FROM documents INDEXED BY approval_history_task WHERE kind='approval' AND json_extract(json,'$.task_id')=?1 ORDER BY id", [task.to_string()])
         }
+    }
+    /// All open notices, including results and notices without a task. Callers
+    /// supply their own ordering (for example, by alert time rather than id).
+    pub fn unresolved_attention(&self) -> Result<Vec<AttentionItem>> {
+        self.history_query("SELECT json FROM documents INDEXED BY attention_history_unresolved WHERE kind='attention' AND json_extract(json,'$.resolved_at') IS NULL", [])
+    }
+    /// Only the notices that still block this task, in the same id order as
+    /// `task_attention`. The live index excludes both old answers and results.
+    pub fn task_blockers(&self, task: TaskId) -> Result<Vec<AttentionItem>> {
+        self.history_query(TASK_BLOCKERS, [task.to_string()])
     }
     /// Admission carries unresolved notices, and reserves the latest resolved
     /// notice for each still-pending approval in case delivery raises it again.
@@ -597,5 +612,12 @@ mod tests {
             [],
         );
         assert!(cost < 100, "orphan notices: {cost} VM steps");
+
+        // A busy chat accumulates results of its own. Even with open questions
+        // elsewhere, checking it for work that still waits is one index seek.
+        c.execute_batch("UPDATE documents SET json=json_set(json,'$.task_id','chat') WHERE kind='attention';
+            INSERT INTO documents(kind,id,json) SELECT 'attention','q'||id,json_object('task_id',id,'kind','question') FROM documents WHERE kind='task';").unwrap();
+        let cost = steps(c, TASK_BLOCKERS, ["chat"]);
+        assert!(cost < 100, "task blockers: {cost} VM steps");
     }
 }

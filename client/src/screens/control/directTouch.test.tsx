@@ -72,7 +72,7 @@ it("does not anchor to a refused click or to a previous right click", () => {
   expect(sent()).toEqual([left(0.25, 0.2), left(0.26, 48 / 225)]);
   send.mockClear();
   advance(600);
-  fireEvent.click(screen.getByRole("button", { name: "Right click" }));
+  fireEvent.click(screen.getByRole("button", { name: "Right-click next tap" }));
   tap(100, 45); advance(100); tap(104, 48);
   expect(sent()).toEqual([
     { action: "click", button: "right", at: { x: 0.25, y: 0.2 }, count: 1 },
@@ -80,7 +80,7 @@ it("does not anchor to a refused click or to a previous right click", () => {
   ]);
   send.mockClear(); advance(600);
   tap(100, 45);
-  fireEvent.click(screen.getByRole("button", { name: "Right click" }));
+  fireEvent.click(screen.getByRole("button", { name: "Right-click next tap" }));
   tap(104, 48);
   expect(sent()).toEqual([
     left(0.25, 0.2),
@@ -92,11 +92,11 @@ it("keeps the older position-first behaviour on request, and the next-right-clic
   show({ direct: false });
   tap();
   expect(sent()).toEqual([{ action: "pointer_move", to: { x: 0.25, y: 0.2 } }]);
-  fireEvent.click(screen.getByRole("button", { name: "Right click" }));
+  fireEvent.click(screen.getByRole("button", { name: "Right-click next tap" }));
   tap();
   expect(sent()[1]).toEqual({ action: "click", button: "right", at: { x: 0.25, y: 0.2 }, count: 1 });
   cleanup(); send.mockClear(); show();
-  fireEvent.click(screen.getByRole("button", { name: "Right click" }));
+  fireEvent.click(screen.getByRole("button", { name: "Right-click next tap" }));
   tap(); tap();
   expect(sent()).toEqual([
     { action: "click", button: "right", at: { x: 0.25, y: 0.2 }, count: 1 },
@@ -163,8 +163,8 @@ it("refused drag press and refused long press never produce a click on release",
 });
 
 it("a long press consumes the one-shot right-click choice", () => {
-  show(); fireEvent.click(screen.getByRole("button", { name: "Right click" }));
+  show(); fireEvent.click(screen.getByRole("button", { name: "Right-click next tap" }));
   event("Down"); advance(LONG_PRESS_MS); event("Up");
-  expect(screen.getByRole("button", { name: "Right click" }).getAttribute("aria-pressed")).toBe("false");
+  expect(screen.getByRole("button", { name: "Right-click next tap" })).toBeTruthy();
   tap(200, 90); expect(sent().at(-1)).toEqual(left(0.5, 0.4));
 });

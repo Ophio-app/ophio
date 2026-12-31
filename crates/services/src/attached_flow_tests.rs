@@ -43,6 +43,7 @@ async fn uploaded(f: &Fixture, caller: &Caller, name: &str, bytes: &[u8]) -> Att
 
 fn bundle(files: Vec<AttachedFile>) -> Box<AnnotationBundle> {
     Box::new(AnnotationBundle {
+        feedback: None,
         bundle_id: AnnotationBundleId::new(),
         revision: 1,
         sources: vec![],
@@ -1178,5 +1179,45 @@ async fn files_sent_to_an_agent_started_without_their_folder_are_refused() {
         .await;
     assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
     until("the words reached the agent", || !texts(&f).is_empty()).await;
+    f.close().await;
+}
+
+/// A recording and a video a person attaches go to the agent as themselves,
+/// whatever their names say.
+/// Everything else is only named.
+#[tokio::test]
+async fn sound_and_video_a_person_attaches_reach_the_agent_themselves() {
+    use crate::media::tests::{mp3, mp4};
+    let f = Fixture::with(|b| b.sandboxes(Arc::new(Backend::default()))).await;
+    let project = f.project().await;
+    allow_ask(&f);
+    let owner = Caller::local_owner();
+    let clip = mp4(b"isom", &[b"vide", b"soun"]);
+    let files = vec![
+        uploaded(&f, &owner, "Voice note", &mp3()).await,
+        uploaded(&f, &owner, "clip.mov", &clip).await,
+        uploaded(&f, &owner, "notes.mp3", b"Only words, for all its name.").await,
+    ];
+    let receipt = f
+        .hub
+        .submit(&owner, chat_with(project, full(), files))
+        .await;
+    let id = created(&receipt);
+    let spec = dispatched(&f, id).await;
+    let media: Vec<_> = (spec.prompt.media.iter())
+        .map(|m| (m.kind, m.name.as_str(), m.media_type.as_str()))
+        .collect();
+    assert_eq!(
+        media,
+        [
+            (ports::MediaKind::Sound, "Voice note", "audio/mpeg"),
+            (ports::MediaKind::Video, "clip.mov", "video/mp4"),
+        ]
+    );
+    assert_eq!(std::fs::read(&spec.prompt.media[0].path).unwrap(), mp3());
+    assert_eq!(std::fs::read(&spec.prompt.media[1].path).unwrap(), clip);
+    for named in ["Voice note", "clip.mov", "notes.mp3"] {
+        assert!(spec.prompt.text.contains(named), "{}", spec.prompt.text);
+    }
     f.close().await;
 }

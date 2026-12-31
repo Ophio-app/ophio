@@ -15,6 +15,7 @@ import { TextField } from "../../design/Field";
 import { ListRow, Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
+import { StatusMark } from "../../design/StatusMark";
 import { toast } from "../../design/Toast";
 import type { CommandResult, TemplateAction } from "../../protocol/types";
 import { MODE_WORDS, useSetupAbility } from "../work/TemplateGallery";
@@ -40,8 +41,8 @@ function rowSubtitle(t: ShownTemplate) {
 }
 
 function rowMeta(t: ShownTemplate) {
-  if (t.saving) return <span className="pill">Making…</span>;
-  if (t.problem) return <span className="pill pill--warn">Has a mistake</span>;
+  if (t.saving) return <StatusMark kind="working" label="Making…" />;
+  if (t.problem) return <StatusMark kind="warning" label="Has a mistake" />;
   if (t.newer_version) return <span className="pill pill--accent">New version</span>;
   if (t.customized) return <span className="pill">You have a copy</span>;
   return undefined;

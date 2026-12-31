@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { RecordVideo } from "../feedback/RecordVideo";
 import { Fragment, useEffect, useRef, useState } from "react";
 import {
   AppWindow,
@@ -16,7 +17,7 @@ import { useApp, useHost, useLink, describeError } from "../../app/context";
 import { Button } from "../../design/Button";
 import { ListRow } from "../../design/ListRow";
 import { CapabilityNote, Notice, availabilityText } from "../../design/Notice";
-import { PicturePreview } from "../../design/PictureViewer";
+import { PictureGroup, PicturePreview } from "../../design/PictureViewer";
 import { Sheet } from "../../design/Sheet";
 import { Age } from "../../design/Age";
 import type { ControlTarget } from "../../protocol/types";
@@ -347,8 +348,10 @@ export function SourceStrip({
 }) {
   return (
     <div className="an-sources" aria-label="Sources" data-scroll-x>
+      <PictureGroup order={d.sources.map(s => s.key)}>
       {d.sources.map((s) => (
         <Thumbnail
+          draft={d}
           key={s.key}
           source={s}
           selected={
@@ -361,6 +364,7 @@ export function SourceStrip({
           }}
         />
       ))}
+      </PictureGroup>
       <Button icon={Plus} onClick={onAdd} className="an-add-source">
         Add source
       </Button>
@@ -380,10 +384,12 @@ function targetWords(t: ControlTarget): string {
   return `${kindWord(t)} · ${t.geometry.width}\u00a0×\u00a0${t.geometry.height}`;
 }
 function Thumbnail({
+  draft,
   source: s,
   selected,
   onClick,
 }: {
+  draft: AnnotationDraft;
   source: SourceDraft;
   selected: boolean;
   onClick(): void;
@@ -396,7 +402,8 @@ function Thumbnail({
   const description = `Source ${s.key}: ${origin}`;
   return (
     <div className={`an-source-card${selected ? " is-selected" : ""}`}>
-      {pictureUrl && <PicturePreview src={pictureUrl} alt={description}
+      {pictureUrl && <PicturePreview pictureKey={s.key} src={pictureUrl} alt={description}
+        action={<RecordVideo variant="icon" projectId={draft.projectId} taskId={draft.taskId} />}
         buttonClassName="an-source__preview" imageClassName="an-source__still" />}
       <button type="button" className="an-source" aria-pressed={selected} onClick={onClick} aria-label={description}>
         {!pictureUrl && (isImage ? <ImageOff aria-hidden /> : <Film aria-hidden />)}

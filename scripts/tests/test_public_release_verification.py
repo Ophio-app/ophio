@@ -21,6 +21,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import release_common
 import sign_android
 from release_common import ReleaseError
+from tests.apk_fixture import add_phone_shell
 
 
 PERSONAL = "3" * 64
@@ -201,10 +202,25 @@ class SourcePinTests(unittest.TestCase):
         os.environ["OPHIO_PERSONAL_CERT_SHA256"] = "b" * 64
         for mode, chosen, other in (("0", b"a" * 64, b"b" * 64), ("1", b"b" * 64, b"a" * 64)):
             with self.subTest(mode=mode), mock.patch.dict(os.environ, {"OPHIO_PERSONAL_SIGNING": mode}):
-                release_common.require_executable_trust(b"binary\0" + chosen + b"\0rest", self.root)
+                traces = b"\0".join(release_common.HOST_TRACES) if mode == "1" else b""
+                release_common.require_executable_trust(b"binary\0" + chosen + b"\0rest" + traces, self.root)
                 for data in (other, chosen + other, b"no pin", chosen[:-1], chosen.upper(), bytes.fromhex(chosen.decode())):
                     with self.subTest(data=data), self.assertRaisesRegex(ReleaseError, "rebuild.*OPHIO_PERSONAL_SIGNING"):
                         release_common.require_executable_trust(data, self.root)
+
+    def test_correct_certificate_does_not_excuse_partial_or_missing_personal_code(self):
+        self.source.write_text(declaration("a" * 64), encoding="utf-8")
+        os.environ["OPHIO_PERSONAL_CERT_SHA256"] = "b" * 64
+        for public in ("0", "1"):
+            with mock.patch.dict(os.environ, {"OPHIO_PERSONAL_SIGNING": "0", "OPHIO_PUBLIC_RELEASE": public}):
+                for trace in release_common.PRIVATE_TRACES:
+                    with self.subTest(public=public, trace=trace), self.assertRaisesRegex(ReleaseError, "Personal build content"):
+                        release_common.require_executable_trust(b"a" * 64 + trace, self.root)
+        with mock.patch.dict(os.environ, {"OPHIO_PERSONAL_SIGNING": "1", "OPHIO_PUBLIC_RELEASE": "0"}):
+            for missing in release_common.HOST_TRACES:
+                partial = b"\0".join(t for t in release_common.HOST_TRACES if t != missing)
+                with self.subTest(missing=missing), self.assertRaisesRegex(ReleaseError, "incomplete"):
+                    release_common.require_executable_trust(b"b" * 64 + partial, self.root)
 
     def test_public_packaging_rejects_development_binary_without_knowing_its_pin(self):
         os.environ.pop("OPHIO_PERSONAL_CERT_SHA256")
@@ -230,6 +246,7 @@ class PublicApkVerificationTests(unittest.TestCase):
         cls.command([str(cls.tools / "aapt2"), "link", "--manifest", str(manifest), "-I", str(platform), "-o", str(unsigned)])
         with zipfile.ZipFile(unsigned, "a", compression=zipfile.ZIP_STORED) as archive:
             archive.writestr("assets/payload.txt", b"original signed payload")
+            add_phone_shell(archive)
         aligned = cls.fixture / "aligned.apk"
         cls.command([str(cls.tools / "zipalign"), "-P", "16", "4", str(unsigned), str(aligned)])
         password = cls.fixture / "synthetic-password"

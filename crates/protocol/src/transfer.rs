@@ -99,6 +99,11 @@ pub enum TransferClientFrame {
     Upload {
         transfer_id: TransferId,
     },
+    /// As Upload, but keep this link for another recording picture or voice
+    /// track (25 parts at most). Requires `recorded_feedback_v1`.
+    FeedbackPart {
+        transfer_id: TransferId,
+    },
     /// Begin/resume receiving download bytes from `offset`.
     Download {
         transfer_id: TransferId,

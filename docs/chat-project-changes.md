@@ -1,6 +1,6 @@
 # Chat and simultaneous project changes
 
-A Chat turn allowed to change its own project reserves that project before it starts. Tasks that change the same project wait in Next up until the reply ends. Read-only chats and side questions do not reserve the project.
+A Chat turn allowed to change its own project reserves that project before it starts. Tasks that change the same project wait in Next up until the reply ends, and until any helpers it started have finished. Read-only chats and side questions do not reserve the project.
 
 If another agent already reserved the project, Chat still answers immediately. The turn keeps its Ophio tools so it can suggest the requested changes as work, or explain that it can make them in a later reply after the other agent finishes. The agent hears who is changing the project, and the person sees one quiet explanation rather than another notice on every message.
 

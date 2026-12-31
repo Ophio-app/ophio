@@ -1,0 +1,43 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * The ⋯ in a chat's header (TaskMore.tsx). */
+.sheet__body > .group + :is(.group, .task-more__others) {
+  margin-top: var(--s4);
+}
+.task-more__line {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+}
+.task-more__switch {
+  cursor: pointer;
+}
+.task-more__switch:has(:disabled) {
+  cursor: default;
+  opacity: 0.6;
+}
+
+/* Another running task: its name opens it, its Stop is beside it. What Stop
+   has to say goes under both. */
+.task-more__other {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+}
+.task-more__other > .row {
+  flex: 1 1 9rem;
+  width: auto;
+  min-width: 0;
+}
+.task-more__other > .named-stop {
+  display: contents;
+}
+.task-more__other .named-stop__icon {
+  margin-inline-end: var(--s3);
+}
+.task-more__other > .named-stop > :is(.stop-status, .work-actions) {
+  flex-basis: 100%;
+  margin: 0;
+  padding: 0 var(--s3) var(--s3);
+}

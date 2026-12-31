@@ -5,6 +5,7 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../app/context";
 import { UiStore } from "../app/ui";
 import type { AttentionItem } from "../protocol/types";
+import { billingNotice } from "../dev/sim/github";
 import { createSimPlatform } from "../dev/sim/platform";
 import { ids } from "../dev/sim/scenario";
 import { Toasts } from "../design/Toast";
@@ -120,10 +121,21 @@ it("after an accepted task action, offers to tell you when the task is done, and
   expect(screen.getByText("Tell you when this task is done?")).toBeTruthy();
   expect(screen.queryByText(/Get an alert/)).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Tell me" }));
+  // Not said as done until the computer has it.
+  expect(screen.getByRole("status").textContent).toBe("Turning this on…");
   await advance(900);
   expect(window.__sim!.host.tasks.find((t) => t.task_id === ids.tHeaders)?.notify_done).toBe(true);
   expect(screen.getByRole("status").textContent).toContain("We’ll tell you when it’s done");
   expect(screen.queryByText("Tell you when this task is done?")).toBeNull();
+});
+
+it("doesn’t promise to tell you when this phone shows no alerts", async () => {
+  permission("blocked"); offer(); await advance();
+  command("continue"); await advance();
+  fireEvent.click(screen.getByRole("button", { name: "Tell me" })); await advance(900);
+  expect(window.__sim!.host.tasks.find((t) => t.task_id === ids.tHeaders)?.notify_done).toBe(true);
+  expect(screen.getByText(/this phone isn’t showing .* alerts, so you won’t hear when it’s done\./)).toBeTruthy();
+  expect(screen.queryByText(/We’ll tell you when it’s done/)).toBeNull();
 });
 
 it("turning a chat into a task, or starting a chat's suggestion, brings no offer", async () => {
@@ -331,6 +343,41 @@ it("holds back what the computer's settings turn off, and folds a project's aler
   expect(device.notifications.at(-1)).toEqual(expect.objectContaining({ id: note, title: "tidewater-api has 1 notification" }));
   answer("two"); await advance();
   expect(device.cancelled.at(-1)).toBe(note);
+});
+
+it("posts from the page while Android background alerts are off and the app is hidden", async () => {
+  const device = window.__sim!.device;
+  const watcher = backgroundAlerts(app.platform)!;
+  await watcher.configure({ enabled: false, detail: "minimal" });
+  device.setAlerts({ statuses: { [app.profile.profileId]: "watching" }, android: { ...device.alerts.android, running: true, serviceRunning: false } });
+  await watcher.refresh();
+  visibility("hidden");
+  await advance(5100);
+  const original = app.session.state.get().attention[ids.atReady]!;
+  const id = "question-without-service";
+  act(() => app.session.state.set(s => ({ ...s, attention: { ...s.attention, [id]: { ...original, attention_id: id, kind: "question", quiet: false } } })));
+  await advance();
+  expect(app.session.online).toBe(true);
+  expect(device.notifications.map(note => note.id)).toContain(`${app.profile.profileId}/${id}`);
+});
+
+it("checks whether the watcher stopped before deciding who posts a question replayed while hidden", async () => {
+  const device = window.__sim!.device;
+  const watcher = backgroundAlerts(app.platform)!;
+  const profileId = app.profile.profileId;
+  await watcher.configure({ enabled: true, detail: "minimal" });
+  device.setAlerts({ statuses: { [profileId]: "watching" }, android: { ...device.alerts.android, running: true, serviceRunning: true } });
+  visibility("hidden");
+  await watcher.refresh();
+  app.session.link.set({ state: "parked" });
+  app.session.state.set(s => ({ ...s, caughtUp: false }));
+  device.setAlerts({ android: { ...device.alerts.android, serviceRunning: false } });
+  app.session.link.set({ state: "connecting", attempt: 1 });
+  const original = app.session.state.get().attention[ids.atReady]!;
+  const id = "question-after-service-stop";
+  app.session.state.set(s => ({ ...s, caughtUp: true, attention: { ...s.attention, [id]: { ...original, attention_id: id, kind: "question", quiet: false } } }));
+  await advance();
+  expect(device.notifications.map(note => note.id)).toContain(`${profileId}/${id}`);
 });
 
 it("opening a task takes its alerts out of the shade, answered or not, and they don't come back", async () => {
@@ -688,6 +735,24 @@ it("raises another computer's alerts while the app shows a different one, and st
   offLock();
 });
 
+it("posts GitHub billing once while Home is visible and respects muted alerts", async () => {
+  const offLock = appLock(app.platform).start();
+  await advance();
+  const item = billingNotice(Date.now());
+  const seen = vi.spyOn(app.platform.alerts!, "seen");
+  vi.spyOn(backgroundAlerts(app.platform)!, "covers").mockReturnValue(true);
+  const notify = vi.spyOn(app.platform, "notify");
+  act(() => app.session.state.set(s => ({ ...s, attention: { ...s.attention, [item.attention_id]: item } })));
+  await advance();
+  expect(notify.mock.calls.map(([n]) => n.title)).toEqual([item.title]);
+  expect(seen.mock.calls.flatMap(([, ids]) => ids)).not.toContain(item.attention_id);
+  const settings = notificationSettings(app.session).current();
+  expect(choose(item, app.session.state.get(), settings, { tier: t => t === "pr_needs_you" ? "off" : "alert" })).toBeNull();
+  older();
+  expect(choose(item, app.session.state.get(), { ...settings, off: ["needs_you"] }, { tier: () => "alert" })).toBeNull();
+  offLock();
+});
+
 it("posts a new-version notice in the visible app despite the watcher, without reporting it as shown", async () => {
   const offLock = appLock(app.platform).start();
   await advance();
@@ -880,4 +945,80 @@ it("posts and remembers a pending digest only once when its watcher is replaced"
   await advance();
   expect(platform.notify).toHaveBeenCalledTimes(1);
   expect(JSON.parse(localStorage.getItem(key) ?? "[]")).toContain(digest.attention_id);
+});
+
+/** A pull request that needs the person, on a task of its own. */
+function stuckPull(id: string) {
+  const original = app.session.state.get().attention[ids.atReady]!;
+  act(() => app.session.state.set((s) => ({ ...s,
+    tasks: { ...s.tasks, [id]: { ...s.tasks[original.task_id!]!, task_id: id } },
+    attention: { ...s.attention, [id]: { ...original, attention_id: id, task_id: id, kind: "waiting_for_you", topic: "pr_needs_you", alert: "pr_needs_you", quiet: false, title: `PR ${id} needs you`, body: "It isn't green yet." } },
+  })));
+}
+/** A new problem report in the owner's inbox, in no project. */
+function newReport(code: string) {
+  const original = app.session.state.get().attention[ids.atReady]!;
+  act(() => app.session.state.set((s) => ({ ...s, attention: { ...s.attention, [code]: { ...original, attention_id: code, task_id: null, run_id: null, report_id: code,
+    kind: "waiting_for_you", topic: "reports", alert: undefined, quiet: false, title: `New problem report ${code}`, body: "They wrote: “private words”" } } })));
+}
+
+it("folds pull requests that need the person into one note, unless the project shows each on its own", async () => {
+  const device = window.__sim!.device, profileId = app.profile.profileId;
+  const settings = notificationSettings(app.session);
+  act(() => settings.set({ view: { off: [], projects: [], bundle: false, revision: 1 }, error: null }));
+  visibility("hidden");
+  stuckPull("pull-one"); await advance();
+  expect(device.notifications.map((n) => n.id)).toEqual([`${profileId}/pull-one`]);
+  // Any other alert in the project still shows on its own and isn't counted.
+  chatReply("a-reply"); await advance();
+  expect(device.notifications.at(-1)!.id).toBe(`${profileId}/a-reply`);
+  stuckPull("pull-two"); await advance();
+  expect(device.notifications.at(-1)).toMatchObject({
+    id: `${profileId}/project:${ids.pTide}`, title: "tidewater-api has 2 notifications", category: "needs_you",
+    handles: [`${profileId}/pull-one`, `${profileId}/pull-two`], route: { kind: "needs_you", profileId, projectId: ids.pTide },
+  });
+  expect(device.cancelled).toContain(`${profileId}/pull-one`);
+  expect(device.cancelled).not.toContain(`${profileId}/a-reply`);
+
+  act(() => settings.set({ view: { off: [], bundle: false, revision: 2, projects: [{ project_id: ids.pTide, mute: false, on: [], off: [], bundle: false }] }, error: null }));
+  await advance();
+  stuckPull("pull-three"); await advance();
+  expect(device.notifications.at(-1)!.id).toBe(`${profileId}/pull-three`);
+});
+
+it("counts new problem reports in one note of their own, without a word of what they say", async () => {
+  const device = window.__sim!.device, profileId = app.profile.profileId;
+  const note = `${profileId}/project:00000000-0000-0000-0000-000000000000`;
+  visibility("hidden");
+  newReport("7K2M4Q"); await advance();
+  expect(device.notifications.at(-1)).toMatchObject({
+    id: `${profileId}/7K2M4Q`, title: "New problem report 7K2M4Q", body: `${app.profile.name} · Problem reports`,
+    route: { kind: "attention", profileId, attentionId: "7K2M4Q" },
+  });
+  newReport("P9D3XA"); await advance();
+  expect(device.notifications.at(-1)).toMatchObject({
+    id: note, title: "2 new problem reports", body: app.profile.name,
+    route: { kind: "needs_you", profileId, projectId: "00000000-0000-0000-0000-000000000000" },
+  });
+  expect(device.cancelled).toContain(`${profileId}/7K2M4Q`);
+  expect(JSON.stringify(device.notifications)).not.toContain("private words");
+  // Both settled: the note goes.
+  act(() => app.session.state.set((s) => ({ ...s, attention: { ...s.attention, ...Object.fromEntries(["7K2M4Q", "P9D3XA"].map((id) => [id, { ...s.attention[id]!, resolved_at: Date.now() }])) } })));
+  await advance();
+  expect(device.cancelled.at(-1)).toBe(note);
+});
+
+it("hands Android's own folding the same members", async () => {
+  stop();
+  Object.assign(app.platform, { nativeNotificationFolding: true });
+  stop = watchAttention(app.platform, app.session, app.profile.name);
+  await advance();
+  act(() => notificationSettings(app.session).set({ view: { off: [], projects: [], bundle: false, revision: 1 }, error: null }));
+  const notify = vi.spyOn(app.platform, "notify");
+  visibility("hidden");
+  stuckPull("pull"); newReport("7K2M4Q"); chatReply("a-reply"); await advance();
+  const of = (id: string) => notify.mock.calls.map(([n]) => n).find((n) => n.id === `${app.profile.profileId}/${id}`)!;
+  expect(of("pull").fold).toEqual({ projectId: ids.pTide, project: "tidewater-api", computer: app.profile.name });
+  expect(of("7K2M4Q").fold).toEqual({ projectId: "00000000-0000-0000-0000-000000000000", project: "Problem reports", computer: app.profile.name });
+  expect(of("a-reply").fold).toBeUndefined();
 });

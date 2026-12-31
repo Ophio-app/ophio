@@ -512,7 +512,7 @@
       ["click", "Open Next up"],
       ["wait", 1000],
       ["eval", "window.__sim.work.admitNextBeforePause()"],
-      ["click", "Pause queue"],
+      ["click", "Pause Next up"],
       ["wait", 400],
       ["eval", "document.querySelector('.tab:not(.is-hidden) .route:not(.is-hidden) .work-feedback')?.scrollIntoView({block:'start'})"],
       ["eval", "if(!window.__sim.host.queue.paused || !window.__sim.host.queue.items.some(i=>i.item_id==='0192f7a1-0000-7000-8000-000000002201'&&i.state.state==='started')) throw Error('Pause race not exercised')"]
@@ -551,7 +551,8 @@
       ["wait", 500],
       ["click", "Open Next up"],
       ["wait", 1000],
-      ["click", "Dependencies"],
+      ["click", "More"],
+      ["click", "What it waits for"],
       ["wait", 300]
     ]
   },
@@ -562,6 +563,7 @@
       ["wait", 500],
       ["click", "Open Next up"],
       ["wait", 1000],
+      ["click", "More"],
       ["click", "Remove…"],
       ["wait", 300]
     ]
@@ -574,7 +576,7 @@
       ["click", "Open Next up"],
       ["wait", 1000],
       ["eval", "const h=window.__sim.host; const f=h.command.bind(h); h.command=async e=>e.body.command==='queue_pause'?{command_id:e.command_id,status:'rejected',seq:null,result:null,error:{code:'permission_denied',message:'This phone cannot pause the queue.'}}:f(e)"],
-      ["click", "Pause queue"],
+      ["click", "Pause Next up"],
       ["wait", 400]
     ]
   },
@@ -827,7 +829,7 @@
       ["click", "Open Next up"],
       ["wait", 1000],
       ["eval", "window.__sim.dropNextReceipt()"],
-      ["click", "Pause queue"],
+      ["click", "Pause Next up"],
       ["wait", 600],
       ["eval", "const s=[...document.querySelectorAll('.work-feedback')].filter(e=>e.getBoundingClientRect().width).find(e=>e.textContent.includes('Outcome unknown')); if(!s) throw Error('Unconfirmed command hidden'); s.scrollIntoView({block:'center'});"],
       ["wait", 200],

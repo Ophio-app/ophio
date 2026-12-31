@@ -213,3 +213,46 @@ it("tries without access, then reconnects a permission-blocked computer on resum
   release();
   await vi.advanceTimersByTimeAsync(0);
 });
+
+it("connects without waiting for the phone's local network answer when it needed nothing last time", async () => {
+  fake.value.localNetworkNeeded = vi.fn(async () => false);
+  const first = new Computers(fake.value, [profile]).hold();
+  // The first time, the answer comes first.
+  expect(opened(profile.profileId)[0]!.connects).toBe(0);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(opened(profile.profileId)[0]!.connects).toBe(1);
+  first();
+  await vi.advanceTimersByTimeAsync(0);
+
+  let answer!: (needed: boolean) => void;
+  fake.value.localNetworkNeeded = vi.fn(() => new Promise<boolean>((resolve) => { answer = resolve; }));
+  const release = new Computers(fake.value, [profile]).hold();
+  const link = opened(profile.profileId)[1]!;
+  expect(link.connects).toBe(1);
+  answer(false);
+  await vi.advanceTimersByTimeAsync(0);
+  expect(link.connects).toBe(1);
+  release();
+  await vi.advanceTimersByTimeAsync(0);
+});
+
+it("still offers the local network choice when the phone needs it since", async () => {
+  localStorage.setItem("local-network.not-needed", JSON.stringify([[...profile.addresses].sort().join(" ")]));
+  const open = fake.value.control;
+  let granted = false;
+  fake.value.control = (id) => {
+    const link = open(id) as FakeLink, connect = link.connect.bind(link);
+    link.connect = () => { if (granted) connect(); else link.emit({ type: "state", state: { state: "failed", reason: "local_network_permission", detail: "Needed for Wi-Fi." } }); };
+    return link;
+  };
+  fake.value.localNetworkNeeded = vi.fn(async () => !granted);
+  fake.value.requestLocalNetwork = vi.fn(async () => { granted = true; return "granted" as const; });
+  const computers = new Computers(fake.value, [profile]);
+  const release = computers.hold();
+  await vi.advanceTimersByTimeAsync(0);
+  expect(localNetworkChoice(fake.value).get()).toBe("offer");
+  await localNetworkChoice(fake.value).request();
+  expect(computers.peek(profile.profileId)?.link.get().state).toBe("online");
+  release();
+  await vi.advanceTimersByTimeAsync(0);
+});

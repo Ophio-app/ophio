@@ -27,8 +27,10 @@ fn spec(project: PathBuf, disabled: Disabled, project_settings: bool, text: &str
         mode: TaskMode::Work,
         cwd: project,
         prompt: PromptInput {
+            feedback: None,
             text: text.into(),
             images: vec![],
+            media: vec![],
         },
         model: Some("sonnet".into()),
         effort: None,

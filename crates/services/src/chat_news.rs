@@ -168,6 +168,9 @@ impl Progress {
             if pr.failed > 0 || pr.conflict {
                 return Ok(Self::ChecksFailed);
             }
+            if pr.billing_blocked {
+                return Ok(Self::Reviewing);
+            }
             if matches!(
                 g.stage,
                 Some(PrStage::Checking | PrStage::Babysitting | PrStage::Merging)
@@ -196,6 +199,15 @@ impl Progress {
         let title = quoted(&task.title);
         let ended = match self {
             Self::Finished => "finished",
+            Self::Reviewing
+                if task
+                    .github
+                    .as_deref()
+                    .and_then(|g| g.pr.as_ref())
+                    .is_some_and(|pr| pr.billing_blocked) =>
+            {
+                "is waiting for GitHub to run checks after a billing problem"
+            }
             Self::Reviewing => "is still being checked",
             Self::NeedsYou => "needs you",
             Self::Unfinished => "is unfinished",

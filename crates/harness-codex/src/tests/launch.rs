@@ -30,7 +30,7 @@ async fn launch_flags_configure_process_thread_and_every_turn_including_resume()
             spec.resume_session = resume.then(|| "saved-session".into());
             spec.resume_from_mode = resume.then_some(TaskMode::Plan);
             spec.prompt.text = "wait".into();
-            let args = arguments(&spec, None, false, None, &[]).unwrap();
+            let args = arguments(&spec, None, false, None, &[], false).unwrap();
             assert!(args.contains(&format!("approval_policy=\"{approval}\"")));
             assert!(args.contains(&format!("sandbox_mode=\"{sandbox}\"")));
             let mut run = adapter.start_run(spec).await.unwrap();
@@ -43,8 +43,10 @@ async fn launch_flags_configure_process_thread_and_every_turn_including_resume()
                 .send_message(
                     MessageRef(protocol::CommandId::new()),
                     PromptInput {
+                        feedback: None,
                         text: "later".into(),
                         images: vec![],
+                        media: vec![],
                     },
                     MessageDelivery::InterruptAndSend,
                 )
@@ -139,7 +141,7 @@ fn read_only_is_not_escalated_and_cross_agent_flags_are_refused() {
         spec.launch_policy = Some(LaunchPolicy::BypassPermissions);
         assert!(crate::launch::policy(&spec).is_none());
         let own = ["mine".to_owned()];
-        let args = arguments(&spec, None, false, None, &own).unwrap();
+        let args = arguments(&spec, None, false, None, &own, false).unwrap();
         assert!(!args.iter().any(|a| a.contains("danger-full-access")));
         // The person's servers, plugins and hooks are off for the run.
         for setting in [
@@ -153,7 +155,7 @@ fn read_only_is_not_escalated_and_cross_agent_flags_are_refused() {
     }
     spec.mode = TaskMode::Work;
     spec.launch_policy = Some(LaunchPolicy::AcceptEdits);
-    assert!(arguments(&spec, None, false, None, &[]).is_err());
+    assert!(arguments(&spec, None, false, None, &[], false).is_err());
 }
 
 #[test]
@@ -176,12 +178,13 @@ fn a_browsing_work_run_gets_the_browser_tools_with_the_token_kept_off_the_comman
         github: false,
         checks: false,
         check_names: vec![],
+        added: None,
         checklist_answers: false,
         read_only: false,
         chat: false,
     });
     let (file, server) = bridge_server(&spec).unwrap().unwrap();
-    let args = arguments(&spec, Some(&server), false, None, &[]).unwrap();
+    let args = arguments(&spec, Some(&server), false, None, &[], false).unwrap();
     assert!(!args.iter().any(|a| a.contains("run-secret")));
     assert!(!args.iter().any(|a| a.starts_with("mcp_servers={")));
     let server = args
@@ -277,6 +280,7 @@ fn a_run_linked_to_github_gets_the_github_tools_and_is_told_how_to_use_them() {
         github: true,
         checks: false,
         check_names: vec![],
+        added: None,
         checklist_answers: false,
         read_only: false,
         chat: false,
@@ -292,7 +296,7 @@ fn a_run_linked_to_github_gets_the_github_tools_and_is_told_how_to_use_them() {
     assert!(!server.contains("github_start_issue"));
     assert!(!server.contains("browser_open"));
     assert!(!server.contains("request_human"));
-    let args = arguments(&spec, Some(&server), false, None, &[]).unwrap();
+    let args = arguments(&spec, Some(&server), false, None, &[], false).unwrap();
     assert!(!args.iter().any(|a| a.contains("run-secret")));
     assert!(
         crate::task_instructions(&spec)
@@ -362,6 +366,7 @@ fn a_turn_answering_on_the_checklist_gets_its_read_and_reply_tools_alone() {
         github: false,
         checks: false,
         check_names: vec![],
+        added: None,
         checklist_answers: true,
         read_only: false,
         chat: false,
@@ -373,7 +378,7 @@ fn a_turn_answering_on_the_checklist_gets_its_read_and_reply_tools_alone() {
             server.contains(r#"enabled_tools=["checklist_read","checklist_reply"]"#),
             "{server}"
         );
-        let args = arguments(&spec, Some(&server), false, None, &[]).unwrap();
+        let args = arguments(&spec, Some(&server), false, None, &[], false).unwrap();
         assert!(!args.iter().any(|a| a.contains("run-secret")));
     }
     // Any other Ask turn still has none.

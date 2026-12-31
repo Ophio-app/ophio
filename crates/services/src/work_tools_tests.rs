@@ -221,7 +221,7 @@ async fn talk_files_issues_that_start_nothing_until_the_person_asks() {
     let now = r.f.hub.inner.clock.now();
     assert_eq!(
         item.authorization_expires_at,
-        Some(Timestamp(now.0 + 24 * 3_600_000))
+        Some(Timestamp(now.0 + crate::runs::QUEUE_PERMIT_MS))
     );
     assert_eq!(fix.created_by, talk.created_by);
     assert!(fix.current_run.is_none(), "Talk holds the project");
@@ -245,7 +245,7 @@ async fn talk_files_issues_that_start_nothing_until_the_person_asks() {
     assert_eq!(still.authorization, QueueAuthorization::AutoStart);
     assert_eq!(
         still.authorization_expires_at,
-        Some(Timestamp(now.0 + 24 * 3_600_000))
+        Some(Timestamp(now.0 + crate::runs::QUEUE_PERMIT_MS))
     );
 
     // Once Talk ends, the fix starts by itself, told what Talk added.
@@ -899,6 +899,7 @@ async fn stopped_runs_and_computer_specialists_cannot_ask_agents() {
                 },
                 prompt: "Review the change".into(),
                 title: None,
+                files: vec![],
             },
         ] {
             let refused = work(&r.f, &binding, action).await.unwrap_err();

@@ -9,7 +9,8 @@ import { ids } from "../dev/sim/scenario";
 import { openAttention } from "../state/projection";
 import { RouteView } from "../screens/routes";
 import { RouteProvider } from "./Screen";
-import { Shell } from "./Shell";
+import { defaultProject, Shell } from "./Shell";
+import { talkProject, talkTask } from "../app/taskOnScreen";
 
 let app: App;
 beforeEach(async () => {
@@ -32,6 +33,29 @@ const shown = async () => {
 it("starts at Home, so a new conversation isn't in a project by accident", async () => {
   await shown();
   expect(app.ui.get().projectId).toBe(ids.pHome);
+});
+
+it("doesn't walk history on each word when the project and chat are already known", async () => {
+  app.session.start(); await vi.advanceTimersByTimeAsync(900);
+  const s = app.session.state.get();
+  const task = Object.values(s.tasks)[0]!;
+  const project = s.projects[task.project_id]!;
+  let scans = 0;
+  const tasks = new Proxy(s.tasks, { ownKeys: target => { scans++; return Reflect.ownKeys(target); } });
+  const current = { ...s, tasks };
+  expect(defaultProject(current, project.project_id)).toBeNull();
+  expect(defaultProject(current, "removed")).toBe(ids.pHome);
+  expect(talkProject(current, project.project_id)).toBe(project);
+  expect(talkTask(current, project.project_id, task.task_id)).toBe(task);
+  expect(talkTask(current, "another", task.task_id)).toBeNull();
+  expect(talkTask(current, project.project_id, null)).toBeNull();
+  expect(scans).toBe(0);
+  const noHome = { ...current, projects: Object.fromEntries(Object.values(s.projects).map(p => [p.project_id, { ...p, home: false }])) };
+  const first = Object.keys(noHome.projects)[0]!;
+  expect(defaultProject({ ...noHome, tasks: {} }, "removed")).toBe(first);
+  expect(defaultProject({ ...noHome, tasks: { [task.task_id]: task } }, null)).toBe(task.project_id);
+  expect(defaultProject(noHome, null)).toBeTruthy();
+  expect(scans).toBeLessThanOrEqual(2);
 });
 
 it("keeps the project the person chose", async () => {

@@ -585,6 +585,11 @@ impl Runtime {
         runtime
             .hub
             .set_chat_project_settings(Arc::new(ChatSettings(Arc::downgrade(&runtime))));
+        #[cfg(ophio_personal_signing)]
+        (runtime.hub).set_added_tool(Arc::new(crate::trouble::Notes::new(
+            &runtime.paths.data,
+            runtime.options.clock.clone(),
+        )));
         if bridge_available {
             let (ready, bound) = tokio::sync::oneshot::channel();
             let stop = runtime.bridge_stop.clone();
@@ -1273,6 +1278,15 @@ impl HarnessAdapter for ManagedClaude {
             return Err(missing);
         }
         self.0.start_run(spec).await
+    }
+    async fn start_live_run(
+        &self,
+        spec: ports::RunSpec,
+    ) -> std::result::Result<ports::RunStarted, ports::HarnessError> {
+        if let Some(missing) = missing_bridge(&spec) {
+            return Err(missing);
+        }
+        self.0.start_live_run(spec).await
     }
 }
 
@@ -2090,8 +2104,10 @@ mod path_tests {
             mode,
             cwd: PathBuf::from("fixture/project"),
             prompt: ports::PromptInput {
+                feedback: None,
                 text: "List the files".into(),
                 images: Vec::new(),
+                media: vec![],
             },
             model: None,
             effort: None,

@@ -104,6 +104,47 @@ async fn the_open_list_is_open_task_items_oldest_first_and_the_newest_when_long(
 }
 
 #[tokio::test]
+async fn task_updates_and_phone_alerts_skip_resolved_history() {
+    let f = Fixture::new().await;
+    let project = f.project().await;
+    let owner = Caller::local_owner();
+    let (task, _) = f
+        .task(project, TaskPlacement::StartNow, &owner, false)
+        .await;
+    let question = attention(task, AttentionKind::Question, 10_000, false);
+    let result = attention(task, AttentionKind::Completed, 10_001, false);
+    store(&f, &[question.clone(), result.clone()]);
+    let measure = || {
+        store::take_read_cost();
+        f.hub
+            .write(|tx| {
+                crate::runs::recount_attention(tx, task)?;
+                let task: Task = tx.read().require("task", task)?;
+                assert_eq!(task.attention_count, 1, "a result is not a blocker");
+                tx.emit(Event::TaskUpserted { task })?;
+                Ok(())
+            })
+            .unwrap();
+        let update = store::take_read_cost();
+        let (alerts, _) = f.hub.alerts_open(&owner, true).unwrap();
+        let cost = store::take_read_cost();
+        let ids: Vec<_> = alerts.iter().map(|a| a.attention_id).collect();
+        assert_eq!(ids, [question.attention_id, result.attention_id]);
+        eprintln!("read cost (rows, bytes): update={update:?}, alerts={cost:?}");
+        (update, cost)
+    };
+    // Warm up the task's stored count before comparing identical updates.
+    measure();
+    let baseline = measure();
+    let history: Vec<_> = (0..1_000)
+        .map(|i| attention(task, AttentionKind::Approval, i, true))
+        .collect();
+    store(&f, &history);
+    assert_eq!(measure(), baseline);
+    f.close().await;
+}
+
+#[tokio::test]
 async fn a_chat_notification_names_the_agent_that_raised_it_not_the_next_agent() {
     let f = Fixture::new().await;
     let owner = Caller::local_owner();
@@ -481,6 +522,48 @@ async fn notification_settings_mark_the_alerts_they_turn_off() {
     // A stale revision is refused rather than undoing a newer choice.
     let stale = f.hub.submit(&device, set(0)).await;
     assert_eq!(stale.error.unwrap().code, ErrorCode::StaleRevision);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn pull_requests_that_need_the_person_fold_unless_the_project_says_not_to() {
+    use protocol::notifications::{AlertTopic, ProjectNotifications};
+    let f = Fixture::new().await;
+    let owner = Caller::local_owner();
+    let device = f.device().await;
+    let project = f.project().await;
+    let (task, _) = f
+        .task(project, TaskPlacement::StartNow, &owner, false)
+        .await;
+    let needs = AttentionItem {
+        topic: Some(AlertTopic::PrNeedsYou),
+        ..attention(task, AttentionKind::WaitingForYou, 900_000, false)
+    };
+    let question = attention(task, AttentionKind::Question, 910_000, false);
+    store(&f, &[needs.clone(), question.clone()]);
+    let folds = async |id| {
+        f.hub
+            .alert(&device, id, true)
+            .await
+            .unwrap()
+            .unwrap()
+            .bundle
+    };
+    // Every project's alerts are separate by default; these still count as one.
+    assert!(folds(needs.attention_id).await);
+    assert!(!folds(question.attention_id).await);
+    let mut command = CommandEnvelope::new(Command::SetNotificationSettings {
+        off: Vec::new(),
+        bundle: false,
+        projects: vec![ProjectNotifications {
+            bundle: Some(false),
+            ..ProjectNotifications::new(project)
+        }],
+        types: true,
+    });
+    command.expected_revision = Some(0);
+    assert_eq!(f.hub.submit(&device, command).await.error, None);
+    assert!(!folds(needs.attention_id).await);
     f.close().await;
 }
 
@@ -1269,7 +1352,12 @@ async fn old_switches_are_brought_over_once_as_ophio_starts() {
     );
     for types in [false, true] {
         let (alerts, _) = f.hub.open_alerts(&device, types).await.unwrap();
-        let quiet: Vec<_> = alerts.iter().map(|a| (a.attention_id, a.quiet)).collect();
+        // The restart cut the task off too, which asks for itself.
+        let quiet: Vec<_> = alerts
+            .iter()
+            .filter(|a| a.kind != AttentionKind::ReconciliationRequired)
+            .map(|a| (a.attention_id, a.quiet))
+            .collect();
         assert_eq!(
             quiet,
             [

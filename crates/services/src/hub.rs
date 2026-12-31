@@ -5,7 +5,7 @@ use protocol::{
     auth::*, capability::*, command::*, control::*, event::LiveEvent, model::*, time::Timestamp, *,
 };
 use std::{
-    collections::HashMap,
+    collections::{HashMap, HashSet},
     path::PathBuf,
     sync::{
         Arc, Mutex,
@@ -118,10 +118,15 @@ pub(crate) struct Inner {
     pub contributions: crate::contribution::Runtime,
     pub db: Mutex<store::Store>,
     pub subscribers: Mutex<Vec<Subscriber>>,
+    /// What changed when, for phones coming back. Locked while `db` is held,
+    /// or alone, never the other way about.
+    pub changes: Mutex<crate::catch_up::Changes>,
     /// Counts commits that changed a device or chat identity, the records
     /// `current_caller` reads. It changes only while `db` is held.
     pub credentials: AtomicU64,
     pub head: AtomicU64,
+    /// Told after each write, for `start_log_copies`.
+    pub written: Arc<tokio::sync::Notify>,
     pub host_id: HostId,
     pub epoch: BootEpoch,
     /// The computer's hostname, its name until the owner chooses another.
@@ -148,10 +153,14 @@ pub(crate) struct Inner {
     pub sandboxes: Option<Arc<dyn ports::sandbox::Sandboxes>>,
     pub sandbox_runs: Mutex<HashMap<RunId, Arc<dyn ports::sandbox::Sandbox>>>,
     pub model_helpers: Mutex<HashMap<RunId, Arc<crate::model_helpers::ParentHelpers>>>,
+    /// What a run may start again if a message resumes it, while its turn
+    /// has ended and its process hasn't.
+    pub resting_helpers: Mutex<HashMap<RunId, Arc<crate::model_helpers::ParentHelpers>>>,
     /// The sandboxed run that last showed each preview: its server is on
     /// that sandbox's loopback while the run lasts.
     pub preview_runs: Mutex<HashMap<PreviewId, RunId>>,
     pub access_changes: Mutex<HashMap<TaskId, std::sync::Weak<AsyncMutex<()>>>>,
+    pub attachment_locks: Mutex<HashMap<TaskId, std::sync::Weak<AsyncMutex<()>>>>,
     /// A person's Continue keeps first claim while its old checks stop.
     pub checking_continuations: Mutex<HashMap<ProjectId, crate::commands::CheckingContinuation>>,
     pub desktop: Mutex<Option<Arc<dyn ports::DesktopBackend>>>,
@@ -215,11 +224,11 @@ pub(crate) struct Inner {
     pub copying: Mutex<HashMap<u64, u64>>,
     /// Uploads whose copy to their folder has claimed its room or been
     /// written, and so no longer hold room for a copy to come.
-    pub copies: Mutex<std::collections::HashSet<TransferId>>,
+    pub copies: Mutex<HashSet<TransferId>>,
     /// Commands being admitted that came from outside this computer: a
     /// person's own, from their phone, a channel or the command line. What
     /// Ophio sends itself is never here.
-    pub from_person: Mutex<std::collections::HashSet<CommandId>>,
+    pub from_person: Mutex<HashSet<CommandId>>,
     pub shutdown: tokio::sync::watch::Sender<bool>,
     pub jobs: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     pub windows: Option<Arc<dyn ports::windows::WindowActions>>,
@@ -250,6 +259,8 @@ pub(crate) struct Inner {
     pub release_busy: std::sync::atomic::AtomicBool,
     pub agent_browser: Option<Arc<dyn ports::agent_browser::AgentBrowsing>>,
     pub github: Option<Arc<dyn ports::github::Github>>,
+    pub github_runner: crate::github_runner::RunnerCache,
+    pub github_evidence: crate::github_evidence::EvidenceCache,
     pub system: Option<crate::system::SystemSampler>,
     /// Finds sites served in projects' folders, where the computer can tell.
     pub finder: Option<crate::found_previews::Finder>,
@@ -278,12 +289,12 @@ pub(crate) struct Inner {
     /// The keys and tokens each running task was given, masked in what it says.
     pub(crate) run_secrets: Mutex<HashMap<RunId, crate::accounts::RunSecrets>>,
     pub preview_forwards: crate::preview_forward::PreviewForwards,
-    /// The terminal each preview's server was last started in by Ophio,
-    /// held while one is started so an Open tapped twice starts it once. The
+    /// The terminal each preview's server was last started in by Ophio, and
+    /// what the request that started it holds until its page answers. Held while one is started so an Open tapped twice starts it once. The
     /// map is locked only to find a preview's slot, so one preview's start
     /// doesn't wait for another's; slots whose terminal is gone are dropped
     /// the next time a server is started.
-    pub preview_servers: AsyncMutex<HashMap<PreviewId, Arc<AsyncMutex<Option<TerminalId>>>>>,
+    pub preview_servers: AsyncMutex<HashMap<PreviewId, crate::preview_server::Slot>>,
     /// The terminal each project's app was last started in for a review
     /// that uses it, and the command it was started with, held while one is
     /// started so two reviews start it once.
@@ -291,6 +302,7 @@ pub(crate) struct Inner {
     pub voice: crate::voice::VoiceRuntime,
     pub observed: crate::observed::Observer,
     pub chat_projects: Mutex<crate::identity::ChatProjectSlot>,
+    pub added_tool: std::sync::OnceLock<Arc<dyn ports::bridge::AddedTool>>,
     pub pairing: Mutex<Option<crate::identity::WaitingPairing>>,
     _instance_lock: store::InstanceLock,
 }
@@ -657,6 +669,7 @@ impl HubBuilder {
                     run.state = recovered;
                     tx.put("run", run.run_id, &run)?;
                     tx.emit(Event::RunUpserted { run: Box::new(run.clone()) })?;
+                    if task.current_run == Some(run.run_id) { task.progress = None; }
                     task.state = TaskState::ReconciliationRequired; task.updated_at = started; task.revision += 1;
                     tx.put("task", task.task_id, &task)?; tx.emit(Event::TaskUpserted { task: task.clone() })?;
                 }
@@ -676,13 +689,13 @@ impl HubBuilder {
                         tx.delete(crate::check_lifecycle::HELPERS_END, run.run_id)?;
                     }
                 }
-                // A chat cut off whose agent and what it started have stopped
-                // carries on when the person writes.
+                // What a restart cut off, with nothing it started left
+                // running, carries on when the person writes or continues it.
                 if !unconfirmed {
                     crate::cut_off::mark_at_start(tx, &mut run, &task, boot.as_deref(), started)?;
-                    if task.conversation && run.nothing_running && run.holds_writer {
-                        // A chat with a confirmed process end is safe to leave
-                        // behind even while its reply's outcome stays unknown.
+                    if run.nothing_running && run.holds_writer {
+                        // With a confirmed process end it is safe to leave
+                        // behind even while its outcome stays unknown.
                         run.holds_writer = false;
                         tx.put("run", run.run_id, &run)?;
                         tx.emit(Event::RunUpserted { run: Box::new(run.clone()) })?;
@@ -702,6 +715,7 @@ impl HubBuilder {
                         }
                     }
                 }
+                crate::cut_off::ask_at_start(tx, &run, &task, started)?;
             }
             // Normalize projections stored by versions that counted review results.
             for task in tx.read().list::<Task>("task")? {
@@ -719,12 +733,13 @@ impl HubBuilder {
                         continue;
                     }
                 };
-                if work.pending && matches!(work.envelope.body, protocol::command::Command::SendMessage { .. }) {
+                if work.pending && matches!(work.envelope.body, protocol::command::Command::SendMessage { .. } | protocol::Command::LiveTurn { .. }) {
                     crate::runs::fail_undispatched_followup(tx, work.envelope.command_id, started)?;
                     crate::runs::fail_undispatched_chat_turn(tx, work.envelope.command_id, started)?;
                 }
                 if work.pending { work.pending = false; work.stage = CommandStage::ReconciliationRequired; tx.command(&work)?; tx.emit(Event::CommandProgress { result: None, error: None, command_id: work.envelope.command_id, stage: work.stage, detail: Some("Øphio restarted on the computer before the effect was settled; review required".into()) })?; }
             }
+            crate::runs::settle_handed(tx, started)?;
             // Backfill existing front-of-queue decisions on upgrade without admitting work.
             for queue in tx.read().list::<protocol::queue::QueueView>("queue")? {
                 crate::runs::sync_queue_attention(tx, &queue, started)?;
@@ -771,10 +786,15 @@ impl HubBuilder {
             crate::waiting::settle_all(tx, started)?;
             crate::runs::settle_archived_attention(tx, started)?;
             crate::commands::settle_home(tx, home.as_deref(), started)?;
+            crate::commands::settle_next_up(tx, started)?;
             // Pairing ceremonies never survive a process lifetime.
             tx.delete("meta", "pairing")?;
             Ok(())
         }).map_err(stored)?;
+        let changes = db.read(crate::catch_up::Changes::begin).map_err(stored)?;
+        // From here several callers write at once, and none of them may keep
+        // the store while the disk works.
+        db.share_flushes().map_err(stored)?;
         let (shutdown, _) = tokio::sync::watch::channel(false);
         let hub = CompanionHub {
             inner: Arc::new(Inner {
@@ -783,9 +803,11 @@ impl HubBuilder {
                 contributions: crate::contribution::Runtime::default(),
                 db: Mutex::new(db),
                 subscribers: Mutex::new(Vec::new()),
+                changes: Mutex::new(changes),
                 credentials: AtomicU64::new(0),
                 observed: crate::observed::Observer::default(),
                 chat_projects: Mutex::default(),
+                added_tool: std::sync::OnceLock::new(),
                 pairing: Mutex::default(),
                 preview_forwards: Default::default(),
                 preview_servers: AsyncMutex::default(),
@@ -806,6 +828,8 @@ impl HubBuilder {
                 release_busy: Default::default(),
                 agent_browser: self.agent_browser,
                 github: self.github,
+                github_evidence: Default::default(),
+                github_runner: Default::default(),
                 system: self.system.map(crate::system::SystemSampler::new),
                 finder: self.servers.map(crate::found_previews::Finder::new),
                 browser_runs: Mutex::default(),
@@ -821,6 +845,7 @@ impl HubBuilder {
                 partial_replies: Mutex::default(),
                 run_secrets: Mutex::default(),
                 head: AtomicU64::new(commit.head),
+                written: Arc::default(),
                 host_id,
                 epoch,
                 name: std::sync::RwLock::new(self.name.clone()),
@@ -842,8 +867,10 @@ impl HubBuilder {
                 sandboxes: self.sandboxes,
                 sandbox_runs: Mutex::default(),
                 model_helpers: Mutex::default(),
+                resting_helpers: Mutex::default(),
                 preview_runs: Mutex::default(),
                 access_changes: Mutex::default(),
+                attachment_locks: Mutex::default(),
                 checking_continuations: Mutex::default(),
                 voice: Default::default(),
                 desktop: Mutex::new(self.desktop),
@@ -886,8 +913,8 @@ impl HubBuilder {
                 renewal: self.renewal,
                 max_upload: self.max_upload,
                 copying: Mutex::new(HashMap::new()),
-                copies: Mutex::new(std::collections::HashSet::new()),
-                from_person: Mutex::new(std::collections::HashSet::new()),
+                copies: Mutex::new(HashSet::new()),
+                from_person: Mutex::new(HashSet::new()),
                 shutdown,
                 jobs: Mutex::new(Vec::new()),
                 _instance_lock: instance_lock,
@@ -908,6 +935,7 @@ impl HubBuilder {
         // A goal whose turn ended while Ophio was away carries on.
         hub.resume_goals()?;
         hub.start_background();
+        hub.start_log_copies();
         hub.wake_checks();
         hub.start_reply_checkpoints();
         // A review's findings left waiting for their verifier when Ophio
@@ -962,8 +990,8 @@ impl CompanionHub {
     ) -> Result<T, ProtocolError> {
         let mut db = self.inner.db.lock().map_err(internal)?;
         let now = self.inner.clock.now();
-        let commit = db
-            .write(now, |tx| {
+        let (mut commit, pending) = db
+            .write_soon(now, |tx| {
                 let value = f(tx)?;
                 crate::waiting::settle(tx, now)?;
                 #[cfg(test)]
@@ -1008,6 +1036,20 @@ impl CompanionHub {
         #[cfg(test)]
         self.inner.completed_writes.fetch_add(1, Ordering::Relaxed);
         self.inner.head.store(commit.head, Ordering::Release);
+        let records = std::mem::take(&mut commit.records);
+        let access_changed = commit.changed("device");
+        if access_changed || !records.is_empty() {
+            let mut changes = self
+                .inner
+                .changes
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            changes.note(records);
+            if access_changed && let Err(e) = db.read(|r| changes.note_access(r)) {
+                tracing::warn!(code = ?stored(e).code, "reading devices' access failed");
+                changes.distrust();
+            }
+        }
         // Committed: what follows only passes it on, and a failure there
         // must not report the write as failed to a caller who would then
         // act as if it never happened.
@@ -1078,7 +1120,87 @@ impl CompanionHub {
         if let Err(e) = passed_on {
             tracing::warn!(code = ?stored(e).code, "passing committed events on failed");
         }
+        drop(subscribers);
+        // Others may use the store while the disk works; the caller hears
+        // that its write happened only once it is kept. A phone can be told
+        // of it a moment sooner, still in order. Should the power fail in
+        // that moment, the next boot epoch makes the phone load everything
+        // again. Nobody may give up their own copy of something for an event
+        // alone: a receipt says it is kept, and so does `all_kept`.
+        drop(db);
+        self.inner.written.notify_one();
+        self.keep(pending)?;
         Ok(commit.value)
+    }
+    /// Return once `pending` is on disk, with the store free meanwhile.
+    fn keep(&self, pending: store::Pending) -> Result<(), ProtocolError> {
+        if pending.wait().is_ok() {
+            return Ok(());
+        }
+        tracing::error!("flushing the database log failed; copying it back instead");
+        let mut db = self.inner.db.lock().map_err(internal)?;
+        db.settle().map_err(stored)
+    }
+    /// Return once everything written so far is on disk. Whoever gives up
+    /// their own copy of something for an answer, as the phone does with a
+    /// message once it hears that it arrived, is answered after this.
+    pub(crate) fn all_kept(&self) -> Result<(), ProtocolError> {
+        // Bound first, so that the store is free while this waits.
+        let pending = self
+            .inner
+            .db
+            .lock()
+            .map_err(internal)?
+            .kept_so_far()
+            .map_err(stored);
+        pending.and_then(|pending| self.keep(pending)).map_err(|_| {
+            error(
+                ErrorCode::OutcomeUnknown,
+                "The computer’s disk didn’t save this, so it may be lost if the computer stops.",
+            )
+        })
+    }
+    /// Copy the database's log back into it a little after each burst of
+    /// writes, beside the store's lock: a commit that did it would keep every
+    /// reader and writer waiting for the disk.
+    fn start_log_copies(&self) {
+        const AFTER: Duration = Duration::from_secs(10);
+        let path = self.inner.data.join("companion.sqlite");
+        let written = self.inner.written.clone();
+        let mut shutdown = self.inner.shutdown.subscribe();
+        self.spawn(async move {
+            let mut copier = None;
+            loop {
+                tokio::select! {
+                    _ = shutdown.changed() => return,
+                    () = async { written.notified().await; tokio::time::sleep(AFTER).await } => {}
+                }
+                let path = path.clone();
+                let mine = copier.take();
+                let copied = tokio::task::spawn_blocking(move || {
+                    let copier = match mine {
+                        Some(copier) => copier,
+                        None => store::Checkpointer::open(path)?,
+                    };
+                    // What was written meanwhile keeps the log from starting
+                    // again. It is little, so another go usually gets it.
+                    for _ in 0..3 {
+                        if copier.run()? {
+                            break;
+                        }
+                    }
+                    Ok::<_, store::Error>(copier)
+                })
+                .await;
+                match copied {
+                    Ok(Ok(kept)) => copier = Some(kept),
+                    Ok(Err(e)) => {
+                        tracing::warn!(code = ?stored(e).code, "copying the database log back failed");
+                    }
+                    Err(e) => tracing::warn!(error = %e, "copying the database log back stopped"),
+                }
+            }
+        });
     }
     pub(crate) fn live(&self, event: LiveEvent) {
         if let (Ok(mut db), Ok(mut subscribers)) =
@@ -1180,12 +1302,22 @@ impl CompanionHub {
         agent: bool,
     ) -> store::Result<Option<Arc<EventEnvelope>>> {
         if agent
-            && matches!(&envelope.event, Event::AttentionUpserted { item } if item.schedule_digest || crate::report_inbox::is_inbox(item))
+            && matches!(&envelope.event, Event::AttentionUpserted { item } if item.schedule_digest || crate::report_inbox::is_inbox(item) || crate::github_billing::notice(item))
         {
             return Ok(None);
         }
         if !Self::visible(r, caller, &envelope.event)? {
             return Ok(None);
+        }
+        if let Event::TaskUpserted { task } = &envelope.event
+            && task.progress.is_some()
+            && !crate::progress::visible(caller.principal, agent)
+        {
+            let mut envelope = (**envelope).clone();
+            if let Event::TaskUpserted { task } = &mut envelope.event {
+                task.progress = None;
+            }
+            return Ok(Some(Arc::new(envelope)));
         }
         if let Event::TerminalsChanged { terminals } = &envelope.event {
             let own = Self::own_terminals(r, caller, terminals.clone())?;
@@ -1216,7 +1348,7 @@ impl CompanionHub {
         }
         match event {
             Event::AttentionUpserted { item }
-                if crate::report_inbox::is_inbox(item)
+                if (crate::report_inbox::is_inbox(item) || crate::github_billing::notice(item))
                     && matches!(caller.principal, Principal::Channel { .. }) =>
             {
                 return Ok(false);
@@ -1729,11 +1861,12 @@ impl CompanionHub {
         after: u64,
         head: u64,
         limit: usize,
+        skip: Option<&HashSet<u64>>,
         agent: bool,
     ) -> Result<(Backlog, u64), ProtocolError> {
         self.read(|r| {
             let current = Self::current_caller(r, caller)?;
-            let journal = r.journal_page(after, limit)?;
+            let journal = r.journal_page(after, if skip.is_some() { 0 } else { limit })?;
             if after < journal.oldest_retained.saturating_sub(1) {
                 let gap = Backlog::Gap {
                     requested_from: after,
@@ -1747,6 +1880,14 @@ impl CompanionHub {
                     "Journal cursor is ahead of this computer",
                 )
                 .into());
+            }
+            if let Some(skip) = skip {
+                let (page, through) = r.journal_without(after, head, limit, skip)?;
+                let mut events = Vec::with_capacity(page.len());
+                for event in page {
+                    events.extend(Self::shown(r, &current, &Arc::new(event), agent)?);
+                }
+                return Ok((Backlog::Events(events), through));
             }
             // A short page read everything committed; so did one that passed `head`.
             let mut through = if journal.events.len() < limit {
@@ -1942,7 +2083,23 @@ impl Hub for CompanionHub {
         head: u64,
         limit: usize,
     ) -> Result<(Backlog, u64), ProtocolError> {
-        self.backlog_for(caller, after, head, limit, false).await
+        self.backlog_for(caller, after, head, limit, None, false)
+            .await
+    }
+    async fn superseded(&self, after: u64, head: u64) -> Result<HashSet<u64>, ProtocolError> {
+        CompanionHub::superseded(self, after, head).await
+    }
+    async fn backlog_without(
+        &self,
+        caller: &Caller,
+        after: u64,
+        head: u64,
+        limit: usize,
+        skip: &HashSet<u64>,
+        agent: bool,
+    ) -> Result<(Backlog, u64), ProtocolError> {
+        self.backlog_for(caller, after, head, limit, Some(skip), agent)
+            .await
     }
     async fn agent_backlog(
         &self,
@@ -1951,7 +2108,8 @@ impl Hub for CompanionHub {
         head: u64,
         limit: usize,
     ) -> Result<(Backlog, u64), ProtocolError> {
-        self.backlog_for(caller, after, head, limit, true).await
+        self.backlog_for(caller, after, head, limit, None, true)
+            .await
     }
     async fn input(&self, c: &Caller, e: InputEnvelope) -> InputAck {
         self.human_input(c, e).await

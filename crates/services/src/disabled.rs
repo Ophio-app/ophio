@@ -951,9 +951,9 @@ impl CompanionHub {
         if matches!(query, Query::Snapshot { .. }) {
             let mut data = self.query_with_origin(caller, query, true).await?;
             if let QueryData::Snapshot(snapshot) = &mut data {
-                snapshot
-                    .attention
-                    .retain(|item| !crate::report_inbox::is_inbox(item));
+                snapshot.attention.retain(|item| {
+                    !crate::report_inbox::is_inbox(item) && !crate::github_billing::notice(item)
+                });
             }
             return Ok(data);
         }

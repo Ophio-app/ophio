@@ -69,12 +69,16 @@ pub(crate) fn settle(tx: &mut store::Write<'_>, now: Timestamp) -> store::Result
 /// Settles every task with something open, as when Ophio starts: versions
 /// before this left items open after their task moved on.
 pub(crate) fn settle_all(tx: &mut store::Write<'_>, now: Timestamp) -> store::Result<()> {
-    let open = (tx.read().list::<AttentionItem>("attention")?.into_iter())
-        .filter(|item| item.resolved_at.is_none() && blocks(item.kind))
+    let open = tx
+        .read()
+        .unresolved_attention()?
+        .into_iter()
+        .filter(|item| blocks(item.kind))
         .filter_map(|item| item.task_id)
         .collect();
     settle_resumed(tx, |_| true, now)?;
-    settle_tasks(tx, open, now)
+    settle_tasks(tx, open, now)?;
+    crate::pr_notices::settle_earlier(tx, now)
 }
 
 /// Settles what waited for Next up in the projects `of`, where it isn't
@@ -109,7 +113,7 @@ fn settle_resumed(
     Ok(())
 }
 
-fn resolve(
+pub(crate) fn resolve(
     tx: &mut store::Write<'_>,
     mut item: AttentionItem,
     now: Timestamp,
@@ -153,12 +157,7 @@ struct Now {
 }
 
 fn settle_task(tx: &mut store::Write<'_>, task_id: TaskId, now: Timestamp) -> store::Result<()> {
-    let open: Vec<AttentionItem> = (tx.read().task_attention::<AttentionItem>(task_id)?)
-        .into_iter()
-        .filter(|item| {
-            item.task_id == Some(task_id) && item.resolved_at.is_none() && blocks(item.kind)
-        })
-        .collect();
+    let open = tx.read().task_blockers(task_id)?;
     if open.is_empty() {
         return Ok(());
     }

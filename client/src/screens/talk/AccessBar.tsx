@@ -1,36 +1,43 @@
 // SPDX-License-Identifier: Apache-2.0
 //
-// What a conversation's agent may reach, under its header, as one quiet line
-// ("Read: Home · Change: Nothing" over "Internet on") that opens to its three
-// controls: what it may read on the left, the internet in the middle, what it
-// may change and run on the right. The computer holds the agent to it
+// What a conversation's agent may reach: three controls, what it may read on
+// the left, the internet in the middle, what it may change and run on the
+// right. Before the first message they sit under the header, as one quiet line
+// ("Read: Home · Change: Nothing" over "Internet on") that opens to them.
+// After it they are a sheet, opened by the word beside the model under the
+// chat's name (`AccessShield`), and by "Access" in the chat's ⋯ and in Message
+// tools, so the conversation has the screen; only what the agent was just kept
+// from still shows there.
+// The computer holds the agent to it
 // (`conversation_access`); this only shows and changes it, at any time,
 // mid-turn too. Before the first message it is the draft's and goes with the
 // conversation; after, each change goes to the computer at once. The control
 // turns into a spinner until the computer says the change is in force, which
 // can take a while mid-turn: some changes stop the agent's turn and continue it.
 //
-// Anything past reading its own project is one marker on the line, never
-// behind the opener. What the person lets a chat reach is remembered for the
+// Anything past reading its own project is one marker, on the line or, once
+// the chat runs, the tint of that word, never behind an opener.
+// What the person lets a chat reach is remembered for the
 // project's next chat (`set_chat_access_default`), on the computer, from
 // their own changes here only; the line's panel says when new chats start
 // wider than read-only and sets that back in one tap. Neither shows as in
 // force before the computer confirms it.
 //
 // Whole computer leads either list and warns before it is chosen. What the
-// agent was last kept from shows under the line, tinted so it isn't missed,
+// agent was last kept from shows under the header, tinted so it isn't missed,
 // with Allow. A host on the person's own network (their LAN or tailnet) needs
 // more than the internet, so its Allow turns that on too; the internet
 // control shows it, and turning the internet off turns both off. A
-// conversation turned into a task keeps its access, so the task keeps the line.
+// conversation turned into a task keeps its access, so the task keeps these.
 
-import { Ban, ChevronDown, Eye, ShieldAlert, FolderGit2, FolderPlus, Globe, GlobeOff, House, LoaderCircle, Monitor, Network, Pencil, type LucideIcon } from "lucide-react";
-import { useEffect, useRef, useState, type ReactNode } from "react";
+import { Ban, ChevronDown, Eye, ShieldAlert, FolderGit2, FolderPlus, Globe, GlobeOff, House, LoaderCircle, Monitor, Network, Pencil, ShieldCheck, type LucideIcon } from "lucide-react";
+import { useEffect, useState, type ReactNode } from "react";
 import { describeError, shallowEqual, useApp, useCommand, useHost, useLink, useUi } from "../../app/context";
 import { draftKey } from "../../app/ui";
 import { useWarning } from "../../app/warnings";
 import { Button, IconButton } from "../../design/Button";
 import { TextField } from "../../design/Field";
+import { ListRow } from "../../design/ListRow";
 import { PathText } from "../../design/PathText";
 import { Sheet } from "../../design/Sheet";
 import { toast } from "../../design/Toast";
@@ -40,11 +47,11 @@ import type { HostSession } from "../../host/session";
 import { matchingProjects } from "../../shell/ProjectSheet";
 import { useMay } from "../../shell/NotAllowed";
 import { isTaskRunning } from "../../state/projection";
-import { accessHeld, newChatAccess, normalizedAccess, reachesOwnNetwork, widerThanRead } from "./access";
+import { accessHeld, accessWord, heldAccess, newChatAccess, normalizedAccess, reachesOwnNetwork, widerThanRead } from "./access";
 import { WORK_CARDS_FEATURE } from "./workCards";
 import { NEW_CONVERSATION } from "./conversation";
 import { NEW_GOAL } from "./goal";
-import { accessBarShown, useMayDoRequest } from "./MayDoLine";
+import { accessBarShown, openMayDo, useMayReach, useMayDoRequest } from "./MayDoLine";
 import "./accessBar.css";
 import { updateAction } from "../../app/updates";
 
@@ -62,8 +69,6 @@ const SPIN_AFTER_MS = 250;
 /** How long a change may take to be in force: the computer gives a stopped
  * turn 30 s to end before it continues it. */
 const APPLY_WAIT_MS = 45_000;
-/** How long the bar stays outlined once asked for. */
-const CALLED_MS = 1_600;
 
 const widened = (a: ConversationAccess, side: Side): ConversationAccess => (side === "write" ? { ...a, whole_write: true } : { ...a, whole_read: true });
 
@@ -102,20 +107,8 @@ export function AccessBar({ project, task, newTask = false, goal = false }: { pr
   const [side, setSide] = useState<Side | null>(null);
   const [wide, setWide] = useState<Side | null>(null);
   const [open, setOpen] = useState(false);
-  // Asked for from the line saying what it may do: the controls open, take
-  // focus and are outlined for a moment, so the eye finds them.
-  const root = useRef<HTMLDivElement>(null);
-  const [called, setCalled] = useState(false);
-  useMayDoRequest(task?.task_id, !!task && accessBarShown(task, held), () => { setOpen(true); setCalled(true); });
-  useEffect(() => {
-    if (!called) return;
-    const el = root.current;
-    el?.scrollIntoView?.({ block: "nearest" });
-    const first = el?.querySelector<HTMLButtonElement>(".access__pick:not(:disabled), .access__net:not(:disabled)");
-    (first ?? el)?.focus({ preventScroll: true });
-    const done = setTimeout(() => setCalled(false), CALLED_MS);
-    return () => clearTimeout(done);
-  }, [called]);
+  // Asked for from the chat's ⋯, or from the line saying what it may do.
+  useMayDoRequest(task?.task_id, !!task && accessBarShown(task, held), () => setOpen(true));
   const shown = newTask ? !!drafted : task ? !!task.conversation || !!task.access : conversing;
   if (!held || !shown || task?.state === "archived") return null;
   const access = task?.access ?? (newTask ? drafted! : newChatAccess(project, pid, drafted, names));
@@ -170,8 +163,61 @@ export function AccessBar({ project, task, newTask = false, goal = false }: { pr
   const write = summary("write", access, project, names);
   const net = local ? "Internet and your own network" : access.internet ? "Internet on" : OFF;
 
+  const says = (
+    <span className="access__line-sub">
+      {busy ? <><LoaderCircle className="access__line-spin" aria-hidden />Changing…</> : net}
+      {wider && <span className="access__wider"><ShieldAlert aria-hidden strokeWidth={2.2} />More than read-only</span>}
+    </span>
+  );
+  const controls = <>
+    <div className="access__bar">
+      <AccessButton side="read" summary={read} busy={waiting.has("read")} disabled={locked} onOpen={() => setSide("read")} />
+      <IconButton
+        className={["access__net", access.internet && "is-on", local && "is-local", netBusy && "is-busy"].filter(Boolean).join(" ")}
+        icon={netBusy ? LoaderCircle : local ? Network : access.internet ? Globe : GlobeOff}
+        label={local ? "Internet and your own network" : "Internet"}
+        pressed={access.internet}
+        aria-busy={netBusy || undefined}
+        disabled={locked || netBusy}
+        onClick={() => void internet(!access.internet)}
+      />
+      {/* An Ask task only reads. */}
+      {!newTask && <AccessButton side="write" summary={write} busy={waiting.has("write")} disabled={locked} onOpen={() => setSide("write")} />}
+    </div>
+    {startsWide && ownChat && (
+      <div className="access__default">
+        <p className="access__default-text">New chats in {project.name} start with what you last let a chat here reach.</p>
+        <Button size="sm" pending={waiting.has("default")} disabled={!may || !online} onClick={() => void setBack()}>Set back to read-only</Button>
+      </div>
+    )}
+  </>;
+  const lists = <>
+    <AccessSheet
+      side={side}
+      onClose={() => setSide(null)}
+      project={project}
+      what={newTask || (task && !task.conversation) ? "task" : "conversation"}
+      access={access}
+      note={task && <Running task={task} />}
+      onApply={(next, s) => void change(next, s === "write" ? "Change what the agent may change" : "Change what the agent may read", s)}
+    />
+    <WholeComputer side={wide} onClose={() => setWide(null)} onAgree={(s) => { setWide(null); void change(widened(access, s), "Let the agent reach the whole computer", s); }} />
+  </>;
+
+  if (task) return <>
+    {task.access_blocked && (
+      <div className="access" role="group" aria-label="What the agent was kept from">
+        <Blocked key={task.access_blocked.at} task={task} access={access} busy={waiting.has("allow")} disabled={locked} onAllow={(next, label) => change(next, label, "allow")} onWhole={setWide} />
+      </div>
+    )}
+    <ReachSheet open={open} onClose={() => setOpen(false)} task={task}>
+      {controls}
+      <p className="access__says">{says}</p>
+    </ReachSheet>
+    {lists}
+  </>;
   return (
-    <div ref={root} className={["access", called && "is-called", open && "is-open"].filter(Boolean).join(" ")} role="group" aria-label="What the agent may reach" tabIndex={-1}>
+    <div className={["access", open && "is-open"].filter(Boolean).join(" ")} role="group" aria-label="What the agent may reach">
       <button
         type="button"
         className="access__line"
@@ -182,48 +228,54 @@ export function AccessBar({ project, task, newTask = false, goal = false }: { pr
       >
         <span className="access__line-text">
           <span className="access__line-main">Read: {read} · Change: {write}</span>
-          <span className="access__line-sub">
-            {busy ? <><LoaderCircle className="access__line-spin" aria-hidden />Changing…</> : net}
-            {wider && <span className="access__wider"><ShieldAlert aria-hidden strokeWidth={2.2} />More than read-only</span>}
-          </span>
+          {says}
         </span>
         <ChevronDown className="access__line-chevron" aria-hidden strokeWidth={2.1} />
       </button>
-      <div id={`access-${pid}`} className="access__panel" hidden={!open}>
-        <div className="access__bar">
-          <AccessButton side="read" summary={read} busy={waiting.has("read")} disabled={locked} onOpen={() => setSide("read")} />
-          <IconButton
-            className={["access__net", access.internet && "is-on", local && "is-local", netBusy && "is-busy"].filter(Boolean).join(" ")}
-            icon={netBusy ? LoaderCircle : local ? Network : access.internet ? Globe : GlobeOff}
-            label={local ? "Internet and your own network" : "Internet"}
-            pressed={access.internet}
-            aria-busy={netBusy || undefined}
-            disabled={locked || netBusy}
-            onClick={() => void internet(!access.internet)}
-          />
-          {/* An Ask task only reads. */}
-          {!newTask && <AccessButton side="write" summary={write} busy={waiting.has("write")} disabled={locked} onOpen={() => setSide("write")} />}
-        </div>
-        {startsWide && ownChat && (
-          <div className="access__default">
-            <p className="access__default-text">New chats in {project.name} start with what you last let a chat here reach.</p>
-            <Button size="sm" pending={waiting.has("default")} disabled={!may || !online} onClick={() => void setBack()}>Set back to read-only</Button>
-          </div>
-        )}
-      </div>
-      {task?.access_blocked && <Blocked key={task.access_blocked.at} task={task} access={access} busy={waiting.has("allow")} disabled={locked} onAllow={(next, label) => change(next, label, "allow")} onWhole={setWide} />}
-      <AccessSheet
-        side={side}
-        onClose={() => setSide(null)}
-        project={project}
-        what={newTask || (task && !task.conversation) ? "task" : "conversation"}
-        access={access}
-        note={task && <Running task={task} />}
-        onApply={(next, s) => void change(next, s === "write" ? "Change what the agent may change" : "Change what the agent may read", s)}
-      />
-      <WholeComputer side={wide} onClose={() => setWide(null)} onAgree={(s) => { setWide(null); void change(widened(access, s), "Let the agent reach the whole computer", s); }} />
+      <div id={`access-${pid}`} className="access__panel" hidden={!open}>{controls}</div>
+      {lists}
     </div>
   );
+}
+
+/** A running chat's controls, over the line that says what they add up to. */
+function ReachSheet({ open, onClose, task, children }: { open: boolean; onClose: () => void; task: Task; children: ReactNode }) {
+  return (
+    <Sheet open={open} onClose={onClose} title={task.conversation ? "This chat’s access" : "This task’s access"} subtitle={useMayReach(task)}>
+      <div className="access" role="group" aria-label="What the agent may reach">{children}</div>
+    </Sheet>
+  );
+}
+
+/** Beside the model under a chat's name: what its agent may reach, in a word,
+ * and the way to change it. Always there, so it is found before it is needed;
+ * tinted while the agent reaches past reading its own project. Where the line
+ * is full the word drops out; the shield and its arrow stay. */
+export function AccessShield({ task }: { task: Task }) {
+  const { ui } = useApp();
+  const held = useHost((s) => accessHeld(s.capabilities));
+  const line = useMayReach(task);
+  if (!accessBarShown(task, held)) return null;
+  const access = heldAccess(task, held);
+  const wider = widerThanRead(access, task.project_id);
+  const Icon = wider ? ShieldAlert : ShieldCheck;
+  return (
+    <button type="button" className={`chat-head__access${wider ? " is-wider" : ""}`} aria-haspopup="dialog"
+      aria-label={`Access: ${accessWord(access)}. ${line}.${wider ? " More than read-only." : ""} Change what it may reach`} onClick={() => openMayDo(ui, task)}>
+      <Icon className="chat-head__access-icon" aria-hidden strokeWidth={2.2} />
+      <span className="chat-head__access-says" aria-hidden>
+        <span className="chat-head__access-more"><ChevronDown strokeWidth={2.1} /></span>
+        <span className="chat-head__access-word">{accessWord(access)}<ChevronDown strokeWidth={2.1} /></span>
+      </span>
+    </button>
+  );
+}
+
+/** "Access", as a row of a chat's menu: what its agent may reach, and the way
+ * to change it. `onOpen` closes the menu it is in. */
+export function AccessRow({ task, onOpen }: { task: Task; onOpen: () => void }) {
+  const { ui } = useApp();
+  return <ListRow icon={ShieldCheck} title="Access" subtitle={useMayReach(task)} chevron onClick={() => { onOpen(); openMayDo(ui, task); }} />;
 }
 
 /** The controls whose change the computer hasn't yet said is in force, once
@@ -324,7 +376,8 @@ function Blocked({ task, access, busy, disabled, onAllow, onWhole }: {
 /**
  * One side's list: Whole computer first, then Home and the projects, which a
  * search narrows. The field isn't focused on opening, so the keyboard comes up
- * only when it's tapped. Choices apply on Done; closing keeps what was there.
+ * only when it's tapped. Choices apply on Apply, and the sheet says so while
+ * they wait; closing keeps what was there.
  */
 function AccessSheet({ side, onClose, project, what, access, note, onApply }: {
   side: Side | null;
@@ -349,7 +402,7 @@ function AccessSheet({ side, onClose, project, what, access, note, onApply }: {
   const whole = read ? staged.whole_read || staged.whole_write : staged.whole_write;
   const changed = JSON.stringify(normalizedAccess(staged)) !== JSON.stringify(normalizedAccess(access));
   // Unapplied ticks outlast another screen in front, unless what the agent
-  // may reach changed meanwhile: Done would then put back what was there.
+  // may reach changed meanwhile: Apply would then put back what was there.
   const current = JSON.stringify(normalizedAccess(opened)) === JSON.stringify(normalizedAccess(access));
   const key = read ? "read" : "write";
 
@@ -368,8 +421,8 @@ function AccessSheet({ side, onClose, project, what, access, note, onApply }: {
         size="tall"
         className="access-sheet"
         title={read ? "What the agent may read" : "What the agent may change and run"}
-        subtitle={`In this ${what} in ${project.name}`}
-        footer={<Button variant="primary" size="lg" block onClick={() => { if (changed && side) onApply(staged, side); onClose(); }}>Done</Button>}
+        subtitle={`In this ${what} in ${project.name}${changed ? " · Not applied yet" : ""}`}
+        footer={<Button variant="primary" size="lg" block onClick={() => { if (changed && side) onApply(staged, side); onClose(); }}>{changed ? "Apply" : "Done"}</Button>}
       >
         {note}
         <TextField label="Search projects" hideLabel placeholder="Search projects" type="search" value={query} onChange={setQuery} enterKeyHint="search" autoComplete="off" />

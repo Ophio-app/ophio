@@ -152,6 +152,7 @@ async fn a_screen_question_keeps_native_ask_and_the_reviewed_capture_inside_proj
     *title = Some("Show me: Where is the clock?".into());
     *prompt = "Where is the clock?".into();
     *bundle = Some(Box::new(AnnotationBundle {
+        feedback: None,
         bundle_id: AnnotationBundleId::new(),
         revision: 1,
         sources: vec![reviewed],
@@ -222,6 +223,7 @@ async fn nine_full_size_phone_photos_reach_the_agent_in_one_message() {
     // Sent as they are, they would not fit: the message that failed.
     assert!(originals > CODEX_MESSAGE, "{originals}");
     let bundle = AnnotationBundle {
+        feedback: None,
         bundle_id: AnnotationBundleId::new(),
         revision: 1,
         sources,

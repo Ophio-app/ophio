@@ -7,7 +7,8 @@ import { Button } from "../../design/Button";
 import { TextField } from "../../design/Field";
 import { Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
-import { CHECK_WORD, remedyText } from "../../design/remedy";
+import { remedyText } from "../../design/remedy";
+import { ReadinessMark } from "./ReadinessMark";
 import { Sheet } from "../../design/Sheet";
 import {
   annotationStore,
@@ -139,7 +140,7 @@ export function DataAndVoice() {
             .filter((c) => c.area === "speech")
             .map((c) => (
               <p key={c.label}>
-                {c.label} · {CHECK_WORD[c.status]}
+                {c.label} <ReadinessMark status={c.status} />
                 {c.detail ? ` · ${c.detail}` : ""}
                 {c.remedy ? ` · ${remedyText(c.remedy)}` : ""}
               </p>
@@ -177,7 +178,7 @@ export function DataAndVoice() {
             · {plural(all.length, "draft")}
           </p>
           <Button pending={exporting} onClick={() => void exportData()}>
-            Export device data
+            Export drafts and voice settings
           </Button>
           {saved && (
             <p className="settings-saved">
@@ -188,9 +189,9 @@ export function DataAndVoice() {
             </p>
           )}
           <p className="settings-meta">
-            Saves Chat and annotation draft text, source metadata and voice
-            preferences to this device’s Downloads. Image and video bytes and
-            access credentials are excluded.
+            Saves the Chat drafts, annotation text and voice settings this
+            device has for {profile.name} to its Downloads. Saved drafts, other
+            computers, pictures, videos and sign-ins aren’t included.
           </p>
           <Button
             disabled={!sent.length}

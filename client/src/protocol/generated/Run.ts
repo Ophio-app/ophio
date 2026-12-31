@@ -51,8 +51,9 @@ cleanup_pending?: boolean,
  * something outside that containment, such as a service started
  * through the user's service manager, which may still be running. A
  * chat in this state carries on when the person writes, on a computer
- * that advertises `chat_carry_on_v1`; the old turn's result stays
- * unknown.
+ * that advertises `chat_carry_on_v1`. A task, whose run is only marked
+ * so by a computer that can do it, carries on when the person taps
+ * Continue or writes. The old turn's result stays unknown.
  */
 nothing_running?: boolean, run_id: RunId, task_id: TaskId, harness: HarnessKind, 
 /**
@@ -78,6 +79,11 @@ children: Array<ChildAgent>,
  * number of helpers fits one control frame. Absent when all are listed.
  */
 earlier_children?: number, outcome: RunOutcome | null, 
+/**
+ * Why the run failed, in one or two plain sentences for the person.
+ * Absent on older computers and on runs that did not fail.
+ */
+failure?: string, 
 /**
  * Whether this run holds the project's managed writer slot.
  */
@@ -105,4 +111,11 @@ reported?: Array<ReportedRun>,
  * Øphio started this turn, read-only, for the chat's agent to report
  * back on the work in `reported`: no message of the person's.
  */
-chat_report?: boolean, };
+chat_report?: boolean, 
+/**
+ * Where on the timeline the person's latest message is that this run's
+ * agent took up after its turn had ended, on a computer that advertises
+ * `chat_reply_beside_helpers_v1`. It answers what the run asked before
+ * it, so only what comes after can still wait for the person.
+ */
+answered_by?: number, };

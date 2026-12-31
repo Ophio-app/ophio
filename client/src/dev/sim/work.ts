@@ -14,7 +14,9 @@ import type {
 import { ids, harnesses } from "./scenario";
 import { uuidv7 } from "../../protocol/ids";
 import { resultFixture, linkReceiptPictures } from "./results";
-import { seedShown } from "./shown";
+import { seedShown, walkthrough } from "./shown";
+import { seedFlow } from "./flow";
+import { seedGoalHistory } from "./goalHistory";
 import { inboxStore } from "../../screens/work/inbox";
 
 export const workIds = {
@@ -404,6 +406,15 @@ export class WorkSim {
     const project = this.host.tasks.find((t) => t.task_id === workIds.receipt)?.project_id;
     const results = this.host.cards && new URLSearchParams(location.search).get("results") === "1";
     if (project) await seedShown(this.host, run, project, afterB, results ? after : undefined);
+    if (new URLSearchParams(location.search).get("flow") === "1") seedFlow(this.host);
+    if (new URLSearchParams(location.search).get("history") === "1") {
+      const clip = await walkthrough().catch(() => null);
+      await seedGoalHistory(this.host, [
+        { blob: after, name: "welcome-before.png", caption: "How it looked before I started." },
+        ...(clip ? [{ blob: clip, name: "setup.webm", caption: "The whole setup, start to finish." }] : []),
+        { blob: afterB, name: "welcome-small.png", caption: "The new first screen on a small phone." },
+      ]);
+    }
   }
   reusableDraft(taskId: string, name: string, slug: string): string {
     const task = this.host.tasks.find((t) => t.task_id === taskId);
@@ -597,11 +608,11 @@ export class WorkSim {
             kind: "pause_queue",
             requested_at: Date.now(),
             summary: admitted
-              ? `Queue paused. “${admitted.title}” was admitted before the pause.`
-              : "Queue paused. Already running work was not stopped.",
+              ? `Nothing waiting in Next up starts until you resume it. “${admitted.title}” had already started, and pausing doesn’t stop it.`
+              : "Nothing waiting in Next up starts until you resume it. Pausing doesn’t stop a task that is already running.",
             facts: [
               {
-                label: "Future queue admission paused",
+                label: "Next up paused",
                 status: "done",
                 detail: null,
               },
@@ -611,7 +622,7 @@ export class WorkSim {
                       label: admitted.title,
                       status: "still_active" as const,
                       detail:
-                        "This run was admitted before the pause. Stop it separately.",
+                        "It had already started. Stop the task itself to end it.",
                     },
                   ]
                 : []),
@@ -625,7 +636,7 @@ export class WorkSim {
     const item = host.queue.items[index];
     if (!item) return fail("not_found", "That item has left Next up.");
     if (item.state.state === "started")
-      return fail("conflict", "Already admitted. Stop the task separately.");
+      return fail("conflict", "That task has already started, so it can’t be changed in Next up.");
     let items = host.queue.items.map((i) => ({
       ...i,
       depends_on: [...i.depends_on],

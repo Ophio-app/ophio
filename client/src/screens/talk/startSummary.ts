@@ -15,7 +15,7 @@ interface StartSummary {
   risk: string | null;
 }
 
-export function startSummary({ project, alone, agent, harness, policy, mode, placement, authorization, paused }: {
+export function startSummary({ project, alone, agent, harness, policy, mode, placement, authorization, paused, fromCard = false }: {
   project: string;
   /** A new task in a folder of its own. */
   alone: boolean;
@@ -27,14 +27,16 @@ export function startSummary({ project, alone, agent, harness, policy, mode, pla
   authorization: QueueAuthorization;
   /** Next up is paused in the project. */
   paused: boolean;
+  /** Started for a chat's card, which leaves a paused Next up paused. */
+  fromCard?: boolean;
 }): StartSummary {
   const where = alone ? "On its own" : `In ${project}`;
   const label = policy ? launchChoices(harness).find((c) => c.value === policy)?.label : undefined;
   const access = mode !== "work" ? `${modeLabel(mode)}, read-only`
     : label ? `Work, “${label}”` : "Work, the agent’s own permission settings";
-  // Adding one that starts by itself resumes a paused Next up.
+  // Adding one that starts by itself resumes a paused Next up, except a card's.
   const when = placement === "start_now" ? "Starts now"
-    : authorization === "auto_start" ? "Next up, starts by itself"
+    : authorization === "auto_start" ? (paused && fromCard ? "Next up, starts once you resume it" : "Next up, starts by itself")
       : paused ? "Next up, paused" : "Next up, asks you first";
   return { text: [where, agent, access, when].join(" · "), risk: launchRisk(harness, policy, mode) };
 }

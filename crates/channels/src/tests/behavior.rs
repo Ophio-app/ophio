@@ -743,6 +743,7 @@ async fn completion_summaries_are_opt_in_and_live_conversations_are_never_mirror
             carried_on: None,
             helpers_checked: None,
             force_stoppable: false,
+            failure: None,
             cleanup_pending: false,
             nothing_running: false,
             run_id,
@@ -770,6 +771,7 @@ async fn completion_summaries_are_opt_in_and_live_conversations_are_never_mirror
                 unknowns: vec![],
                 usage: None,
                 report: Some(protocol::model::RunReport {
+                    question_options: Vec::new(),
                     scheduled: None,
                     status: protocol::model::ReportStatus::Done,
                     questions: vec![],
@@ -800,6 +802,7 @@ async fn completion_summaries_are_opt_in_and_live_conversations_are_never_mirror
             follow_up: None,
             reported: Vec::new(),
             chat_report: false,
+            answered_by: None,
         };
         {
             let mut s = f.hub.snapshot.lock().unwrap();

@@ -501,12 +501,20 @@ export async function simulatedPreview(env: Environment, previewId: string, chan
     env.host.controlSim.previewClosers.delete(close);
     changed({ state: "closed", reason });
   };
-  const side = { lose: () => close(env.revoked ? "device_revoked" : "lost_connection"), connect() {} };
+  // Like the phone, an open page outlives a lost connection.
+  const open = () => changed({ state: "open", connected_address: "[::1]:5173" });
+  const side = {
+    lose() {
+      if (env.revoked) close("device_revoked");
+      else changed({ state: "reconnecting" });
+    },
+    connect: open,
+  };
   env.side.add(side);
   env.host.controlSim.previewClosers.add(close);
   const style = getComputedStyle(document.documentElement);
   const ink = style.getPropertyValue("--ink"), bg = style.getPropertyValue("--surface"), line = style.getPropertyValue("--line");
-  changed({ state: "open", connected_address: "[::1]:5173" });
+  open();
   return {
     document: `<!doctype html><html lang="en"><meta name="viewport" content="width=device-width"><style>body{font:16px system-ui;color:${ink};background:${bg};padding:24px;margin:0}h1{font-size:28px}article{border-top:1px solid ${line};padding:20px 0}small{font-size:14px}</style><small>SIMULATED PREVIEW</small><h1>Garden</h1><p>A quiet place for the work ahead.</p><article><h2>Today</h2><p>Finish the retry clock.</p></article><article><h2>Next</h2><p>Review the latest changes.</p></article></html>`,
     async show() { return null; },

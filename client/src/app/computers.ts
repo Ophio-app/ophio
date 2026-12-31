@@ -7,16 +7,15 @@
 //
 // What a session needs while the person isn't looking at its computer runs
 // here too: what it heard is kept for the next cold start, and its alerts
-// are raised (or left to the background watcher). A computer the screen
-// doesn't show lets go of its connection once the app has been out of sight
-// for a while, and connects again as the app returns, so a phone in a
-// pocket keeps no more connections open than it did with one computer.
+// are raised (or left to the background watcher). Native phones pause idle
+// transports without dropping the sessions. Other platforms fall back to
+// letting go of computers not on screen after a longer wait.
 
 import type { HostProfile, Platform } from "../host/link";
 import { HostSession } from "../host/session";
-import { cachedState, cacheObservations } from "../platform/offline";
+import { cacheObservations, savedView } from "../platform/offline";
 import { watchAttention, type Viewed } from "../platform/notifications";
-import { localNetworkBlocked, localNetworkChoice, localNetworkNeeded } from "../platform/localNetwork";
+import { localNetworkBlocked, localNetworkChoice, localNetworkNeeded, localNetworkSettled } from "../platform/localNetwork";
 import { Store } from "../state/store";
 import { takenName } from "./computerName";
 
@@ -28,8 +27,12 @@ export interface ComputersOptions {
   /** Computers whose session must stay connected whatever is shown, such as
    * one still confirming that control ended. */
   held?: (profileId: string) => boolean;
+  watchHeld?: (update: () => void) => () => void;
   /** The computer named itself, as the owner renamed it there. */
   named?: (profileId: string, name: string) => void;
+  /** The conversations on screen for a computer, which its connection asks
+   * for first. */
+  onScreen?: (profileId: string) => readonly string[];
 }
 
 interface Kept {
@@ -187,14 +190,18 @@ export class Computers extends Store<ReadonlyMap<string, HostSession>> {
 
   #open(profile: HostProfile): HostSession {
     const session = new HostSession(profile.profileId, this.platform.control(profile.profileId));
-    const cached = cachedState(profile);
-    if (cached) session.state.set(cached);
+    session.onScreen = () => this.options.onScreen?.(profile.profileId) ?? [];
+    const saved = savedView(profile);
+    if (saved) session.restore(saved.state, saved.position);
     const kept: Kept = { session, profile, stop: () => {} };
     this.#kept.set(profile.profileId, kept);
     this.#wire(kept);
     if (!this.platform.localNetworkNeeded) session.start();
     else {
-      session.start(false);
+      // Asking the phone takes time. Where the last answer was that nothing is
+      // needed, or the person has already chosen, connect meanwhile: the
+      // phone itself refuses what it doesn't permit.
+      session.start(localNetworkSettled(this.platform, profile.addresses));
       void localNetworkNeeded(this.platform, profile.addresses).then(needed => {
         const active = () => this.#kept.get(profile.profileId) === kept;
         if (!active()) return;
@@ -205,7 +212,9 @@ export class Computers extends Store<ReadonlyMap<string, HostSession>> {
           if (choice.get() === "offer" || choice.get() === "requesting") return;
           kept.stopStart?.();
           kept.stopStart = undefined;
-          if (active()) session.allowConnection();
+          if (!active()) return;
+          session.allowConnection();
+          if (choice.get() === "allowed" && localNetworkBlocked(session.link.get())) session.reconnect();
         };
         kept.stopStart = choice.subscribe(connect);
         connect();
@@ -237,6 +246,9 @@ export class Computers extends Store<ReadonlyMap<string, HostSession>> {
       } else if (link.state === "offline") session.reconnect();
       else session.foreground();
     });
+    const held = () => session.heldByApp(this.options.held?.(id) ?? false);
+    const offHeld = this.options.watchHeld?.(held);
+    held();
     const offCache = cacheObservations(profile, session);
     const offAlerts = watchAttention(this.platform, session, profile.name, viewed);
     // A computer its owner renamed carries that name to every device paired
@@ -257,7 +269,7 @@ export class Computers extends Store<ReadonlyMap<string, HostSession>> {
     };
     const offNamed = session.state.subscribe(named);
     named();
-    kept.stop = () => { wired = false; offForeground?.(); offCache(); offAlerts(); offNamed(); };
+    kept.stop = () => { wired = false; offForeground?.(); offHeld?.(); offCache(); offAlerts(); offNamed(); };
   }
 
   /** The same session under a profile renamed on this device. */
@@ -296,7 +308,8 @@ export class Computers extends Store<ReadonlyMap<string, HostSession>> {
     const viewed = this.viewing.get();
     let changed = false;
     for (const id of [...this.#kept.keys()]) {
-      if (id === viewed || this.visible.get().has(id) || this.options.held?.(id)) continue;
+      const kept = this.#kept.get(id)!;
+      if (kept.session.parksNatively || id === viewed || this.visible.get().has(id) || kept.session.busyInBackground || this.options.held?.(id)) continue;
       this.#drop(id);
       this.#parked.add(id);
       changed = true;

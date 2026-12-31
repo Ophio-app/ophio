@@ -48,6 +48,7 @@ fn activity_with(
                 summary: "Activity".into(),
                 status,
                 detail: detail.map(str::to_owned),
+                detail_bytes: None,
                 key: key.map(str::to_owned),
                 not_run,
             },

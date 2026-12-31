@@ -22,10 +22,6 @@ export const useWhenGreenSupported = () => useHost((s) => !!s.capabilities?.feat
 export const projectWhenGreen = (settings: GithubSettings): WhenGreen =>
   settings.mode === "through_merge" && settings.warning_answered ? "merge" : "leave";
 
-/** Whether a task's pull request merges by itself: its own choice, else the project's. */
-export const mergesItself = (whenGreen: WhenGreen | null | undefined, settings: GithubSettings) =>
-  (whenGreen ?? projectWhenGreen(settings)) === "merge";
-
 const SAYS: Record<WhenGreen, string> = { merge: "Merge it", leave: "Leave it for me" };
 
 /**

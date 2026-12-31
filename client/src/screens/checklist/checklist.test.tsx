@@ -64,6 +64,23 @@ it("sits under New with what stops work and what waits on the person, and opens 
   expect(ui.stacks[ui.tab].at(-1)).toEqual({ screen: "todo" });
 });
 
+it("shows the row as it stood when the app opens again, before the computer answers", async () => {
+  view(<ChecklistRow project={project(ids.pTide)} />, { screen: "work" });
+  await tick(); await tick();
+  cleanup();
+  const tide = project(ids.pTide), state = app.session.state.get();
+  app.session.stop();
+  const session = new HostSession(app.profile.profileId, app.platform.control(app.profile.profileId));
+  session.state.set(state);
+  app = { ...app, session };
+  view(<ChecklistRow project={tide} />, { screen: "work" });
+  expect(screen.getByRole("button", { name: /Launch tidewater-api/ })).toBeTruthy();
+  cleanup();
+  app = { ...app, session: new HostSession("other", app.platform.control(app.profile.profileId)), profile: { ...app.profile, hostId: "another-host" } };
+  view(<ChecklistRow project={tide} />, { screen: "work" });
+  expect(screen.queryByRole("button")).toBeNull();
+});
+
 it("asks an agent for a checklist where there is none, from the built-in skill", async () => {
   view(<ChecklistRow project={project(ids.pHome)} />, { screen: "work" });
   await tick(); await tick();
@@ -83,6 +100,7 @@ it("opens the next item in place, most pressing first, and folds it away where i
   expect(toggle("Give the agent a Stripe test key").getAttribute("aria-expanded")).toBe("true");
   expect(toggle("Put the webhook secret on the server").getAttribute("aria-expanded")).toBe("false");
   expect(toggle("Give the agent a Stripe test key").textContent).toMatch(/Blocker.*An agent waits on it/);
+  expect(toggle("Give the agent a Stripe test key").querySelector('[data-status="critical"] .visually-hidden')?.textContent).toBe("Blocker");
   expect(toggle("Put the webhook secret on the server").textContent).toContain("High priority");
   expect(toggle("Point api.tidewater.dev at the server").textContent).not.toContain("Low priority");
   expect(toggle("Turn on live payments").textContent).toMatch(/High priority.*Aim for Nov\s2/);
@@ -175,12 +193,39 @@ it("takes a question under an item and shows the agent's answer there", async ()
   expect(secret.getByText(/Do “Give the agent a Stripe test key” first/)).toBeTruthy();
   fireEvent.click(secret.getByRole("button", { name: "Ask about this" }));
   fireEvent.change(secret.getByLabelText("Ask about this"), { target: { value: "Which server is it?" } });
-  fireEvent.click(secret.getByRole("button", { name: "Ask" })); await tick(); await tick();
+  fireEvent.click(secret.getByRole("button", { name: "Ask" }));
+  expect(secret.getByText("Sending…")).toBeTruthy();
+  expect(secret.getAllByText("Which server is it?")).toHaveLength(1);
+  expect(secret.queryByText(/The agent answers here/)).toBeNull();
+  await tick(); await tick();
+  expect(secret.queryByText("Sending…")).toBeNull();
   expect(secret.getByText("Which server is it?")).toBeTruthy();
   expect(secret.getByText(/The agent answers here/)).toBeTruthy();
   sim().reply(ids.pTide, "webhook-secret", "The one api.tidewater.dev points at, 203.0.113.24."); await tick(); await tick();
   expect(secret.getByText(/The one api\.tidewater\.dev points at/)).toBeTruthy();
   expect(secret.queryByText(/The agent answers here/)).toBeNull();
+});
+
+it("keeps one question across folds and returns the exact draft on refusal", async () => {
+  await openList();
+  const title = "Put the webhook secret on the server";
+  fireEvent.click(toggle(title)); await tick();
+  const draft = "  Which server is it?  ";
+  for (const button of screen.queryAllByRole("button", { name: "Dismiss" })) fireEvent.click(button);
+  let refuse!: (e: Error) => void;
+  const command = vi.spyOn(app.session, "command").mockImplementationOnce(() => new Promise((_, reject) => { refuse = reject; }));
+  fireEvent.click(item(title).getByRole("button", { name: "Ask about this" }));
+  fireEvent.change(item(title).getByLabelText("Ask about this"), { target: { value: draft } });
+  fireEvent.click(item(title).getByRole("button", { name: "Ask" }));
+  fireEvent.click(toggle(title)); await tick();
+  fireEvent.click(toggle(title)); await tick();
+  expect(item(title).getByText("Sending…")).toBeTruthy();
+  expect(item(title).queryByRole("button", { name: /Ask/ })).toBeNull();
+  expect(command).toHaveBeenCalledTimes(1);
+  await act(async () => { refuse(new Error("No longer writable")); });
+  expect(item(title).queryByText("Sending…")).toBeNull();
+  expect((item(title).getByLabelText("Ask about this") as HTMLTextAreaElement).value).toBe(draft);
+  expect(screen.queryByText("Asked. The answer comes here.")).toBeNull();
 });
 
 it("marks agent work without tick or answer controls, and sends feedback to that exact item", async () => {
@@ -189,16 +234,17 @@ it("marks agent work without tick or answer controls, and sends feedback to that
   expect(toggle("Review the proposed topic tags").textContent).toContain("For you");
   expect(toggle("Review the proposed topic tags").textContent).toContain("An agent waits on it");
   const agent = item("Apply the approved tags");
-  expect(toggle("Apply the approved tags").textContent).toContain("For agent");
+  expect(toggle("Apply the approved tags").querySelector('[data-status="agent"] .visually-hidden')?.textContent).toBe("For agent");
+  expect(toggle("Review the proposed topic tags").querySelector('[data-status="waiting"] .visually-hidden')?.textContent).toBe("An agent waits on it");
   expect(agent.getByRole("button", { name: "Waiting on you: Review the proposed topic tags" })).toBeTruthy();
   expect(screen.getByRole("progressbar", { name: "Done" }).getAttribute("aria-valuemax")).toBe("1");
-  expect(screen.getByText("1 for agent")).toBeTruthy();
+  expect(screen.getByTitle("1 for agent").dataset.status).toBe("agent");
   expect(agent.queryByRole("checkbox")).toBeNull();
   fireEvent.click(toggle("Apply the approved tags")); await tick();
   expect(agent.queryByRole("checkbox")).toBeNull();
   expect(agent.queryByRole("button", { name: "Done" })).toBeNull();
   expect(agent.queryByRole("button", { name: "Open it again" })).toBeNull();
-  expect(agent.getByText(/Waiting on you to finish/)).toBeTruthy();
+  expect(agent.queryByText(/Waiting on you to finish/)).toBeNull();
   fireEvent.click(agent.getByRole("button", { name: "Waiting on you: Review the proposed topic tags" })); await tick();
   expect(toggle("Review the proposed topic tags").getAttribute("aria-expanded")).toBe("true");
   fireEvent.click(agent.getByRole("button", { name: "Send feedback" }));
@@ -288,13 +334,19 @@ it("names the dependent agent's writer over the person item's earlier writer", (
   expect(body).not.toContain(earlier);
 });
 
-it("acknowledges a completed person item from All and tells its waiting agent", () => {
+it("acknowledges a completed person item from All, and says its agent carries on once the computer has it", async () => {
   const list = sim().lists.get(ids.pNotes)!;
   const person = list.sections[0]!.items[0]!;
   const route = { screen: "checklist", projectId: ids.pNotes } as const;
-  view(<ol><ChecklistEntry list={list} project={project(ids.pNotes)} item={person} send={async () => null} focus /></ol>, route);
+  let received = () => {};
+  view(<ol><ChecklistEntry list={list} project={project(ids.pNotes)} item={person} send={() => new Promise((done) => { received = () => done(null); })} focus /></ol>, route);
+  // A toast an earlier test left up would read as this one's.
+  for (const left of screen.queryAllByRole("button", { name: "Dismiss" })) fireEvent.click(left);
   fireEvent.click(item("Review the proposed topic tags").getByRole("button", { name: "Done" }));
   expect(toggle("Review the proposed topic tags").getAttribute("aria-expanded")).toBe("false");
+  await tick();
+  expect(screen.queryByText("Done. The agent waiting on it carries on now.")).toBeNull();
+  received(); await tick();
   expect(screen.getByText("Done. The agent waiting on it carries on now.")).toBeTruthy();
 });
 
@@ -480,7 +532,7 @@ it("hides items done over three days ago but counts them in the bar, and shows o
   expect([...document.querySelectorAll(".cl-section__title")].map((t) => t.textContent)).toEqual(["Accounts", "Done", "Questions"]);
   const bar = screen.getByRole("progressbar", { name: "Done" });
   expect([bar.getAttribute("aria-valuenow"), bar.getAttribute("aria-valuemax")]).toEqual(["4", "5"]);
-  expect(screen.getByText("1 for you to do")).toBeTruthy();
+  expect(screen.getByTitle("1 for you to do").dataset.status).toBe("person");
   rendered.unmount();
   render(body("old"));
   expect(titles().at(-1)).toBe("Choose the name");

@@ -342,6 +342,50 @@ it("still follows the layout when a tap focuses a line", () => {
   expect(top).toBe(end());
 });
 
+it("keeps what was tapped open where it is, as it opens and as its text arrives", () => {
+  const clock = vi.spyOn(performance, "now").mockReturnValue(10_000);
+  render(<Talk task="t1" />);
+  allow().setAttribute("aria-expanded", "false");
+  const was = top;
+  taps(allow());
+  height += 400;
+  settles();
+  expect(top).toBe(was);
+  expect(hook.away).toBe(true);
+  // The steps' long text, and then a new line.
+  clock.mockReturnValue(12_000);
+  height += 700;
+  settles();
+  expect(top).toBe(was);
+  expect(hook.away).toBe(true);
+  act(() => hook.sent());
+  height += 60;
+  settles();
+  expect(top).toBe(end());
+  expect(hook.away).toBe(false);
+});
+
+it("follows new lines again after opening something small, or something that opens elsewhere", () => {
+  const clock = vi.spyOn(performance, "now").mockReturnValue(10_000);
+  render(<Talk task="t1" />);
+  allow().setAttribute("aria-expanded", "false");
+  taps(allow());
+  height += 30;
+  settles();
+  expect(hook.away).toBe(false);
+  clock.mockReturnValue(12_000);
+  height += 200;
+  settles();
+  expect(top).toBe(end());
+  // Nothing grew: a sheet, say.
+  taps(allow());
+  clock.mockReturnValue(14_000);
+  height += 200;
+  settles();
+  expect(top).toBe(end());
+  expect(hook.away).toBe(false);
+});
+
 it("still follows the layout when a tap follows typing or a Tab", () => {
   render(<Talk task="t1" />);
   settles();
@@ -884,6 +928,57 @@ it("follows again when the focused line goes away among the newest lines", () =>
   settles();
   expect(hook.away).toBe(false);
   expect(top).toBe(end());
+});
+
+it("keeps a pending message in view below a tall previous summary", () => {
+  function Summary({ sending }: { sending: boolean }) {
+    hook = useStickToBottom("chat", null, true);
+    return <div ref={hook.ref} data-region="talk"><div>
+      <div data-summary-start="" />
+      {sending && <div data-summary-start="" data-pending="" />}
+    </div></div>;
+  }
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    const y = this.hasAttribute("data-pending") ? height - 90 : this.hasAttribute("data-summary-start") ? 3008 : 0;
+    return { top: y ? y - top : 0 } as DOMRect;
+  });
+  const { rerender } = render(<Summary sending={false} />);
+  expect(top).toBe(3000);
+  act(() => hook.sent());
+  height += 90;
+  rerender(<Summary sending />);
+  settles();
+  expect(top).toBe(end());
+  drags(2900);
+  settles();
+  expect(top).toBe(2900);
+});
+
+it("opens on a tall summary's first line and lets the reader reach its end without Latest covering it", () => {
+  function Summary() {
+    hook = useStickToBottom("chat", null, true);
+    return <div ref={hook.ref} data-region="talk"><div data-summary-start="" /></div>;
+  }
+  vi.spyOn(HTMLElement.prototype, "getBoundingClientRect").mockImplementation(function (this: HTMLElement) {
+    return { top: this.hasAttribute("data-summary-start") ? 3008 - top : 0 } as DOMRect;
+  });
+  render(<Summary />);
+  expect(top).toBe(3000);
+  browserScrolls(3000);
+  expect(hook.away).toBe(false);
+  height += 900;
+  settles();
+  expect(top).toBe(3000);
+  browserScrolls(4400);
+  settles();
+  expect(top).toBe(4400);
+  expect(hook.away).toBe(false);
+  browserScrolls(1500);
+  expect(hook.away).toBe(true);
+  act(() => hook.jump());
+  expect(scrolledTo.at(-1)?.top).toBe(3000);
+  browserScrolls(3000);
+  expect(hook.away).toBe(false);
 });
 
 it("reads a new task's page from the top and does not follow it", () => {

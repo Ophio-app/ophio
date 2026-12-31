@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { showFull } from "../../dev/sim/showFull";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { ReactNode } from "react";
@@ -85,7 +86,8 @@ describe("checking task badges", () => {
     expect(taskBadge({ ...checking, checking: { ...checking.checking, total: 0 } }).label).toBe("Checking…");
     view(<TaskRow task={checking} />);
     expect(screen.getByText(/Checking… · 2 of 4/)).toBeTruthy();
-    expect(screen.getByText("Ophio is checking the agent’s work.")).toBeTruthy();
+    expect(document.querySelector('[data-status="checking"] span[aria-hidden]')?.textContent).toBe("2 of 4");
+    expect(screen.queryByText("Ophio is checking the agent’s work.")).toBeNull();
   });
 
   it("puts checking before helper cleanup on an ended run and keeps ordinary Stop", async () => {
@@ -164,7 +166,7 @@ it("names a taskless check job in Next up and the project's holder line", async 
   await tick(1000);
   expect(screen.getByText("Ophio checks")).toBeTruthy();
   expect(screen.getByText(/Ophio is running this project’s checks/)).toBeTruthy();
-  expect(screen.queryByText(/hasn’t reported what holds/)).toBeNull();
+  expect(screen.queryByText(/hasn’t said what is using/)).toBeNull();
   const held = writerHold(alone.id, app.session.state.get())!;
   expect(held.task).toBeNull();
   expect(writerActivity(held, "Project")).toBe("Ophio is running this project’s checks");
@@ -181,7 +183,7 @@ it("keeps an unmatched project holder honest and safe instead of inventing a che
   const route = { screen: "next_up" } as const;
   view(<NextUp route={route} />, route);
   await tick(1000);
-  expect(screen.getByText("The computer hasn’t reported what holds this project")).toBeTruthy();
+  expect(screen.getByText("The computer hasn’t said what is using this project")).toBeTruthy();
   expect(screen.queryByText(/Ophio is running this project’s checks/)).toBeNull();
   expect(writerHold(queue.writer, app.session.state.get())?.task).toBeNull();
 });
@@ -192,6 +194,9 @@ it("shows Ophio's count and individual output before agent commands and the agen
   const route = { screen: "receipt", taskId: task().task_id } as const;
   view(<Receipt route={route} />, route);
   await tick();
+  expect(screen.getByText("Ophio ran 2 checks: 1 passed, 1 failed. “The buttons work” failed.")).toBeTruthy();
+  expect(screen.queryByText("Agent-run commands")).toBeNull();
+  showFull();
   const checks = screen.getByRole("heading", { name: "Checks" }).closest("section")!;
   expect(within(checks).getByText("Ophio ran 2 checks: 1 passed, 1 failed.")).toBeTruthy();
   const own = within(checks).getByRole("heading", { name: "Ophio’s results" });
@@ -222,12 +227,13 @@ it("does not announce a finished outcome while Ophio checks an ended agent run",
   const route = { screen: "receipt", taskId: checking.task_id } as const;
   view(<Receipt route={route} />, route);
   await tick();
-  expect(document.querySelector(".work-receipt-state")?.textContent).toBe("Checking… · 1 of 2");
+  expect(document.querySelector(".work-receipt-state .visually-hidden")?.textContent).toBe("Checking… · 1 of 2");
+  expect(document.querySelectorAll('[data-status="checking"]')).toHaveLength(1);
   expect(document.querySelector(".receipt-outcome")).toBeNull();
   expect(screen.getByText("Ophio is checking the agent’s work. Stop still stops this task.")).toBeTruthy();
   jobs = [job({ checks: [definition(), definition("buttons")], results: [result(), result("failed", "buttons")] })];
   await tick(2200);
-  expect(screen.getByText("Ophio ran 2 checks: 1 passed, 1 failed.")).toBeTruthy();
+  expect(screen.getByText("Ophio ran 2 checks: 1 passed, 1 failed. “The buttons work” failed.")).toBeTruthy();
 });
 
 it("does not send checks requests on an old computer or an inactive receipt", async () => {

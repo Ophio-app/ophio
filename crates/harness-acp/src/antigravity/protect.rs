@@ -229,6 +229,35 @@ fn path_inputs(value: &Value, depth: usize, out: &mut Vec<String>) {
     }
 }
 
+/// Whether `call` only opens files the person handed this conversation: a
+/// read, by agy itself, whose every named path is a file in `attached` once
+/// links and `..` are followed. That folder is outside the project, so agy
+/// asks about it even in its plan mode.
+pub(crate) fn opens_attached(call: &Value, cwd: &Path, attached: &Path) -> bool {
+    let raw = &call["rawInput"];
+    let mcp = call
+        .pointer("/_meta/is_mcp_tool_call")
+        .is_some_and(|mcp| mcp != &Value::Bool(false));
+    if results::kind(call) != "read" || mcp || command_of(raw).is_some() {
+        return false;
+    }
+    let mut paths = paths_of(call);
+    path_inputs(raw, 0, &mut paths);
+    // agy repeats its input here.
+    path_inputs(&call["args"], 0, &mut paths);
+    // As many as are read at all: there may be more nobody checked.
+    if paths.is_empty() || paths.len() >= MOST_TEXTS {
+        return false;
+    }
+    let Ok(attached) = std::fs::canonicalize(attached) else {
+        return false;
+    };
+    paths.iter().all(|path| {
+        std::fs::canonicalize(cwd.join(path))
+            .is_ok_and(|real| real.starts_with(&attached) && real.is_file())
+    })
+}
+
 /// Whether a step of this kind can change a file. Reading, searching and
 /// fetching can't, so asking for them is left to the person.
 pub(crate) fn may_change(call: &Value) -> bool {
@@ -327,5 +356,70 @@ mod tests {
         let call =
             json!({"kind": "edit", "locations": [{"path": work.join("notes/mcp_config.json")}]});
         assert!(p.named_by(&call).is_some());
+    }
+
+    #[test]
+    fn only_a_plain_read_of_the_handed_files_counts_as_opening_them() {
+        let dir = tempfile::tempdir().unwrap();
+        let project = dir.path().join("project");
+        let attached = dir.path().join("attached/this-chat");
+        let other = dir.path().join("attached/other-chat");
+        for folder in [&project, &attached, &other] {
+            std::fs::create_dir_all(folder).unwrap();
+        }
+        std::fs::write(attached.join("1_castle.jpg"), "x").unwrap();
+        std::fs::write(attached.join("2_mill.jpg"), "x").unwrap();
+        std::fs::write(other.join("1_secret.jpg"), "x").unwrap();
+        let opens = |call: Value| opens_attached(&call, &project, &attached);
+        let read = |path: &str| {
+            json!({"kind": "read", "name": "read_file", "args": {"Path": path},
+                   "locations": [{"path": path}], "rawInput": {"Path": path}})
+        };
+        let file = attached.join("1_castle.jpg");
+        let file = file.to_str().unwrap();
+        assert!(opens(read(file)));
+        assert!(opens(read("../attached/this-chat/2_mill.jpg")));
+        for path in [
+            other.join("1_secret.jpg").to_str().unwrap(),
+            attached
+                .join("../other-chat/1_secret.jpg")
+                .to_str()
+                .unwrap(),
+            attached.join("3_missing.jpg").to_str().unwrap(),
+            // The folder itself, and one whose name only starts the same.
+            attached.to_str().unwrap(),
+            &format!("{}-2/a.jpg", attached.to_str().unwrap()),
+            "",
+        ] {
+            assert!(!opens(read(path)), "{path}");
+        }
+        // Only a read, by agy itself, that names nothing else.
+        for (key, value) in [
+            ("kind", json!("edit")),
+            ("kind", json!("execute")),
+            ("kind", json!("other")),
+            ("_meta", json!({"is_mcp_tool_call": true})),
+            ("rawInput", json!({"Path": file, "CommandLine": "cat key"})),
+            (
+                "rawInput",
+                json!({"Path": file, "OtherFile": "/etc/passwd"}),
+            ),
+            ("args", json!({"Path": "/etc/passwd"})),
+            (
+                "locations",
+                json!([{"path": file}, {"path": "/etc/passwd"}]),
+            ),
+        ] {
+            let mut call = read(file);
+            call[key] = value;
+            assert!(!opens(call.clone()), "{call}");
+        }
+        assert!(!opens(json!({"kind": "read", "title": file})));
+        #[cfg(unix)]
+        {
+            let link = attached.join("4_link.jpg");
+            std::os::unix::fs::symlink(other.join("1_secret.jpg"), &link).unwrap();
+            assert!(!opens(read(link.to_str().unwrap())));
+        }
     }
 }

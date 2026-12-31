@@ -5,6 +5,7 @@ import { prefs } from "../../app/prefs";
 import { useApp, useHost } from "../../app/context";
 import { ListRow, Section } from "../../design/ListRow";
 import { Notice, availabilityText } from "../../design/Notice";
+import { StatusMark } from "../../design/StatusMark";
 import type { HarnessInfo, HarnessKind } from "../../protocol/types";
 import { useStore } from "../../state/store";
 import { canStart } from "../talk/intent";
@@ -16,10 +17,11 @@ export function LaunchDefaults() {
   return <><DefaultAgent /><PermissionPrompts /></>;
 }
 
-function ready(h: HarnessInfo): string {
-  if (!canStart(h)) return availabilityText(h.capabilities.start_run).detail ?? "Can’t start tasks on this computer";
-  if (h.account.state !== "signed_in") return h.account.state === "signed_out" ? "Signed out on this computer" : "Sign-in not confirmed on this computer";
-  return "Ready on this computer";
+function readiness(h: HarnessInfo) {
+  if (!canStart(h)) return { subtitle: availabilityText(h.capabilities.start_run).detail ?? "Can’t start tasks on this computer" };
+  if (h.account.state === "signed_out") return { meta: <StatusMark kind="signedOut" label="Signed out on this computer" /> };
+  if (h.account.state !== "signed_in") return { subtitle: "Sign-in not confirmed on this computer" };
+  return { meta: <StatusMark kind="done" label="Ready on this computer" /> };
 }
 
 function DefaultAgent() {
@@ -31,13 +33,16 @@ function DefaultAgent() {
   return <Section title="Default agent" id="default-agent"><div className="settings-card settings-stack">
     <p className="muted">New tasks and computer use start with this agent, on every computer, unless a project has its own default. You can still pick another agent for any task before it starts.</p>
     <div className="group" role="radiogroup" aria-label="Default agent">
-      <ListRow icon={Sparkles} title="First ready agent" subtitle="Whichever agent is signed in and ready" checked={chosen === null} onClick={() => set(null)} />
-      {agents.map((h) => <ListRow key={h.kind} icon={Bot} title={h.display_name} subtitle={ready(h)} checked={chosen === h.kind} onClick={() => set(h.kind)} />)}
+      <ListRow icon={Sparkles} title="First available agent" subtitle="The first one here that can start work, even if it’s signed out" checked={chosen === null} onClick={() => set(null)} />
+      {agents.map((h) => <ListRow key={h.kind} icon={Bot} title={h.display_name} {...readiness(h)} checked={chosen === h.kind} onClick={() => set(h.kind)} />)}
       {chosen && !named && <ListRow icon={Bot} title={harnessLabel(chosen)} subtitle={`Not available on ${profile.name}`} checked onClick={() => set(chosen)} />}
     </div>
     {agents.filter((h) => h.account.state === "signed_out").map((h) => <SignedOut key={h.kind} harness={h.kind} fallback={null} />)}
-    {chosen && (!named || !canStart(named) || named.account.state !== "signed_in") &&
-      <Notice tone="unknown">{harnessLabel(chosen)} isn’t ready on {profile.name}, so new work there starts with the first ready agent.</Notice>}
+    {/* Only an agent that can't start is passed over; a signed-out one still gets the work. */}
+    {chosen && (!named || !canStart(named)
+      ? <Notice tone="unknown">{harnessLabel(chosen)} can’t start work on {profile.name}, so new work there goes to the first agent that can.</Notice>
+      : named.account.state !== "signed_in" &&
+        <Notice tone="unknown">{harnessLabel(chosen)} {named.account.state === "signed_out" ? "is signed out" : "may not be signed in"} on {profile.name}. New work there still goes to it.</Notice>)}
   </div></Section>;
 }
 

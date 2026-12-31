@@ -5,7 +5,9 @@ use crate::{
     device::Audio,
     error::{Error, Result},
     keys::KeyVault,
-    network::{self, Socket},
+    network::{self, Connected, Socket},
+    opening::{Opening, Slot},
+    probe::{self, Attempt, Probe, Turn},
     profiles::Record,
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
@@ -17,14 +19,16 @@ use protocol::{
 };
 use serde::Serialize;
 use std::{
+    borrow::Cow,
     collections::BTreeMap,
     sync::{
-        Arc,
+        Arc, PoisonError,
         atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering},
     },
     time::Duration,
 };
-use tokio::sync::{Mutex, Notify, mpsc, oneshot};
+use tokio::sync::{Mutex, Notify, mpsc, oneshot, watch};
+use tokio::time::Instant;
 use tokio_tungstenite::tungstenite::Message;
 use tokio_util::sync::CancellationToken;
 
@@ -32,6 +36,7 @@ use tokio_util::sync::CancellationToken;
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum LinkState {
     Idle,
+    Parked,
     Connecting {
         attempt: u32,
     },
@@ -67,6 +72,9 @@ pub enum LinkEvent {
     Authenticated {
         challenge: Challenge,
         auth: Box<Authenticated>,
+        /// The page's opening that was sent, whose answers follow.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        opened: Option<u32>,
     },
     Text {
         text: String,
@@ -100,6 +108,8 @@ impl Events for Counted {
     }
 }
 struct Outgoing {
+    #[cfg(ophio_personal_signing)]
+    batch: bool,
     generation: u64,
     message: Message,
     reply: oneshot::Sender<bool>,
@@ -111,6 +121,9 @@ struct Handle {
     kind: ConnectionKind,
     record: Record,
     generation: AtomicU64,
+    /// It failed for good, as when the computer removed this phone. Only the
+    /// person asking tries again.
+    failed: AtomicBool,
     start: AtomicBool,
     wake: Notify,
     /// The page asked to try again: ends a wait before the next attempt,
@@ -118,12 +131,27 @@ struct Handle {
     retry: Notify,
     /// The strongest request to try again since the link last looked.
     asked: std::sync::Mutex<Option<backoff::Ask>>,
+    /// The app or its network came back: ends a wait between attempts, and
+    /// has a live session prove it still is one.
+    check: Notify,
+    opening: std::sync::Mutex<Slot>,
     reset: Notify,
     stop: CancellationToken,
     queue: mpsc::Sender<Outgoing>,
     events: Arc<dyn Events>,
     sent: Arc<AtomicU64>,
     preview_owner: std::sync::Mutex<Option<(String, CancellationToken)>>,
+    parking: watch::Sender<(u32, bool)>,
+}
+impl Handle {
+    fn check(&self) {
+        if self.kind == ConnectionKind::Control && self.start.load(Ordering::SeqCst) {
+            self.check.notify_one();
+        }
+    }
+    fn slot(&self) -> std::sync::MutexGuard<'_, Slot> {
+        self.opening.lock().unwrap_or_else(PoisonError::into_inner)
+    }
 }
 pub struct Links {
     handles: Mutex<BTreeMap<u32, Arc<Handle>>>,
@@ -136,6 +164,10 @@ pub struct Links {
     audio: Arc<dyn Audio>,
     clock: Arc<dyn ports::Clock>,
     pub foreground: Arc<AtomicBool>,
+    background: watch::Sender<Option<Instant>>,
+    pub(crate) alert_coverage: Option<watch::Receiver<crate::alerts::ParkingCoverage>>,
+    /// See [`KEEP_ALIVE`].
+    pub keep_alive: Duration,
 }
 impl Links {
     pub fn new(
@@ -152,6 +184,9 @@ impl Links {
             audio,
             clock,
             foreground: Arc::new(AtomicBool::new(true)),
+            background: watch::Sender::new(None),
+            alert_coverage: cfg!(target_os = "android").then(crate::alerts::parking_coverage),
+            keep_alive: KEEP_ALIVE,
         }
     }
     /// Opens a link for `page`, the page that asked for it. A page that has
@@ -173,7 +208,11 @@ impl Links {
         if handles.len() >= 64
             || handles
                 .values()
-                .any(|h| h.kind == kind && h.record.profile.profile_id == record.profile.profile_id)
+                .filter(|h| {
+                    h.kind == kind && h.record.profile.profile_id == record.profile.profile_id
+                })
+                .count()
+                >= links_per_computer(kind)
         {
             return Err(Error::Busy);
         }
@@ -181,7 +220,7 @@ impl Links {
         if id == u32::MAX {
             return Err(Error::Busy);
         }
-        let (queue, receiver) = mpsc::channel(16);
+        let (queue, receiver) = mpsc::channel(waiting_frames(kind));
         let sent = Arc::new(AtomicU64::new(0));
         let events = Arc::new(Counted {
             events,
@@ -193,23 +232,39 @@ impl Links {
             kind,
             record,
             generation: AtomicU64::new(0),
+            failed: AtomicBool::new(false),
             start: AtomicBool::new(kind != ConnectionKind::Control),
             wake: Notify::new(),
             retry: Notify::new(),
             asked: std::sync::Mutex::new(None),
+            check: Notify::new(),
+            opening: std::sync::Mutex::default(),
             reset: Notify::new(),
             stop: CancellationToken::new(),
             queue,
             events,
             sent,
             preview_owner: std::sync::Mutex::new(None),
+            parking: watch::Sender::new((0, false)),
         });
         handles.insert(id, handle.clone());
         let vault = self.vault.clone();
         let audio = self.audio.clone();
         let clock = self.clock.clone();
         let foreground = self.foreground.clone();
-        tauri::async_runtime::spawn(run(handle, receiver, vault, audio, clock, foreground));
+        tauri::async_runtime::spawn(run(
+            handle,
+            receiver,
+            vault,
+            audio,
+            clock,
+            self.keep_alive,
+            Lifecycle {
+                foreground,
+                background: self.background.subscribe(),
+                alert_coverage: self.alert_coverage.clone(),
+            },
+        ));
         Ok(id)
     }
     pub async fn connect(&self, id: u32, ask: backoff::Ask) -> Result<()> {
@@ -230,6 +285,70 @@ impl Links {
         }
         Ok(())
     }
+    /// Full background only: a dialog can pause the activity without stopping it.
+    pub fn background(&self) {
+        self.background.send_if_modified(|since| {
+            if since.is_some() {
+                return false;
+            }
+            *since = Some(Instant::now());
+            true
+        });
+    }
+    pub fn foreground(&self) {
+        self.foreground.store(true, Ordering::SeqCst);
+        self.background
+            .send_if_modified(|since| since.take().is_some());
+    }
+    /// A newer page observation supersedes any older one still crossing IPC.
+    pub async fn parkable(&self, id: u32, revision: u32, allowed: bool) -> Result<()> {
+        let handles = self.handles.lock().await;
+        let handle = handles.get(&id).ok_or(Error::Closed)?;
+        if handle.kind != ConnectionKind::Control {
+            return Err(Error::Invalid(
+                "Only the page connection can pause in the background.",
+            ));
+        }
+        handle.parking.send_if_modified(|current| {
+            if revision <= current.0 {
+                return false;
+            }
+            *current = (revision, allowed);
+            true
+        });
+        Ok(())
+    }
+
+    /// What the next connection of control link `id` opens with, if the
+    /// computer is still in the boot it was made for.
+    pub async fn opening(&self, id: u32, opening: Option<Opening>) -> Result<()> {
+        let handle = self
+            .handles
+            .lock()
+            .await
+            .get(&id)
+            .cloned()
+            .ok_or(Error::Closed)?;
+        if handle.kind != ConnectionKind::Control {
+            return Err(Error::Invalid(
+                "Only the control connection opens with reads.",
+            ));
+        }
+        handle.slot().set(opening);
+        Ok(())
+    }
+    /// Has link `id` make sure of its connection now: see [`Handle::check`].
+    pub async fn check(&self, id: u32) -> Result<()> {
+        let handles = self.handles.lock().await;
+        handles.get(&id).ok_or(Error::Closed)?.check();
+        Ok(())
+    }
+    /// [`Links::check`] for every link.
+    pub async fn check_all(&self) {
+        for handle in self.handles.lock().await.values() {
+            handle.check();
+        }
+    }
     /// How many messages link `id` has handed the page. A page that stays
     /// behind this lost one on the way, and with it every later one, so it
     /// opens the link again.
@@ -246,9 +365,14 @@ impl Links {
             .get(&id)
             .cloned()
             .ok_or(Error::Closed)?;
-        if let Err(error) = validate_outgoing(handle.kind, &message) {
-            handle.reset.notify_one();
-            return Err(error);
+        let _kind =
+            validate_outgoing(handle.kind, &message).inspect_err(|_| handle.reset.notify_one())?;
+        #[cfg(ophio_personal_signing)]
+        let batch = matches!(_kind, FrameKind::Batch);
+        #[cfg(ophio_personal_signing)]
+        if batch && (handle.kind != ConnectionKind::Control || handle.queue.capacity() < 8) {
+            // Never compete with an already backed-up control connection.
+            return Ok(false);
         }
         if handle.kind == ConnectionKind::Control
             && !self.foreground.load(Ordering::SeqCst)
@@ -267,12 +391,18 @@ impl Links {
         if handle
             .queue
             .try_send(Outgoing {
+                #[cfg(ophio_personal_signing)]
+                batch,
                 generation,
                 message,
                 reply,
             })
             .is_err()
         {
+            #[cfg(ophio_personal_signing)]
+            if batch {
+                return Ok(false);
+            }
             // The JS send interface is synchronous. Once it has observed a
             // refused asynchronous write, reset the transport so its offline
             // state is followed by an honest new authentication, never a
@@ -353,6 +483,15 @@ impl Links {
             .ok_or(Error::Closed)?;
         Ok((handle.record.clone(), id.clone(), stop.clone()))
     }
+    /// Whether the app's screen is keeping a connection to this computer,
+    /// live now or being made again.
+    pub async fn control_kept(&self, profile_id: &str) -> bool {
+        self.handles.lock().await.values().any(|h| {
+            h.kind == ConnectionKind::Control
+                && h.record.profile.profile_id == profile_id
+                && !h.failed.load(Ordering::SeqCst)
+        })
+    }
     /// Whether the app's screen has a live connection to this computer.
     pub async fn control_online(&self, profile_id: &str) -> bool {
         self.handles.lock().await.values().any(|h| {
@@ -369,7 +508,31 @@ fn end_previews(handle: &Handle) {
         stop.cancel();
     }
 }
-fn validate_outgoing(kind: ConnectionKind, message: &Message) -> Result<()> {
+/// How many links of one kind a computer gets at once. Files move side by
+/// side, so a long one doesn't hold up the pictures in a chat. The page makes
+/// any more wait their turn: `TRANSFER_LINKS` in `native.ts` is this number.
+const fn links_per_computer(kind: ConnectionKind) -> usize {
+    match kind {
+        ConnectionKind::Transfer => 4,
+        _ => 1,
+    }
+}
+/// How many frames may wait to be sent before the link starts over. A page
+/// asks everything it needs the moment it connects, one question for each
+/// project among them, so its small control frames get more room than a
+/// transfer's chunks.
+const fn waiting_frames(kind: ConnectionKind) -> usize {
+    match kind {
+        ConnectionKind::Control => 256,
+        _ => 16,
+    }
+}
+enum FrameKind {
+    Regular,
+    #[cfg(ophio_personal_signing)]
+    Batch,
+}
+fn validate_outgoing(kind: ConnectionKind, message: &Message) -> Result<FrameKind> {
     match message {
         Message::Text(s) if s.len() <= network::MAX_TEXT => {
             let v: serde_json::Value =
@@ -380,13 +543,20 @@ fn validate_outgoing(kind: ConnectionKind, message: &Message) -> Result<()> {
             {
                 return Err(Error::Invalid("Invalid application frame."));
             }
-            Ok(())
+            #[cfg(ophio_personal_signing)]
+            if v["type"] == "trouble_batch" {
+                return Ok(FrameKind::Batch);
+            }
+            Ok(FrameKind::Regular)
+        }
+        Message::Binary(bytes) if kind == ConnectionKind::Speech && recorded_pcm(bytes) => {
+            Ok(FrameKind::Regular)
         }
         Message::Binary(bytes)
             if bytes.len() <= protocol::transfer::MAX_CHUNK_BYTES
                 && matches!(kind, ConnectionKind::Transfer | ConnectionKind::Terminal) =>
         {
-            Ok(())
+            Ok(FrameKind::Regular)
         }
         _ => Err(Error::Invalid(
             "This frame is too large or is not allowed on this connection.",
@@ -408,33 +578,223 @@ fn covered_control(message: &Message) -> Option<bool> {
 fn state(handle: &Handle, s: LinkState) -> Result<()> {
     handle.events.event(LinkEvent::State { state: s })
 }
+/// Makes one connection, telling the page once the computer is reached if
+/// `progress` is shown to it.
+fn connect<'a>(
+    handle: &'a Handle,
+    vault: &'a dyn KeyVault,
+    progress: Arc<Progress>,
+) -> Attempt<'a> {
+    Box::pin(async move {
+        network::connect(
+            &handle.record,
+            handle.kind,
+            vault,
+            handle.kind == ConnectionKind::Control,
+            || {
+                progress.reached.store(true, Ordering::SeqCst);
+                progress.tell(handle);
+            },
+            |boot| handle.slot().take(boot),
+        )
+        .await
+        .map(Box::new)
+    })
+}
+/// How far an attempt to connect is, which the page hears of only while the
+/// link has no live session.
+#[derive(Default)]
+struct Progress {
+    shown: AtomicBool,
+    reached: AtomicBool,
+}
+impl Progress {
+    fn show(&self, handle: &Handle) {
+        self.shown.store(true, Ordering::SeqCst);
+        self.tell(handle);
+    }
+    fn tell(&self, handle: &Handle) {
+        if self.shown.load(Ordering::SeqCst) && self.reached.load(Ordering::SeqCst) {
+            let _ = state(handle, LinkState::Authenticating);
+        }
+    }
+}
+/// What a session that ended left for the next to start with.
+enum Next<'a> {
+    Connected(Box<Connected>),
+    Connecting(Attempt<'a>),
+}
+struct Replacement<'a> {
+    next: Option<Next<'a>>,
+    progress: Arc<Progress>,
+}
+/// Keep a quick app switch free of a handshake, but leave well before the
+/// computer's 30-second silence deadline. This clock is not the WebView's.
+const PARK_GRACE: Duration = Duration::from_secs(5);
+
+struct Lifecycle {
+    foreground: Arc<AtomicBool>,
+    background: watch::Receiver<Option<Instant>>,
+    alert_coverage: Option<watch::Receiver<crate::alerts::ParkingCoverage>>,
+}
+
+struct Parking {
+    background: watch::Receiver<Option<Instant>>,
+    allowed: watch::Receiver<(u32, bool)>,
+    alert_coverage: Option<watch::Receiver<crate::alerts::ParkingCoverage>>,
+}
+impl Parking {
+    fn allowed(&self, profile_id: &str) -> bool {
+        self.allowed.borrow().1
+            && self
+                .alert_coverage
+                .as_ref()
+                .is_none_or(|status| status.borrow().covers(profile_id))
+    }
+    fn ready(&self, profile_id: &str) -> bool {
+        self.allowed(profile_id)
+            && self
+                .background
+                .borrow()
+                .is_some_and(|at| at.elapsed() >= PARK_GRACE)
+    }
+    async fn due(&mut self, profile_id: &str) {
+        loop {
+            let since = *self.background.borrow_and_update();
+            self.allowed.borrow_and_update();
+            if let Some(status) = &mut self.alert_coverage {
+                status.borrow_and_update();
+            }
+            let deadline = since
+                .filter(|_| self.allowed(profile_id))
+                .map(|at| at + PARK_GRACE);
+            tokio::select! {
+                biased;
+                _ = self.background.changed() => {},
+                _ = self.allowed.changed() => {},
+                _ = coverage_changed(&mut self.alert_coverage) => {},
+                _ = async {
+                    match deadline {
+                        Some(at) => tokio::time::sleep_until(at).await,
+                        None => std::future::pending().await,
+                    }
+                } => return,
+            }
+        }
+    }
+    async fn needed(&mut self, profile_id: &str) {
+        loop {
+            let hidden = self.background.borrow_and_update().is_some();
+            self.allowed.borrow_and_update();
+            if let Some(status) = &mut self.alert_coverage {
+                status.borrow_and_update();
+            }
+            if !hidden || !self.allowed(profile_id) {
+                return;
+            }
+            tokio::select! {
+                _ = self.background.changed() => {},
+                _ = self.allowed.changed() => {},
+                _ = coverage_changed(&mut self.alert_coverage) => {},
+            }
+        }
+    }
+}
+
+async fn coverage_changed(status: &mut Option<watch::Receiver<crate::alerts::ParkingCoverage>>) {
+    if let Some(status) = status
+        && status.changed().await.is_ok()
+    {
+        return;
+    }
+    std::future::pending().await
+}
+
 async fn run(
     handle: Arc<Handle>,
     mut queue: mpsc::Receiver<Outgoing>,
     vault: Arc<dyn KeyVault>,
     audio: Arc<dyn Audio>,
     clock: Arc<dyn ports::Clock>,
-    foreground: Arc<AtomicBool>,
+    keep_alive: Duration,
+    lifecycle: Lifecycle,
 ) {
+    let Lifecycle {
+        foreground,
+        background,
+        alert_coverage,
+    } = lifecycle;
+    let mut parking = Parking {
+        background,
+        allowed: handle.parking.subscribe(),
+        alert_coverage,
+    };
+    let profile_id = &handle.record.profile.profile_id;
     let mut backoff = Backoff::default();
     let mut asks = backoff::Asks::default();
     let mut reachability = Reachability::default();
     let mut attempt = 0_u32;
     let mut generation = 0_u64;
+    let mut replacement = Replacement {
+        next: None,
+        progress: Arc::default(),
+    };
     while !handle.start.load(Ordering::SeqCst) {
         tokio::select! { _ = handle.stop.cancelled() => return, _ = handle.wake.notified() => {} }
     }
+    let mut parked = false;
     loop {
+        if parked || parking.ready(profile_id) {
+            replacement.next = None;
+            handle.slot().ended();
+            if state(&handle, LinkState::Parked).is_err() {
+                break;
+            }
+            tokio::select! { _ = handle.stop.cancelled() => break, _ = parking.needed(profile_id) => {} }
+            parked = false;
+            attempt = 0;
+            backoff = Backoff::default();
+            // An earlier request to probe/retry is no longer relevant.
+            let _ = handle.check.notified().now_or_never();
+            let _ = handle.retry.notified().now_or_never();
+            if let Ok(mut pending) = handle.asked.lock() {
+                *pending = None;
+            }
+        }
         attempt = attempt.saturating_add(1);
         if state(&handle, LinkState::Connecting { attempt }).is_err() {
             break;
         }
-        let connection = tokio::select! {
-            _ = handle.stop.cancelled() => break,
-            result = network::authenticate(&handle.record, handle.kind, vault.as_ref(), || { let _ = state(&handle, LinkState::Authenticating); }) => result,
+        let connection = match replacement.next.take() {
+            Some(Next::Connected(connected)) => {
+                replacement.progress.show(&handle);
+                Ok(connected)
+            }
+            next => {
+                let started = match next {
+                    Some(Next::Connecting(started)) => {
+                        replacement.progress.show(&handle);
+                        Some(started)
+                    }
+                    _ => None,
+                };
+                tokio::select! {
+                    biased;
+                    _ = handle.stop.cancelled() => break,
+                    _ = parking.due(profile_id) => { parked = true; continue; },
+                    result = attempt_now(&handle, vault.as_ref(), clock.as_ref(), started) => result,
+                }
+            }
         };
         let error = match connection {
-            Ok((socket, challenge, auth)) => {
+            Ok(connected) => {
+                let Connected {
+                    mut socket,
+                    challenge,
+                    auth,
+                    round_trip,
+                    ..
+                } = *connected;
                 let connected = clock.monotonic();
                 reachability.heard();
                 if handle.kind == ConnectionKind::Control
@@ -448,21 +808,49 @@ async fn run(
                 attempt = 0;
                 generation = generation.saturating_add(1).max(1);
                 begin_session(&handle, generation);
+                let opened = handle.slot().signed_in();
+                #[cfg(ophio_personal_signing)]
+                let accepts_batches = auth
+                    .capabilities
+                    .features
+                    .iter()
+                    .any(|f| f == "trouble_log_v1");
                 if handle
                     .events
                     .event(LinkEvent::Authenticated {
                         challenge,
                         auth: Box::new(auth),
+                        opened,
                     })
                     .is_err()
                 {
                     break;
                 }
-                let ended = tokio::select! {
-                    _ = handle.stop.cancelled() => Error::Closed,
-                    _ = handle.reset.notified() => Error::Busy,
-                    result = session(&handle, socket, &mut queue, audio.as_ref(), &foreground, generation) => result.err().unwrap_or(Error::Closed),
+                let shell = Shell {
+                    #[cfg(ophio_personal_signing)]
+                    accepts_batches,
+                    handle: &handle,
+                    vault: vault.as_ref(),
+                    audio: audio.as_ref(),
+                    foreground: &foreground,
+                    keep_alive,
+                    // Connections that keep failing one after another wait
+                    // their turn, however often the page asks.
+                    replaces: !backoff.unsteady(),
                 };
+                let ended = tokio::select! {
+                    biased;
+                    _ = handle.stop.cancelled() => Error::Closed,
+                    _ = parking.due(profile_id) => { parked = true; Error::Closed },
+                    _ = handle.reset.notified() => Error::Busy,
+                    result = session(shell, &mut socket, round_trip, &mut queue, generation, &mut replacement) => result.err().unwrap_or(Error::Closed),
+                };
+                if parked {
+                    // Tell the computer this was intentional if it can hear
+                    // us. Do not keep the socket open waiting for a reply.
+                    let _ =
+                        tokio::time::timeout(Duration::from_millis(150), socket.close(None)).await;
+                }
                 // From a problem report: the phone connected and lost the computer
                 // dozens of times in a row. Only a connection that lasted
                 // starts the waits over.
@@ -473,6 +861,7 @@ async fn run(
         };
         let error = reachability.failed(error);
         handle.generation.store(0, Ordering::SeqCst);
+        handle.slot().ended();
         end_previews(&handle);
         while let Ok(out) = queue.try_recv() {
             let _ = out.reply.send(false);
@@ -483,7 +872,11 @@ async fn run(
         if handle.stop.is_cancelled() {
             break;
         }
+        if parked {
+            continue;
+        }
         if let Some(reason) = error.failure() {
+            handle.failed.store(true, Ordering::SeqCst);
             let _ = state(
                 &handle,
                 LinkState::Failed {
@@ -493,20 +886,25 @@ async fn run(
             );
             // Only the person asking tries again, as after updating the
             // computer or returning to the network it was paired on.
-            tokio::select! { _ = handle.stop.cancelled() => break, _ = asked_now(&handle, clock.as_ref(), &mut asks) => continue }
+            tokio::select! { _ = handle.stop.cancelled() => break, _ = asked_now(&handle, clock.as_ref(), &mut asks, false) => {} }
+            handle.failed.store(false, Ordering::SeqCst);
+            continue;
         }
         let entropy = crate::keys::random::<2>()
             .map(|r| u16::from_ne_bytes(*r))
             .unwrap_or(32768);
         let retry =
             (handle.kind == ConnectionKind::Control).then(|| backoff.next(clock.as_ref(), entropy));
+        let replaced = replacement.next.is_some();
         if state(
             &handle,
             LinkState::Offline {
                 since: clock.now().0,
                 reason: error.connection_message(),
                 code: error.remote_code(),
-                retry_at: retry.as_ref().map(|r| r.wall_ms),
+                retry_at: retry
+                    .as_ref()
+                    .map(|r| if replaced { clock.now().0 } else { r.wall_ms }),
                 mismatch: matches!(error, Error::CertificateMismatch),
                 no_tailscale: matches!(
                     error,
@@ -519,10 +917,62 @@ async fn run(
             break;
         }
         let Some(retry) = retry else { return };
-        tokio::select! { _ = handle.stop.cancelled() => break, _ = asked_now(&handle, clock.as_ref(), &mut asks) => {}, _ = backoff::wait(clock.as_ref(), retry.at) => {} }
+        if replaced {
+            continue;
+        }
+        tokio::select! {
+            biased;
+            _ = handle.stop.cancelled() => break,
+            _ = parking.due(profile_id) => parked = true,
+            ask = asked_now(&handle, clock.as_ref(), &mut asks, true) => if ask != backoff::Ask::Page { backoff.shorten() },
+            _ = backoff::wait(clock.as_ref(), retry.at) => {}
+        }
     }
     handle.generation.store(0, Ordering::SeqCst);
     let _ = state(&handle, LinkState::Idle);
+}
+/// Connects, going on with the attempt `started` if there is one. An attempt
+/// that has been under way for a while when the app or its network comes back
+/// may be on a network that is gone, and starts over instead of timing out.
+async fn attempt_now<'a>(
+    handle: &'a Handle,
+    vault: &'a dyn KeyVault,
+    clock: &dyn ports::Clock,
+    started: Option<Attempt<'a>>,
+) -> Result<Box<Connected>> {
+    let fresh = || {
+        let progress = Arc::new(Progress::default());
+        progress.show(handle);
+        connect(handle, vault, progress)
+    };
+    let mut attempt = started.unwrap_or_else(fresh);
+    let mut since = (clock.monotonic(), clock.now().0);
+    let mut checked = false;
+    let result = loop {
+        tokio::select! {
+            result = &mut attempt => break result,
+            () = handle.check.notified() => {
+                // The monotonic clock stops while the phone sleeps.
+                let asleep = Duration::from_millis(
+                    u64::try_from(clock.now().0.saturating_sub(since.1)).unwrap_or(0),
+                );
+                let age = clock.monotonic().saturating_duration_since(since.0).max(asleep);
+                if age >= probe::OLD_ATTEMPT {
+                    // An opening it sent went with it.
+                    handle.slot().ended();
+                    attempt = fresh();
+                    since = (clock.monotonic(), clock.now().0);
+                } else {
+                    checked = true;
+                }
+            }
+        }
+    };
+    if checked && result.is_err() {
+        // Asked for while this attempt was already failing: try again now.
+        handle.check.notify_one();
+    }
+    result
 }
 
 /// Makes `generation` the live session. A reset asked for while no session
@@ -531,41 +981,108 @@ async fn run(
 /// someone waits, and it would end the new session the moment it began.
 fn begin_session(handle: &Handle, generation: u64) {
     let _ = handle.reset.notified().now_or_never();
+    let _ = handle.check.notified().now_or_never();
     handle.generation.store(generation, Ordering::SeqCst);
 }
-/// Returns once the page has asked to try now and [`backoff::Asks`] lets
-/// the request end the wait. One it drops leaves the wait as it was.
-async fn asked_now(handle: &Handle, clock: &dyn ports::Clock, asks: &mut backoff::Asks) {
+/// Returns who asked once someone has asked to try now and [`backoff::Asks`]
+/// lets the request end the wait. A request it drops leaves the wait as it
+/// was. `checks` says whether the app coming back is such a request.
+async fn asked_now(
+    handle: &Handle,
+    clock: &dyn ports::Clock,
+    asks: &mut backoff::Asks,
+    checks: bool,
+) -> backoff::Ask {
+    let mut due = None;
     loop {
-        handle.retry.notified().await;
-        let ask = handle
-            .asked
-            .lock()
-            .ok()
-            .and_then(|mut asked| asked.take())
-            .unwrap_or(backoff::Ask::Page);
+        let ask = tokio::select! {
+            () = handle.retry.notified() => handle
+                .asked
+                .lock()
+                .ok()
+                .and_then(|mut asked| asked.take())
+                .unwrap_or(backoff::Ask::Page),
+            () = handle.check.notified(), if checks => backoff::Ask::Event,
+            () = backoff::wait(clock, due.unwrap_or_else(|| clock.monotonic())), if due.is_some() => backoff::Ask::Event,
+        };
         if asks.take(ask, clock.monotonic()) {
-            return;
+            return ask;
+        }
+        if ask == backoff::Ask::Event {
+            due = Some(asks.event_due(clock.monotonic()));
         }
     }
 }
-async fn session(
-    handle: &Handle,
-    mut socket: Socket,
+/// What a session works with.
+#[derive(Clone, Copy)]
+struct Shell<'a> {
+    #[cfg(ophio_personal_signing)]
+    accepts_batches: bool,
+    handle: &'a Handle,
+    vault: &'a dyn KeyVault,
+    audio: &'a dyn Audio,
+    foreground: &'a AtomicBool,
+    keep_alive: Duration,
+    /// Whether a connection found dead is replaced while it is still held.
+    replaces: bool,
+}
+/// Exchanges frames until the connection ends. A connection that replaces it,
+/// or an attempt at one, is left in `replacement`; the page hears of neither
+/// before this one is over.
+async fn session<'a>(
+    shell: Shell<'a>,
+    socket: &mut Socket,
+    round_trip: Duration,
     queue: &mut mpsc::Receiver<Outgoing>,
-    audio: &dyn Audio,
-    foreground: &AtomicBool,
     generation: u64,
+    replacement: &mut Replacement<'a>,
 ) -> Result<()> {
-    let mut recording = false;
-    let mut silence = Silence::new(handle.kind, network::heard(&socket));
+    let mut probe = Probe::new(round_trip);
+    let ended = exchange(shell, socket, queue, generation, &mut probe, replacement).await;
+    if replacement.next.is_none()
+        && matches!(
+            ended,
+            Err(Error::Closed | Error::Timeout | Error::Unreachable)
+        )
+    {
+        replacement.next = probe.attempt().map(Next::Connecting);
+    }
+    ended
+}
+async fn exchange<'a>(
+    shell: Shell<'a>,
+    socket: &mut Socket,
+    queue: &mut mpsc::Receiver<Outgoing>,
+    generation: u64,
+    probe: &mut Probe<'a>,
+    replacement: &mut Replacement<'a>,
+) -> Result<()> {
+    let Shell {
+        handle,
+        audio,
+        foreground,
+        keep_alive,
+        ..
+    } = shell;
+    let mut speech = SpeechSource::Idle;
+    let heard = network::heard(socket);
+    let mut silence = Silence::new(handle.kind, heard.clone());
     let mut tick = tokio::time::interval(Duration::from_millis(60));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    let mut said = tokio::time::Instant::now();
     loop {
+        probe.alive(&heard);
+        silence.held = probe.under_way();
         tokio::select! {
             // Handle cancellation and application commands before another PCM batch.
             biased;
             Some(out) = queue.recv() => {
+                // A reconnect may have overtaken a send from the WebView.
+                #[cfg(ophio_personal_signing)]
+                if out.batch && (!shell.accepts_batches || out.generation != generation) {
+                    let _ = out.reply.send(false);
+                    continue;
+                }
                 if out.generation != generation { let _ = out.reply.send(false); handle.reset.notify_one(); continue; }
                 if handle.kind == ConnectionKind::Control && !foreground.load(Ordering::SeqCst)
                     && let Some(handled) = covered_control(&out.message) {
@@ -574,40 +1091,108 @@ async fn session(
                     continue;
                 }
                 let sent = if handle.kind == ConnectionKind::Speech {
-                    speech_command(handle, &mut socket, audio, &mut recording, out.message).await
-                } else { network::send(&mut socket, out.message).await };
+                    speech_command(handle, socket, audio, &mut speech, out.message).await
+                } else { network::send(socket, out.message).await };
                 let _ = out.reply.send(sent.is_ok()); sent?;
+                said = tokio::time::Instant::now();
             }
-            message = silence.next(&mut socket) => match message? {
-                Message::Text(text) => {
-                    if text.len() > network::MAX_TEXT { return Err(Error::Invalid("The computer sent an oversized text frame.")); }
-                    if let Ok(ServerFrame::Fatal(error)) = serde_json::from_str(&text) { return Err(Error::Remote(error)); }
-                    if handle.kind == ConnectionKind::Speech && serde_json::from_str::<serde_json::Value>(&text).ok().is_some_and(|v| matches!(v["type"].as_str(), Some("error" | "finished"))) {
-                        let _ = audio.stop(handle.id, false).await; recording = false;
-                    }
-                    handle.events.event(LinkEvent::Text { text: text.to_string() })?;
+            () = handle.check.notified() => probe.check(),
+            () = tokio::time::sleep_until(said + keep_alive), if handle.kind == ConnectionKind::Control => {
+                said = tokio::time::Instant::now();
+                // Never waits: what fills the connection says as much.
+                if let Some(Err(_)) = socket.send(Message::Ping(Vec::new().into())).now_or_never() { return Err(Error::Closed); }
+            }
+            message = silence.next(socket) => {
+                let message = match message {
+                    // It may only be the phone that slept. A computer that is
+                    // there says so at once.
+                    Err(Error::Unreachable) => { probe.check(); continue; }
+                    message => message?,
+                };
+                match message {
+                    Message::Text(text) => received(handle, text.to_string(), audio, &mut speech).await?,
+                    Message::Binary(bytes) if handle.kind == ConnectionKind::Control => received(handle, network::inflate(&bytes)?, audio, &mut speech).await?,
+                    Message::Binary(bytes) => handle.events.binary(validate_incoming(handle.kind, &bytes)?)?,
+                    Message::Ping(_) => { tokio::time::timeout(network::WRITE_TIMEOUT, socket.flush()).await.map_err(|_| Error::Timeout)?.map_err(|_| Error::Closed)?; }
+                    // The others answer what kept the connection open.
+                    Message::Pong(answer) if answer == probe::ALIVE => probe.ponged(),
+                    Message::Pong(_) => {}
+                    Message::Close(_) => return Err(Error::Closed),
+                    Message::Frame(_) => return Err(Error::Invalid("Unexpected WebSocket frame.")),
                 }
-                Message::Binary(bytes) => handle.events.binary(validate_incoming(handle.kind, &bytes)?)?,
-                Message::Ping(_) => { tokio::time::timeout(network::WRITE_TIMEOUT, socket.flush()).await.map_err(|_| Error::Timeout)?.map_err(|_| Error::Closed)?; }
-                Message::Pong(_) => {},
-                Message::Close(_) => return Err(Error::Closed),
-                Message::Frame(_) => return Err(Error::Invalid("Unexpected WebSocket frame.")),
+            }
+            turn = probe.turn() => match turn {
+                Turn::Ping => {
+                    // Never waits: a full connection is as good a sign of a
+                    // dead one as no answer.
+                    let ping = Message::Ping(probe.ping().into());
+                    if let Some(Err(_)) = socket.send(ping).now_or_never() { return Err(Error::Closed); }
+                }
+                _ if probe.alive(&heard) => {}
+                Turn::Replace if shell.replaces => {
+                    replacement.progress = Arc::default();
+                    probe.replace(connect(handle, shell.vault, replacement.progress.clone()));
+                }
+                Turn::Replace | Turn::GiveUp => return Err(Error::Unreachable),
+                Turn::Replaced(Ok(connected)) => {
+                    replacement.next = Some(Next::Connected(connected));
+                    return Err(Error::Unreachable);
+                }
+                // The computer refuses this phone.
+                Turn::Replaced(Err(error)) if error.failure().is_some() => return Err(error),
+                Turn::Replaced(Err(_)) => probe.retry(),
             },
-            _ = tick.tick(), if recording => {
+            _ = tick.tick(), if speech == SpeechSource::Microphone => {
                 let chunk = audio.read(handle.id).await?;
                 if let Some(error) = chunk.error {
-                    let _ = audio.stop(handle.id, false).await; recording = false;
-                    network::send_json(&mut socket, &SpeechClientFrame::Cancel).await?;
+                    let _ = audio.stop(handle.id, false).await; speech = SpeechSource::Idle;
+                    network::send_json(socket, &SpeechClientFrame::Cancel).await?;
                     speech_error(handle, &error)?;
                 } else if let Some(pcm) = chunk.pcm {
                     let bytes = URL_SAFE_NO_PAD.decode(pcm).map_err(|_| Error::Invalid("Invalid microphone audio."))?;
                     if bytes.len() > 32 * 1024 || bytes.len() % 2 != 0 { return Err(Error::Invalid("Invalid microphone audio.")); }
-                    if !bytes.is_empty() { network::send(&mut socket, Message::Binary(bytes.into())).await?; }
+                    if !bytes.is_empty() { network::send(socket, Message::Binary(bytes.into())).await?; }
                     handle.events.event(LinkEvent::Level { rms: if chunk.rms.is_finite() { chunk.rms.clamp(0.0, 1.0) } else { 0.0 } })?;
                 }
             }
         }
     }
+}
+/// Hands the page a text frame, compressed or not on its way here.
+async fn received(
+    handle: &Handle,
+    text: String,
+    audio: &dyn Audio,
+    speech: &mut SpeechSource,
+) -> Result<()> {
+    if text.len() > network::MAX_TEXT {
+        return Err(Error::Invalid("The computer sent an oversized text frame."));
+    }
+    let kind = kind(&text);
+    if kind.as_deref() == Some("fatal")
+        && let Ok(ServerFrame::Fatal(error)) = serde_json::from_str(&text)
+    {
+        return Err(Error::Remote(error));
+    }
+    if handle.kind == ConnectionKind::Speech
+        && matches!(kind.as_deref(), Some("error" | "finished"))
+    {
+        let _ = audio.stop(handle.id, false).await;
+        *speech = SpeechSource::Idle;
+    }
+    handle.events.event(LinkEvent::Text { text })
+}
+/// What a frame says it is, without building the rest of it: a frame can be
+/// hundreds of kilobytes, and the page reads it whole anyway.
+fn kind(text: &str) -> Option<Cow<'_, str>> {
+    #[derive(serde::Deserialize)]
+    struct Tagged<'a> {
+        #[serde(rename = "type", borrow)]
+        kind: Cow<'a, str>,
+    }
+    serde_json::from_str::<Tagged<'_>>(text)
+        .ok()
+        .map(|tagged| tagged.kind)
 }
 /// What the link says about a computer between attempts. A retry that times
 /// out while the computer is silent meets the same silence, so once the link
@@ -635,6 +1220,12 @@ impl Reachability {
         error
     }
 }
+/// The computer hangs up on a control connection it hears nothing on for 30 s.
+/// The page's own pings stop when Android stops the timers of a page that has
+/// been out of sight for a few minutes, and the connection was then lost and
+/// made again every 30 s for as long as the app stayed there. So one that has
+/// had nothing to say for this long says so from here.
+const KEEP_ALIVE: Duration = Duration::from_secs(20);
 /// The app pings the computer every 15 s on the control connection and the
 /// companion answers each ping at once. Hearing nothing for this long means the
 /// computer is unreachable even while the connection looks open, as when it is
@@ -650,12 +1241,15 @@ const LOOK_AGAIN: Duration = Duration::from_secs(5);
 /// large message arriving slowly keeps a working link.
 struct Silence {
     limit: Option<Duration>,
+    /// A probe is finding out, so silence says nothing by itself.
+    held: bool,
     heard: network::Heard,
 }
 impl Silence {
     fn new(kind: ConnectionKind, heard: network::Heard) -> Self {
         Self {
             limit: (kind == ConnectionKind::Control).then_some(SILENCE),
+            held: false,
             heard,
         }
     }
@@ -664,7 +1258,7 @@ impl Silence {
         S: futures_util::Stream<Item = std::result::Result<Message, E>> + Unpin,
     {
         let message = loop {
-            let Some(limit) = self.limit else {
+            let Some(limit) = self.limit.filter(|_| !self.held) else {
                 break socket.next().await;
             };
             let wait = limit
@@ -720,43 +1314,89 @@ async fn start_capture(id: u32, events: &dyn Events, audio: &dyn Audio) -> Resul
     events.event(LinkEvent::Capturing)?;
     Ok(true)
 }
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SpeechSource {
+    Idle,
+    Microphone,
+    Recorded(usize),
+}
+
+fn recorded_pcm(bytes: &[u8]) -> bool {
+    !bytes.is_empty() && bytes.len() <= 32_000 && bytes.len().is_multiple_of(2)
+}
+
+impl SpeechSource {
+    fn accept_recorded(&mut self, bytes: &[u8]) -> Result<()> {
+        if let Self::Recorded(total) = self
+            && recorded_pcm(bytes)
+            && *total + bytes.len() <= 300 * 32_000
+        {
+            *total += bytes.len();
+            return Ok(());
+        }
+        Err(Error::Invalid("Unexpected recorded speech audio."))
+    }
+}
+
 async fn speech_command(
     handle: &Handle,
     socket: &mut Socket,
     audio: &dyn Audio,
-    recording: &mut bool,
+    source: &mut SpeechSource,
     message: Message,
 ) -> Result<()> {
+    if let Message::Binary(bytes) = &message {
+        source.accept_recorded(bytes)?;
+        return network::send(socket, message).await;
+    }
     let Message::Text(text) = &message else {
-        return Err(Error::Invalid("Speech audio is captured by the phone."));
+        return Err(Error::Invalid("Invalid speech message."));
     };
-    let frame: SpeechClientFrame =
+    let value: serde_json::Value =
         serde_json::from_str(text).map_err(|_| Error::Invalid("Invalid speech request."))?;
+    let recorded = value
+        .get("recorded")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+    let frame: SpeechClientFrame =
+        serde_json::from_value(value).map_err(|_| Error::Invalid("Invalid speech request."))?;
     match frame {
-        SpeechClientFrame::Start { .. } => {
-            if *recording {
+        SpeechClientFrame::Start { keep_audio, .. } => {
+            if *source != SpeechSource::Idle {
                 return Err(Error::Busy);
             }
-            if !start_capture(handle.id, handle.events.as_ref(), audio).await? {
-                return Ok(());
+            // This is a local choice of PCM source, never a new request to
+            // the computer. A recorded review does not open the microphone
+            // and the recognizer must not keep a second copy of the voice.
+            if recorded {
+                if keep_audio {
+                    return Err(Error::Invalid("Recorded speech cannot be retained."));
+                }
+                *source = SpeechSource::Recorded(0);
+            } else {
+                if !start_capture(handle.id, handle.events.as_ref(), audio).await? {
+                    return Ok(());
+                }
+                *source = SpeechSource::Microphone;
             }
-            *recording = true;
-            network::send(socket, message).await
         }
         SpeechClientFrame::Finish => {
-            let remaining = audio.stop(handle.id, true).await?;
-            *recording = false;
-            if !remaining.is_empty() {
-                network::send(socket, Message::Binary(remaining.into())).await?;
+            if *source == SpeechSource::Microphone {
+                let remaining = audio.stop(handle.id, true).await?;
+                if !remaining.is_empty() {
+                    network::send(socket, Message::Binary(remaining.into())).await?;
+                }
             }
-            network::send(socket, message).await
+            *source = SpeechSource::Idle;
         }
         SpeechClientFrame::Cancel => {
-            let _ = audio.stop(handle.id, false).await;
-            *recording = false;
-            network::send(socket, message).await
+            if *source == SpeechSource::Microphone {
+                let _ = audio.stop(handle.id, false).await;
+            }
+            *source = SpeechSource::Idle;
         }
     }
+    network::send_json(socket, &frame).await
 }
 #[cfg(test)]
 mod tests {
@@ -806,9 +1446,24 @@ mod tests {
             .is_err()
         );
         assert!(
-            validate_outgoing(ConnectionKind::Speech, &Message::Binary(vec![0; 10].into()))
-                .is_err()
+            validate_outgoing(
+                ConnectionKind::Speech,
+                &Message::Binary(vec![0; 32_002].into())
+            )
+            .is_err()
         );
+    }
+    #[test]
+    fn feedback_pcm_cannot_mix_with_live_speech_or_exceed_five_minutes() {
+        assert!(SpeechSource::Idle.accept_recorded(&[1, 2]).is_err());
+        assert!(SpeechSource::Microphone.accept_recorded(&[1, 2]).is_err());
+        let mut speech = SpeechSource::Recorded(0);
+        assert!(speech.accept_recorded(&[0; 3]).is_err());
+        assert!(speech.accept_recorded(&[0; 32_002]).is_err());
+        for _ in 0..300 {
+            speech.accept_recorded(&[0; 32_000]).unwrap();
+        }
+        assert!(speech.accept_recorded(&[0; 2]).is_err());
     }
     /// A control socket over an in-memory pipe, and the far end, where the
     /// test writes what the computer sends.
@@ -1120,16 +1775,13 @@ mod tests {
             .unwrap();
         (links, id, states)
     }
+    /// Nothing listens here. A port only just given up may be another test's
+    /// a moment later.
+    const NOWHERE: &str = "127.0.0.1:9";
     #[tokio::test]
     async fn trying_again_now_ends_the_wait_before_the_next_attempt() {
         // Nothing listens at this address, so each attempt fails at once.
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
-        let (links, id, mut states) =
-            control_link(format!("127.0.0.1:{port}"), "ab".repeat(32)).await;
+        let (links, id, mut states) = control_link(NOWHERE.into(), "ab".repeat(32)).await;
         links.connect(id, backoff::Ask::Page).await.unwrap();
         assert!(matches!(
             states.recv().await,
@@ -1156,11 +1808,6 @@ mod tests {
     /// the link goes offline gets one attempt at once, then waits its turn.
     #[tokio::test]
     async fn asking_again_on_every_failure_does_not_make_a_storm() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         let links = Links::new(
             Arc::new(NoKeys),
             Arc::new(NoAudio),
@@ -1170,7 +1817,7 @@ mod tests {
         let id = links
             .open(
                 links.page(),
-                studio(format!("127.0.0.1:{port}"), "ab".repeat(32)),
+                studio(NOWHERE.into(), "ab".repeat(32)),
                 ConnectionKind::Control,
                 Arc::new(States(seen)),
             )
@@ -1189,7 +1836,8 @@ mod tests {
             }
         }
         links.close(id).await;
-        assert!((1..=2).contains(&attempts), "{attempts} attempts in 3 s");
+        // At once, after half a second, and after one and two more.
+        assert!((2..=4).contains(&attempts), "{attempts} attempts in 3 s");
     }
     /// Hands the page each state but an offline one, as a webview that
     /// failed to take it.
@@ -1211,18 +1859,13 @@ mod tests {
     }
     #[tokio::test]
     async fn the_page_can_tell_it_missed_a_message() {
-        let port = std::net::TcpListener::bind("127.0.0.1:0")
-            .unwrap()
-            .local_addr()
-            .unwrap()
-            .port();
         let links = Links::new(
             Arc::new(NoKeys),
             Arc::new(NoAudio),
             Arc::new(Stopped(std::time::Instant::now())),
         );
         let (seen, mut states) = mpsc::unbounded_channel();
-        let record = studio(format!("127.0.0.1:{port}"), "ab".repeat(32));
+        let record = studio(NOWHERE.into(), "ab".repeat(32));
         let id = links
             .open(
                 links.page(),
@@ -1303,6 +1946,13 @@ mod tests {
             ),
             "{failed:?}"
         );
+        // An open preview closes with it.
+        let profile = links.handles.lock().await[&id]
+            .record
+            .profile
+            .profile_id
+            .clone();
+        assert!(!links.control_kept(&profile).await);
         // Nothing happens by itself; Retry connection is the person acting.
         assert!(
             tokio::time::timeout(Duration::from_millis(300), states.recv())
@@ -1315,6 +1965,7 @@ mod tests {
             matches!(next, Ok(Some(LinkState::Connecting { .. }))),
             "{next:?}"
         );
+        assert!(links.control_kept(&profile).await);
         links.close(id).await;
     }
     /// A frame the shell refuses asks for the live session to end, so the
@@ -1359,6 +2010,36 @@ mod tests {
         links.end_earlier_pages().await;
         assert!(links.connect(id, backoff::Ask::Page).await.is_ok());
         links.close(id).await;
+    }
+    /// From a report: a chat with two pictures loaded one, and said the
+    /// connection was busy where the other belonged.
+    #[tokio::test]
+    async fn several_files_move_at_once_but_only_one_control_link_does() {
+        let (address, pin) = (NOWHERE.to_owned(), "ab".repeat(32));
+        let (links, control, _states) = control_link(address.clone(), pin.clone()).await;
+        let record = studio(address, pin);
+        let (seen, _files) = mpsc::unbounded_channel();
+        let events: Arc<dyn Events> = Arc::new(States(seen));
+        let open = |kind| links.open(links.page(), record.clone(), kind, events.clone());
+        let mut files = Vec::new();
+        for _ in 0..links_per_computer(ConnectionKind::Transfer) {
+            files.push(open(ConnectionKind::Transfer).await.unwrap());
+        }
+        assert_eq!(files.len(), 4);
+        assert!(matches!(
+            open(ConnectionKind::Transfer).await,
+            Err(Error::Busy)
+        ));
+        assert!(matches!(
+            open(ConnectionKind::Control).await,
+            Err(Error::Busy)
+        ));
+        // One that closes makes room for the next at once.
+        links.close(files[0]).await;
+        files[0] = open(ConnectionKind::Transfer).await.unwrap();
+        for id in files.into_iter().chain([control]) {
+            links.close(id).await;
+        }
     }
     #[tokio::test]
     async fn an_open_the_earlier_page_asked_for_is_refused_after_a_reload() {

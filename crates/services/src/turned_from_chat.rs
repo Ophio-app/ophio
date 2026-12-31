@@ -28,6 +28,12 @@ pub(crate) fn record_message_origin(
 const PAGE_SIZE: usize = 200;
 const MAX_PAGES: usize = 5;
 const MAX_ENTRIES: usize = 1_000;
+/// What one message, and the conversation in all, may take of the context.
+const MAX_MESSAGE: usize = 2_000;
+const MAX_CONVERSATION: usize = 12_000;
+/// What stands where words were left out, so the agent knows to ask.
+const CUT_MESSAGE: &str = "… [Ophio left out the rest of this message.]";
+const LEFT_OUT: &str = "[Ophio left out the earlier messages.]";
 
 /// Read backwards so even a very long chat keeps its newest messages.
 pub(crate) fn snapshot(read: &store::Read<'_>, chat: TaskId) -> store::Result<String> {
@@ -68,9 +74,10 @@ pub(crate) fn snapshot(read: &store::Read<'_>, chat: TaskId) -> store::Result<St
         Ok(true)
     })?;
     let mut newest = Vec::new();
-    let mut used = 0;
+    let mut used = LEFT_OUT.chars().count() + 2;
     for (who, text) in entries {
         if !push_bounded(&mut newest, &mut used, who, &text) {
+            newest.push(LEFT_OUT.to_owned());
             break;
         }
     }
@@ -230,9 +237,13 @@ pub(crate) fn handover(
 fn finish_candidates(mut candidates: Vec<(u64, &'static str, String)>) -> String {
     candidates.sort_unstable_by_key(|(seq, _, _)| std::cmp::Reverse(*seq));
     let mut newest = Vec::new();
-    let mut used = HANDOVER_START.chars().count() + HANDOVER_END.chars().count();
+    let mut used = [HANDOVER_START, HANDOVER_END, LEFT_OUT, "  "]
+        .iter()
+        .map(|text| text.chars().count())
+        .sum();
     for (_, label, text) in candidates {
         if !push_bounded(&mut newest, &mut used, label, &text) {
+            newest.push(LEFT_OUT.to_owned());
             break;
         }
     }
@@ -243,9 +254,12 @@ fn push_bounded(newest: &mut Vec<String>, used: &mut usize, label: &str, text: &
     if text.trim().is_empty() {
         return true;
     }
-    let entry = format!("{label}{}", text.chars().take(2_000).collect::<String>());
+    let entry = match text.char_indices().nth(MAX_MESSAGE) {
+        Some((at, _)) => format!("{label}{}{CUT_MESSAGE}", &text[..at]),
+        None => format!("{label}{text}"),
+    };
     let length = entry.chars().count() + if newest.is_empty() { 0 } else { 2 };
-    if *used + length > 12_000 {
+    if *used + length > MAX_CONVERSATION {
         return false;
     }
     *used += length;
@@ -677,6 +691,9 @@ mod tests {
             assert!(text.contains(&format!("7{}", "界".repeat(1999))));
             assert!(!text.contains("0界"));
             assert!(!text.contains(&"界".repeat(2000)));
+            // The next agent is told what it doesn't have.
+            assert!(text.contains(&format!("界{CUT_MESSAGE}")));
+            assert!(text.contains(LEFT_OUT));
             Ok(())
         })
         .unwrap();

@@ -91,6 +91,17 @@ it("puts Show command and the reason on one line under the buttons, names unchan
   expect(screen.getByRole("button", { name: "Allow" }).compareDocumentPosition(line) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
 });
 
+it("doesn't say under the heading what the heading says, and keeps the rest and the full request", () => {
+  const base: Approval = { ...approvals(Date.now())[0]!, title: "Claude Code wants to use Playwright: open a page", headline: undefined };
+  const card = (over: Partial<Approval>) => <ApprovalCard approval={{ ...base, ...over }} agent="Claude Code" myDeviceId="phone" canDecide onDecide={async () => {}} />;
+  const { rerender } = render(card({ detail: base.title, detail_lines: undefined }));
+  expect(document.querySelector(".approval__peek")).toBeNull();
+  rerender(card({ detail: "", detail_lines: [{ text: base.title }, { label: "Address", text: "http://127.0.0.1:5173", code: true }] }));
+  const peek = document.querySelector(".approval__peek")!.textContent!;
+  expect(peek).toContain("http://127.0.0.1:5173");
+  expect(peek).not.toContain(base.title);
+});
+
 it("shows what a request allows in the open when there is nothing more to show", () => {
   const approval: Approval = { ...approvals(Date.now())[0]!, detail: "", detail_lines: undefined, raw_request: null, facts: [] };
   render(<ApprovalCard approval={approval} agent="Claude Code" myDeviceId="phone" canDecide onDecide={async () => {}} />);
@@ -152,7 +163,7 @@ it("marks the risky part of what a request does, in words as well as colour", ()
 });
 
 it("says first when Claude Code itself is asking, above what the request would do", () => {
-  const why = "Claude Code itself asks before some deletions, such as deleting the folder it is working in, even when Øphio tells it not to ask. Øphio's access settings can't change that.";
+  const why = "Claude Code itself is asking, not Øphio: it checks a few requests even when Øphio tells it not to ask, and Øphio's access settings can't change that.";
   const approval: Approval = { ...approvals(Date.now())[0]!, headline: "Delete headgame", why_asked: why, facts: [{ text: "deletes /home/sam/scratch/headgame", risky: true }] };
   render(<ApprovalCard approval={approval} agent="Claude Code" myDeviceId={null} canDecide onDecide={async () => {}} />);
   const line = screen.getByText(why);

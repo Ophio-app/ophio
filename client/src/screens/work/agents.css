@@ -5,12 +5,11 @@
 .agents-needs-link { display: inline-flex; align-items: center; min-height: var(--target); color: var(--warn-text); font-size: var(--text-sm); font-weight: 650; text-decoration: underline; text-underline-offset: 0.2em; }
 .agents-screen .agents-attention { scroll-margin-top: var(--s4); }
 .agents-screen .agents-attention .row { min-height: var(--target); padding-block: var(--s2); }
-.agents-screen .agents-attention .work-attention-may { padding-bottom: var(--s2); }
 .agents-readiness-action { margin-top: var(--s4); }
 .agents-readiness-action .readiness-check__actions .btn { width: auto; }
 
 .agent-children { display: grid; gap: var(--s3); border-top: 1px solid var(--line); padding-top: var(--s4); }
-.agent-children ul, .agent-facts { list-style: none; padding: 0; margin: 0; display: grid; gap: var(--s4); }
+.agent-children ul, .agent-children__list, .agent-facts { list-style: none; padding: 0; margin: 0; display: grid; gap: var(--s4); }
 .agent-child { border-left: 2px solid var(--line-strong); padding-left: var(--s3); min-width: 0; }
 .agent-child h4 { font-size: var(--text-md); font-weight: 600; }
 .agent-child .btn { width: 100%; }
@@ -18,10 +17,11 @@
 .agent-fact { display: flex; align-items: flex-start; gap: var(--s2); }
 .agent-fact > svg { width: 1.15em; height: 1.15em; flex: none; margin-top: var(--s1); }
 .agent-fact > div { min-width: 0; }
+.agent-fact--failed { color: var(--stop-text); }
 .agent-fact--unknown, .agent-fact--still_active { color: var(--warn-text); }
 .agent-stop-receipt { border-top: 1px solid var(--line); padding-top: var(--s3); font-size: var(--text-sm); }
 .agent-stop-receipt__title { font-weight: 600; }
-.agent-children, .agent-facts, .agent-outside, .agent-outside-confirm { overflow-wrap: anywhere; }
+.agent-children, .agent-children__list, .agent-facts, .agent-outside, .agent-outside-confirm { overflow-wrap: anywhere; }
 .agent-outside { display: grid; gap: var(--s3); }
 .agent-outside__metadata { display: grid; gap: var(--s2); font-size: var(--text-sm); }
 .agent-outside__metadata dt { color: var(--ink-3); }

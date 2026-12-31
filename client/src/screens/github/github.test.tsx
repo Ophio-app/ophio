@@ -8,7 +8,7 @@ import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
 import { SIM_DESKTOP_PASSWORD } from "../../dev/sim/host";
 import { Toasts } from "../../design/Toast";
-import { HostSession } from "../../host/session";
+import { CommandError, HostSession } from "../../host/session";
 import type { Command, Project, Task } from "../../protocol/types";
 import { SurfaceActive } from "../../design/surface";
 import { RouteProvider } from "../../shell/Screen";
@@ -109,7 +109,14 @@ it("takes over a pull request on its own branch", async () => {
   review(); await tick(); unfold();
   await chooseLink(/^Take over a pull request/);
   fireEvent.change(screen.getByLabelText("The pull request’s number or link"), { target: { value: "https://github.com/someone/else/pull/214" } });
+  expect(screen.getByText("That link is to another repository, not samrivera/tidewater-api")).toBeTruthy();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Use it" }).disabled).toBe(true);
+  fireEvent.change(screen.getByLabelText("The pull request’s number or link"), { target: { value: "https://github.com/samrivera/tidewater-api/issues/214" } });
+  expect(screen.getByText("That link is to an issue, not a pull request")).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("The pull request’s number or link"), { target: { value: "two fourteen" } });
   expect(screen.getByText(/Type #12, 12, or a link to a pull request in samrivera\/tidewater-api/)).toBeTruthy();
+  fireEvent.change(screen.getByLabelText("The pull request’s number or link"), { target: { value: "https://github.com/samrivera/tidewater-api/pull/214/files" } });
+  expect(screen.getByRole("button", { name: "Use #214" })).toBeTruthy();
   fireEvent.change(screen.getByLabelText("The pull request’s number or link"), { target: { value: "#214" } });
   fireEvent.click(screen.getByRole("button", { name: "Use #214" })); await tick();
   expect(screen.getByRole("button", { name: "GitHub: Pull request #214" })).toBeTruthy();
@@ -136,6 +143,17 @@ it("keeps sorting issues in Plan, and won't start it in Work", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Start task" })); await tick();
   expect(created()).toMatchObject({ mode: "plan", github: { type: "triage" } });
   expect(taskTitled("Sort the backlog").mode).toBe("plan");
+});
+
+it("keeps the pull request’s counts, open threads and conflict visible together", () => {
+  const task = app.session.state.get().tasks[ids.tHeaders]!;
+  const pr = { ...task.github!.pr!, draft: true, failed: 2, pending: 3, conflict: true };
+  view(<PrChip task={{ ...task, github: { ...task.github!, pr } }} />);
+  const chip = screen.getByRole("button", { name: "PR #214 · Draft · 2 failing · 3 running · 1 open thread · Conflict" });
+  expect(chip.querySelector('[data-status="draft"]')).toBeTruthy();
+  expect(chip.querySelector('[data-status="failed"] span[aria-hidden]')?.textContent).toBe("2");
+  expect(chip.querySelector('[data-status="checking"] span[aria-hidden]')?.textContent).toBe("3");
+  expect(chip.textContent).toContain("1 open thread · Conflict");
 });
 
 it("merges the commit it showed, behind the phone's unlock", async () => {
@@ -702,10 +720,33 @@ it("starts an issue when the project is free, or adds it to Next up to start lat
   fireEvent.click(screen.getByText("#221 Orders export times out for large accounts")); await tick();
   sheet = within(screen.getByRole("dialog", { name: /^#221/ }));
   fireEvent.change(sheet.getByLabelText("Your answer"), { target: { value: "Stream them." } });
+  // While the project is busy both would do the same, so there is one button for it.
+  expect(sheet.getByRole("button", { name: "Start when free" })).toBeTruthy();
+  expect(sheet.queryByRole("button", { name: "Add to Next up" })).toBeNull();
+  // Free again, it can go to Next up instead of starting now.
+  const free = { ...project, active_writer: null };
+  host.projects = host.projects.map(p => p.project_id === free.project_id ? free : p);
+  act(() => host.emit({ type: "project_upserted", project: free })); await tick();
   fireEvent.click(sheet.getByRole("button", { name: "Add to Next up" })); await tick();
   expect(sent().filter(c => c.command === "create_task").at(-1)).toMatchObject({
     placement: { mode: "queue", position: null, authorization: "auto_start" }, github: { type: "issue", number: 221 },
   });
+});
+
+it("says before the tap that adding an issue resumes a paused Next up, and it does", async () => {
+  roles({ fix: astra });
+  const host = window.__sim!.host;
+  await hub();
+  fireEvent.click(screen.getByText("#219 Retry flake in the orders webhook test")); await tick();
+  const sheet = within(screen.getByRole("dialog", { name: /^#219/ }));
+  const said = "Next up is paused. “Add to Next up” resumes it, so other tasks waiting there can start too.";
+  expect(sheet.queryByText(said)).toBeNull();
+  act(() => host.talk.put({ ...host.queue, paused: true, revision: host.queue.revision + 1 })); await tick();
+  expect(sheet.getByText(said)).toBeTruthy();
+  fireEvent.click(sheet.getByRole("button", { name: "Add to Next up" })); await tick();
+  expect(created()).toMatchObject({ placement: { mode: "queue", position: null, authorization: "auto_start" } });
+  expect(host.queue.paused).toBe(false);
+  expect(screen.getByText("#219 is in Next up and starts by itself in its turn")).toBeTruthy();
 });
 
 /**
@@ -774,13 +815,37 @@ it("takes a closed issue off its list at once, and puts it back with why when Gi
     : new Promise((_, refuse) => setTimeout(() => refuse({ code: "conflict", message: "GitHub didn't answer." }), 3000)));
   fireEvent.click(screen.getByText("#219 Retry flake in the orders webhook test")); await act(async () => {});
   fireEvent.click(within(screen.getByRole("dialog", { name: /^#219/ })).getByRole("button", { name: "Close issue" }));
-  // Before the computer has answered.
+  // Before the computer has answered, it's on its way, not done.
   expect(screen.queryByText("#219 Retry flake in the orders webhook test")).toBeNull();
-  expect([...document.querySelectorAll(".toast__text")].at(-1)?.textContent).toBe("Closed #219");
+  expect([...document.querySelectorAll(".toast__text")].at(-1)?.textContent).toBe("Closing #219…");
   await tick(); await tick(); await tick(); await tick();
   expect(screen.getByText("#219 Retry flake in the orders webhook test")).toBeTruthy();
   const refused = screen.getByText(/^#219 is still open\. .*GitHub didn't answer/);
   expect(refused.closest(".toast")!.className).toContain("toast--stop");
+});
+
+it.each([
+  ["its answer is lost", () => window.__sim!.dropNextReceipt()],
+  ["GitHub never answers the computer", () => {
+    const github = window.__sim!.host.github;
+    const real = github.act.bind(github);
+    vi.spyOn(github, "act").mockImplementation((a) => a.action === "close_issue"
+      ? Promise.reject({ code: "temporarily_unavailable", message: "GitHub took too long." }) : real(a));
+  }],
+])("doesn't say an issue is still open when %s: it may have closed", async (_, lose) => {
+  checked(219, "Already fixed by PR #27.", true);
+  await tick();
+  await hub();
+  fireEvent.click(screen.getByText("#219 Retry flake in the orders webhook test")); await act(async () => {});
+  lose();
+  // The last test's may still be up.
+  const toasts = () => [...document.querySelectorAll(".toast__text")].map((p) => p.textContent!);
+  const before = toasts();
+  fireEvent.click(within(screen.getByRole("dialog", { name: /^#219/ })).getByRole("button", { name: "Close issue" }));
+  await tick(); await tick();
+  const said = screen.getAllByText("Couldn’t confirm that #219 closed. Check it on GitHub.").map((p) => p.closest<HTMLElement>(".toast")).find(Boolean)!;
+  expect(within(said).getByRole("button", { name: "Open on GitHub" })).toBeTruthy();
+  expect(toasts().filter((t) => !before.includes(t) && /still open|^Closed/.test(t))).toEqual([]);
 });
 
 it("tries an issue the agent couldn't reproduce again, told how to make it happen", async () => {
@@ -847,7 +912,7 @@ it("says an issue an agent checked before waits for the person, and why one the 
   const start = sheet.getByRole<HTMLButtonElement>("button", { name: "Start" });
   expect(start.disabled).toBe(true);
   expect(sheet.getByRole<HTMLButtonElement>("button", { name: "Add to Next up" }).disabled).toBe(true);
-  expect(sheet.getByText("Start and Add to Next up wait for your answer above.")).toBeTruthy();
+  expect(sheet.getByText("It can’t start until you answer above.")).toBeTruthy();
   expect(sheet.queryByLabelText("More direction")).toBeNull();
   fireEvent.change(sheet.getByLabelText("Your answer"), { target: { value: "   " } });
   expect(start.disabled).toBe(true);
@@ -1135,7 +1200,14 @@ it("files an issue only, or adds it to Next up to start by itself", async () => 
   await newOne("issue");
   fileIssue("Webhook retries ignore the budget");
   fireEvent.click(within(screen.getByRole("radiogroup", { name: "Then" })).getByRole("radio", { name: "Add to Next up" })); await tick();
+  // Adding it resumes a paused Next up, and says so before the tap.
+  const said = "Next up is paused. “File and add to Next up” resumes it, so other tasks waiting there can start too.";
+  const host = window.__sim!.host;
+  expect(screen.queryByText(said)).toBeNull();
+  act(() => host.talk.put({ ...host.queue, paused: true, revision: host.queue.revision + 1 })); await tick();
+  expect(screen.getByText(said)).toBeTruthy();
   fireEvent.click(screen.getByRole("button", { name: "File and add to Next up" })); await tick();
+  expect(host.queue.paused).toBe(false);
   expect(created()).toMatchObject({ placement: { mode: "queue", position: null, authorization: "auto_start" }, github: { type: "issue", number: 225 } });
 });
 
@@ -1171,6 +1243,7 @@ it("never files an issue twice: if the work doesn't start, trying again only sta
   fireEvent.click(screen.getByRole("checkbox", { name: "Have another agent review the code" })); await tick();
   fireEvent.click(screen.getByRole("button", { name: "File and start" })); await tick();
   expect(screen.getByText("#224 is filed on GitHub")).toBeTruthy();
+  expect(screen.getByText("Its work hasn’t started. Starting it won’t file the issue again.")).toBeTruthy();
   expect(screen.queryByRole("button", { name: /^Discard/ })).toBeNull();
   // Leaving and coming back, even after a restart, still knows it's filed and who reviews it.
   mounted.unmount();
@@ -1211,6 +1284,78 @@ it("files an issue once while its answer is on the way, even from a New issue op
   expect(app.ui.get().issueDrafts[ids.pTide]).toMatchObject({ title: "Webhook retries ignore the budget", filed: null, pending: null });
 });
 
+it("asks what became of an issue whose answer was lost, and offers only to start its work once it says it's filed", async () => {
+  roles({ fix: astra });
+  await newOne("issue");
+  fileIssue("Orders export drops the last page");
+  window.__sim!.dropNextReceipt();
+  window.__sim!.latency(400);
+  fireEvent.click(screen.getByRole("button", { name: "File and start" }));
+  // Filed on GitHub, but this phone doesn't know: it says so, and won't send it again meanwhile.
+  for (let i = 0; i < 40 && !screen.queryByText("It may be filed already"); i++) await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+  expect(screen.getByText("It may be filed already")).toBeTruthy();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "File again and start" }).disabled).toBe(true);
+  window.__sim!.latency(0);
+  for (let i = 0; i < 10; i++) await tick();
+  expect(screen.getByText("#224 is filed on GitHub")).toBeTruthy();
+  expect(screen.getByText("Its work hasn’t started. Starting it won’t file the issue again.")).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Start work on #224" })); await tick();
+  expect(github().filter((a) => a.action === "file_issue")).toHaveLength(1);
+  expect(created()).toMatchObject({ github: { type: "issue", number: 224 } });
+});
+
+it("doesn't say an issue's work didn't start when nobody knows, and finds out", async () => {
+  roles({ fix: astra });
+  const command = app.session.command.bind(app.session);
+  vi.spyOn(app.session, "command").mockImplementation(async (body, opts) => {
+    if (body.command === "create_task") window.__sim!.dropNextReceipt();
+    return command(body, opts);
+  });
+  await newOne("issue");
+  fileIssue("Orders export drops the last page");
+  fireEvent.click(screen.getByRole("button", { name: "File and start" }));
+  for (let i = 0; i < 40 && app.ui.get().issueDrafts[ids.pTide]?.pending?.unknown !== true; i++) await act(async () => { await vi.advanceTimersByTimeAsync(50); });
+  expect(screen.getByText("#224 is filed on GitHub")).toBeTruthy();
+  expect(screen.queryByText(/hasn’t started/)).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "Start work on #224 again" }).disabled).toBe(true);
+  for (let i = 0; i < 10 && app.ui.get().issueDrafts[ids.pTide]; i++) await tick();
+  // It did start, so it's done with, and nothing starts twice.
+  expect(app.ui.get().issueDrafts[ids.pTide]).toBeUndefined();
+  expect(screen.getByText("Work on #224 did start")).toBeTruthy();
+  expect(sent().filter((c) => c.command === "create_task")).toHaveLength(1);
+});
+
+it("reads the pull request to look through from a link in this repository only", async () => {
+  app.ui.saveDraft(ids.pTide, null, { text: "Look for bugs", agent: astra, mode: "plan" });
+  review(); await tick(); unfold();
+  await chooseLink(/^Find issues/);
+  fireEvent.click(screen.getByRole("radio", { name: "One pull request" }));
+  const field = () => screen.getByLabelText("Pull request number");
+  const use = () => screen.getByRole<HTMLButtonElement>("button", { name: "Use these" });
+  fireEvent.change(field(), { target: { value: "https://github.com/someone/else/pull/214" } });
+  expect(screen.getByText("That link is to another repository, not samrivera/tidewater-api")).toBeTruthy();
+  expect(use().disabled).toBe(true);
+  fireEvent.change(field(), { target: { value: "https://github.com/samrivera/tidewater-api/issues/214" } });
+  expect(screen.getByText("That link is to an issue, not a pull request")).toBeTruthy();
+  expect(use().disabled).toBe(true);
+  fireEvent.change(field(), { target: { value: "https://github.com/samrivera/tidewater-api/pull/214" } });
+  expect(use().disabled).toBe(false);
+});
+
+it("says an issue's request never arrived, and offers it as new", async () => {
+  roles({ fix: astra });
+  await newOne("issue");
+  fileIssue("Orders export drops the last page");
+  // Lost on the way out: the computer has no record of it.
+  window.__sim!.dropNextReceipt();
+  vi.spyOn(window.__sim!.host, "command").mockImplementationOnce((request) => Promise.resolve({ command_id: request.command_id, status: "rejected", seq: null, result: null, error: null }));
+  fireEvent.click(screen.getByRole("button", { name: "File and start" }));
+  for (let i = 0; i < 10 && !screen.queryByText(/didn’t reach .*, so nothing was filed\./); i++) await tick();
+  expect(screen.getByText(/didn’t reach .*, so nothing was filed\./)).toBeTruthy();
+  expect(screen.queryByText("It may be filed already")).toBeNull();
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "File and start" }).disabled).toBe(false);
+});
+
 it("says an issue may be filed already when the app closed before GitHub answered", async () => {
   roles({ fix: astra });
   const command = app.session.command.bind(app.session);
@@ -1226,10 +1371,32 @@ it("says an issue may be filed already when the app closed before GitHub answere
   await newOne("issue");
   expect(screen.getByText("It may be filed already")).toBeTruthy();
   expect(screen.getByLabelText<HTMLInputElement>("Title").value).toBe("Orders export drops the last page");
-  // The person decides: file it after all, or let it go.
-  expect(screen.getByRole<HTMLButtonElement>("button", { name: "File and start" }).disabled).toBe(false);
+  expect(screen.getByText("This phone never heard back. Look for it on GitHub before filing it again.")).toBeTruthy();
+  // The person decides: file it after all, which says it's a repeat, or let it go.
+  expect(screen.getByRole<HTMLButtonElement>("button", { name: "File again and start" }).disabled).toBe(false);
   fireEvent.click(screen.getByRole("button", { name: "Discard…" })); await tick();
   expect(screen.getByText(/It may be filed on GitHub already/)).toBeTruthy();
+});
+
+it("still says an issue may be filed when filing it again is refused", async () => {
+  roles({ fix: astra });
+  const command = app.session.command.bind(app.session);
+  let answer: () => Promise<never> = () => new Promise(() => {});
+  vi.spyOn(app.session, "command").mockImplementation(async (body, opts) =>
+    body.command === "github" && body.action.action === "file_issue" ? answer() : command(body, opts));
+  const mounted = await newOne("issue");
+  fileIssue("Orders export drops the last page");
+  fireEvent.click(screen.getByRole("button", { name: "File and start" })); await tick();
+  mounted.unmount();
+  restart();
+  await newOne("issue");
+  answer = () => Promise.reject(new CommandError({ code: "conflict", message: "Issues are off for this repository." }, null));
+  for (let tries = 0; tries < 2; tries++) {
+    fireEvent.click(screen.getByRole("button", { name: "File again and start" })); await tick();
+    // Refusing this one says nothing about the first.
+    expect(screen.getByText("It may be filed already")).toBeTruthy();
+    expect(screen.getByRole<HTMLButtonElement>("button", { name: "File again and start" }).disabled).toBe(false);
+  }
 });
 
 it("keeps the issue being written through a failed GitHub refresh, and after leaving and coming back", async () => {
@@ -1276,8 +1443,11 @@ it("keeps settings behind the gear: issues per review and what follows a review"
   fireEvent.change(sheet.getByLabelText("Issues per review"), { target: { value: "8" } });
   fireEvent.click(sheet.getByRole("button", { name: "Save" })); await tick();
   expect(github().at(-1)).toMatchObject({ action: "set_settings", settings: { workflow: { findings_per_run: 8 } } });
+  expect(sheet.getByText(/^What Review and fix starts at\./)).toBeTruthy();
   fireEvent.click(within(sheet.getByRole("radiogroup", { name: "After a review files issues" })).getByRole("radio", { name: "Only file" })); await tick();
   expect(github().at(-1)).toMatchObject({ action: "set_settings", settings: { workflow: { fix_findings: "file_only", findings_per_run: 8 } } });
+  // Review and fix can't only file, so it isn't what this sets.
+  expect(sheet.getByText(/^For reviews started without choosing\..* Review and fix still starts at “Queue fixes”\.$/)).toBeTruthy();
   fireEvent.click(sheet.getByRole("switch", { name: "Use GitHub for this project" })); await tick();
   expect(github().at(-1)).toMatchObject({ action: "set_settings", settings: { mode: "off" } });
 });
@@ -1325,7 +1495,8 @@ it("puts the agents' pull requests first, with their checks and whether they can
   const ours = section("From agents").getByText("#214 Add rate-limit headers to /v1/orders").closest("button")!;
   // The task on it already says its checks pass, so that isn't said twice.
   expect(within(ours).getAllByText("Checks pass")).toHaveLength(1);
-  expect(within(ours).getByText("Can merge")).toBeTruthy();
+  expect(ours.querySelector('[data-status="done"]')?.textContent).toBe("Checks pass");
+  expect(within(ours).getByText("Can merge").closest(".pill")).toBeTruthy();
   const theirs = section("Needs you").getByText("#217 Page the orders export").closest("button")!;
   expect(within(theirs).getByText("Checks fail")).toBeTruthy();
   // A draft can't be merged until it's ready, so it says nothing about merging.
@@ -1378,9 +1549,9 @@ it("counts each of the agents' open pull requests once, among the project's door
 
 it("says the merge line in words", () => {
   expect(lineWords({ numbers: [214], running: 0, nextUp: 0, paused: false }))
-    .toBe("1 is waiting to merge. Nothing is running or in Next up, so it’s tested and merged now.");
+    .toBe("1 is waiting to merge. Nothing is running or in Next up, so it’s tested next and merges if that passes.");
   expect(lineWords({ numbers: [214, 220], running: 0, nextUp: 0, paused: false }))
-    .toBe("2 are waiting to merge. Nothing is running or in Next up, so they’re tested together and merged now.");
+    .toBe("2 are waiting to merge. Nothing is running or in Next up, so they’re tested together next and merge if that passes.");
   expect(lineWords({ numbers: [214, 220, 223], running: 1, nextUp: 2, paused: true }))
     .toBe("3 are waiting to merge. They merge together once nothing is running and Next up is empty: 1 running, 2 in Next up, which is paused.");
   expect(lineWords({ numbers: [214], running: 0, nextUp: 1, paused: false }))
@@ -1578,4 +1749,81 @@ it("does not discard Leave when an open issue sheet reconnects to an older compu
   fireEvent.click(sheet.getByRole("radio", { name: "Merge it" })); await tick();
   expect(start.disabled).toBe(false);
   expect(sheet.queryByRole("radio", { name: "Merge it" })).toBeNull();
+});
+
+it.each([false, true])("shows checks that never ran separately from active checks: %s", async (running) => {
+  const pr = window.__sim!.host.github.prs.get(214)!;
+  Object.assign(pr.summary, { pending: 2 + Number(running), passed: Number(!running), runner_unavailable: 2 });
+  for (const check of pr.checks.slice(0, 2)) Object.assign(check, { state: "pending", runner_unavailable: true });
+  if (running) pr.checks[2]!.state = "pending";
+  const task = app.session.state.get().tasks[ids.tHeaders]!;
+  view(<PrChip task={{ ...task, github: { ...task.github!, stage: "checking", pr: pr.summary } }} />);
+
+  const chip = screen.getByRole("button", { name: /^PR #214/ });
+  const label = chip.getAttribute("aria-label");
+  expect(label).toContain("2 checks didn’t run");
+  expect(label).not.toMatch(/[23] running|Checks pass/);
+  if (running) expect(chip.querySelector('[data-status="checking"]')?.getAttribute("title")).toBe("1 running");
+  else expect(label).not.toMatch(/running|Being checked/);
+  fireEvent.click(chip); await tick();
+
+  const sheet = within(screen.getByRole("dialog", { name: /^#214/ }));
+  expect(sheet.getByText(/^Open · /).textContent).toContain("2 checks didn’t run");
+  const checks = sheet.getByRole("heading", { name: "Checks" }).closest("section")!;
+  expect(checks.textContent).toContain("GitHub had no hosted machine available to run these checks.");
+  const build = sheet.getByRole("button", { name: /^build/ });
+  expect(build.textContent).toContain("No machine");
+  expect(within(checks).getAllByText("No machine")).toHaveLength(2);
+  expect(build.querySelector('[data-status="checking"]')).toBeNull();
+  const review = within(sheet.getByRole("region", { name: "Review result" }));
+  expect(review.getByText(/2 checks didn’t run/, { selector: "p" }).textContent).toContain("GitHub had no hosted machine available");
+  expect(review.queryByText(/nothing left to fix/)).toBeNull();
+  if (running) expect(review.getByText(/One other check is still running/, { selector: "p" })).toBeTruthy();
+  else expect(review.queryByText(/still running/i)).toBeNull();
+});
+
+it.each([false, true])("shows GitHub billing instead of running checks, with a separate failure: %s", async (failed) => {
+  const { prs, items } = window.__sim!.host.github;
+  const pr = prs.get(214)!;
+  Object.assign(pr.summary, { billing_blocked: true, passed: failed ? 1 : 2, pending: 1, failed: Number(failed) });
+  Object.assign(pr.checks[0]!, { billing_blocked: true, state: "pending" });
+  if (failed) pr.checks[1]!.state = "failed";
+  // Even if a cached ready/green status survived, the block wins.
+  Object.assign(items.find(i => i.number === 214)!, { checks: failed ? "failed" : "pending", billing_blocked: true });
+  const task = app.session.state.get().tasks[ids.tHeaders]!;
+  const mounted = view(<PrChip task={{ ...task, github: { ...task.github!, stage: "checking", pr: pr.summary } }} />);
+  const chip = screen.getByRole("button", { name: /^PR #214/ });
+  expect(chip.textContent).toContain("Checks not running");
+  expect(chip.getAttribute("aria-label")).not.toMatch(/\d running|Checks pass|Being checked/);
+  expect(!!chip.querySelector('[data-status="failed"]')).toBe(failed);
+  mounted.unmount();
+  view(<GithubList route={{ screen: "github_list", projectId: ids.pTide }} />, { screen: "github_list", projectId: ids.pTide }); await tick();
+  const row = screen.getByRole("button", { name: /^#214/ });
+  expect(row.textContent).toContain("Checks not running");
+  expect(row.textContent).toContain("a payment failed or the spending limit was reached");
+  expect(row.textContent).not.toMatch(/Checks pass|Checks running|Can merge/);
+  expect(!!row.querySelector('[data-status="failed"]')).toBe(failed);
+  fireEvent.click(row); await tick();
+  const sheet = screen.getByRole("dialog", { name: /^#214/ });
+  expect(sheet.textContent).toContain("Checks not running");
+  expect(sheet.textContent).toContain("a payment failed or the spending limit was reached");
+  expect(sheet.textContent).not.toMatch(/still running|\d running|nothing left to fix/);
+  expect(sheet.querySelector('.review-result--ok')).toBeNull();
+  expect(within(sheet).getByRole("button", { name: /^build/ }).textContent).toContain("Not running");
+  expect(within(sheet).getByRole("heading", { name: "Checks" }).closest("section")?.textContent).toContain("a payment failed or the spending limit was reached");
+  expect(!!within(sheet).queryByRole("button", { name: "Fix failing checks" })).toBe(failed);
+  expect(within(sheet).getByRole<HTMLButtonElement>("button", { name: "Squash and merge" }).disabled).toBe(true);
+});
+
+it("keeps a GitHub billing pause out of a stale merge queue and multi-merge selection", async () => {
+  const row = window.__sim!.host.github.items.find(i => i.number === 214)!;
+  row.billing_blocked = true;
+  const task = app.session.state.get().tasks[ids.tHeaders]!;
+  app.session.state.set(s => ({ ...s, tasks: { ...s.tasks, [task.task_id]: { ...task, github: { ...task.github!, stage: "merging" } } } }));
+  view(<GithubList route={{ screen: "github_list", projectId: ids.pTide }} />, { screen: "github_list", projectId: ids.pTide }); await tick();
+  expect(screen.queryByRole("heading", { name: "Waiting to merge" })).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Merge several together" })); await tick();
+  expect(screen.queryByRole("checkbox", { name: /^#214 / })).toBeNull();
+  expect(screen.getByRole("button", { name: /^#214 / }).textContent).toContain("Checks not running");
+  expect(screen.getByRole("checkbox", { name: /^#218 / })).toBeTruthy();
 });

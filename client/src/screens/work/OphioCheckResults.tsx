@@ -1,10 +1,13 @@
 // SPDX-License-Identifier: Apache-2.0
-import { Check, ChevronRight, CircleAlert } from "lucide-react";
+import { ChevronRight } from "lucide-react";
+import { StatusMark } from "../../design/StatusMark";
 import { Notice } from "../../design/Notice";
 import "./OphioCheckResults.css";
+import type { Task } from "../../protocol/types";
 import type { CheckJob } from "../../protocol/generated/CheckJob";
 import type { OphioCheckResult } from "../../protocol/generated/OphioCheckResult";
 
+const WENT_WRONG: Partial<Record<OphioCheckResult["outcome"]["kind"], string>> = { failed: "failed", timed_out: "reached its time limit", could_not_run: "could not run" };
 function checkOutcomeLabel(result: OphioCheckResult): string {
   switch (result.outcome.kind) {
     case "passed": return "Passed";
@@ -18,7 +21,9 @@ function checkOutcomeLabel(result: OphioCheckResult): string {
   }
 }
 
-export function checksSummary(results: OphioCheckResult[]): string {
+/** With `named`, it says which checks went wrong, for a view that doesn't
+ * list them. */
+export function checksSummary(results: OphioCheckResult[], named = false): string {
   const count = (kind: OphioCheckResult["outcome"]["kind"]) => results.filter(r => r.outcome.kind === kind).length;
   const ran = count("passed") + count("failed") + count("timed_out");
   const parts = [
@@ -27,35 +32,44 @@ export function checksSummary(results: OphioCheckResult[]): string {
     [count("off"), "off"], [count("stopped"), "stopped"],
   ].filter(([n]) => Number(n) > 0).map(([n, label]) => `${n} ${label}`);
   const lead = ran > 0 ? `Ophio ran ${ran} ${ran === 1 ? "check" : "checks"}` : "Ophio did not finish running any checks";
-  return parts.length ? `${lead}: ${parts.join(", ")}.` : "Ophio has not reported any check results yet.";
+  if (!parts.length) return "Ophio has not reported any check results yet.";
+  const wrong = named ? results.filter(r => ["failed", "timed_out", "could_not_run"].includes(r.outcome.kind)).map(r => `“${r.name}” ${WENT_WRONG[r.outcome.kind]}.`) : [];
+  return [`${lead}: ${parts.join(", ")}.`, ...wrong.slice(0, 3), wrong.length > 3 ? `${wrong.length - 3} more went wrong.` : null].filter(Boolean).join(" ");
 }
 
 /** These are the computer's results, never commands reported by the agent. */
-export function OphioCheckResults({ jobs }: { jobs: CheckJob[] }) {
+export function OphioCheckResults({ jobs, summary, progressShown }: { jobs: CheckJob[]; summary?: boolean; progressShown?: Task["checking"] }) {
   if (!jobs.length) return null;
   return <div className="work-stack">
-    <h3>Ophio’s results</h3>
+    {!summary && <h3>Ophio’s results</h3>}
     {jobs.map(job => {
       const running = ["pending", "running", "cancelling"].includes(job.state);
+      // Only omit an exact repeat of the receipt header. A stop request or
+      // a more recent result must still be shown with this job.
+      const duplicate = progressShown?.job_id === job.id && job.state !== "cancelling"
+        && progressShown.done === job.results.length && progressShown.total === job.checks.length;
       const changed = [...new Set(job.results.flatMap(r => r.inputs_changed))];
       return <div key={job.id} className="work-stack">
-        {running && <p role="status">{job.state === "cancelling" ? "Stopping checks…" : "Checking…"} · {job.results.length} of {job.checks.length}</p>}
-        <p>{checksSummary(job.results)}</p>
-        {job.results.length > 0 && <div className="receipt-checks">
+        {running && !duplicate && <p role="status"><StatusMark kind={job.state === "cancelling" ? "stopping" : "checking"}
+          label={job.state === "cancelling" ? "Stopping checks…" : "Checking…"} /> {job.results.length} of {job.checks.length}</p>}
+        <p>{checksSummary(job.results, summary)}</p>
+        {!summary && job.results.length > 0 && <div className="receipt-checks">
           {job.results.map(result => {
             const warning = ["failed", "timed_out", "could_not_run", "stopped"].includes(result.outcome.kind);
-            const Icon = result.outcome.kind === "passed" ? Check : CircleAlert;
+            const kind = result.outcome.kind;
+            const simple = kind === "passed" || kind === "failed";
+            const label = checkOutcomeLabel(result);
             return <details key={result.check_id} className={`receipt-checks__result${warning ? " receipt-checks__result--warning" : ""}`}>
               <summary className="row row--action">
-                <span className="row__icon" aria-hidden><Icon /></span>
+                {simple && <StatusMark kind={kind === "passed" ? "done" : "failed"} label={label} />}
                 <span className="row__main"><span className="row__text">
                   <span className="row__title">{result.name}</span>
-                  <span className="row__subtitle">{checkOutcomeLabel(result)}</span>
+                  {!simple && <span className="row__subtitle">{label}</span>}
                 </span></span>
                 <ChevronRight className="row__chevron" aria-hidden />
               </summary>
               <div className="receipt-checks__output work-check-output">
-                <p>{checkOutcomeLabel(result)} · {Math.max(0, Math.round(result.duration_secs))} seconds</p>
+                <p>{Math.max(0, Math.round(result.duration_secs))} seconds</p>
                 {result.outcome.kind === "could_not_run" && <p>{result.outcome.reason}</p>}
                 <pre tabIndex={0}>{result.output || "No output was recorded."}</pre>
               </div>

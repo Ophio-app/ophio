@@ -12,7 +12,7 @@ export class ChildrenSim {
   ignore = new Set<string>();
   constructor(private readonly host: SimHost) {
     for (const run of host.runs) for (const child of run.children) child.stop = child.native_ref
-      ? { state: "available" } : { state: "unsupported", reason: "This helper has no native task control. Stop it in the agent’s terminal on the computer." };
+      ? { state: "available" } : { state: "unsupported", reason: "Ophio can’t stop this helper by itself. Stop it in the agent’s own window on the computer." };
     const project = host.projects[0];
     const now = Date.now();
     this.observed = { checked_at: now, coverage: ["Claude Code and Codex processes and session metadata are checked. Antigravity, Hermes, OpenClaw and Pi are not checked."], error: null,
@@ -31,7 +31,7 @@ export class ChildrenSim {
       const run = this.host.runs.find(r => r.run_id === command.run_id) ?? fail("not_found", "Run not found");
       const task = this.host.tasks.find(t => t.task_id === run.task_id) ?? fail("not_found", "Task not found");
       if (expected !== task.revision) fail("stale_revision", "This task changed. Review its helpers again.");
-      if (!run.ended_at || run.helpers_checked || !run.children.some(c => c.state === "unknown")) fail("conflict", "There are no unchecked helper unknowns in this ended run");
+      if (!run.ended_at || run.helpers_checked || !run.children.some(c => c.state === "unknown")) fail("conflict", "Every helper of this task has been checked");
       run.helpers_checked = { at: Date.now(), by: { kind: "device", device_id: ids.device } };
       for (const item of this.host.attention.filter(a => a.run_id === run.run_id && a.child_id && a.resolved_at === null)) {
         item.resolved_at = Date.now();
@@ -52,8 +52,10 @@ export class ChildrenSim {
       if (child.state !== "active" && child.state !== "unknown") fail("already_resolved", "This helper has already ended");
       if (child.stop?.state !== "available") fail("unsupported", "Stop this helper in the agent’s terminal on the computer.");
       task.revision += 1;
+      this.host.talk.carry(task);
       this.host.emit({ type: "task_upserted", task: structuredClone(task) });
       const facts = this.stopChildren(run, command.child_id);
+      this.host.leftoversEnded(run.run_id);
       return this.receipt(task.task_id, facts);
     }
     if (command.command === "stop_observed_session") {
@@ -104,6 +106,22 @@ export class ChildrenSim {
     if (stubborn && ignore) this.ignore.add(stubborn.child_id);
     this.host.emit({ type: "task_upserted", task: structuredClone(task) });
     this.host.emit({ type: "run_upserted", run: structuredClone(run) });
+  }
+  /** A task whose agent has helpers and background commands running. Its own
+   * turn has ended unless `turn` is set; the computer keeps the task for them. */
+  atWork(taskId: string, helpers: number, commands = 0, turn = false) {
+    const task = this.host.tasks.find(t => t.task_id === taskId)!;
+    const run = this.host.runs.find(r => r.run_id === task.current_run)!;
+    const now = Date.now();
+    task.state = turn ? "working" : "completed"; task.revision += 1; task.updated_at = now;
+    run.state = task.state; run.ended_at = turn ? null : now;
+    run.holds_writer = helpers + commands > 0; run.cleanup_pending = run.holds_writer;
+    run.children = Array.from({ length: helpers + commands }, (_, i) => ({ child_id: `${run.run_id}-at-work-${i}`, native_ref: `at-work-${i}`,
+      label: i < helpers ? `Helper ${i + 1}` : `Command ${i - helpers + 1}`, lifetime: i < helpers ? "in_process" : "separate_process",
+      state: "active", started_at: now, ended_at: null, provenance: "native", stop: { state: "available" } }));
+    this.host.emit({ type: "run_upserted", run: structuredClone(run) });
+    this.host.emit({ type: "task_upserted", task: structuredClone(task) });
+    if (run.holds_writer && !turn && (task.mode ?? "work") === "work") this.host.holdProject(task.project_id, run.run_id);
   }
   endedHelper(lifetime: "in_process" | "separate_process") {
     const task = this.host.tasks.find(t => t.task_id === workIds.receipt)!;

@@ -72,7 +72,9 @@ it("opens from Library and lists the current models by tool", async () => {
   fireEvent.click(screen.getByRole("button", { name: "Models and helpers" }));
   await loadRoute();
   expect(within(screen.getByRole("region", { name: "Claude Code" })).getByRole("button", { name: "Claude Opus (latest) on Claude Code" })).toBeTruthy();
-  expect(within(screen.getByRole("region", { name: "Codex" })).getByRole("button", { name: "GPT-6-Sol on Codex" })).toBeTruthy();
+  const codex = within(screen.getByRole("region", { name: "Codex" }));
+  const sol = codex.getByRole("button", { name: "GPT-6-Sol on Codex", description: "Shown in the model picker" });
+  expect(sol.querySelector('[data-status="visible"]')).toBeTruthy();
   const host = sim().host;
   await act(async () => {
     host.harnesses = host.harnesses.map((h) => h.kind === "codex" ? { ...h, models: h.models.map((m) => m.id === "gpt-6-sol" ? { ...m, label: "Fresh model name" } : m) } : h);

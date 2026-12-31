@@ -12,11 +12,11 @@ import { ids } from "../../dev/sim/scenario";
 import type { PushStatus } from "../../host/link";
 import { HostSession } from "../../host/session";
 import { parseOpenRoute } from "../../platform/notifications";
-import { alertsFor, bundlesFor, withProject } from "../../platform/notificationSettings";
+import { alertsFor, foldsFor, withProject } from "../../platform/notificationSettings";
 import { ALERT_TYPES, TIER_LABELS } from "../../platform/alertTypes";
 import { Toasts } from "../../design/Toast";
 import { RouteProvider } from "../../shell/Screen";
-import NeedsYou from "../work/NeedsYou";
+import NeedsYou from "../work/NeedsYouScreen";
 import Settings from "./Settings";
 
 let app: App;
@@ -53,7 +53,7 @@ it("reads each project's choice over the default, as the computer does", () => {
   expect(alertsFor(settings, "a", "finished")).toBe(true);
   expect(alertsFor(settings, "a", "question")).toBe(false);
   expect(alertsFor(settings, "b", "approval")).toBe(false);
-  expect([bundlesFor(settings, "other"), bundlesFor(settings, "a"), bundlesFor(settings, "b")]).toEqual([true, false, true]);
+  expect([foldsFor(settings, "other", "finished"), foldsFor(settings, "a", "finished"), foldsFor(settings, "b", "finished")]).toEqual([true, false, true]);
   // A project that says nothing of its own is left out.
   expect(withProject(settings, { project_id: "a", mute: false, on: [], off: [] }).map((p) => p.project_id)).toEqual(["b"]);
 });
@@ -77,6 +77,9 @@ it("lists Settings as pages, and a link to a section opens its page", async () =
   show({ screen: "settings", section: "settings-voice" });
   expect(screen.getByRole("heading", { level: 1, name: "Data and voice" })).toBeTruthy();
   expect(screen.getByRole("heading", { name: "Device data" })).toBeTruthy();
+  // The export is one computer's, and says which.
+  expect(screen.getByRole("button", { name: "Export drafts and voice settings" })).toBeTruthy();
+  expect(screen.getByText(new RegExp(`device has for ${app.profile.name} to its Downloads`))).toBeTruthy();
   expect(screen.queryByRole("region", { name: "This device" })).toBeNull();
   // Voice control is there too, saying what Jev is; Agent apps no longer holds it.
   await advance();
@@ -339,8 +342,8 @@ it("flips away alerts at once, keeps the choice during a status read, and settle
 const awayComputers = () => within(screen.getByRole("list", { name: "Away alerts by computer" }));
 
 it.each<[PushStatus, string]>([
-  ["working", "{name}: Sends alerts when away"],
-  ["waiting", "{name}: Setting up…"],
+  ["working", "{name} Sends alerts when away"],
+  ["waiting", "{name} Setting up…"],
   ["too_old", "{name} needs an update before it can send alerts this way."],
   ["off", "Alerts when away are turned off on {name}."],
   ["not_allowed", "{name} won’t send to your push server. It sends only to public https servers, and its owner may have limited which ones."],
@@ -376,7 +379,8 @@ it("retries only the chosen computer and refreshes its status", async () => {
   fireEvent.click(within(rows[0]!).getByRole("button", { name: "Try again" }));
   await advance();
   expect(retry).toHaveBeenCalledExactlyOnceWith(app.profile.profileId);
-  expect(rows[0]?.textContent).toBe(`${app.profile.name}: Sends alerts when away`);
+  expect(rows[0]?.textContent).toBe(`${app.profile.name} Sends alerts when away`);
+  expect(rows[0]?.querySelector('[data-status="done"]')?.textContent).toBe("Sends alerts when away");
   expect(rows[1]?.textContent).toContain("Other computer couldn’t reach your push server.");
 });
 

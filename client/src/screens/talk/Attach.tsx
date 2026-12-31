@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { RecordVideo } from "../feedback/RecordVideo";
 import { useRef } from "react";
 import { Files, Film, ImagePlus, Monitor, Pencil } from "lucide-react";
 import type { SourceStart } from "../../app/ui";
@@ -20,6 +21,7 @@ export function AttachSheet({
   markup,
   onStart,
   onFiles,
+  recordingTarget,
 }: {
   open: boolean;
   onClose(): void;
@@ -32,6 +34,7 @@ export function AttachSheet({
   onStart?(start?: SourceStart): void;
   /** Where files can go with the message: takes those chosen. */
   onFiles?(files: File[]): void;
+  recordingTarget?: { projectId: string; taskId: string };
 }) {
   const images = useRef<HTMLInputElement>(null),
     clip = useRef<HTMLInputElement>(null),
@@ -80,6 +83,7 @@ export function AttachSheet({
       />}
       <Sheet open={open} onClose={onClose} title="Attach">
         <div className="group">
+          {recordingTarget && <RecordVideo variant="row" {...recordingTarget} closeMenu={onClose} />}
           {onStart && <><ListRow
             icon={Monitor}
             title="Screen"

@@ -28,7 +28,7 @@ it("force-stopped rows discard last live activity and stale status, including a 
   const task = session.state.get().tasks[ids.tDash]!;
   expect(session.state.get().runs[task.current_run!]!.ended_at).not.toBeNull();
   render(<AppProvider app={app}><TaskRow task={task} /></AppProvider>);
-  expect(screen.getByText(/Stopped ·/)).toBeTruthy();
+  expect(screen.getByRole("button", { name: /Stopped/ }).querySelector('[data-status="stopped"] .visually-hidden')?.textContent).toBe("Stopped");
   expect(screen.queryByText(/Still running after Stop/)).toBeNull();
   act(() => host.live({ kind: "activity_status", task_id: ids.tDash, run_id: task.current_run!, text: "Late live activity" }));
   expect(screen.queryByText(/Late live activity/)).toBeNull();

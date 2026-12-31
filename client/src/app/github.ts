@@ -10,6 +10,8 @@ import { describeError, shallowEqual, useApp, useHost, useLink } from "./context
 import { commandResult } from "../host/commandResult";
 import type { HostSession } from "../host/session";
 import { GITHUB_FEATURE, GITHUB_ISSUES_FEATURE, GITHUB_REVIEW_FEATURE, GITHUB_UAT_FEATURE } from "./githubFeature";
+import { CHECKS_NOT_RUNNING } from "./githubBilling";
+import { checksNotRun, runningChecks } from "./githubChecks";
 import { defaultLaunchPolicy } from "./launchPolicy";
 import { draftKey, freshReview, type AgentChoice, type ReviewDetails, type UiStore } from "./ui";
 import type {
@@ -169,11 +171,14 @@ const article = (who: string) => `${/^[aeiou]/i.test(who) ? "an" : "a"} ${who}`;
 /** A pull request at a glance: its number, draft or ready, checks and threads. */
 export function prWords(pr: PrSummary): string[] {
   const parts = [`PR #${pr.number}`];
-  parts.push(pr.state === "merged" ? "Merged" : pr.state === "closed" ? "Closed" : pr.draft ? "Draft" : "Ready");
+  parts.push(pr.state === "merged" ? "Merged" : pr.state === "closed" ? "Closed" : pr.draft ? "Draft" : pr.billing_blocked || pr.runner_unavailable ? "Open" : "Ready");
   if (pr.state === "open") {
     if (pr.failed) parts.push(`${pr.failed} failing`);
-    if (pr.pending) parts.push(`${pr.pending} running`);
-    if (!pr.failed && !pr.pending && pr.passed) parts.push("Checks pass");
+    const running = runningChecks(pr);
+    if (pr.billing_blocked) parts.push(CHECKS_NOT_RUNNING);
+    else if (running) parts.push(`${running} running`);
+    else if (!pr.failed && pr.passed && !pr.runner_unavailable) parts.push("Checks pass");
+    if (pr.runner_unavailable) parts.push(checksNotRun(pr.runner_unavailable));
     if (pr.unresolved) parts.push(plural(pr.unresolved, "open thread"));
     if (pr.conflict) parts.push("Conflict");
   }
@@ -256,13 +261,13 @@ export const useGithubIssuesSupported = () => useHost((s) => !!s.capabilities?.f
 export const useGithubUatSupported = () => useHost((s) => !!s.capabilities?.features.includes(GITHUB_UAT_FEATURE));
 
 /** Asked again whenever the computer says something on GitHub changed. */
-function useGithubRead<T>(key: string | null, read: (session: HostSession) => Promise<T>, cache: WeakMap<HostSession, Map<string, T>>) {
+function useGithubRead<T>(key: string | null, read: (session: HostSession) => Promise<T>, cache: WeakMap<HostSession, Map<string, T>>, readCached = true) {
   const { session, profile } = useApp();
   const link = useLink();
   const supported = useGithubSupported();
   const allowed = useHost((s) => s.grants?.tasks !== false);
   const changed = useHost((s) => s.githubRevision);
-  const cached = () => (key ? cache.get(session)?.get(key) ?? null : null);
+  const cached = () => (key && readCached ? cache.get(session)?.get(key) ?? null : null);
   const [value, setValue] = useState<T | null>(cached);
   const [error, setError] = useState<string | null>(null);
   const [loading, setLoading] = useState(false);
@@ -287,7 +292,7 @@ function useGithubRead<T>(key: string | null, read: (session: HostSession) => Pr
     };
     // `read` is rebuilt each render; the key names what it reads.
     // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [session, profile.name, link.state, key, supported, allowed, changed, revision]);
+  }, [session, profile.name, link.state, key, supported, allowed, changed, revision, readCached]);
   return { value, error, loading, supported, allowed, reload };
 }
 
@@ -368,6 +373,9 @@ export function useGithubProject(projectId: string | null) {
 
 type CardGithubReads = Record<string, { view: GithubProjectView } | { error: true }>;
 const NO_CARD_READS: CardGithubReads = {};
+/** What cards last read, good while this connection lasts and nothing about
+ * GitHub changes: the next card has its Start button from the first frame. */
+const cardReads = new WeakMap<HostSession, { since: number; revision: number; rows: CardGithubReads }>();
 
 /** Read a work card's distinct GitHub projects in parallel. A setting read
  * for a different project (or before a GitHub change) isn't a starting choice. */
@@ -385,6 +393,11 @@ export function useGithubProjectViews(projectIds: string[]): CardGithubReads {
     let cancelled = false;
     const publish = (id: string, data: CardGithubReads[string]) => {
       if (cancelled) return;
+      if (since !== null) {
+        const kept = cardReads.get(session);
+        const { [id]: _, ...rows } = kept?.since === since && kept.revision === revision ? kept.rows : NO_CARD_READS;
+        cardReads.set(session, { since, revision, rows: "view" in data ? { ...rows, [id]: data } : rows });
+      }
       setRead((last) => ({ session, key: readKey, since, revision,
         rows: { ...(last?.session === session && last.key === readKey && last.since === since && last.revision === revision ? last.rows : {}), [id]: data },
       }));
@@ -395,7 +408,13 @@ export function useGithubProjectViews(projectIds: string[]): CardGithubReads {
     }
     return () => { cancelled = true; };
   }, [session, readKey, since, revision]);
-  return readKey && read?.session === session && read.key === readKey && read.since === since && read.revision === revision ? read.rows : NO_CARD_READS;
+  return useMemo(() => {
+    if (!readKey) return NO_CARD_READS;
+    const kept = cardReads.get(session);
+    const known = kept?.since === since && kept.revision === revision
+      ? Object.fromEntries(readKey.split(",").flatMap((id) => (kept.rows[id] ? [[id, kept.rows[id]]] : []))) : NO_CARD_READS;
+    return read?.session === session && read.key === readKey && read.since === since && read.revision === revision ? { ...known, ...read.rows } : known;
+  }, [session, readKey, since, revision, read]);
 }
 
 /** A project's open issues or pull requests, with what the person just did to them. */
@@ -411,10 +430,11 @@ export function useGithubItems(projectId: string | null, list: GithubItemKind, f
   return { items, error: r.error, loading: r.loading, reload: r.reload };
 }
 
-/** One pull request in full. */
-export function useGithubPr(projectId: string | null, number: number | null) {
+/** A paused task or list row must not flash an earlier green result or offer
+ * to merge while the computer checks whether billing has been fixed. */
+export function useGithubPr(projectId: string | null, number: number | null, paused = false) {
   const key = projectId && number !== null ? `${projectId}/${number}` : null;
-  const r = useGithubRead(key, async (s) => (await s.query({ kind: "github_pr", project_id: projectId!, number: number! })).pr, prs);
+  const r = useGithubRead(key, async (s) => (await s.query({ kind: "github_pr", project_id: projectId!, number: number! })).pr, prs, !paused);
   return { pr: r.value, error: r.error, loading: r.loading, reload: r.reload };
 }
 
@@ -558,8 +578,8 @@ export function draftNewTask(ui: UiStore, projectId: string, d: { text: string; 
     access: d.access ?? undefined,
   });
   if (!ui.persistNow()) throw new Error("The draft couldn’t be saved on this device.");
-  // Ordered proposals return to their Chat card even when Review is cancelled.
-  if (!d.ordered) ui.selectTask(projectId, null);
+  // Keep the chat that opened Review underneath it, even before the task starts.
+  if (!d.ordered && ui.get().tab !== "talk") ui.selectTask(projectId, null);
   ui.push({ screen: "review", projectId, taskId: null, intent: "new_task" }, "talk");
   return { setAside };
 }

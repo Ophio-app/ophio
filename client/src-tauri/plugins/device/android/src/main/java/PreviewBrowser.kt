@@ -22,6 +22,7 @@ import android.graphics.drawable.GradientDrawable
 import android.graphics.drawable.StateListDrawable
 import android.net.Uri
 import android.os.PersistableBundle
+import android.os.SystemClock
 import android.text.Editable
 import android.text.InputType
 import android.text.SpannableStringBuilder
@@ -32,6 +33,7 @@ import android.text.style.ForegroundColorSpan
 import android.text.style.RelativeSizeSpan
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyEvent
 import android.view.MotionEvent
 import android.view.View
 import android.view.ViewConfiguration
@@ -56,6 +58,7 @@ import android.widget.RadioButton
 import android.widget.RadioGroup
 import android.widget.ScrollView
 import android.widget.TextView
+import android.widget.Toast
 import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
@@ -65,11 +68,12 @@ import java.io.File
 import java.net.InetAddress
 import java.net.URI
 import java.util.UUID
+import java.util.concurrent.atomic.AtomicBoolean
 import org.json.JSONArray
 import org.json.JSONObject
 
 /** This WebView never receives the Tauri bridge or device credentials. */
-internal class PreviewBrowser(private val screen: () -> Activity) {
+internal class PreviewBrowser(private val files: Downloads, private val screen: () -> Activity) {
     private val previewHost = Regex("preview-[0-9a-f]{48}\\.localhost")
 
     /** One question's answer in progress: chosen labels, then the person's own words. */
@@ -77,9 +81,16 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
 
     private var dialog: Dialog? = null
     private var active: String? = null
+    /** Tells the open preview how its page can be reached now. */
+    private var linked: ((String) -> Unit)? = null
     private val root = File(screen().filesDir, "preview-pictures").apply { mkdirs() }
 
-    fun show(invoke: Invoke) {
+    fun show(
+        invoke: Invoke,
+        recorder: FeedbackRecorder? = null,
+        liveStop: () -> Button? = { null },
+        onActivity: (String) -> Unit = {},
+    ) {
         val activity = screen()
         activity.runOnUiThread {
             if (dialog != null) {
@@ -103,7 +114,17 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                 val origin = "http://$authority"
                 // This is for the clipboard only. Never put the phone's relay URL there.
                 val sourceUrl = args.optString("sourceUrl").takeIf { webAddress(it) != null }
-                active = args.getString("id")
+                val previewId = args.getString("id")
+                active = previewId
+                // A static game need not make another network request. Count real
+                // input and the native recording timer, not script events in the page.
+                var nextActivity = 0L
+                fun interacted() {
+                    val now = SystemClock.elapsedRealtime()
+                    if (active != previewId || now < nextActivity) return
+                    nextActivity = now + 30_000L
+                    runCatching { onActivity(previewId) }
+                }
                 val pictures = mutableListOf<Map<String, Any>>()
                 // The picture the person chose to annotate; the app opens it on close.
                 var annotate: String? = null
@@ -117,15 +138,43 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                 val ink = if (dark) 0xFFF1EEE6.toInt() else 0xFF211526.toInt()
                 val line = if (dark) 0xFF49374F.toInt() else 0xFFDCD1DF.toInt()
                 val accent = if (dark) 0xFFC3FF24.toInt() else 0xFF3B4D00.toInt()
+                // Whether the page can reach its server: "open", "reconnecting" or "server_stopped".
+                var link = "open"
                 fun saved() =
                     when (pictures.size) {
                         0 -> "Private preview"
                         1 -> "Picture saved"
                         else -> "${pictures.size} pictures saved"
                     }
+                // Said in the bar, so the page under the person's fingers never moves for it.
+                fun named() =
+                    when (link) {
+                        "reconnecting" -> "Reconnecting…"
+                        "server_stopped" -> "Server stopped"
+                        else -> saved()
+                    }
                 val view = WebView(activity).also { failedPage = it }
                 // The page, with the minimized questions' bubble over its lower corner.
-                val stage = FrameLayout(activity).apply { clipChildren = false }
+                var downloads: PreviewDownloads? = null
+                // When the page was last played with. Back, and Close beside it, are easy to
+                // hit in the middle of a game, and closing one loses it.
+                var played = 0L
+                var warned = 0L
+                val stage =
+                    object : FrameLayout(activity) {
+                        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                            downloads?.touched(event.actionMasked == MotionEvent.ACTION_DOWN)
+                            // A swipe the phone takes for Back is cancelled, and isn't play.
+                            if (event.actionMasked == MotionEvent.ACTION_UP || event.pointerCount > 1)
+                                played = SystemClock.elapsedRealtime()
+                            return super.dispatchTouchEvent(event)
+                        }
+
+                        override fun dispatchKeyEvent(event: KeyEvent): Boolean {
+                            downloads?.touched(event.action == KeyEvent.ACTION_DOWN && event.repeatCount == 0)
+                            return super.dispatchKeyEvent(event)
+                        }
+                    }.apply { clipChildren = false }
                 val rotation = PreviewOrientation(activity, view, stage, origin).also { failedOrientation = it }
                 view.webChromeClient = rotation
                 // Hosted pages must not receive credentials from Android Autofill.
@@ -172,6 +221,33 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                 fun briefly(message: String) {
                     say(message)
                     notice.postDelayed({ if (notice.text == message) say(null) }, 4_000)
+                }
+                // The page itself didn't load, and asking for it again repeats nothing.
+                var unloaded = false
+                // Android reports a failed page before it says that page started.
+                val failed = AtomicBoolean()
+                fun sayUnloaded(otherwise: String?) =
+                    say(
+                        when (link) {
+                            "reconnecting" ->
+                                if (unloaded) "The phone lost the computer. This page loads when it’s back."
+                                else "The phone lost the computer. Close the preview and open it again."
+                            "server_stopped" ->
+                                "This page’s server has stopped. Close the preview and tap Open to start it again."
+                            else -> otherwise
+                        }
+                    )
+                val rename = Runnable { title.text = named() }
+                linked = { state ->
+                    if (link != state) {
+                        link = state
+                        title.removeCallbacks(rename)
+                        // Most breaks are over before anyone would notice them.
+                        if (state == "reconnecting") title.postDelayed(rename, 1_500) else rename.run()
+                        if (unloaded) {
+                            if (state == "open") view.reload() else sayUnloaded(null)
+                        }
+                    }
                 }
                 var externalDialog: AlertDialog? = null
                 fun offerBrowser(link: String) {
@@ -254,7 +330,11 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                             view: WebView,
                             request: WebResourceRequest,
                         ): WebResourceResponse? {
-                            if (allowed(request.url)) return null
+                            if (request.isForMainFrame) failed.set(false)
+                            if (allowed(request.url)) {
+                                downloads?.requested(request.url.toString(), request.method)
+                                return null
+                            }
                             return WebResourceResponse(
                                 "text/plain",
                                 "UTF-8",
@@ -268,12 +348,15 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                         override fun onPageStarted(view: WebView, url: String, favicon: Bitmap?) {
                             rotation.onHideCustomView()
                             title.text = "Opening preview…"
+                            if (failed.get()) return
+                            unloaded = false
                             say(null)
                         }
 
                         // A page that failed still finishes, so its notice is kept.
                         override fun onPageFinished(view: WebView, url: String) {
-                            title.text = saved()
+                            failed.set(false)
+                            title.text = named()
                         }
 
                         override fun onReceivedError(
@@ -283,7 +366,9 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                         ) {
                             if (request.isForMainFrame) {
                                 rotation.onHideCustomView()
-                                say("The preview connection was lost. Close and open it again.")
+                                failed.set(true)
+                                unloaded = request.method == "GET"
+                                sayUnloaded("The preview connection was lost. Close and open it again.")
                             }
                         }
 
@@ -294,7 +379,11 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                         ) {
                             if (request.isForMainFrame && response.statusCode >= 400) {
                                 rotation.onHideCustomView()
-                                say("The computer could not open this preview.")
+                                // Any other answer is the page's own server's, and shown as it is.
+                                if (response.statusCode != 502) return
+                                failed.set(true)
+                                unloaded = request.method == "GET"
+                                sayUnloaded("The computer could not open this preview.")
                             }
                         }
                     }
@@ -312,6 +401,12 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                         )
                         setBackgroundResource(ripple.resourceId)
                     }
+                val saving = PreviewDownloads(
+                    activity, view, origin, files,
+                    PreviewDownloads.Colors(surface, ink, line, accent), ::icon, ::briefly,
+                    // A link that turned out to be a file leaves the page that had it open.
+                    settled = { title.text = named() },
+                ).also { downloads = it }
                 var optionsDialog: AlertDialog? = null
                 val more = icon(R.drawable.preview_more, "More preview options").apply {
                     setOnClickListener {
@@ -334,7 +429,14 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                     }
                 }
                 val close = icon(R.drawable.preview_close, "Close preview")
-                close.setOnClickListener { dialog?.dismiss() }
+                fun leave(playing: Long, again: String) {
+                    val now = SystemClock.elapsedRealtime()
+                    if (!saving.asks && now - played < playing && now - warned > 3_000) {
+                        warned = now
+                        Toast.makeText(activity, again, Toast.LENGTH_SHORT).show()
+                    } else saving.leave { dialog?.dismiss() }
+                }
+                close.setOnClickListener { leave(600, "Tap Close again to close the preview.") }
                 val annotation =
                     Button(activity, null, android.R.attr.borderlessButtonStyle).apply {
                         text = "Annotate"
@@ -344,8 +446,10 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                         minHeight = px(48)
                         visibility = View.GONE
                         setOnClickListener {
-                            annotate = pictures.lastOrNull()?.get("id") as String?
-                            dialog?.dismiss()
+                            saving.leave {
+                                annotate = pictures.lastOrNull()?.get("id") as String?
+                                dialog?.dismiss()
+                            }
                         }
                     }
                 val picture =
@@ -447,8 +551,10 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                         setTextColor(surface)
                         backgroundTintList = ColorStateList.valueOf(accent)
                         setOnClickListener {
-                            submitted = true
-                            dialog?.dismiss()
+                            saving.leave {
+                                submitted = true
+                                dialog?.dismiss()
+                            }
                         }
                     }
                 fun answered() =
@@ -798,6 +904,13 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                     },
                 )
                 bar.addView(annotation)
+                val feedback = recorder?.takeIf { args.optBoolean("feedback") }
+                val record = feedback?.let {
+                    icon(R.drawable.preview_video, "Record video").apply {
+                        filterTouchesWhenObscured = true
+                        bar.addView(this, LinearLayout.LayoutParams(px(48), px(48)))
+                    }
+                }
                 bar.addView(picture, LinearLayout.LayoutParams(px(48), px(48)))
                 bar.addView(more, LinearLayout.LayoutParams(px(48), px(48)))
                 val content =
@@ -806,6 +919,7 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                         setBackgroundColor(surface)
                     }
                 content.addView(bar)
+                liveStop()?.let { content.addView(it) }
                 content.addView(
                     View(activity).apply { setBackgroundColor(line) },
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 1),
@@ -824,6 +938,8 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                     stage,
                     LinearLayout.LayoutParams(ViewGroup.LayoutParams.MATCH_PARENT, 0, 1f),
                 )
+                // Under the page, so what the person just tapped stays where it is.
+                content.addView(saving.strip)
                 content.addView(asking)
                 // The whole screen, edge to edge, kept clear of the system bars,
                 // the camera cutout and the keyboard.
@@ -837,23 +953,54 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                     v.setPadding(clear.left, clear.top, clear.right, clear.bottom)
                     WindowInsetsCompat.CONSUMED
                 }
+                // A close during recording stops it immediately, but the descriptor
+                // is ready only after the encoder has finished. Send one result,
+                // preserving any pictures and answers taken before the video.
+                var recording: Map<String, Any>? = null
+                var recordingError: String? = null
+                var recordingPending = false
+                var dismissed = false
+                var resolved = false
+                fun finish() {
+                    if (!dismissed || recordingPending || resolved) return
+                    resolved = true
+                    invoke.resolveObject(
+                        mapOf(
+                            "pictures" to pictures,
+                            "annotate" to annotate,
+                            "answers" to answers.map { mapOf("labels" to it.labels.toList(), "own" to it.own) },
+                            "submitted" to submitted,
+                            "recording" to recording,
+                            "recordingError" to recordingError,
+                        )
+                    )
+                }
                 val opened =
                     object : Dialog(
                         activity,
                         if (dark) android.R.style.Theme_DeviceDefault_NoActionBar
                         else android.R.style.Theme_DeviceDefault_Light_NoActionBar,
                     ) {
+                        override fun dispatchTouchEvent(event: MotionEvent): Boolean {
+                            if (event.actionMasked == MotionEvent.ACTION_DOWN ||
+                                event.actionMasked == MotionEvent.ACTION_MOVE) interacted()
+                            return super.dispatchTouchEvent(event)
+                        }
+
                         @Suppress("DEPRECATION", "OVERRIDE_DEPRECATION")
                         override fun onBackPressed() {
-                            if (!rotation.exitFullscreen()) super.onBackPressed()
+                            if (!rotation.exitFullscreen()) leave(1_500, "Go back again to close the preview.")
                         }
                     }.apply {
                         setContentView(content)
                         window?.let { frame(it, content, dark, surface) }
                         setOnDismissListener {
+                            linked = null
+                            title.removeCallbacks(rename)
                             optionsDialog?.dismiss()
                             externalDialog?.dismiss()
                             rotation.dispose()
+                            saving.dispose()
                             view.stopLoading()
                             view.loadUrl("about:blank")
                             view.clearHistory()
@@ -874,17 +1021,9 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                             CookieManager.getInstance().flush()
                             dialog = null
                             active = null
-                            invoke.resolveObject(
-                                mapOf(
-                                    "pictures" to pictures,
-                                    "annotate" to annotate,
-                                    "answers" to
-                                        answers.map {
-                                            mapOf("labels" to it.labels.toList(), "own" to it.own)
-                                        },
-                                    "submitted" to submitted,
-                                )
-                            )
+                            dismissed = true
+                            window?.let { feedback?.stop(it) }
+                            finish()
                         }
                     }
                 failedDialog = opened
@@ -898,11 +1037,31 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
                 // Chromium suspends Generic Sensor readings in an unfocused document.
                 view.requestFocus()
                 view.loadUrl(url.toString())
+                // This is a native action, not a JS interface on the hosted page.
+                if (feedback != null && record != null) {
+                    fun requestRecording() {
+                        if (recordingPending || !opened.isShowing || dialog !== opened) return
+                        val window = opened.window ?: return
+                        recordingPending = true
+                        record.isEnabled = false
+                        feedback.record(activity, window, ::interacted) { result ->
+                            recordingPending = false
+                            recording = result.getOrNull()
+                            recordingError = result.exceptionOrNull()?.message
+                            if (recording != null || result.isFailure) opened.dismiss()
+                            else record.isEnabled = true // The person cancelled the prompt.
+                            finish()
+                        }
+                    }
+                    record.setOnClickListener { requestRecording() }
+                    if (args.optBoolean("recordAgain")) record.post { requestRecording() }
+                }
             } catch (_: Exception) {
                 failedDialog?.setOnDismissListener(null)
                 failedOrientation?.dispose()
                 failedDialog?.dismiss()
                 failedPage?.destroy()
+                linked = null
                 dialog = null
                 active = null
                 invoke.reject("The private preview could not open.")
@@ -933,6 +1092,11 @@ internal class PreviewBrowser(private val screen: () -> Activity) {
 
     fun close(id: String? = null) {
         screen().runOnUiThread { if (id == null || id == active) dialog?.dismiss() }
+    }
+
+    /** The preview [id] reached its server, lost the computer, or found the server stopped. */
+    fun link(id: String, state: String) {
+        screen().runOnUiThread { if (id == active) linked?.invoke(state) }
     }
 
     @Synchronized

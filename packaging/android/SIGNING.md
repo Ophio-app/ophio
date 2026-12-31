@@ -103,7 +103,9 @@ on the installed computer cannot change that choice.
 For your own development builds, use the separate `app.ophio.dev` package.
 Set both variables in a private environment for the build and packaging steps:
 
-- `OPHIO_PERSONAL_SIGNING=1` selects the development package and certificate.
+- `OPHIO_PERSONAL_SIGNING=1` selects the development package and certificate. It
+  also adds a [trouble log](../../client/src/diagnostics/trouble/PERSONAL-BUILDS.md)
+  that public builds leave out.
 - `OPHIO_PERSONAL_CERT_SHA256` is the SHA-256 of your development signing
   certificate's DER bytes, not of an APK or keystore. Use exactly 64 lowercase
   hexadecimal characters without colons or whitespace. Verify it independently

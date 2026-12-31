@@ -12,6 +12,7 @@ import { InlineCode } from "../../design/InlineCode";
 import { Empty, ListRow, Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
+import { StatusMark } from "../../design/StatusMark";
 import { toast } from "../../design/Toast";
 import type { Account, AccountAction, AccountsView, PasswordManager, SignIn } from "../../protocol/types";
 import { NotAllowed, useMay } from "../../shell/NotAllowed";
@@ -23,6 +24,7 @@ import { SignInFlow, useSignInFlow } from "./SignInFlow";
 import { EVENT_WORDS, KIND_WORDS, MANAGERS, STATE_WORDS, confirmHere, finished, useAccounts, useConfirmable } from "./useAccounts";
 import "./accounts.css";
 
+const ACCOUNT_MARK = { active: "active", paused: "paused", signed_out: "signedOut", needs_attention: "attention" } as const;
 const TONE: Record<Account["state"]["state"], Tone> = { active: "ok", paused: "neutral", signed_out: "neutral", needs_attention: "warn" };
 const PAUSE_WORDS = `Pause stops this account being given to ${PRODUCT_NAME}’s new tasks. Tasks already running keep what they were given. Programs you run yourself aren’t affected.`;
 // Antigravity reports which of its two sign-ins is in use.
@@ -101,7 +103,7 @@ export default function Accounts(_: RouteProps<"accounts">) {
                     title={a.service}
                     subtitle={a.note && a.state.state === "active" ? `${a.identity ?? KIND_WORDS[a.kind]} · missing a permission` : a.identity ?? KIND_WORDS[a.kind]}
                     meta={<span className="account-row__meta">
-                      <Pill tone={TONE[a.state.state]}>{STATE_WORDS[a.state.state]}</Pill>
+                      <StatusMark kind={ACCOUNT_MARK[a.state.state]} label={STATE_WORDS[a.state.state]} />
                       {a.checked_at != null && <span className="settings-meta">Checked <Age at={a.checked_at} suffix=" ago" /></span>}
                     </span>} />
                 ))}

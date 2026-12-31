@@ -772,6 +772,8 @@ impl CompanionHub {
         }
         false
     }
+    /// Takes everything Ophio gave run `run_id`: its tools, its screens and
+    /// whatever it still waits on.
     pub(crate) async fn revoke_run(&self, run_id: RunId) -> Result<(), ProtocolError> {
         let mut failure = None;
         // Close running and in-flight helper requests before other cleanup.
@@ -785,6 +787,14 @@ impl CompanionHub {
                 Ok(())
             }),
         );
+        keep_worse(&mut failure, self.release_run(run_id).await);
+        failure.map_or(Ok(()), Err)
+    }
+    /// All of [`Self::revoke_run`] but the run's tools, for an agent that
+    /// carries on by itself after its turn.
+    pub(crate) async fn release_run(&self, run_id: RunId) -> Result<(), ProtocolError> {
+        let mut failure = None;
+        self.close_model_helpers(run_id);
         keep_worse(&mut failure, self.stop_model_helpers(run_id).await);
         // What the run was let use in the agent browser goes too, however
         // late its bridge lets go.

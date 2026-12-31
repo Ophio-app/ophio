@@ -1,0 +1,18 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+.media-download[aria-busy] svg { animation: spin .8s linear infinite; }
+.media-download-status {
+  order: 1;
+  flex: 1 0 100%;
+  min-inline-size: 0;
+  overflow-wrap: anywhere;
+  font-size: var(--text-sm);
+  color: var(--ink-2);
+}
+.media-download-status[role="alert"] { color: var(--error-text); }
+/* The viewer is in the top layer, above app notifications. Show the result
+   under its controls without taking the close button out of reach. */
+.picture-viewer-sheet .sheet__header:has(> .media-download-status) { flex-wrap: wrap; }
+.picture-viewer-sheet .media-download-status {
+  max-block-size: 20dvh;
+  overflow-y: auto;
+}

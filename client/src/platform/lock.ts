@@ -11,15 +11,23 @@ export type LockView = AppLockState & { checking: boolean; busy: boolean; error:
 /** Owns only local authentication. It cannot issue or replay host actions. */
 export class LockController extends Store<LockView> {
   #off: (() => void) | undefined;
+  #users = 0;
   constructor(readonly platform: Platform) {
     super({ ...unavailableLock, locked: !!platform.appLock, checking: !!platform.appLock, busy: false, error: null });
   }
   start(): () => void {
     const lock = this.platform.appLock;
     if (!lock) return () => {};
-    this.#off = lock.listen((state) => this.accept(state));
-    void this.run(() => lock.state());
-    return () => { this.#off?.(); };
+    if (++this.#users === 1) {
+      this.#off = lock.listen((state) => this.accept(state));
+      void this.run(() => lock.state());
+    }
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      if (--this.#users === 0) this.#off?.();
+    };
   }
   accept(state: AppLockState): void {
     this.set({ ...state, checking: false, busy: false, error: null });

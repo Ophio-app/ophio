@@ -1,0 +1,18 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Where a chat or task stands, under its title in a list: enough of it to
+   know without opening, never so much that the list stops being one. */
+.standing {
+  display: -webkit-box;
+  overflow: hidden;
+  color: var(--ink-2);
+  overflow-wrap: anywhere;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+}
+.standing--asks {
+  color: var(--ink);
+  -webkit-line-clamp: 3;
+}
+.standing .status-mark { vertical-align: -0.2em; }
+.standing__more,
+.standing__where { color: var(--ink-3); }

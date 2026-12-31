@@ -119,7 +119,9 @@ pub(crate) fn command(command: &Command) -> Option<&'static str> {
         // A template becomes what a schedule's every run is told, so an agent
         // can't write one for the person to set up.
         ScheduleTemplate { .. } => Some("make or change a scheduled-task template"),
+        LiveTurn { .. } => Some("send a Live question"),
         ApproveCleanup { .. } => Some("approve suggested cleanup"),
+        CreateProject { .. } => Some("create a project folder"),
         // Files the person may still want are theirs to delete.
         DeleteOneOff { .. } => Some("delete a one-off's folder"),
         // Every paired phone shows the name, so a program could pass this
@@ -144,6 +146,7 @@ pub(crate) fn command(command: &Command) -> Option<&'static str> {
         // An agent sees the screen only through computer use, which the
         // person watches and can withdraw, and never in a private step.
         CaptureTarget { .. } => Some("capture the screen"),
+        RetryFeedbackVideo { .. } => Some("retry a recording upload"),
         RevokeDevice { .. } => Some("end a device's access"),
         SetDeviceGrants { .. } | ChangeDeviceGrants { .. } => Some("change what a device may do"),
         ApproveChannelLink { .. } | RefuseChannelLink { .. } | RevokeChannelIdentity { .. } => {
@@ -324,6 +327,10 @@ pub(crate) fn query(query: &Query) -> Option<&'static str> {
         // Its names are what agents are kept from.
         DisabledInOphio => Some("read what is disabled in Øphio"),
         Snapshot { .. }
+        | Resume { .. }
+        | TimelineBrief { .. }
+        | TimelineDetails { .. }
+        | TimelineMessages { .. }
         | ReportTaskProject
         | ContributionDelivery { .. }
         | ContributionCapabilities
@@ -538,6 +545,16 @@ mod tests {
     }
 
     #[test]
+    fn only_the_person_creates_a_new_project_folder() {
+        assert!(
+            command(&Command::CreateProject {
+                name: "Sketch".into()
+            })
+            .is_some()
+        );
+    }
+
+    #[test]
     fn only_the_person_changes_new_chat_access() {
         let action = Command::SetChatAccessDefault {
             project_id: protocol::ProjectId::new(),
@@ -599,6 +616,24 @@ mod tests {
             );
         }
         assert_eq!(query(&Query::ScheduleTemplates), None);
+    }
+
+    #[test]
+    fn a_program_cannot_attest_to_billing_or_send_a_live_question() {
+        let action = Command::LiveTurn {
+            task_id: protocol::TaskId::new(),
+            harness: protocol::capability::HarnessKind::Codex,
+            model: "selected".into(),
+            text: "What changed?".into(),
+            bundle: None,
+            playback_text: None,
+            extras_disabled: true,
+        };
+        let what = command(&action).expect("a program cannot send a Live question");
+        assert_eq!(
+            refusal(what, Origin::Started).code,
+            ErrorCode::PermissionDenied
+        );
     }
 
     #[test]

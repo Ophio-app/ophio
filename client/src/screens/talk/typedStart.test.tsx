@@ -47,7 +47,7 @@ async function typeIn(projectId: string, text: string, then?: () => void) {
 
 it("starts a typed change from the message box exactly as its line says", async () => {
   await typeIn(ids.pNotes, "Tidy the field notes index");
-  expect(line()).toMatch(/^Change · changes the project folder · .+ · starts now$/);
+  expect(line()).toMatch(/^Changes files in this project\. .+ Starts now\.$/);
   expect(sendButton().getAttribute("aria-label")).toBe("Start task");
   fireEvent.click(sendButton());
   await tick(3000);
@@ -63,7 +63,7 @@ it("starts a typed change from the message box exactly as its line says", async 
 
 it("says a change gets its own pull request and waits its turn where the project has both", async () => {
   await typeIn(ids.pTide, "Retry the flaky upload once");
-  expect(line()).toMatch(/^Change · own branch and pull request · .+ · starts after “.+”$/);
+  expect(line()).toMatch(/^Makes the change on its own branch and opens a pull request\. .+ Starts after “.+”\.$/);
   expect(sendButton().getAttribute("aria-label")).toBe("Add to Next up");
   fireEvent.click(sendButton());
   await tick(3000);
@@ -72,7 +72,7 @@ it("says a change gets its own pull request and waits its turn where the project
 
 it("leaves the pull request off once the person took it off", async () => {
   await typeIn(ids.pTide, "Retry the flaky upload once", () => app.ui.saveDraft(ids.pTide, null, { review: { ...freshReview(), github: null } }));
-  expect(line()).toMatch(/^Change · changes the project folder · /);
+  expect(line()).toMatch(/^Changes files in this project\. /);
   fireEvent.click(sendButton());
   await tick(3000);
   expect(created()[0]).not.toHaveProperty("github");

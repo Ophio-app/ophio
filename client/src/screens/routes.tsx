@@ -39,7 +39,7 @@ const screens: Screens = {
   schedule_detail: lazy(() => import("./work/Schedules").then((m) => ({ default: m.ScheduleDetails }))),
   schedule_editor: lazy(() => import("./work/ScheduleEditor")),
   attention: lazy(() => import("./work/AttentionScreen")),
-  needs_you: lazy(() => import("./work/NeedsYou")),
+  needs_you: lazy(() => import("./work/NeedsYouScreen")),
   inbox: lazy(() => import("./work/InboxScreen")),
   library: lazy(() => import("./library/Library")),
   model_tools: lazy(() => import("./library/ModelTools")),

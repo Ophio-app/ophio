@@ -15,9 +15,12 @@ export function connector(t: ControlTarget): string {
 }
 
 /** A screen's number in the computer's own order, with its connector so it
- * can be found at the computer: "Screen 1 (DP-1)". */
+ * can be found at the computer where there are several: "Screen 1 (DP-1)". */
 export function numberedName(targets: ControlTarget[], t: ControlTarget): string {
-  const n = targets.filter((x) => x.kind === "output").findIndex((x) => x.target_id === t.target_id) + 1;
+  const outputs = targets.filter((x) => x.kind === "output");
+  const n = outputs.findIndex((x) => x.target_id === t.target_id) + 1;
+  // With one screen there is nothing to tell apart.
+  if (outputs.length === 1) return "Screen 1";
   return `Screen ${n || 1} (${connector(t)})`;
 }
 

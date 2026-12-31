@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! A phone on a slow link catches up on a long history over real TLS.
 //!
-//! `cargo run --release -p companion --example catchup_bench -- [activities] [bytes_per_second]`
+//! `cargo run --release -p companion --example catchup_bench -- [activities] [bytes_per_second] [brief]`
 //!
 //! Synthetic ports only: no native tool, desktop or outside network. Reports
 //! resubscriptions, wall and process CPU time, and how long other commands
-//! waited while the backlog was being served.
+//! waited while the backlog was being served. A third argument of 1 asks for
+//! the brief backlog a current phone asks for.
 mod common;
 
 use common::{cpu, frame, peak_mb, text, until};
@@ -26,6 +27,7 @@ async fn main() {
         .collect();
     let activities = args.first().copied().unwrap_or(10_000);
     let rate = args.get(1).copied().unwrap_or(1_000_000) as f64;
+    let brief = args.get(2) == Some(&1);
     let path = std::env::temp_dir().join(format!("catchup-bench-{}", std::process::id()));
     let harness = Arc::new(FakeHarness::default());
     let (hub, run) = common::hub_with_run(&path, &harness).await;
@@ -33,7 +35,13 @@ async fn main() {
     for i in 0..activities {
         harness.emit(run, common::activity(i)).await;
     }
-    until(|| hub.journal_head() >= head + 3 * activities).await;
+    // At least the step itself; its run and task too when they changed.
+    until(|| hub.journal_head() >= head + activities).await;
+    let mut settled = 0;
+    while settled != hub.journal_head() {
+        settled = hub.journal_head();
+        tokio::time::sleep(Duration::from_secs(1)).await;
+    }
 
     let (key, device_id) = common::pair(&hub, 7).await;
     let hub = Arc::new(hub);
@@ -72,6 +80,7 @@ async fn main() {
         after_seq: Some(0),
         account_items: false,
         schedule_digest: false,
+        brief,
     })))
     .await
     .unwrap();
@@ -95,6 +104,7 @@ async fn main() {
                     after_seq: Some(after_seq.min(applied)),
                     account_items: false,
                     schedule_digest: false,
+                    brief,
                 })))
                 .await
                 .unwrap();

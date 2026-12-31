@@ -2,8 +2,8 @@
 //
 // The line saying whether this is a chat or a task and what it may do
 // (`mayDo`), as quiet text that is a button. Tapping it opens what changes
-// it: for a chat, or a task a chat was turned into, the access bar under the
-// header, which takes focus and is outlined for a moment; for a task, a sheet
+// it: for a chat, or a task a chat was turned into, the sheet of what its
+// agent may reach (AccessBar.tsx); for a task, a sheet
 // with its mode, what that mode lets it do, and the way on to Work where there
 // is one: Switch to Work in one tap for a Plan or Ask task, even mid-turn. Away from the task, the tap opens the task first. Where the computer
 // can't hold a chat to a choice there is no bar, so the sheet says why.
@@ -20,7 +20,7 @@ import type { Task } from "../../protocol/types";
 import { Store, useStore } from "../../state/store";
 import { accessHeld, describeAccess, heldAccess, normalizedAccess, unheldWords } from "./access";
 import { finishedPlan, reviewPlan } from "./carryPlan";
-import { governedByAccess, isChat, mayDo, type MayDoTask } from "./mayDo";
+import { governedByAccess, isChat, mayDo, mayReach, modeWord, type MayDoTask } from "./mayDo";
 import { ModePicker } from "./ModePicker";
 import { switchesToWork } from "./approvalWays";
 import { offersSwitch, switchLabel } from "./SwitchToWorkChip";
@@ -41,8 +41,8 @@ function mayDoRequest(ui: UiStore): Store<Request | null> {
   return r;
 }
 
-/** Whether a task's access bar shows, which is where its controls are: the
- * same rule `AccessBar` shows by. */
+/** Whether what a task may reach can be changed here, in `AccessBar`'s
+ * sheet: the same rule `AccessBar` shows by. */
 export const accessBarShown = (task: Pick<Task, "conversation" | "access" | "state">, held: boolean): boolean =>
   held && governedByAccess(task) && task.state !== "archived";
 
@@ -74,9 +74,17 @@ export function useMayDo(task: MayDoTask): string {
   return mayDo(task, held, projects);
 }
 
+/** The same line where the heading already says it is a chat's access. */
+export function useMayReach(task: MayDoTask): string {
+  const held = useHost((s) => accessHeld(s.capabilities));
+  const projects = useHost((s) => s.projects);
+  return mayReach(task, held, projects);
+}
+
 /** The line, which opens what changes it; `onOpen` replaces that, as in a
- * list whose row opens the task. */
-export function MayDoLine({ task, onOpen, className }: { task: Task; onOpen?: () => void; className?: string }) {
+ * list whose row opens the task. `short` shows only a task's mode, as its
+ * heading does; the button still says the whole line. */
+export function MayDoLine({ task, onOpen, className, short = false }: { task: Task; onOpen?: () => void; className?: string; short?: boolean }) {
   const { ui } = useApp();
   const line = useMayDo(task);
   const held = useHost((s) => accessHeld(s.capabilities));
@@ -86,10 +94,10 @@ export function MayDoLine({ task, onOpen, className }: { task: Task; onOpen?: ()
       type="button"
       className={["may-do", className].filter(Boolean).join(" ")}
       onClick={onOpen ?? (() => openMayDo(ui, task))}
-      aria-haspopup={!onOpen && !bar ? "dialog" : undefined}
+      aria-haspopup={onOpen ? undefined : "dialog"}
       aria-label={`${line}. ${bar ? "Change what it may reach" : isChat(task) ? "What it may reach" : "About its mode"}`}
     >
-      <span className="may-do__text">{line}</span>
+      <span className="may-do__text">{short ? modeWord(task) : line}</span>
     </button>
   );
 }
@@ -171,7 +179,7 @@ function MayDoDetail({ task, onClose }: { task: Task; onClose: () => void }) {
   }
 
   return (
-    <Sheet open onClose={onClose} title={chat ? "What this chat may do" : "What this task may do"} subtitle={line}>
+    <Sheet open onClose={onClose} title={governedByAccess(task) ? `This ${chat ? "chat" : "task"}’s access` : "What this task may do"} subtitle={line}>
       {!governedByAccess(task) && (
         <ModePicker harness={harness} value={mode} onChange={() => undefined} only={{ mode, why: tap ? "Switch it to Work below." : "A task keeps the mode it started in." }} />
       )}

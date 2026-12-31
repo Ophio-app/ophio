@@ -3,7 +3,7 @@
     "name": "windows-light",
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -30,7 +30,7 @@
     "name": "windows-dark",
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -58,7 +58,7 @@
     "name": "windows-large",
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -92,7 +92,7 @@
     "name": "windows-wide",
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -121,7 +121,7 @@
     "name": "windows-actions",
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -210,7 +210,7 @@
     "name": "windows-offline",
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -245,7 +245,7 @@
     "name": "windows-empty",
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -288,7 +288,7 @@
     "name": "windows-error",
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -331,7 +331,7 @@
     "name": "windows-gnome",
     "steps": [
       [
-        "click",
+        "nav",
         "Control"
       ],
       [
@@ -843,6 +843,106 @@
         "document.querySelector('.preview-card').scrollIntoView()"
       ]
     ]
+  },
+  {
+    "name": "previews-one-tap-open",
+    "settle": 1200,
+    "steps": [
+      [
+        "nav",
+        "Control"
+      ],
+      [
+        "wait",
+        500
+      ],
+      [
+        "click",
+        "Previews",
+        {
+          "role": "radio",
+          "starts": true
+        }
+      ],
+      [
+        "wait",
+        200
+      ],
+      [
+        "eval",
+        "[...document.querySelectorAll('.control-part button')].find(b=>/in other projects/.test(b.textContent))?.click()"
+      ],
+      [
+        "wait",
+        200
+      ],
+      [
+        "eval",
+        "[...document.querySelectorAll('.preview-card')].find(e=>e.textContent.includes('CRT inspection')).scrollIntoView({block:'center'})"
+      ],
+      [
+        "wait",
+        300
+      ],
+      [
+        "shot",
+        "card"
+      ],
+      [
+        "clickSel",
+        ".preview-card:has-text(\"CRT inspection\") button:has-text(\"Open\")"
+      ],
+      [
+        "wait",
+        250
+      ],
+      [
+        "shot",
+        "starting"
+      ],
+      [
+        "eval",
+        "(async()=>{for(let i=0;i<200;i++){const c=[...document.querySelectorAll('.preview-card')].find(e=>e.textContent.includes('CRT inspection'));if(c?.querySelector('iframe'))return;await new Promise(r=>setTimeout(r,50));}throw Error('The preview did not open from one tap')})()"
+      ],
+      [
+        "wait",
+        400
+      ],
+      [
+        "shot",
+        "open"
+      ],
+      [
+        "eval",
+        "window.__sim.offline()"
+      ],
+      [
+        "wait",
+        600
+      ],
+      [
+        "eval",
+        "const c=[...document.querySelectorAll('.preview-card')].find(e=>e.textContent.includes('CRT inspection'));if(!c?.querySelector('iframe'))throw Error('The open preview closed with the connection');if(!c.textContent.includes('Reconnecting to'))throw Error('Nothing says the preview is reconnecting')"
+      ],
+      [
+        "shot",
+        "reconnecting"
+      ],
+      [
+        "eval",
+        "window.__sim.online()"
+      ],
+      [
+        "wait",
+        1500
+      ],
+      [
+        "eval",
+        "const c=[...document.querySelectorAll('.preview-card')].find(e=>e.textContent.includes('CRT inspection'));if(!c?.querySelector('iframe'))throw Error('The preview closed as the connection came back');if(c.textContent.includes('Reconnecting to'))throw Error('The preview still says it is reconnecting')"
+      ]
+    ],
+    "fresh": false,
+    "scale": 1
   },
   {
     "name": "previews-revoked",

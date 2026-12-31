@@ -10,6 +10,38 @@
   cursor: zoom-in;
 }
 
+.picture-preview[data-paged] {
+  touch-action: pan-y pinch-zoom;
+  overflow: hidden;
+}
+
+/* Translate independently of the zoom transform. The mark follows the
+   image; the header, page controls and safety buttons stay put. */
+.picture-preview[data-paged] > img,
+.picture-viewer__surface :is(.picture-viewer__image, .picture-ring) {
+  translate: var(--picture-drag, 0px) 0;
+}
+
+/* A filename (even an unbroken one) must leave room for the photo. Keep
+   the complete name in the heading and in the card behind the viewer. */
+.picture-viewer-sheet .sheet__header { align-items: center; }
+.picture-viewer-sheet .sheet__titles { padding-block-start: 0; }
+.picture-viewer-sheet .sheet__title {
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+  font-size: calc(8px + .75rem);
+}
+.picture-viewer-sheet .sheet__header .iconbtn,
+.picture-viewer .iconbtn { --target: 48px; }
+.picture-viewer-sheet .sheet__header .iconbtn svg,
+.picture-viewer .iconbtn svg {
+  max-inline-size: 28px;
+  max-block-size: 28px;
+}
+
 /* Keep the full-height zoom surface when the sheet switches to its
    short-screen layout. It still yields to the header, footer and Stop. */
 .sheet.sheet--full.picture-viewer-sheet > .sheet__panel > .sheet__main > .sheet__body {
@@ -70,9 +102,36 @@
 
 .picture-viewer__surface .picture-ring { visibility: hidden; }
 
-.picture-viewer__control {
+.picture-viewer__control,
+.picture-viewer__pages {
   position: absolute;
   inset-block-end: var(--s2);
-  inset-inline-end: var(--s2);
-  box-shadow: var(--shadow-sheet);
+  box-shadow: var(--shadow-float);
+}
+.picture-viewer__control { inset-inline-end: var(--s2); }
+
+.picture-viewer__pages {
+  inset-inline-start: var(--s2);
+  display: flex;
+  align-items: center;
+  max-inline-size: calc(100% - 72px);
+  border-radius: var(--r-full);
+  background: var(--surface-sunken);
+  color: var(--ink);
+  text-align: center;
+  font-size: calc(6px + .5rem);
+  line-height: 1.2;
+  font-variant-numeric: tabular-nums;
+  overflow-wrap: anywhere;
+}
+.picture-viewer__pages span { padding-inline: var(--s1); }
+.picture-viewer[data-quiet] :is(.picture-viewer__pages, .picture-viewer__control) {
+  opacity: 0;
+  pointer-events: none;
+}
+.picture-viewer__surface:has(.picture-viewer__fallback) {
+  cursor: auto;
+  padding-block-end: 68px;
+  overflow-y: auto;
+  touch-action: pan-y;
 }

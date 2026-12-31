@@ -10,9 +10,10 @@
 // An agent waiting on an item starts again the moment it's ticked, and a
 // question asked under an item goes to the agent that wrote it.
 
+import { RecordVideo } from "../feedback/RecordVideo";
 import { useEffect, useLayoutEffect, useRef, useState, type CSSProperties, type ReactNode } from "react";
 import {
-  ArrowRight, Bot, Check, ChevronDown, Clock, Copy, ExternalLink, Eye, FileDown, FolderDown, MessageCircleQuestion, OctagonAlert, RotateCcw, Send, Smartphone, Trash2,
+  ArrowRight, Bot, Check, ChevronDown, Clock, Copy, ExternalLink, Eye, FileDown, FolderDown, MessageCircleQuestion, RotateCcw, Send, Smartphone, Trash2,
 } from "lucide-react";
 import {
   allItems, arranged, deliveryWords, DELIVER_WAIT_MS, DONE_SECTION, luminance, nextItem, ready, unanswered, waitingOnPerson, useFileDelivery, type Pending,
@@ -20,7 +21,7 @@ import {
 import { describeError, useApp, useHost } from "../../app/context";
 import { announce } from "../../design/Announcer";
 import { Button } from "../../design/Button";
-import { Pill } from "../../design/Chip";
+import { StatusMark } from "../../design/StatusMark";
 import { TextArea } from "../../design/Field";
 import { ListRow } from "../../design/ListRow";
 import { ExternalMarkdown, useOpenExternalLink } from "../../app/Markdown";
@@ -29,6 +30,8 @@ import { PictureViewer } from "../../design/PictureViewer";
 import { Sheet } from "../../design/Sheet";
 import { toast } from "../../design/Toast";
 import { commandResult } from "../../host/commandResult";
+import type { HostSession } from "../../host/session";
+import { Store, useStore } from "../../state/store";
 import { download } from "../../host/transfer";
 import type { Checklist, ChecklistFile, ChecklistItem, ChecklistNote, ChecklistStep, ChecklistTheme, Command, CommandResult, FileDeliveryView, Project } from "../../protocol/types";
 import { useMay } from "../../shell/NotAllowed";
@@ -161,8 +164,10 @@ export function ChecklistBody({ list, project, send, focus, beforeSections, afte
             <span className="cl-progress__fill" style={{ transform: `scaleX(${personItems.length ? done / personItems.length : 0})` }} />
           </div>
           <p className="cl-hero__meta">
-            {done === personItems.length ? "Everything for you is done." : `${personItems.length - done} for you to do`}
-            {agentsOpen > 0 && <span>{agentsOpen} for agent</span>}
+            {done === personItems.length ? "Everything for you is done." : (
+              <StatusMark kind="person" label={`${personItems.length - done} for you to do`} count={personItems.length - done} />
+            )}
+            {agentsOpen > 0 && <StatusMark kind="agent" label={`${agentsOpen} for agent`} count={agentsOpen} />}
             {next && !open.has(next.item_id) && (
               <button type="button" className="cl-jump" onClick={() => go(next.item_id)}>
                 Next: {next.title} <ArrowRight aria-hidden size={16} />
@@ -194,7 +199,7 @@ export function ChecklistBody({ list, project, send, focus, beforeSections, afte
       <section className="cl-section cl-about" aria-label="About the whole checklist">
         <h2 className="cl-section__title">Questions</h2>
         <Notes notes={list.notes} />
-        <AskField projectId={project.project_id} send={send} label="Ask about the checklist" />
+        <AskField list={list} send={send} label="Ask about the checklist" />
       </section>
 
       <div className="group cl-doors">
@@ -219,13 +224,13 @@ function announceFinished(list: Checklist, item: ChecklistItem) {
     i.item_id === item.item_id ? { ...i, done_at: Date.now() } : i) })) };
   const after = nextItem(updated);
   const remaining = allItems(updated).some((candidate) => candidate.owner !== "agent" && candidate.done_at === undefined);
-  const awaited = !!item.waiting || waitingOnPerson(list).some((candidate) => candidate.item_id === item.item_id);
-  const words = awaited ? "Done. The agent waiting on it carries on now." : "Done.";
-  announce(after ? `${words} Next: ${after.title}`
-    : remaining ? `${words} The remaining items are waiting on other to-dos.`
-      : `${words} Everything for you is done.`);
-  if (awaited) toast("Done. The agent waiting on it carries on now.");
+  announce(after ? `Done. Next: ${after.title}`
+    : remaining ? "Done. The remaining items are waiting on other to-dos."
+      : "Done. Everything for you is done.");
 }
+
+/** Said once the computer has it: until then the agent is still waiting. */
+const agentCarriesOn = () => { toast("Done. The agent waiting on it carries on now."); };
 
 /** A checklist item as one fold for the combined All list. Its theme is scoped
  * to this entry; it owns its file-delivery lookup and survives focus changes. */
@@ -279,6 +284,8 @@ function ChecklistItemFold({ item, list, project, send, delivery, open, onToggle
   const done = item.done_at !== undefined;
   const blocked = !done && !ready(item, list);
   const asking = !agent && !!item.ask && !item.ask.answer;
+  /** An agent goes on once this is done. */
+  const awaited = !!item.waiting || waitedOn;
   const questions = unanswered(item.notes);
   const bodyId = `cl-i-${project.project_id}-${item.item_id}`;
   const prerequisites = blocked ? allItems(list).filter((i) => item.after?.includes(i.item_id) && i.done_at === undefined) : [];
@@ -289,26 +296,27 @@ function ChecklistItemFold({ item, list, project, send, delivery, open, onToggle
     const change: Pending = { kind: "tick", itemId: item.item_id, done, ...(stepId ? { stepId } : {}) };
     const lastStep = stepId !== undefined && done && !asking
       && item.steps.every((s) => s.step_id === stepId || s.done_at !== undefined);
-    if ((stepId === undefined && done) || lastStep) onFinished();
+    const finishes = (stepId === undefined && done) || lastStep;
+    if (finishes) onFinished();
     else if (!done && item.done_at !== undefined) onReopened?.();
     send({ command: "checklist_tick", project_id: pid, item_id: item.item_id, ...(stepId ? { step_id: stepId } : {}), done }, done ? `Tick off ${item.title}` : `Open ${item.title} again`, change)
-      .catch((e: Error) => toast(e.message, { tone: "stop" }));
+      .then(() => { if (finishes && awaited) agentCarriesOn(); }, (e: Error) => toast(e.message, { tone: "stop" }));
   };
 
+  const working = writer?.state === "working" || writer?.state === "dispatching";
   const meta = [
-    <Pill key="owner" tone={agent ? "accent" : undefined}>{agent ? "For agent" : "For you"}</Pill>,
-    !done && item.priority === "blocker" && <Pill key="p" tone="stop" icon={OctagonAlert}>Blocker</Pill>,
-    !done && item.priority === "high" && <Pill key="p" tone="warn">High priority</Pill>,
-    !done && item.priority === "low" && <span key="p" className="cl-meta">Low priority</span>,
+    <StatusMark key="owner" kind={agent ? "agent" : "person"} label={agent ? "For agent" : "For you"} />,
+    !done && item.priority === "blocker" && <StatusMark key="p" kind="critical" label="Blocker" />,
+    !done && item.priority === "high" && <StatusMark key="p" kind="high" label="High priority" />,
+    !done && item.priority === "low" && <StatusMark key="p" kind="low" label="Low priority" />,
     item.minutes && <span key="m" className="cl-meta"><Clock aria-hidden size={14} />About {item.minutes} min</span>,
     item.due && !done && <span key="d" className="cl-meta">Aim for {dueWords(item.due)}</span>,
-    !agent && waitedOn && !done && <Pill key="w" tone="accent" icon={Bot}>An agent waits on it</Pill>,
-    asking && !done && <Pill key="a" tone="warn">Asks you</Pill>,
-    questions > 0 && <Pill key="q">Question sent</Pill>,
-    blocked && firstBefore && (!agent || !personBefore) && <span key="b" className="cl-meta">{!agent && firstBefore.owner === "agent" ? "Waiting for the agent" : "After"} “{firstBefore.title}”</span>,
-    agent && done && <span key="status" className="cl-meta">Done by the agent</span>,
-    agent && !done && !blocked && (writer?.state === "working" || writer?.state === "dispatching") && <span key="status" className="cl-meta">An agent is on it</span>,
-    agent && !done && !blocked && (writer?.state !== "working" && writer?.state !== "dispatching") && <span key="status" className="cl-meta">No agent is on this now</span>,
+    !agent && waitedOn && !done && <StatusMark key="w" kind="waiting" label="An agent waits on it" />,
+    asking && !done && <StatusMark key="a" kind="question" label="Asks you" />,
+    questions > 0 && <StatusMark key="q" kind="sent" label="Question sent" />,
+    !open && blocked && firstBefore && (!agent || !personBefore) && <span key="b" className="cl-meta">{!agent && firstBefore.owner === "agent" ? "Waiting for the agent" : "After"} “{firstBefore.title}”</span>,
+    agent && done && <StatusMark key="status" kind="done" label="Done by the agent" />,
+    agent && !done && !blocked && <StatusMark key="status" kind={working ? "working" : "inactive"} label={working ? "An agent is on it" : "No agent is on this now"} />,
   ].filter(Boolean);
 
   return (
@@ -332,9 +340,9 @@ function ChecklistItemFold({ item, list, project, send, delivery, open, onToggle
       {open && (
         <div className="cl-item__body" id={bodyId}>
           {item.why && <p className="cl-why">{item.why}</p>}
-          {blocked && firstBefore && (
+          {blocked && firstBefore && !(agent && personBefore) && (
             <Notice tone="info" action={canGo ? <Button size="sm" onClick={() => onGo(firstBefore.item_id)}>Go to it</Button> : undefined}>
-              {agent ? (personBefore ? `Waiting on you to finish “${personBefore.title}”.` : `Waiting on “${firstBefore.title}”.`) : firstBefore.owner === "agent" ? `The agent must finish “${firstBefore.title}” first.` : `Do “${firstBefore.title}” first.`}
+              {agent ? `Waiting on “${firstBefore.title}”.` : firstBefore.owner === "agent" ? `The agent must finish “${firstBefore.title}” first.` : `Do “${firstBefore.title}” first.`}
             </Notice>
           )}
           {!agent && item.waiting && !done && (
@@ -351,9 +359,9 @@ function ChecklistItemFold({ item, list, project, send, delivery, open, onToggle
               ))}
             </ol>
           )}
-          {!agent && item.ask && <Ask item={item} projectId={pid} send={send} onFinished={onFinished} />}
+          {!agent && item.ask && <Ask item={item} projectId={pid} send={send} awaited={awaited} onFinished={onFinished} />}
           <Notes notes={item.notes} />
-          <AskField projectId={pid} itemId={item.item_id} send={send} label={agent ? "Send feedback" : "Ask about this"} />
+          <AskField list={list} item={item} send={send} label={agent ? "Send feedback" : "Ask about this"} />
           {!agent && <div className="cl-item__actions">
             {done
               ? <Button variant="quiet" size="sm" icon={RotateCcw} onClick={() => tick(false)}>Open it again</Button>
@@ -491,11 +499,12 @@ function FileBox({ file, projectId, delivery }: { file: ChecklistFile; projectId
       if (platform.saveToPhone) {
         const { savedAs } = await platform.saveToPhone(blob, file.name);
         setGot(`Saved to ${savedAs}`);
+        announce(`${file.name} saved to ${savedAs}`);
       } else {
         saveBlob(blob, file.name);
-        setGot("Downloaded");
+        setGot("Download requested");
+        announce(`Download requested for ${file.name}`);
       }
-      announce(`${file.name} saved`);
     } catch (e) {
       setError(describeError(e, profile.name));
     } finally { setBusy(null); }
@@ -529,6 +538,7 @@ function FileBox({ file, projectId, delivery }: { file: ChecklistFile; projectId
       {!transfers && !elsewhere && <p className="cl-file__note">This phone may not take files. Allow it Transfers in Settings › Connections, or choose another place in Where files go.</p>}
       {error && !shown && <Notice tone="stop" className="cl-file__error">{error}</Notice>}
       <Sheet open={!!shown} onClose={() => setShown(null)} title={file.name} subtitle={bytes(file.size)} size="full" className={kind === "image" && !broken ? "cl-viewer picture-viewer-sheet" : "cl-viewer"}
+        leading={!broken && <RecordVideo variant="icon" projectId={projectId} />}
         footer={<div className="cl-viewer__foot">
           {error && <Notice tone="stop">{error}</Notice>}
           {got && <p className="fine" role="status">{got}</p>}
@@ -536,14 +546,14 @@ function FileBox({ file, projectId, delivery }: { file: ChecklistFile; projectId
         </div>}>
         {shown && (broken ? <Notice tone="warn">Ophio can’t show this file. Save it to this phone to open it in another app.</Notice>
           : kind === "text" ? <pre className="cl-viewer__text">{shown.text}</pre>
-          : kind === "video" ? <video className="cl-viewer__media" src={shown.url} controls playsInline onError={() => setBroken(true)} />
+          : kind === "video" ? <video className="cl-viewer__media" src={shown.url} controls controlsList="nodownload" playsInline onError={() => setBroken(true)} />
           : <PictureViewer src={shown.url} alt={file.name} onError={() => setBroken(true)} />)}
       </Sheet>
     </div>
   );
 }
 
-function Ask({ item, projectId, send, onFinished }: { item: ChecklistItem; projectId: string; send: SendFn; onFinished: () => void }) {
+function Ask({ item, projectId, send, awaited, onFinished }: { item: ChecklistItem; projectId: string; send: SendFn; awaited: boolean; onFinished: () => void }) {
   const ask = item.ask!;
   const options = ask.options ?? [];
   const [changing, setChanging] = useState(false);
@@ -566,7 +576,7 @@ function Ask({ item, projectId, send, onFinished }: { item: ChecklistItem; proje
     const lastOne = item.done_at === undefined && item.steps.every((s) => s.done_at !== undefined);
     if (lastOne) onFinished();
     send({ command: "checklist_answer", project_id: projectId, item_id: item.item_id, answer }, `Answer ${item.title}`, { kind: "answer", itemId: item.item_id, answer })
-      .then(() => setChanging(false), (e: Error) => toast(e.message, { tone: "stop" }))
+      .then(() => { setChanging(false); if (lastOne && awaited) agentCarriesOn(); }, (e: Error) => toast(e.message, { tone: "stop" }))
       .finally(() => setBusy(false));
   };
   return (
@@ -607,28 +617,50 @@ function Notes({ notes }: { notes?: ChecklistNote[] }) {
   );
 }
 
-function AskField({ projectId, itemId, send, label }: { projectId: string; itemId?: string; send: SendFn; label: string }) {
-  const [text, setText] = useState("");
-  const [open, setOpen] = useState(false);
-  const [busy, setBusy] = useState(false);
-  if (!open) {
-    return <Button variant="quiet" size="sm" icon={MessageCircleQuestion} className="cl-askfield__open" onClick={() => setOpen(true)}>{label}</Button>;
+/** All and the project can show the same question. Keep one draft across
+ * folds and views, in memory only, until acceptance or explicit cancel. */
+type Question = { text: string; sending?: Set<string> };
+const questions = new WeakMap<HostSession, Store<Map<string, Question>>>();
+function AskField({ list, item, send, label }: { list: Checklist; item?: ChecklistItem; send: SendFn; label: string }) {
+  const { session } = useApp();
+  let drafts = questions.get(session);
+  if (!drafts) questions.set(session, drafts = new Store(new Map<string, Question>()));
+  const key = JSON.stringify([list.project_id, list.created_at, item?.item_id]);
+  const draft = useStore(drafts, all => all.get(key));
+  const update = (next?: Question) => {
+    const copy = new Map(drafts.get());
+    if (next) copy.set(key, next);
+    else copy.delete(key);
+    drafts.set(copy);
+  };
+  if (!draft) {
+    return <Button variant="quiet" size="sm" icon={MessageCircleQuestion} className="cl-askfield__open" onClick={() => update({ text: "" })}>{label}</Button>;
+  }
+  const notes = item ? item.notes : list.notes;
+  const text = draft.text.trim();
+  if (draft.sending) {
+    // The list can show the new note before the command reply. An older
+    // question with the same words doesn't count as this one.
+    const before = draft.sending;
+    if (notes?.some(n => n.from === "person" && n.text === text && !before.has(n.note_id))) return null;
+    return <div className="cl-note cl-note--person" role="status">
+      <span className="cl-note__who">Sending…</span><span>{text}</span>
+    </div>;
   }
   const submit = () => {
-    const t = text.trim();
-    if (!t) return;
-    setBusy(true);
-    send({ command: "checklist_ask", project_id: projectId, ...(itemId ? { item_id: itemId } : {}), text: t }, label)
-      .then(() => { setText(""); setOpen(false); toast(label === "Send feedback" ? "Feedback sent. The answer comes here." : "Asked. The answer comes here."); }, (e: Error) => toast(e.message, { tone: "stop" }))
-      .finally(() => setBusy(false));
+    if (!text || drafts.get().get(key) !== draft) return;
+    update({ ...draft, sending: new Set(notes?.map(n => n.note_id)) });
+    send({ command: "checklist_ask", project_id: list.project_id, ...(item ? { item_id: item.item_id } : {}), text }, label)
+      .then(() => { update(); toast(label === "Send feedback" ? "Feedback sent. The answer comes here." : "Asked. The answer comes here."); },
+        (e: Error) => { update(draft); toast(e.message, { tone: "stop" }); });
   };
   return (
     <div className="cl-askfield">
-      <TextArea label={label} value={text} onChange={setText} maxRows={6} autoFocus
+      <TextArea label={label} value={draft.text} onChange={value => update({ text: value })} maxRows={6} autoFocus
         hint="The agent that wrote it answers. If a step was wrong or unclear, it fixes the step too." />
       <div className="cl-ask__actions">
-        <Button variant="primary" size="sm" icon={Send} pending={busy} disabled={!text.trim()} onClick={submit}>{label === "Send feedback" ? "Send feedback" : "Ask"}</Button>
-        <Button variant="quiet" size="sm" onClick={() => { setOpen(false); setText(""); }}>Cancel</Button>
+        <Button variant="primary" size="sm" icon={Send} disabled={!text} onClick={submit}>{label === "Send feedback" ? "Send feedback" : "Ask"}</Button>
+        <Button variant="quiet" size="sm" onClick={() => update()}>Cancel</Button>
       </div>
     </div>
   );

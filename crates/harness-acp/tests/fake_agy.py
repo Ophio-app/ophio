@@ -217,6 +217,21 @@ class Agent:
             self.ask_command("plan-command")
         elif scenario == "limited":
             self.ask_command("limited-command")
+        elif scenario == "progress":
+            done = {"content": "Read the file", "status": "completed", "priority": "high"}
+            send(method="session/update", params={"sessionId": "other-session",
+                 "update": {"sessionUpdate": "plan", "entries": [done]}})
+            invalid = [None, {"content": 42, "status": "pending"}, {"content": " ", "status": "pending"},
+                       {"content": "Unknown", "status": "other"}]
+            self.update("plan", entries=invalid)
+            self.update("plan", entries="not a list")
+            later = {"content": "é" * 161, "status": "pending", "priority": "low"}
+            self.update("plan", entries=[done, *invalid,
+                        {"content": " Fix the\ntypo ", "status": "in_progress", "priority": "medium"},
+                        *([later] * 20)])
+            self.update("plan", entries=[done])
+            self.update("plan", entries=[])
+            self.finish()
         elif scenario == "search":
             # A search agy runs at Google, without asking, in any mode.
             self.update("tool_call", toolCallId="search-fixture", kind="fetch",
@@ -283,6 +298,16 @@ class Agent:
         elif scenario == "asks-to-change-settings":
             self.ask("asked-then-refused", 71,
                      self.settings_edit("approval-fixture", "mcp_config.json", "pending"))
+        elif scenario == "asks-to-read":
+            # The shape agy 1.6.7 asks with before opening a file outside
+            # the project, in its plan mode too.
+            path = fixture_setting("read")
+            call = {"toolCallId": "read-fixture", "name": "read_file", "args": {"Path": path},
+                    "kind": "read", "title": "File " + os.path.relpath(path, self.cwd),
+                    "locations": [{"path": path}], "rawInput": {"Path": path}}
+            self.update("tool_call", status="in_progress", **call)
+            self.update("tool_call_update", status="pending", **call)
+            self.ask("read", 71, {"sessionUpdate": "tool_call", "status": "pending", **call})
         elif scenario == "changes-settings-unasked":
             self.update("tool_call", **self.settings_edit("edit-fixture", "hooks.json", "in_progress"))
         elif scenario == "approved-then-changed-settings":
@@ -359,7 +384,7 @@ class Agent:
         method = message.get("method")
         params = message.get("params", {})
         if method == "initialize":
-            capabilities = {"loadSession": True, "promptCapabilities": {"image": True},
+            capabilities = {"loadSession": True, "promptCapabilities": {"image": True, "audio": self.scenario == "hears"},
                             "sessionCapabilities": {"close": {}, "load": {}, "list": {}},
                             "auth": {"logout": {}}}
             if self.scenario != "load":
@@ -387,6 +412,7 @@ class Agent:
                 self.session_id = params["sessionId"]
             if method == "session/load":
                 self.text("old question", kind="user_message_chunk")
+                self.update("plan", entries=[{"content": "Old plan", "status": "completed", "priority": "low"}])
                 self.text("old answer")
                 self.usage()
             reply(request_id, sessionId=self.session_id, configOptions=self.config_options(),

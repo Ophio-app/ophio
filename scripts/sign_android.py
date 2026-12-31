@@ -13,7 +13,7 @@ import sys
 import tempfile
 import zipfile
 
-from release_common import ROOT, ReleaseError, apk_signers, digest
+from release_common import ROOT, ReleaseError, apk_signers, digest, personal_signing, require_android_web
 
 # Independent of the policy file and the companion: neither can substitute a
 # development certificate (or any other signer) for the official release key.
@@ -47,7 +47,7 @@ def public_mode() -> bool:
 
 
 def public_build_check(root: Path) -> bool:
-    from release_common import personal_signing, release_certificate
+    from release_common import release_certificate
 
     if not public_mode():
         if personal_signing():
@@ -81,13 +81,17 @@ def verify(apk: Path, tools: Path, certificate: str) -> None:
     report = run([str(tools / "apksigner"), "verify", "--verbose", "--print-certs", str(apk)], capture=True)
     if not re.search(r"Verified using v3 scheme .*: true", report):
         raise ReleaseError("APK has no verified v3 signature")
-    signers = apk_signers(apk.read_bytes())
+    data = apk.read_bytes()
+    signers = apk_signers(data)
     if not signers or any(signer != certificate for signer in signers):
         raise ReleaseError("APK signer differs from the approved public certificate; rotation is not supported here")
+    require_android_web(data, False)
     run([str(tools / "zipalign"), "-c", "-P", "16", "4", str(apk)], capture=True)
 
 
 def sign(args: argparse.Namespace) -> None:
+    if personal_signing():
+        raise ReleaseError("Cannot use personal signing for a public Android release")
     certificate = public_certificate(args.policy)
     expected = sha256(args.input_sha256)
     tools = args.build_tools.resolve(strict=True)
@@ -114,6 +118,7 @@ def sign(args: argparse.Namespace) -> None:
             jar_signed = any(re.fullmatch(r"META-INF/[^/]+\.(?:SF|RSA|DSA|EC)", name, re.I) for name in archive.namelist())
         if jar_signed or b"APK Sig Block 42" in unsigned.read_bytes():
             raise ReleaseError("Input must be unsigned; signing markers are present")
+        require_android_web(unsigned.read_bytes(), False)
         check = subprocess.run(
             [str(tools / "apksigner"), "verify", str(unsigned)],
             env=tool_environment(), capture_output=True, text=True, encoding="utf-8",

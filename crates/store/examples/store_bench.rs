@@ -23,6 +23,7 @@ fn activity(task_id: protocol::TaskId, i: u64) -> Event {
                 summary: format!("Ran step {i} of the build and tests"),
                 status: ActivityStatus::Succeeded,
                 detail: Some("cargo test -p services --lib -- --nocapture ".repeat(4)),
+                detail_bytes: None,
                 key: Some(format!("tool-{i}")),
                 not_run: None,
             },

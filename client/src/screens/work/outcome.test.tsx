@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { showFull } from "../../dev/sim/showFull";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../../app/context";
@@ -15,11 +16,17 @@ import Review from "../talk/Review";
 import Talk from "../talk/Talk";
 import { taskBadge } from "../talk/TaskBar";
 import { TalkConversations } from "../talk/Conversations";
-import { receiptHeadline, reportLabel } from "./logic";
+import { afterDone, receiptHeadline, reportLabel } from "./logic";
 import { reachesRunStart, runOutcome, runShown } from "./outcome";
 import Receipt from "./Receipt";
 
 const report = (r: Partial<RunReport>): RunReport => ({ status: "done", questions: [], remaining: [], new_work: [], ...r });
+
+it("doesn't say Done twice, and never cuts a sentence that only starts like it", () => {
+  expect(afterDone("Done. The menu opens at once.")).toBe("The menu opens at once.");
+  expect(afterDone("Done with the menu. It opens at once.")).toBe("Done with the menu. It opens at once.");
+  expect(afterDone("Done.")).toBe("Done.");
+});
 
 describe("runOutcome", () => {
   const task = { ...fixtureTasks(1_000_000)[0]!, state: "completed" as const, github: undefined } as Task;
@@ -32,6 +39,13 @@ describe("runOutcome", () => {
     expect(runOutcome(task, run)).toMatchObject({ kind: "done", reported: false, newWork: [] });
   });
 
+  it("says why a failed run ended and what it left, or that nobody recorded why", () => {
+    const failed = (over: Partial<Run>, unknowns: string[] = []) => ({ ...run, state: "failed", ...over, outcome: { ...run.outcome!, unknowns, report: report({ remaining: ["Write the tests"] }) } }) as Run;
+    expect(runOutcome(task, failed({ failure: "the sign-in to Claude has expired" }))).toMatchObject({ kind: "failed", detail: "The sign-in to Claude has expired.", items: ["Write the tests"] });
+    expect(runOutcome(task, failed({ failure: "It was cut off." }, ["It was cut off.", "one file may be half written"]))!.detail).toBe("It was cut off. One file may be half written.");
+    expect(runOutcome(task, failed({}))!.detail).toBe("It ended before it was done, and the computer didn’t record why.");
+  });
+
   it("keeps the current turn unfinished while checking, without hiding earlier runs", () => {
     const checking = { ...task, state: "working" as const, current_run: run.run_id, checking: { job_id: "job", started_at: 1000, done: 2, total: 4 } };
     const ended = { ...run, ended_at: 1000, cleanup_pending: true, holds_writer: true };
@@ -42,24 +56,30 @@ describe("runOutcome", () => {
   it("calls a turn the agent said was done finished, needing a look, while a check failed or work is left", () => {
     const check = { name: "unit tests", command: "npm test", status: "failed" as const, detail: null, provenance: "observed" as const };
     const failed = { ...run, outcome: { ...run.outcome!, checks: [check], report: report({ status: "done" }) } };
-    expect(runOutcome(task, failed)).toMatchObject({ kind: "done", title: "Finished, needs a look", detail: "1 check failed.", items: ["unit tests failed"], doubts: ["1 check failed"] });
-    expect(receiptHeadline(task, failed)).toBe("Finished — 1 check failed");
+    expect(runOutcome(task, failed)).toMatchObject({ kind: "done", title: "Finished, needs a look", detail: "“unit tests” failed.", items: [], doubts: ["“unit tests” failed."] });
+    expect(receiptHeadline(task, failed)).toBe("Finished, but 1 check failed");
     expect(taskBadge({ ...task, current_run: "r" }, failed)).toEqual({ label: "Finished, needs a look", tone: "warn" });
     expect(taskBadge({ ...task, current_run: "r" }, run)).toEqual({ label: "Finished", tone: "ok" });
-    const helping = { ...run, children: [{ state: "active" }], outcome: { ...run.outcome!, unknowns: ["Whether the deploy took"] } } as unknown as Run;
-    expect(runOutcome(task, helping)).toMatchObject({ title: "Finished, needs a look", detail: "1 helper still running · unknowns remain." });
+    const helping = { ...run, children: [{ state: "active", label: "Review" }], outcome: { ...run.outcome!, unknowns: ["Whether the deploy took"] } } as unknown as Run;
+    expect(runOutcome(task, helping)).toMatchObject({ title: "Finished, needs a look", detail: null, items: ["Its helper “Review” is still working.", "Not confirmed: Whether the deploy took."] });
+    // A gap in the computer's own record is nothing for the person to look at.
+    const gap = { ...run, outcome: { ...run.outcome!, unknowns: ["Some native tools have no recorded result."] } };
+    expect(runOutcome(task, gap)).toMatchObject({ title: "Done", doubts: [] });
+    expect(receiptHeadline(task, gap)).toBe("Finished");
     expect(runOutcome(task, run)).toMatchObject({ title: "Done", doubts: [] });
   });
 
-  it("lists each failed check no later run of it replaced", () => {
+  it("names each failed check no later run of it replaced", () => {
     const check = (command: string, status: "failed" | "passed", after_last_change = true) =>
-      ({ name: "Check", command, status, after_last_change, detail: null, provenance: "native" as const });
-    const denied = { ...check("never rerun", "failed"), status: "not_run" as const };
-    const checks = [check("never rerun", "failed", false), check("fixed", "failed"), check("fixed", "passed"), check("still failing", "failed"), denied];
+      ({ name: "Check command", command, status, after_last_change, detail: null, provenance: "native" as const });
+    const denied = { ...check("cargo clippy", "failed"), status: "not_run" as const };
+    const checks = [check("cargo clippy", "failed", false), check("npx tsc", "failed"), check("npx tsc", "passed"), check("cargo test", "failed"), denied];
     const tested = { ...run, outcome: { ...run.outcome!, checks, verification: { status: "failed" as const, passed: 1, failed: 1, unknown: 0, failed_not_rerun: 1 } } };
     // A failure never run again stays one, and a denied rerun replaces nothing.
     expect(runOutcome(task, tested)).toMatchObject({ title: "Finished, needs a look",
-      doubts: ["1 check failed", "1 check failed and wasn’t run again"], items: ["never rerun failed", "still failing failed"] });
+      doubts: ["The lint check and the tests failed."] });
+    const once = { ...tested, outcome: { ...tested.outcome, checks: [checks[0]!, checks[2]!], verification: { ...tested.outcome.verification, status: "unknown" as const, failed: 0 } } };
+    expect(runOutcome(task, once)).toMatchObject({ detail: "The lint check failed and wasn’t run again." });
   });
 
   it("goes by the run where the run says more than the report", () => {
@@ -90,8 +110,8 @@ describe("runOutcome", () => {
       item(6, "r", { kind: "shown", shown: { ...pic, caption: "Again" } }),
     ];
     expect(runShown(items, "r")).toEqual([
-      { key: "s4", at: 4000, shown: page },
-      { key: "s6", at: 6000, shown: { ...pic, caption: "Again" } },
+      { key: "s4", seq: 4, at: 4000, shown: page },
+      { key: "s6", seq: 6, at: 6000, shown: { ...pic, caption: "Again" } },
     ]);
     expect(reachesRunStart(items, "r")).toBe(true);
     expect(reachesRunStart(items.slice(2), "r")).toBe(false);
@@ -142,7 +162,7 @@ beforeEach(async () => {
 afterEach(() => { cleanup(); app.session.stop(); window.__sim?.host.dispose(); vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 const tick = async (ms = 250) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
 function view(child: React.ReactNode, route: Route = { screen: "talk" }) {
-  return render(<AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: 1, active: true, route }}>{child}<Toasts /></RouteProvider></AppProvider>);
+  return render(<AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: route.screen === "talk" ? 0 : 1, active: true, route }}>{child}<Toasts /></RouteProvider></AppProvider>);
 }
 /** The receipt task's latest run, ended with `r` as the agent's report;
  * shown on its receipt, or with `talk` in its conversation. */
@@ -165,8 +185,26 @@ async function reported(r: Partial<RunReport>, talk = false) {
   return task;
 }
 
+it("shows the finished Task’s answer before review actions, with the concrete uncertainty and failed checks still visible", async () => {
+  const host = window.__sim!.host;
+  const task = host.tasks.find(t => t.task_id === workIds.receipt)!;
+  const run = host.runs.find(x => x.run_id === task.current_run)!;
+  host.emit({ type: "timeline_appended", task_id: task.task_id, item: {
+    seq: host.seq + 1, at: run.ended_at!, run_id: run.run_id,
+    item: { kind: "agent_message", text: "The checkout button now fits on small screens.", partial: false },
+  } });
+  await reported({ status: "done" }, true);
+  const answer = screen.getByText("The checkout button now fits on small screens.");
+  const outcome = screen.getByRole("region", { name: "Finished, needs a look" });
+  expect(answer.compareDocumentPosition(outcome) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(within(outcome).getByText(/^The .* failed\.$|^“.*” failed\.$/)).toBeTruthy();
+  expect(within(outcome).getByText(/Coupon field focus order has not been corrected/)).toBeTruthy();
+  expect(within(outcome).getByRole("button", { name: /See changes/ })).toBeTruthy();
+});
+
 it("shows a quiet failed-steps line on a finished receipt and opens its recorded details", async () => {
   await reported({ status: "done" });
+  showFull();
   const line = screen.getByText("9 steps failed along the way", { exact: true });
   const disclosure = line.closest("details")!;
   expect(disclosure.open).toBe(false);
@@ -183,6 +221,7 @@ it("stays silent when the companion sends no struggle summary", async () => {
   const route = { screen: "receipt", taskId: workIds.failed } as const;
   view(<Receipt route={route} />, route);
   await tick();
+  showFull();
   expect(screen.getByRole("heading", { name: "Check the staging checkout" })).toBeTruthy();
   expect(screen.queryByText(/steps? failed along the way/)).toBeNull();
 });
@@ -192,6 +231,7 @@ it("does not read the optional field if the companion hasn't advertised it", asy
     ...s.capabilities!, features: s.capabilities!.features.filter(f => f !== RUN_STRUGGLE_FEATURE),
   } }));
   await reported({ status: "done" });
+  showFull();
   expect(screen.getByRole("heading", { name: "Refine the checkout page" })).toBeTruthy();
   expect(app.session.state.get().runs[workIds.run]?.outcome?.struggle?.failed_calls).toBe(9);
   expect(screen.queryByText(/steps? failed along the way/)).toBeNull();
@@ -226,9 +266,14 @@ describe.each([false, true])("Watching card in conversation: %s", (talk) => {
 
 it("puts what the agent asks first, with the way to answer", async () => {
   await reported({ status: "needs_you", questions: ["Which port should it listen on?"] });
-  const outcome = screen.getByRole("region", { name: "It needs you" });
+  expect(screen.getByRole("textbox")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Answer" })).toBeNull();
+  showFull();
+  const outcome = screen.getByRole("region", { name: "A question for you" });
   expect(within(outcome).getByText("Which port should it listen on?")).toBeTruthy();
-  expect(within(outcome).getByRole("button", { name: "Answer" }).className).toContain("btn--primary");
+  // Answered right there: nothing opens a second place for it.
+  expect(within(outcome).queryByRole("button", { name: "Answer" })).toBeNull();
+  expect(within(outcome).getByRole("textbox")).toBeTruthy();
   expect(within(outcome).queryByRole("button", { name: "Archive and start new" })).toBeNull();
   expect(document.querySelector(".work-receipt-state")?.textContent).toMatch(/^Needs you/);
 });
@@ -240,8 +285,7 @@ it("an answer while another task holds the project waits in Next up", async () =
   host.projects = host.projects.map(p => p.project_id === task.project_id ? { ...p, active_writer: holder.run_id } : p);
   act(() => host.emit({ type: "project_upserted", project: host.projects.find(p => p.project_id === task.project_id)! }));
   await tick();
-  fireEvent.click(within(screen.getByRole("region", { name: "It needs you" })).getByRole("button", { name: "Answer" }));
-  await tick();
+  expect(screen.queryByRole("button", { name: "Answer" })).toBeNull();
   // The answer box stays open and its words wait their turn, not a bare "Blocked".
   fireEvent.change(screen.getByRole("textbox"), { target: { value: "Port 8080" } });
   expect(document.querySelector(".composer__blocker")?.textContent).toMatch(/^Waits in Next up/);
@@ -262,7 +306,10 @@ it("shows what the agent showed with what it asks, where the answer is given", a
   append({ kind: "shown", shown: { what: "media", artifact_id: "sim-missing", media_type: "image/png", path: "review/comparison.png", caption: "Top row is the reference.", invite: null } });
   append({ kind: "shown", shown: { what: "invitation", action: "capture", note: "Capture it at your window size." } });
   await reported({ status: "needs_you", questions: ["Does the glow match?"] });
-  const outcome = screen.getByRole("region", { name: "It needs you" });
+  const outcome = screen.getByRole("region", { name: "A question for you" });
+  expect(within(outcome).getByText("Top row is the reference.")).toBeTruthy();
+  expect(within(outcome).getByRole("button", { name: "Capture the screen" })).toBeTruthy();
+  showFull();
   expect(within(outcome).getByRole("heading", { name: "What it showed you · 2" })).toBeTruthy();
   expect(within(outcome).getByText("Top row is the reference.")).toBeTruthy();
   expect(within(outcome).getByRole("button", { name: "Capture the screen" })).toBeTruthy();
@@ -275,6 +322,12 @@ it("reads back to the run's start for what it showed, however far up the convers
   append({ kind: "shown", shown: { what: "invitation", action: "send_files", note: "Send me the logo files." } });
   for (let i = 0; i < 100; i++) append({ kind: "note", text: `After ${i}` });
   const task = await reported({ status: "needs_you", questions: ["Which logo?"] }, true);
+  await tick(600);
+  expect(screen.getByText("Send me the logo files.")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Send files" })).toBeTruthy();
+  expect(screen.queryByText("After 99")).toBeNull();
+  expect(app.session.state.get().timelines[task.task_id]?.hasMore).toBe(true);
+  showFull();
   await tick(600);
   const outcome = document.querySelector(".talk-outcome") as HTMLElement;
   expect(within(outcome).getByText("Send me the logo files.")).toBeTruthy();
@@ -300,9 +353,29 @@ it("carries on with what's left as soon as Carry on is tapped, through Next up w
   expect(app.ui.get().tab).toBe("talk");
 });
 
+it("folds long instructions, passes them on whole, and never starts ones that lost their end", async () => {
+  const brief = `${"Move one table, then check it.\n\n".repeat(400)}Last, remove the old one.`;
+  const refused = "Its instructions are 20,500 characters long, and a task takes 20,000 at most. Ask the agent to shorten them or split the work.";
+  const task = await reported({ new_work: [
+    { title: "Move the tables", brief, mode: "work" },
+    { title: "Write it all up", brief: "Start with the first page…", mode: "work", refused },
+  ] });
+  fireEvent.click(screen.getByText("More actions"));
+  const card = (title: string) => within(screen.getByRole("heading", { name: title }).closest(".receipt-new-work") as HTMLElement);
+  const more = card("Move the tables").getByRole("button", { name: "Show all of it" });
+  expect(more.getAttribute("aria-expanded")).toBe("false");
+  fireEvent.click(more);
+  expect(card("Move the tables").getByRole("button", { name: "Show less" }).getAttribute("aria-expanded")).toBe("true");
+  expect(card("Write it all up").getByText(refused)).toBeTruthy();
+  expect(card("Write it all up").queryByRole("button", { name: "Start" })).toBeNull();
+  fireEvent.click(card("Move the tables").getByRole("button", { name: "Start" }));
+  expect(app.ui.draft(task.project_id, null)!.text).toBe(brief);
+});
+
 it("starts new work it found as a task of its own, its brief replacing the new-task draft, and stays in Review when there's a choice to make", async () => {
   const task = await reported({ new_work: [{ title: "Fix the flaky upload test", brief: "Make the upload test wait for the server.", mode: "work" }] });
   app.ui.saveDraft(task.project_id, null, { text: "Half a thought" });
+  fireEvent.click(screen.getByText("More actions"));
   const card = screen.getByRole("heading", { name: "Fix the flaky upload test" }).closest(".receipt-new-work") as HTMLElement;
   expect(within(card).getByText("Work")).toBeTruthy();
   fireEvent.click(within(card).getByRole("button", { name: "Start" }));
@@ -360,6 +433,12 @@ it("leads a finished task with its changes, and Archive follows", async () => {
   expect(within(outcome).getByRole("button", { name: "Archive" }).className).not.toContain("btn--primary");
   fireEvent.click(see);
   expect(app.ui.get().stacks[app.ui.get().tab].at(-1)).toEqual({ screen: "receipt", taskId: task.task_id, runId: run.run_id, section: "changes" });
+});
+
+it("offers its changes beside a question, for the answer to lead", async () => {
+  await reported({ status: "needs_you", questions: ["Which port should it listen on?"] }, true);
+  const outcome = screen.getByRole("region", { name: "A question for you" });
+  expect(within(outcome).getByRole("button", { name: /^See changes · / }).className).toContain("btn--secondary");
 });
 
 it("keeps one lime button on a finished task: its changes, not the new work's Start", async () => {

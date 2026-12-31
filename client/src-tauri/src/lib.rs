@@ -1,16 +1,30 @@
 // SPDX-License-Identifier: Apache-2.0
+const _: () = ::core::assert!(
+    (::core::cfg!(ophio_personal_signing) as u8 + b'0')
+        == ::core::env!("OPHIO_COMPILED_PERSONAL_SIGNING").as_bytes()[0],
+    "Set OPHIO_PERSONAL_SIGNING instead of injecting ophio_personal_signing compiler flags"
+);
+
 pub mod alerts;
 pub mod backoff;
 mod clip;
+#[cfg(test)]
+mod connection_tests;
 mod delivery;
 pub mod device;
 pub mod error;
+#[cfg(test)]
+mod fake_computer;
+mod feedback;
 mod ipc;
 pub mod keys;
 pub mod links;
+mod live;
 pub mod network;
+pub mod opening;
 pub mod outbox;
 pub mod preview;
+mod probe;
 pub mod profiles;
 mod reports;
 use std::sync::Arc;
@@ -31,6 +45,7 @@ pub fn run() {
             }
             app.manage(pending);
             let profiles = profiles::Profiles::open(data.clone());
+            network::remember_in(&data);
             let native = Arc::new(device.clone());
             let links = Arc::new(links::Links::new(
                 native.clone(),
@@ -74,6 +89,9 @@ pub fn run() {
             ipc::link_send,
             ipc::link_send_binary,
             ipc::link_sent,
+            ipc::link_check,
+            ipc::link_opening,
+            ipc::link_parkable,
             ipc::link_close,
             ipc::device_events,
             ipc::window_layout,
@@ -123,6 +141,12 @@ pub fn run() {
             preview::preview_picture_read,
             preview::preview_picture_ack,
             preview::preview_pending,
+            live::live_media,
+            feedback::feedback_record,
+            feedback::feedback_stop,
+            feedback::feedback_play,
+            feedback::feedback_read,
+            feedback::feedback_discard,
             ipc::notification_permission,
             clip::clip_begin,
             clip::clip_write,

@@ -130,6 +130,10 @@ class LinuxArchiveTests(unittest.TestCase):
                             package_artifacts.linux()
                         self.assertFalse((root / "dist").exists())
                         run.assert_not_called()
+                (release / "ophio").write_bytes(executable + public + b"trouble_batch")
+                with self.assertRaisesRegex(release_common.ReleaseError, "Personal build content"):
+                    package_artifacts.linux()
+                self.assertFalse((root / "dist").exists())
                 (release / "ophio").write_bytes(executable + public)
                 package_artifacts.linux()
                 archive = next((root / "dist/linux").glob("*.tar.gz"))

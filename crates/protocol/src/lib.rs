@@ -37,6 +37,7 @@ pub mod control;
 pub mod disabled;
 pub mod error;
 pub mod event;
+pub mod fast_load;
 pub mod github;
 pub mod health_facts;
 pub mod ids;
@@ -173,6 +174,13 @@ pub struct Subscribe {
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     #[ts(as = "Option<bool>", optional)]
     pub schedule_digest: bool,
+    /// Steps arrive as `Query::TimelineBrief` carries them, and what the
+    /// client missed is caught up without the states in between: of each task
+    /// and run, the first and the latest record. Every other event still
+    /// arrives, in order. Part of `fast_load_v1`.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub brief: bool,
 }
 
 #[derive(
@@ -241,12 +249,60 @@ pub enum Query {
         #[ts(as = "Option<bool>", optional)]
         schedule_digest: bool,
     },
+    /// `Snapshot` for a client that still holds everything it was told up to
+    /// `seq`: what has not changed since is named rather than sent again. It
+    /// reads withheld approvals. Answered with `resumed`; `fast_load_v1`.
+    Resume {
+        /// The boot `seq` was reached in. After a restart the companion
+        /// can't tell what is unchanged, so it sends everything.
+        boot_epoch: BootEpoch,
+        /// The journal position the client's copy reflects.
+        #[schemars(range(max = crate::MAX_SAFE_INTEGER))]
+        seq: u64,
+        /// As in `Snapshot`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        account_items: bool,
+        /// As in `Snapshot`.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        #[ts(as = "Option<bool>", optional)]
+        schedule_digest: bool,
+    },
     /// Look up what happened to a command the client may have sent.
     CommandStatus {
         command_id: CommandId,
     },
     /// Conversation/activity items for a task, newest last.
     TaskTimeline {
+        task_id: TaskId,
+        #[schemars(range(max = crate::MAX_SAFE_INTEGER))]
+        before_seq: Option<u64>,
+        limit: u32,
+    },
+    /// `TaskTimeline` without the long output of its steps, which people
+    /// rarely open: a step's `detail` past
+    /// [`fast_load::BRIEF_DETAIL_BYTES`] is left out and `detail_bytes` says
+    /// how long it is. Answered with `task_timeline`; `fast_load_v1`.
+    TimelineBrief {
+        task_id: TaskId,
+        #[schemars(range(max = crate::MAX_SAFE_INTEGER))]
+        before_seq: Option<u64>,
+        limit: u32,
+    },
+    /// The whole of steps a brief timeline shortened, by `TimelineItem::seq`;
+    /// at most [`fast_load::MAX_DETAILS`]. Answered with `timeline_details`;
+    /// `fast_load_v1`.
+    TimelineDetails {
+        task_id: TaskId,
+        #[schemars(inner(range(max = crate::MAX_SAFE_INTEGER)))]
+        seqs: Vec<u64>,
+    },
+    /// What was said and shown in a conversation, without the steps between:
+    /// its messages, what became of each one sent, what the agent showed and
+    /// how each run ended, newest last. A long goal has thousands of steps to
+    /// a handful of these. Answered with `timeline_messages`; advertised as
+    /// [`fast_load::MESSAGES_FEATURE`].
+    TimelineMessages {
         task_id: TaskId,
         #[schemars(range(max = crate::MAX_SAFE_INTEGER))]
         before_seq: Option<u64>,
@@ -576,6 +632,7 @@ pub enum QueryData {
         document: contribution::ContributionPolicyDocument,
     },
     Snapshot(Box<model::Snapshot>),
+    Resume(Box<fast_load::Resumed>),
     CommandStatus {
         receipt: Option<CommandReceipt>,
         /// Latest durable execution stage. The receipt remains the original
@@ -593,6 +650,28 @@ pub enum QueryData {
     TaskTimeline {
         items: Vec<model::TimelineItem>,
         has_more: bool,
+    },
+    /// As `TaskTimeline`, its steps shortened.
+    TimelineBrief {
+        items: Vec<model::TimelineItem>,
+        has_more: bool,
+    },
+    /// The asked-for steps whole, in the order asked, as many as fit one
+    /// frame. One that no longer exists is left out. With `more`, the client
+    /// asks again for those after the last one here.
+    TimelineDetails {
+        items: Vec<model::TimelineItem>,
+        more: bool,
+    },
+    /// One answer looks through only so many steps, so it may hold few items
+    /// or none with more before them. `next` is the `before_seq` to go on
+    /// from; without it, this is the start of the conversation.
+    TimelineMessages {
+        items: Vec<model::TimelineItem>,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        #[ts(optional)]
+        #[schemars(range(max = crate::MAX_SAFE_INTEGER))]
+        next: Option<u64>,
     },
     ProjectFolders {
         listing: project_folders::ProjectFolderListing,

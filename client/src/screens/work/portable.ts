@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import type { Approval, ArtifactMeta, HarnessInfo, Project, Run, Task, TimelineItem } from "../../protocol/types";
-import { decisionLabel, planProposed, taskWords } from "./logic";
+import { decisionLabel, openUnknowns, planProposed, recordGaps, taskWords } from "./logic";
 import { stopFactWord, stopProgress, stopReceipt, stopUnknowns } from "./stopProgress";
 
 const quote = (value: string) => value.split("\n").map((line) => `> ${line}`).join("\n");
@@ -100,8 +100,8 @@ export function portableBrief({ task, project, runs, timeline, artifacts, approv
   let gaps = historyComplete ? 0 : 1;
   if (!evidenceComplete) { out.push("- Task pictures and files have not all been loaded."); gaps++; }
   for (const run of orderedRuns) {
-    for (const gap of [...(run.outcome?.unknowns ?? []), ...(run.outcome?.still_active ?? []),
-      ...run.children.filter((c) => c.state === "active" || c.state === "unknown").map((c) => `${c.label}: ${c.state === "active" ? "still running" : "state unknown"}`)]) {
+    for (const gap of [...openUnknowns(run), ...recordGaps(run), ...(run.outcome?.still_active ?? []),
+      ...run.children.filter((c) => c.state === "active" || c.state === "unknown").map((c) => `${c.label}: ${c.state === "active" ? "still running" : "not known if it finished"}`)]) {
       out.push(`- ${line(gap)} (run ${run.run_id})`); gaps++;
     }
     for (const fact of stopUnknowns(stopReceipt(history, run.run_id))

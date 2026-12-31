@@ -209,7 +209,7 @@ impl Results {
     pub(crate) fn outcome(&self) -> RunOutcome {
         let mut unknowns = Vec::new();
         if self.limited {
-            unknowns.push("Some native result evidence exceeded the receipt limit.".into());
+            unknowns.push(checks::GAP_LONG_RESULT.into());
         }
         if let Some(summary) = &self.summary {
             unknowns.extend(open_gaps(summary));

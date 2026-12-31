@@ -8,7 +8,7 @@ import type { ItemStatus, Task } from "../protocol/types";
  */
 export function itemStatus(task: Task): ItemStatus | null {
   const stage = task.github?.stage;
-  if (stage === "ready" || stage === "merging") return "green";
+  if (stage === "ready" || stage === "merging") return task.github?.pr?.billing_blocked ? null : "green";
   if (stage === "capped" || stage === "not_reproduced") return "waiting_for_you";
   if (task.state === "accepted" && !task.current_run) return "queued";
   if (task.state === "interrupted") return "stopped";

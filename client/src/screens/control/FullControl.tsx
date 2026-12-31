@@ -14,7 +14,6 @@ import {
   Mic,
   MousePointerClick,
   Move,
-  Pointer,
   Scan,
   ScanSearch,
   SlidersHorizontal,
@@ -73,7 +72,7 @@ export function RailButton({ except }: { except?: string }) {
   </button>;
 }
 
-export function FullControl({ tools, portrait, title, owner, task, safety, canInput, onKeyboard, keyboard, onJev, onGuide, voice, tilt, onTilt, notices }: {
+export function FullControl({ tools, portrait, title, owner, task, safety, canInput, onKeyboard, keyboard, onJev, onGuide, record, voice, tilt, onTilt, notices }: {
   tools: PictureTools;
   portrait: boolean;
   title: string;
@@ -89,6 +88,7 @@ export function FullControl({ tools, portrait, title, owner, task, safety, canIn
   /** Hands the display to Jev, when the computer offers voice control. */
   onJev?: () => void;
   onGuide?: () => void;
+  record?: ReactNode;
   /** Talk to voice control while it holds the display. */
   voice?: ReactNode;
   tilt: boolean;
@@ -129,14 +129,21 @@ export function FullControl({ tools, portrait, title, owner, task, safety, canIn
   const hands = <>
     {voice}
     {onKeyboard && <Tool icon={KeyboardIcon} label="Keyboard" short="Keys" onClick={onKeyboard} />}
+    {record}
     {onGuide && <Tool icon={ScanSearch} label="Show me" short="Guide" onClick={onGuide} />}
     {onJev && <Tool icon={Mic} label={`Let Jev control ${title}`} short="Jev" onClick={onJev} />}
   </>;
+  // One name, lit while it is on: a name that changed with the mode read as
+  // the mode a tap would choose. The typing header is one row, so it's shorter there.
+  const touchpad = <Tool icon={Touchpad} label="Touchpad" short={typing ? "Pad" : "Touchpad"} pressed={tools.mode === "touchpad"}
+    onClick={() => tools.setMode(tools.mode === "touchpad" ? "touch" : "touchpad")} />;
   const pointer = canInput && <>
-    <Tool icon={tools.mode === "touchpad" ? Touchpad : Pointer} label={`Pointer: ${tools.mode}. Switch`}
-      short={tools.mode === "touchpad" ? "Touchpad" : "Touch"} onClick={() => tools.setMode(tools.mode === "touchpad" ? "touch" : "touchpad")} />
-    {/* Under Touch, Right click applies to the next click, and a finger drags. */}
-    <Tool icon={MousePointerClick} label="Right click" short="Right" pressed={tools.mode === "touch" ? tools.rightNext : undefined} onClick={tools.rightClick} />
+    {touchpad}
+    {/* Touchpad right-clicks at once. Under Touch it only changes what the next
+        tap does, so it says so and stays lit until then; a finger drags. */}
+    {tools.mode === "touchpad"
+      ? <Tool icon={MousePointerClick} label="Right click" short="Right" onClick={tools.rightClick} />
+      : <Tool icon={MousePointerClick} label="Right-click with the next tap" short="Right next" pressed={tools.rightNext} onClick={tools.rightClick} />}
     {tools.mode === "touchpad" && <Tool icon={Move} label="Drag" short="Drag" pressed={tools.drag} onClick={tools.toggleDrag} />}
   </>;
   const view = <>
@@ -156,7 +163,7 @@ export function FullControl({ tools, portrait, title, owner, task, safety, canIn
       <button type="button" className="full-tool full-tool--round" aria-label="Back" onClick={onKeyboard}><ArrowLeft aria-hidden /></button>
       {status}
       {stop}{safety}<RailButton except={task?.task_id} />
-      <Tool icon={tools.mode === "touchpad" ? Touchpad : Pointer} label={`Pointer: ${tools.mode}. Switch`} short={tools.mode === "touchpad" ? "Touchpad" : "Touch"} onClick={() => tools.setMode(tools.mode === "touchpad" ? "touch" : "touchpad")} />
+      {touchpad}
       <Tool icon={ZoomIn} label="Zoom in" short="In" disabled={tools.zoom >= 4} onClick={tools.zoomIn} />
       <Tool icon={Scan} label="Fit picture" short="Fit" disabled={tools.zoom <= 1} onClick={tools.fit} />
     </div>

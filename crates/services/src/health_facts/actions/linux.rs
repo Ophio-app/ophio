@@ -277,6 +277,7 @@ fn summary(run: &mut Run) -> &mut ScheduledRunSummary {
         .get_or_insert_with(crate::runs::empty_outcome)
         .report
         .get_or_insert_with(|| RunReport {
+            question_options: Vec::new(),
             status: ReportStatus::Done,
             questions: Vec::new(),
             remaining: Vec::new(),
@@ -1254,6 +1255,7 @@ mod tests {
             human_resolution: None,
             carried_on: None,
             force_stoppable: false,
+            failure: None,
             cleanup_pending: false,
             nothing_running: false,
             run_id,
@@ -1280,6 +1282,7 @@ mod tests {
             follow_up: None,
             reported: Vec::new(),
             chat_report: false,
+            answered_by: None,
         };
         summary(&mut run).cleanup = Some(CleanupRunReview {
             candidates: Vec::new(),

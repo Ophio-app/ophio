@@ -25,6 +25,7 @@ import { Empty, ListRow, Section } from "../../design/ListRow";
 import { ExternalMarkdown } from "../../app/Markdown";
 import { Notice } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
+import { StatusMark } from "../../design/StatusMark";
 import { toast } from "../../design/Toast";
 import type { Project, TaskPlacement } from "../../protocol/types";
 import { NotAllowed, useMay } from "../../shell/NotAllowed";
@@ -32,7 +33,8 @@ import { Screen } from "../../shell/Screen";
 import { AgentSheet } from "../talk/AgentSheet";
 import { LaunchLine } from "../talk/LaunchLine";
 import { agentLabel, createTaskCommand, writerHold, writerHoldText } from "../talk/intent";
-import { agentSent, draftedWords, agentBlocker, nextUp, startOrQueue, asLaunch, useRole, useStartTask, withDirection } from "../github/common";
+import { agentSent, draftedWords, agentBlocker, nextUp, queuedWords, startOrQueue, asLaunch, useRole, useStartTask, withDirection } from "../github/common";
+import { ResumesNextUpNotice } from "../work/NextUpPausedNotice";
 import type { RouteProps } from "../types";
 import "../settings/settings.css";
 import "../github/github.css";
@@ -88,9 +90,10 @@ function FindingsView({ project }: { project: Project }) {
   const row = (f: Finding, at: number) => {
     const verdict = f.done ? null : verdictLine(f, expectChecks);
     return (
-      <ListRow key={`${at}:${f.number}`} icon={f.done ? CheckCircle2 : f.verdict === "confirmed" ? ShieldCheck : CircleDashed} title={`${f.number}. ${f.title}`} chevron onClick={() => setShown(f)}
-        subtitle={f.done ? f.note ?? "Ticked" : <>{f.where}{verdict && <span className="github-item__note">{verdict}</span>}</>}
-        meta={!f.done && f.severity && <Pill tone={SEVERITY_TONE[f.severity]}>{SEVERITY_WORDS[f.severity]}</Pill>} />
+      <ListRow key={`${at}:${f.number}`} icon={f.done ? undefined : f.verdict === "confirmed" ? ShieldCheck : CircleDashed} title={`${f.number}. ${f.title}`} chevron onClick={() => setShown(f)}
+        subtitle={f.done ? f.note : <>{f.where}{verdict && <span className="github-item__note">{verdict}</span>}</>}
+        meta={f.done ? <StatusMark kind="done" label="Ticked" />
+          : f.severity && <StatusMark kind={f.severity} label={SEVERITY_WORDS[f.severity]} />} />
     );
   };
   // A set-aside finding leads with why: that is what the person weighs.
@@ -108,13 +111,13 @@ function FindingsView({ project }: { project: Project }) {
         onClick={() => ui.push({ screen: "findings_new", projectId: pid, fix: false })} />
       <ListRow icon={Wrench} title="Fix all" chevron disabled={!open.length}
         subtitle={!open.length ? "Nothing open to fix"
-          : checking ? "Waits until the second agent has checked them"
+          : checking ? "Best once the second agent has checked them"
             : `An agent fixes the ${open.length === 1 ? "open finding" : `${open.length} open findings`}, in order${aside.length ? ", and leaves the set-aside ones" : ""}`}
         onClick={() => setFixing("all")} />
     </div>
     {checking && (
       <Notice tone="info" report={false} icon={ShieldCheck} title="A second agent is checking the findings">
-        It tries to show each one is real before anything is fixed, and sets aside any it can’t. Fix all waits until it’s done.
+        It tries to show each one is real, and sets aside any it can’t. Fix all is best left until it’s done.
       </Notice>
     )}
     {check === "stopped" && (
@@ -234,22 +237,22 @@ function FixSheet({ project, finding, checking, skips, onClose }: {
     } catch (e) { toast(e instanceof Error ? e.message : describeError(e, profile.name), { tone: "stop" }); }
   };
   const disabled = !online || !!blocker || !!sending;
-  const now = startOrQueue(waits);
   return (
     // Its direction and agent outlast "Defaults in Settings" and a tapped notification.
     <Sheet open keepWhenHidden onClose={onClose} title={finding ? `Fix ${finding.number}. ${finding.title}` : "Fix all"} subtitle={project.name}
       footer={<>
-        <Button variant="secondary" disabled={disabled} pending={sending === QUEUEING}
-          onClick={() => void send(nextUp(), QUEUEING, `${what} is in Next up`)}>Add to Next up</Button>
+        {/* While the project is busy a start is a place in Next up, so there is one button for it, not two that do the same. */}
+        {!waits && <Button variant="secondary" disabled={disabled} pending={sending === QUEUEING}
+          onClick={() => void send(nextUp(), QUEUEING, queuedWords(what, false))}>Add to Next up</Button>}
         <Button variant="primary" disabled={disabled} pending={sending === STARTING}
-          onClick={() => void send(now, STARTING, waits ? `${what} starts when the project is free` : `Started on ${finding ? `finding ${finding.number}` : "the fixes"}`)}>
+          onClick={() => void send(startOrQueue(waits), STARTING, waits ? queuedWords(what, true) : `Started on ${finding ? `finding ${finding.number}` : "the fixes"}`)}>
           {waits ? "Start when free" : checking ? "Start anyway" : "Start"}
         </Button>
       </>}>
       <div className="settings-stack">
         {checking && (
           <Notice tone="warn" report={false} title="The findings are still being checked">
-            A second agent is checking each one. If you start now, the fixer may work on findings it would have set aside. Wait for it to finish, or start anyway.
+            A second agent is checking each one. If this starts before it finishes, the fixer may work on findings it would have set aside. You can wait for it, or start anyway.
           </Notice>
         )}
         <div className="group">
@@ -266,6 +269,7 @@ function FixSheet({ project, finding, checking, skips, onClose }: {
             {` Once nothing is left open, it asks before deleting ${FINDINGS_FILE}.`}
           </p>
           {waits && writer && <p className="settings-meta" role="status">{writerHoldText(writer, project.name)} Start when free starts it then.</p>}
+          <ResumesNextUpNotice projectId={project.project_id} button={waits ? "Start when free" : "Add to Next up"} />
         </>}
         <div className="github-list__actions">
           <Button variant="quiet" size="sm" disabled={!agent} onClick={edit}>Edit first</Button>

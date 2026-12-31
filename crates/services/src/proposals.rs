@@ -160,8 +160,10 @@ fn could_start_alone(w: &NewWork, settings: &GithubSettings, github: bool) -> bo
 
 /// Joins what run `run_id` proposed to what it reported, first, and forgets
 /// the proposals. A suggestion the report repeats by title is kept once.
-/// For each of the report's suggestions, from the first, that was proposed:
-/// whether its agent was told it may start by itself.
+/// Those of a turn that ended before, while the agent worked on, stay ahead
+/// of both: [`crate::reported::follow`]. For each of the report's suggestions,
+/// up to the last that was proposed: whether its agent was told it may start
+/// by itself.
 pub(crate) fn merge(
     tx: &mut store::Write<'_>,
     run_id: RunId,
@@ -188,25 +190,38 @@ pub(crate) fn merge(
         struggle: None,
     });
     let report = outcome.report.get_or_insert_with(|| RunReport {
+        question_options: Vec::new(),
         status: ReportStatus::Done,
         questions: Vec::new(),
         remaining: Vec::new(),
         new_work: Vec::new(),
         scheduled: None,
     });
+    let mut work = std::mem::take(&mut report.new_work);
+    let earlier = crate::reported::earlier_work(&tx.read(), run_id)?.min(work.len());
+    let said = work.split_off(earlier);
+    let places = crate::reported::follow(&mut work, proposed);
+    let mut told = vec![false; work.len()];
+    for (i, place) in places
+        .into_iter()
+        .enumerate()
+        .filter(|(_, p)| *p >= earlier)
+    {
+        told[place] = alone.get(i) == Some(&true);
+    }
     let key = |w: &NewWork| w.title.trim().to_lowercase();
-    let count = proposed.len();
-    let mut work = proposed;
-    for w in std::mem::take(&mut report.new_work) {
+    for w in said {
         // A later item's order refers to the report's own list, which
         // moved; a reported one keeps none.
         if !work.iter().any(|p| key(p) == key(&w)) {
             work.push(NewWork { after: None, ..w });
         }
     }
-    work.truncate(MAX);
+    report
+        .remaining
+        .extend(crate::reported::keep_most(&mut work, earlier + MAX));
     report.new_work = work;
-    Ok((0..count).map(|i| alone.get(i) == Some(&true)).collect())
+    Ok(told)
 }
 
 /// The queue item the suggestion at `index` of a set waits for: the one
@@ -323,8 +338,15 @@ pub(crate) fn follows(
 
 /// Whether task `task`, the step before another, has not ended without
 /// success: it failed, was stopped, or was taken out of Next up before it
-/// started.
+/// started. One a restart cut off goes on: its next turn waits in Next up.
 pub(crate) fn succeeded(r: &store::Read<'_>, task: &Task) -> store::Result<bool> {
+    if task.state == TaskState::Interrupted
+        && r.get::<String>(crate::cut_off::WAITING, task.task_id)?
+            .is_some()
+        && crate::runs::queue_completion::waits_to_start(r, task)?
+    {
+        return Ok(true);
+    }
     if matches!(task.state, TaskState::Failed | TaskState::Interrupted) {
         return Ok(false);
     }
@@ -368,11 +390,14 @@ pub(crate) fn let_go_after_failure(
             let Some(origin) = task.origin.clone() else {
                 continue;
             };
-            let Some(run) = tx.read().get::<Run>("run", origin.run)? else {
-                continue;
+            let after = match origin.after {
+                Some(index) => Some(index),
+                None => tx
+                    .read()
+                    .get::<Run>("run", origin.run)?
+                    .and_then(|run| run.outcome?.report)
+                    .and_then(|r| r.new_work.get(origin.index as usize)?.after),
             };
-            let after = (run.outcome.and_then(|o| o.report))
-                .and_then(|r| r.new_work.get(origin.index as usize).and_then(|w| w.after));
             let Some(after) = after else {
                 continue;
             };
@@ -510,8 +535,21 @@ impl CompanionHub {
                 ));
             }
             let projects = self.read(|r| r.list::<Project>("project"))?;
+            let scrub = self.receipt_masking(run_id);
             for (n, v) in tasks.iter().enumerate() {
-                let mut w = crate::reported::work(v).ok_or_else(|| {
+                // The agent is still here to fix it, so it hears at once.
+                if let Some(length) = crate::reported::too_long(v) {
+                    return Err(error(
+                        ErrorCode::LimitExceeded,
+                        format!(
+                            "Nothing was proposed: the brief of task {} is {} characters long, and a brief takes {} at most. Shorten it, split the task, or put the details in a file the task can read, then propose again.",
+                            n + 1,
+                            crate::reported::thousands(length),
+                            crate::reported::thousands(crate::reported::MAX_BRIEF),
+                        ),
+                    ));
+                }
+                let mut w = crate::reported::work(v, &scrub).ok_or_else(|| {
                     error(
                         ErrorCode::InvalidRequest,
                         format!("Task {} needs a title and a brief.", n + 1),
@@ -701,6 +739,7 @@ impl CompanionHub {
                         chat: chat.task_id,
                         run: run_id,
                         index: i as u32,
+                        after: None,
                         auto: true,
                         reviewed: false,
                     }),

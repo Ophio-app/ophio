@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+import { RecordVideo } from "../feedback/RecordVideo";
+import { Live } from "../live/Live";
 import { carriedPlan, sentPlan, useCarryPlan, reviewPlan } from "../talk/carryPlan";
 import { FromChatLink } from "../talk/FromChatLink";
 import { ApprovalReason, settledText } from "../../design/ApprovalCard";
@@ -9,16 +11,16 @@ import { ReconcileButtons, ReconcileNote, useJustRecorded, type ReceiptParts } f
 import { SummarizeButton, useSummarizable } from "./AskWhatHappened";
 import { RepeatScheduleAction } from "./RepeatSchedule";
 import {
+  ChevronRight,
+  ChevronLeft,
   CircleCheck,
   CircleHelp,
   CircleSlash,
-  CircleX,
   FileDiff,
   MessageSquare,
-  Minus,
 } from "lucide-react";
 import { useBackLayer } from "../../design/back";
-import { useEffect, useId, useRef, useState, type ReactNode, type RefObject } from "react";
+import { useEffect, useId, useMemo, useRef, useState, type ReactNode, type RefObject } from "react";
 import {
   describeError,
   shallowEqual,
@@ -28,16 +30,18 @@ import {
   useLink,
   useUi,
 } from "../../app/context";
+import { markSeen } from "../../app/putAway";
 import { useNow } from "../../design/time";
 import { Age } from "../../design/Age";
 import { announce } from "../../design/Announcer";
 import { Button } from "../../design/Button";
+import { StatusBadge, StatusMark } from "../../design/StatusMark";
 import { Pill, Segmented } from "../../design/Chip";
 import { Empty, ListRow, Section } from "../../design/ListRow";
 import { ExternalMarkdown } from "../../app/Markdown";
 import { UnifiedDiff } from "../../design/DiffLines";
 import { Notice } from "../../design/Notice";
-import { PicturePreview } from "../../design/PictureViewer";
+import { PictureGroup, PicturePreview, type PicturePages } from "../../design/PictureViewer";
 import { Sheet } from "../../design/Sheet";
 import {
   annotationStore,
@@ -45,7 +49,9 @@ import {
   type SourceDraft,
 } from "../../state/annotations";
 import { uuidv7 } from "../../protocol/ids";
-import { isResult } from "../../state/projection";
+import { isResult, pendingApprovals, taskRuns } from "../../state/projection";
+import { SummaryToggle, useSummaryMode } from "../../app/SummaryMode";
+import { SummaryText } from "../talk/SummaryText";
 import type { ActivityStatus, AnnotationSource, CarriedPlan, ChangedFile, DeliveryState, ReceiptFact, Run, Task } from "../../protocol/types";
 import { Screen, useRoute } from "../../shell/Screen";
 import { NotAllowed } from "../../shell/NotAllowed";
@@ -56,35 +62,41 @@ import {
   latestRun,
   displayModel,
   markEvidence,
+  afterDone,
   receiptHeadline,
   followUpLine,
+  openUnknowns,
+  recordGaps,
   verificationLine,
   type MarkEvidence,
 } from "./logic";
-import { runOutcome } from "./outcome";
-import { OutcomeCard } from "./OutcomeCard";
+import { checkTitle } from "./checkNames";
+import { runOutcome, runShown } from "./outcome";
+import { OutcomeCard, SecondaryActions, SummaryShown } from "./OutcomeCard";
 import { carryOn, carryOnHold } from "./carryOn";
 import { observedWork, type ObservedWork } from "./observed";
+import { MediaDownload } from "./MediaDownload";
 import { acquirePicture, usePicture, type Picture } from "./pictures";
 import {
   CommandFeedback,
   ConnectionNote,
+  InlineApprovalDecision,
   useCanWork,
   useUnconfirmedCommand,
 } from "./shared";
-import { RequestedChecks } from "./RequestedChecks";
+import { CheckMark, RequestedChecks } from "./RequestedChecks";
 import PortableBrief from "./PortableBrief";
 import { useTaskArtifacts } from "./useTaskArtifacts";
 import { bundleSummary } from "../talk/timeline";
 import { CHAT_CARRY_ON_FEATURE, cutOff, effortLabel, runAgent } from "../talk/intent";
 import "./work.css";
 import "./results.css";
-import { runDuration } from "./runDuration";
+import { recordedDuration, runningDuration } from "./runDuration";
 import { StopFacts } from "./AgentFacts";
 import { RunPicker } from "./RunPicker";
 import { PutBack } from "./RetryRequest";
 import { previewCaptureWords } from "../annotate/sources";
-import { heldWithdrawn, heldWithdrawnFact, receiptRequests } from "./receiptRequests";
+import { heldWithdrawnFact, receiptRequests } from "./receiptRequests";
 import { stopFactWord, stopProgress, stopReceipt, stopUnknowns, type StopProgress } from "./stopProgress";
 import { receiptTitle } from "./receiptTitle";
 import { withdrawnByRevocation, withdrawnByStop } from "../../state/timeline";
@@ -144,6 +156,10 @@ export default function Receipt({ route }: RouteProps<"receipt">) {
     </Screen>
   );
 }
+function RunningTime({ admittedAt }: { admittedAt: number }) {
+  return runningDuration(admittedAt, useNow());
+}
+
 const RETEST = "Please retest the changes in this task and report the checks you ran.";
 
 function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task; initialRunId?: string; fromSchedule?: boolean; section?: "changes" }) {
@@ -153,9 +169,11 @@ function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task
   const { active } = useRoute();
   const link = useLink();
   const plan = useCarryPlan(task);
+  const summary = useSummaryMode(task);
   const latest = useHost((s) => latestRun(task, s.runs));
   const carriesOn = useHost((s) => !!s.capabilities?.features.includes(CHAT_CARRY_ON_FEATURE));
-  const runs = useHost(s => Object.values(s.runs).filter(r => r.task_id === task.task_id).sort((a, b) => b.admitted_at - a.admitted_at), shallowEqual);
+  const taskHistory = useHost(s => taskRuns(s, task.task_id), shallowEqual);
+  const runs = useMemo(() => [...taskHistory].sort((a, b) => b.admitted_at - a.admitted_at), [taskHistory]);
   const [selectedRun, selectRun] = useState<string | null>(initialRunId ?? null);
   useEffect(() => { selectRun(initialRunId ?? null); }, [initialRunId]);
   const run = selectedRun ? runs.find(r => r.run_id === selectedRun) : latest;
@@ -173,9 +191,13 @@ function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task
   const whole = useWholeRun(run, active);
   // A long task's earlier runs are not in the computer's lists; its
   // conversation names them, and they are read by id.
-  const unheld = useHost((s) =>
-    [...new Set((s.timelines[task.task_id]?.items ?? []).flatMap((i) => (i.run_id && !(i.run_id in s.runs) ? [i.run_id] : [])))].join(" "),
-  );
+  const timeline = useHost((s) => s.timelines[task.task_id]);
+  const historyIds = useMemo(() => {
+    const ids = new Set<string>();
+    for (const item of timeline?.items ?? []) if (item.run_id) ids.add(item.run_id);
+    return [...ids];
+  }, [timeline?.items]);
+  const unheld = useHost((s) => historyIds.filter(id => !(id in s.runs)).join(" "));
   useEffect(() => {
     if (!unheld || !active || link.state !== "online" || !session.readsHistory) return;
     // One that can't be read stays out of the list, and is not asked for
@@ -190,20 +212,43 @@ function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task
     if (details.current) details.current.open = true;
     document.getElementById(changesId)?.scrollIntoView?.({ block: "start" });
   };
+  // The list is on this screen already, so the button opens what changed
+  // inside the files, one after the other. Without that there is none.
+  const diffs = changedFiles.filter((f) => f.diff);
   const stepsId = useId(), helpersId = useId();
-  const see = (part: keyof ReceiptParts) =>
+  const [showSteps, setShowSteps] = useState(false);
+  const see = (part: keyof ReceiptParts) => {
+    if (details.current) details.current.open = true;
+    if (summary && part === "steps" && !showSteps) {
+      setShowSteps(true);
+      return;
+    }
     document.getElementById(part === "changes" ? changesId : part === "steps" ? stepsId : helpersId)?.scrollIntoView?.({ block: "start" });
+  };
   useEffect(() => {
-    if (section === "changes") seeChanges();
-  }, [section, changesId]);
+    if (showSteps) document.getElementById(stepsId)?.scrollIntoView?.({ block: "start" });
+  }, [showSteps, stepsId]);
+  useEffect(() => { setShowSteps(false); }, [summary, selectedRun]);
+  // A link to changes is an explicit request for that run's file list. Wait
+  // for its record; never substitute the latest run or change the preference.
+  const linkedChanges = section === "changes" && !!run && (!initialRunId || run.run_id === initialRunId);
+  const [allFilesFor, showAllFilesFor] = useState<string>();
+  const files = summary && !linkedChanges && allFilesFor !== run?.run_id ? changedFiles.slice(0, 3) : changedFiles;
+  useEffect(() => {
+    if (linkedChanges) seeChanges();
+  }, [linkedChanges, changesId, initialRunId]);
   useViewingTask(task.task_id);
-  const now = useNow();
   const canWork = useCanWork();
   const uncheckedCommand = useUnconfirmedCommand(c => c.command === "check_helpers" && c.run_id === run?.run_id);
   const checking = task.state === "working" && !!task.checking && run?.run_id === task.current_run;
   const working = checking || !!run && ["admitted", "dispatching", "working", "awaiting_approval", "awaiting_input", "stopping"].includes(run.state);
-  const current = run?.run_id === latest?.run_id;
-  const cutOffChat = carriesOn && cutOff(task, run ?? null);
+  const current = run ? run.run_id === latest?.run_id : !selectedRun;
+  const earlier = !current && !!run;
+  // The task can already have moved on while an old notification is open.
+  // Only a live request from this exact turn may offer an inline decision.
+  const pending = useHost(s => summary && current && working && run && run.run_id === task.current_run && s.grants?.approvals
+    ? pendingApprovals(s, task.task_id).filter(a => a.run_id === run.run_id) : [], shallowEqual);
+  const cut = cutOff(task, run ?? null) && (carriesOn || !task.conversation);
   // The agent ending its turn is not the task ending while Ophio checks it.
   const outcome = current && !checking ? runOutcome(task, run) : null;
   const scheduled = !!run && !working && run.ended_at != null &&
@@ -219,7 +264,6 @@ function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task
   // A "Nothing new" run stays quiet: its failed steps wait in the details.
   const quietSchedule = scheduled && !!run?.outcome?.report?.scheduled?.nothing_new && !savedBranch;
   const recorded = useJustRecorded(run);
-  const timeline = useHost((s) => s.timelines[task.task_id]);
   const artifacts = useHost(
     (s) => Object.values(s.artifacts).filter((a) => a.task_id === task.task_id || a.links?.some((l) => l.task_id === task.task_id)),
     shallowEqual,
@@ -239,15 +283,30 @@ function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task
     shallowEqual,
   );
   const decisions = useHost(s => Object.values(s.approvals).filter(a => a.task_id === task.task_id && a.run_id === run?.run_id && a.state !== "pending"), shallowEqual);
-  const stop = run ? stopReceipt(timeline?.items ?? [], run.run_id) : undefined;
-  const progress = stop && run ? stopProgress(timeline?.items ?? [], run.run_id) : null;
-  const steps = rows((timeline?.items ?? []).filter(item => item.run_id === run?.run_id), run ? [run] : []).filter(row => row.kind === "steps");
-  const observed = observedWork(steps);
-  const unsure = remains(run, stopUnknowns(stop));
+  const { stop, progress, requests, withdrawn, revoked, held, bundle } = useMemo(() => {
+    const items = timeline?.items ?? [];
+    const runId = run?.run_id;
+    const stop = runId ? stopReceipt(items, runId) : undefined;
+    const progress = stop && runId ? stopProgress(items, runId) : null;
+    const requests = receiptRequests(items, runId);
+    const withdrawn = withdrawnByStop(items);
+    const revoked = withdrawnByRevocation(items);
+    const held = requests.filter(r => withdrawn.has(r.seq)).length;
+    const bundle = latestBundle(requests.filter(r => r.item.delivery === "native_delivered"));
+    return { stop, progress, requests, withdrawn, revoked, held, bundle };
+  }, [timeline?.items, run?.run_id]);
+  // Summary still needs the observed edits, even when Steps is folded away.
+  const { steps, observed } = useMemo(() => {
+    const items = (timeline?.items ?? []).filter(item => item.run_id === run?.run_id);
+    const steps = rows(items, run ? [run] : []).filter(row => row.kind === "steps");
+    return { steps, observed: observedWork(steps) };
+  }, [timeline?.items, run]);
+  const allRead = !!timeline?.loaded && !timeline.hasMore;
   const parts: ReceiptParts = {
     changes: changedFiles.length || observed.edits.count,
-    steps: !!timeline,
-    helpers: unsure ? run?.children.filter((c) => c.state === "active" || c.state === "unknown").length ?? 0 : 0,
+    steps: steps.length > 0,
+    helpers: run?.children.filter((c) => c.state === "active" || c.state === "unknown").length ?? 0,
+    read: allRead,
   };
   const summarize = useSummarizable(task, run ?? null);
   // Helpers that ended with the agent, or with the run's processes after a
@@ -261,17 +320,26 @@ function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task
   const [retry, setRetry] = useState(0);
   const [busy, setBusy] = useState(false);
   const [diff, setDiff] = useState<ChangedFile | null>(null);
+  const diffAt = diffs.findIndex((f) => f.path === diff?.path);
   const [brief, setBrief] = useState(false);
   const evidence = useTaskArtifacts(task.task_id, active, retry);
+  const [readingHistory, setReadingHistory] = useState(false);
+  const [readingEarlier, setReadingEarlier] = useState(false);
+  const loadingEarlier = readingHistory || readingEarlier;
   useEffect(() => {
-    if (!active || link.state !== "online") return;
+    if (!active || link.state !== "online") {
+      setReadingHistory(false);
+      return;
+    }
     let alive = true;
     setError(null);
+    setReadingHistory(!!session.state.get().timelines[task.task_id]?.hasMore);
     void (async () => {
       await session.loadTimeline(task.task_id);
       while (alive) {
         const page = session.state.get().timelines[task.task_id];
         if (!page?.hasMore) break;
+        setReadingHistory(true);
         await session.loadTimeline(task.task_id, true);
         if (
           session.state.get().timelines[task.task_id]?.items.length ===
@@ -281,6 +349,8 @@ function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task
       }
     })().catch((e) => {
       if (alive) setError(describeError(e, profile.name));
+    }).finally(() => {
+      if (alive) setReadingHistory(false);
     });
     return () => {
       alive = false;
@@ -295,17 +365,12 @@ function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task
       if (acknowledged.current.has(a.attention_id)) continue;
       acknowledged.current.add(a.attention_id);
       // Not the person's tap: no tap haptic. A refusal shows the notice below.
-      session.command({ command: "acknowledge_attention", attention_id: a.attention_id }, { label: "Mark result reviewed" })
+      markSeen(session, a.attention_id, "Mark result reviewed")
         .catch(() => setAttentionError(true));
     }
   }, [active, link.state, run, completions, session, retry]);
-  const requests = receiptRequests(timeline?.items ?? [], run?.run_id);
-  const withdrawn = withdrawnByStop(timeline?.items ?? []),
-    revoked = withdrawnByRevocation(timeline?.items ?? []);
   const carried = (item: { text: string; carried_plan?: CarriedPlan }) =>
     timeline ? carriedPlan(item.text, sentPlan(item.text, item.carried_plan?.text, runs, timeline)) : null;
-  const held = heldWithdrawn(timeline?.items ?? [], run?.run_id);
-  const bundle = latestBundle(requests.filter(r => r.item.delivery === "native_delivered"));
   const marks = run && bundle ? markEvidence(bundle, run, artifacts) : [];
   const fileRoute = (f: ChangedFile) => root && /\.md$/i.test(f.path) && !/^(?:[\/\\]|[a-z]:)/i.test(f.path) && !f.path.split(/[\/\\]/).includes("..")
     ? { screen: "file" as const, rootId: root.root_id, path: f.path } : null;
@@ -426,11 +491,67 @@ function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task
       setBusy(false);
     }
   };
+  const reconcile = current && task.state === "reconciliation_required" && !cut;
+  const showCard = !reconcile && !recorded && current && !!project && !pending.length && task.state !== "archived" && !!outcome &&
+    (!scheduled || outcome.kind === "waiting" || outcome.kind === "failed" || outcome.kind === "stopped" || outcome.kind === "cut_off" || outcome.kind === "unfinished" || outcome.doubts.length > 0);
+  // A failed run says what stayed unsettled in its verdict, in both views.
+  // Keep separate helper and Stop facts, but don't repeat the same warning.
+  const unknown = showCard && outcome?.kind === "failed" && run?.state === "failed" && !run.human_resolution || !run ? [] : openUnknowns(run);
+  const stopped = stopUnknowns(stop);
+  const unsure = stopped.length > 0 || parts.helpers > 0 || unknown.length > 0 ||
+    (run?.outcome ? run.outcome.still_active.length > 0 : !!run?.ended_at && !reconcile && !cut);
+  const answering = summary && showCard && outcome?.kind === "needs_you";
+  // The computer lost track of this run: the last thing the agent said is
+  // the best word there is on how far it got.
+  const lastSaid = useMemo(() => reconcile && !run?.outcome?.summary
+    ? (timeline?.items ?? []).reduce<string | null>((last, it) => it.run_id === run?.run_id && it.item.kind === "agent_message" && it.item.text.trim() ? it.item.text.trim() : last, null)
+    : null, [reconcile, timeline?.items, run]);
+  const result = summary && !scheduled && run && !working && (run.outcome?.summary
+    ? <SummaryText key={run.run_id} taskId={task.task_id} text={showCard && outcome?.kind === "done" ? afterDone(run.outcome.summary) : run.outcome.summary}
+      questions={showCard && outcome?.kind === "needs_you" ? outcome.items : undefined} />
+    : !reconcile && !cut && <p className="work-muted">{run.failure ? "It left no message." : "It ended without saying what it did."}</p>);
+  // An older, scheduled or still-running turn may have deliverables but no
+  // outcome card. Historical requests are not new instructions to the person.
+  const shown = summary && !showCard && run ? runShown(timeline?.items ?? [], run.run_id).filter(({ shown }) =>
+    !earlier || shown.what === "media" || shown.what === "preview") : [];
+  const moreActions = <div className="work-actions">
+    {project && task.state !== "archived" && (!summary || current) && (
+      <Button icon={MessageSquare} pending={retesting} disabled={!canWork || inDoubt} onClick={() => void retest()}>
+        {hold ? "Retest in Next up" : "Retest"}
+      </Button>
+    )}
+    <Button onClick={() => ui.push({ screen: "reusable", taskId: task.task_id })}>Make reusable…</Button>
+    <RepeatScheduleAction task={task} />
+    <Button onClick={() => setBrief(true)}>Hand off to a new task…</Button>
+  </div>;
+  const fileList = <Section title="Changed files" id={changesId}>
+    {files.length ? <div className="group">
+      {files.map((f) => (
+        <ListRow
+          key={f.path}
+          icon={FileDiff}
+          title={<span className="mono">{f.path}</span>}
+          subtitle={<>{!summary && <>{f.change} · +{f.added ?? "?"} / −{f.removed ?? "?"}<br />
+            {f.provenance === "native" ? "Observed from the agent’s tools" : "The computer didn’t record how this file change was identified"}<br /></>}
+            {f.diff ? "See what changed" : fileRoute(f) ? "Open the current file" : "What changed inside it wasn’t recorded"}</>}
+          chevron={!!f.diff || !!fileRoute(f)}
+          onClick={f.diff ? () => setDiff(f) : fileRoute(f) ? () => { const route = fileRoute(f); if (route) ui.push(route); } : undefined}
+        />
+      ))}
+    </div> : observed.edits.count ? <ObservedEdits edits={observed.edits} />
+      : <p className="work-muted">No changed files reported.</p>}
+    {files.length < changedFiles.length && <Button size="sm" onClick={() => showAllFilesFor(run?.run_id)}>Show all {changedFiles.length} files</Button>}
+  </Section>;
+  const showHeadline = !scheduled && (!summary || (!showCard || !!plan) && !pending.length && (!selectedRun || !!run));
+  const headline = checking ? taskBadge(task).label : receiptHeadline(task, run);
+  const checkStatus = <>
+    <OphioCheckResults jobs={checkJobs} summary={summary} progressShown={checking && showHeadline ? task.checking : undefined} />
+    {checkEvidence.error && <Notice tone="stop" action={<Button onClick={checkEvidence.refresh}>Reload check results</Button>}>{checkEvidence.error}</Notice>}
+    {checking && checkEvidence.reading && !checkEvidence.data && <p role="status">Loading check results…</p>}
+  </>;
   const checksSection = (
     <Section title="Checks">
-      <OphioCheckResults jobs={checkJobs} />
-      {checkEvidence.error && <Notice tone="stop" action={<Button onClick={checkEvidence.refresh}>Reload check results</Button>}>{checkEvidence.error}</Notice>}
-      {checking && checkEvidence.reading && !checkEvidence.data && <p role="status">Loading check results…</p>}
+      {checkStatus}
       {checkJobs.length > 0 && <h3>Agent-run commands</h3>}
       {run && verificationLine(run) && <p className="work-caption">{verificationLine(run)}</p>}
       {run?.outcome?.checks.length ? (
@@ -440,21 +561,8 @@ function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task
             className={`work-check-result work-card ${c.provenance === "observed" ? "is-observed" : ""}`}
           >
             <div className="work-check-title">
-              {c.status === "passed" ? (
-                <CircleCheck aria-hidden />
-              ) : c.status === "failed" ? (
-                <CircleX aria-hidden />
-              ) : c.status === "not_run" ? (
-                <Minus aria-hidden />
-              ) : (
-                <CircleHelp aria-hidden />
-              )}
-              <h3>{c.name}</h3>
-              <Pill>
-                {c.status === "not_run"
-                  ? "Not run"
-                  : c.status.charAt(0).toUpperCase() + c.status.slice(1)}
-              </Pill>
+              <CheckMark status={c.status} />
+              <h3>{checkTitle(c)}</h3>
             </div>
             {c.command && <code className="work-command">{c.command}</code>}
             <p className="work-caption">
@@ -480,44 +588,56 @@ function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task
     <Screen
       title={scheduled ? "Scheduled run" : "Task receipt"}
       bodyHeading
-      className="work-screen"
+      toolbar={<>
+        <SummaryToggle task={task} />
+        {/* A notification can pin this run. Follow Live's next turn once it starts. */}
+        {!scheduled && current && <Live task={task} onStart={() => selectRun(null)} />}
+        <RecordVideo variant="icon" projectId={task.project_id} taskId={task.task_id} />
+      </>}
+      className={summary ? "work-screen receipt-summary" : "work-screen"}
       stepBack={writing ? () => setWriting(false) : null}
       footer={
         scheduled ? (project && run && scheduledChat && task.state !== "archived" ? <div className="talk-foot">
           <Composer project={project} task={task} run={run} harness={harness ?? null} agent={null}
             scheduledSummary={{ taskId: task.task_id, runId: run.run_id }} />
-        </div> : null) : project && task.state !== "archived" ? (
-          writing ? <div className="talk-foot">
+        </div> : null) : project && task.state !== "archived" && !pending.length && (!summary || !selectedRun || !!run) ? (
+          writing || answering ? <div className="talk-foot">
             <Composer project={project} task={task} run={latest ?? null} harness={taskHarness ?? null} agent={null} onSent={followInTalk} />
           </div> : <div className="receipt-continue">
-            <Button block icon={MessageSquare} onClick={write}>{drafted ? "Continue your draft" : "Continue this task"}</Button>
+            <Button block icon={MessageSquare} onClick={write}>{summary && earlier ? "Continue the latest run" : drafted ? "Continue your draft" : cut ? "Write a message" : "Continue this task"}</Button>
           </div>
         ) : undefined
       }
     >
       <div className="work-stack">
         <ConnectionNote />
-        {working && outcome?.kind !== "waiting" && <Notice>{checking ? "Ophio is checking the agent’s work. Stop still stops this task." : "This run is still working. You can review its result when it ends."}</Notice>}
+        {working && !pending.length && outcome?.kind !== "waiting" && <Notice>{checking ? "Ophio is checking the agent’s work. Stop still stops this task." : "This run is still working. You can review its result when it ends."}</Notice>}
+        {summary && earlier && <p className="work-caption">Earlier run</p>}
         {scheduled && run ? <>
           <ScheduledRunSummary run={run} task={task} taskTitle={receiptTitle(task.title, timeline?.items ?? [])}
-            status={receiptHeadline(task, run)} outcome={runOutcome(task, run)} />
-          {!quietSchedule && run.outcome?.struggle && <RunStruggle key={run.run_id} struggle={run.outcome.struggle} />}
+            status={receiptHeadline(task, run)} outcome={runOutcome(task, run)} brief={summary} />
+          {!summary && !quietSchedule && run.outcome?.struggle && <RunStruggle key={run.run_id} struggle={run.outcome.struggle} />}
         </> : <header className="work-receipt-head">
-          <h1>{receiptTitle(task.title, timeline?.items ?? [])}</h1>
-          <p className="work-receipt-state">{checking ? taskBadge(task).label : receiptHeadline(task, run)}</p>
-          <FromChatLink task={task} className="work-receipt-from" />
+          <div className="work-receipt-title">
+            <h1>{receiptTitle(task.title, timeline?.items ?? [])}</h1>
+            {showHeadline &&
+              <p className="work-receipt-state"><StatusBadge label={headline} /></p>}
+          </div>
+          <FromChatLink task={task} className="work-receipt-from" short={summary} />
           {task.report && <ReportLine task={task} />}
-          {run && followUpLine(run) && <p className="work-caption">{followUpLine(run)}</p>}
+          {(!summary || !showCard) && run && followUpLine(run) && <p className="work-caption">{followUpLine(run)}</p>}
           {run?.carried_on && <p className="work-caption">Cut off, then carried on {run.carried_on.by.kind === "device" && run.carried_on.by.device_id === profile.deviceId ? "by you" : "by a person"} in the next reply · {new Date(run.carried_on.at).toLocaleString([], { dateStyle: "short", timeStyle: "short" })} · its result isn’t known</p>}
-          {current && cutOffChat && <p className="work-caption">The agent and what it started have stopped, so your next message carries on from there.</p>}
+          {current && cut && task.conversation && <p className="work-caption">The agent and what it started have stopped, so your next message carries on from there.</p>}
           {run?.human_resolution && <p className="work-caption">Marked {run.human_resolution.resolution === "mark_failed" ? "failed" : "completed"} {run.human_resolution.by.kind === "device" && run.human_resolution.by.device_id === profile.deviceId ? "by you" : "by a person"} · {new Date(run.human_resolution.at).toLocaleString([], { dateStyle: "short", timeStyle: "short" })} · not verified by the computer</p>}
-          {!working && run?.ended_at != null && run.outcome?.struggle && <RunStruggle key={run.run_id} struggle={run.outcome.struggle} />}
+          {!summary && !working && run?.ended_at != null && run.outcome?.struggle && <RunStruggle key={run.run_id} struggle={run.outcome.struggle} />}
         </header>}
+        {pending.map(approval => <InlineApprovalDecision key={`${approval.approval_id}/${approval.requested_at}`}
+          approval={approval} agent={harness?.display_name ?? "The agent"} />)}
         {/* Ordinary receipts can show a local save even if the agent left no structured summary. */}
         {!scheduled && savedBranch &&
           <SavedScheduledBranch saved={savedBranch} local={task.github?.scheduled?.local} />}
-        {current && task.state === "reconciliation_required" && !cutOffChat ? <>
-          <ReconcileNote task={task} parts={parts} onSee={see} />
+        {reconcile ? <>
+          {run && <ReconcileNote task={task} run={run} parts={parts} said={lastSaid} onSee={see} onAsked={followInTalk} />}
           <div className="work-review">
             <ReconcileButtons task={task} />
           </div>
@@ -527,19 +647,26 @@ function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task
               Marked {recorded.resolution === "mark_failed" ? "failed" : "completed"}. The computer hasn’t verified it.
             </p>
           </div>
-        ) : current && outcome && run && project && task.state !== "archived" &&
-          (!scheduled || outcome.kind === "waiting" || outcome.kind === "failed" || outcome.kind === "stopped" || outcome.kind === "unfinished" || outcome.doubts.length > 0) && (
-          <OutcomeCard task={task} run={run} project={project} outcome={outcome} plan={plan} onSeeChanges={seeChanges}
-            writing={writing} onWrite={write} onSent={followInTalk} onFollow={followInTalk}
+        ) : showCard && outcome && run && project && (
+          <OutcomeCard task={task} run={run} project={project} outcome={outcome} plan={plan} onSeeChanges={diffs.length ? () => setDiff(diffs[0]!) : summary ? null : seeChanges}
+            summary={summary} receiptResult={result} moreActions={(summary || outcome.kind === "cut_off") && <>
+              {/* Looked over and found done, or not worth going on with, it needn't be continued to be settled. */}
+              {outcome.kind === "cut_off" && <div className="work-actions"><ReconcileButtons task={task} /></div>}
+              {summary && moreActions}
+            </>}
+            writing={writing || answering} onWrite={write} onSent={followInTalk} onFollow={followInTalk}
             onCorrect={() => void correct(marks.find((m) => m.status === "Not verified") ?? marks[0])} />
         )}
+        {!showCard && result}
+        <SummaryShown items={shown} run={run ?? undefined} taskId={task.task_id} />
+        {summary && checkStatus}
+        {summary && (files.length > 0 || linkedChanges || (reconcile && observed.edits.count > 0)) && fileList}
         {run?.helpers_checked && <p className="work-caption">Helpers checked {run.helpers_checked.by.kind === "device" && run.helpers_checked.by.device_id === profile.deviceId ? "by you" : "by a person"} · {new Date(run.helpers_checked.at).toLocaleString([], { dateStyle: "short", timeStyle: "short" })} · not verified by the computer</p>}
         {run?.ended_at && !run.helpers_checked && !run.human_resolution && run.children.some(c => c.state === "unknown") && <Notice tone="unknown" title="Check the helpers">
           <p>{run.children.filter(c => c.state === "unknown").map(c => c.label).join(" · ")}</p>
           <p>
-            The run ended before the computer heard how {run.children.filter(c => c.state === "unknown").length === 1 ? "this helper" : "these helpers"} finished.
-            What it last saw is under Still running / unknown below{summarize ? ", and Summarize asks this task’s agent what they did" : ""}.
-            Recording your check clears the helper alerts; it does not verify their results.
+            The work ended before the computer heard how {run.children.filter(c => c.state === "unknown").length === 1 ? "this helper" : "these helpers"} finished.
+            {summarize ? " Summarize asks the agent what they did." : ""} Tap Helpers checked once you’ve looked, and the alert goes away.
           </p>
           <div className="work-actions">
             {current && summarize && <SummarizeButton task={task} onSent={followInTalk} />}
@@ -556,12 +683,12 @@ function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task
           run.outcome?.report?.new_work.some((item) => !item.all_issues) && <Section title="Suggested follow-ups">
           <WorkCard chat={task} run={run} project={project} scheduled />
         </Section>}
-        {(runs.length > 1 || (selectedRun && !fromSchedule)) && <RunPicker task={task} runs={runs} latest={latest} selectedId={selectedRun} onChange={id => { selectRun(id); setDiff(null); }} />}
+        {(runs.length > 1 || (selectedRun && (!fromSchedule || !run))) && <RunPicker task={task} runs={runs} latest={latest} selectedId={selectedRun} compact={summary} onChange={id => { selectRun(id); setDiff(null); }} />}
         {selectedRun && !run && (readingRun ? <p role="status" className="work-muted">Reading this run…</p>
-          : link.state === "online" && <Notice tone="unknown">This run isn’t in the computer’s available records.</Notice>)}
+          : <Notice tone="unknown">{link.state === "online" ? "This run isn’t in the computer’s available records." : "Connect to load this run."}</Notice>)}
         {attentionError && <Notice tone="unknown" action={<Button onClick={() => { acknowledged.current.clear(); setAttentionError(false); setRetry(n => n + 1); }}>Try clearing updates again</Button>}>Completion updates haven’t been cleared on the computer.</Notice>}
-        <ReceiptDetails condensed={scheduled} detailsRef={details} initialOpen={section === "changes"}>
-        {quietSchedule && run?.outcome?.struggle && <RunStruggle key={run.run_id} struggle={run.outcome.struggle} />}
+        <ReceiptDetails condensed={scheduled && !summary} detailsRef={details} initialOpen={section === "changes"}>
+        {!summary && quietSchedule && run?.outcome?.struggle && <RunStruggle key={run.run_id} struggle={run.outcome.struggle} />}
         {evidence.missingGrants.length > 0 && <NotAllowed
           what="load task pictures and files"
           permission={evidence.missingGrants.join(" ")}
@@ -581,15 +708,15 @@ function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task
         )}
         {task.state === "archived" && <Section title="Saved request">
           <p className="work-muted">Archived on the computer. The request and its attachments are kept.</p>
-          {(timeline?.items ?? []).filter(i => i.item.kind === "user_message").map(i => i.item.kind === "user_message" && <div className="work-card work-stack" key={i.seq}>
+          {!summary && (timeline?.items ?? []).filter(i => i.item.kind === "user_message").map(i => i.item.kind === "user_message" && <div className="work-card work-stack" key={i.seq}>
             {i.item.text && <RequestText text={i.item.text} carried={carried(i.item)} taskId={task.task_id} />}
             {i.item.bundle && <p>{bundleSummary(i.item.bundle)}</p>}
           </div>)}
           <Button onClick={() => ui.openTask(task.project_id, task.task_id)}>Open conversation and attachments</Button>
         </Section>}
-        {checkJobs.length > 0 && checksSection}
-        {checkEvidence.data && <SuggestedChecksCard projectId={task.project_id} drafts={checkEvidence.data.drafts} onChanged={checkEvidence.refresh} />}
-        {(!scheduled || !!run?.outcome?.report?.scheduled && !!run?.outcome?.summary && !run.outcome.report.scheduled.nothing_new) && <Section title="Result">
+        {!summary && checkJobs.length > 0 && checksSection}
+        {checkEvidence.data && current && <SuggestedChecksCard projectId={task.project_id} drafts={checkEvidence.data.drafts} onChanged={checkEvidence.refresh} />}
+        {!summary && (!scheduled || !!run?.outcome?.report?.scheduled && !!run?.outcome?.summary && !run.outcome.report.scheduled.nothing_new) && <Section title="Result">
           <div className="work-card work-stack">
             <p className="work-caption">Reported by the agent</p>
             {run?.outcome?.summary ? (
@@ -611,13 +738,28 @@ function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task
         {stop && (
           <Section title="Stop receipt">
             <Notice className="agent-stop-summary" title={stop.summary}>
-              {progress && <StopProgressLines progress={progress} />}
+              {!summary && progress && <StopProgressLines progress={progress} />}
               <StopFacts facts={held ? [...stop.facts, heldWithdrawnFact(held)] : stop.facts} />
             </Notice>
           </Section>
         )}
+        {/* Short receipts keep recovery for undelivered messages, and actual
+            returned pictures. An input screenshot is not a result. */}
+        {summary && run && requests.map(request => {
+          const { bundle, delivery } = request.item;
+          if (delivery === "native_delivered") return bundle && markEvidence(bundle, run, artifacts)
+            .filter(m => m.after).map(m => <MarkResult key={`${request.seq}:${m.mark.mark_id}`} summary
+              evidence={m} received onCorrect={() => void correct(m)} busy={busy} />);
+          return <div key={request.seq} className="work-stack receipt-request">
+            <p role="status">{withdrawn.has(request.seq) ? "Withdrawn by Stop · not sent" : revoked.has(request.seq) ? "Withdrawn when its chat lost access · not sent" : requestDelivery(delivery, run)}</p>
+            {request.item.text && <details className="work-details"><summary>Show message</summary>
+              <RequestText text={request.item.text} carried={carried(request.item)} taskId={task.task_id} />
+            </details>}
+            {["failed", "cancelled", "unknown"].includes(delivery) && !revoked.has(request.seq) && <PutBack task={task} request={request} noteClassName="work-caption" />}
+          </div>;
+        })}
         {/* Left out when there is nothing of yours in it and nothing more to load. */}
-        {(!timeline?.loaded || requests.length > 0 || timeline.hasMore) && <Section title="Your messages in this run">
+        {!summary && (!timeline?.loaded || requests.length > 0 || timeline.hasMore) && <Section title="Your messages in this run">
           {!timeline?.loaded ? (
             <Notice>
               {link.state === "online"
@@ -637,32 +779,38 @@ function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task
                 <li key={step.index}>{step.source_key}: {step.text}</li>)}</ol>}
               {run && markEvidence(request.item.bundle, run, artifacts).map(m => <MarkResult key={m.mark.mark_id}
                 evidence={m} received={request.item.delivery === "native_delivered"} onCorrect={() => void correct(m)} busy={busy} />)}
-              {request.item.bundle.sources.filter(s => !request.item.bundle!.marks.some(m => m.source_key === s.key))
-                .map(s => <ReceiptSource key={s.key} source={s} />)}
+              <PictureGroup order={request.item.bundle.sources.map(s => s.key)}>
+                {request.item.bundle.sources.filter(s => !request.item.bundle!.marks.some(m => m.source_key === s.key))
+                  .map(s => <ReceiptSource key={s.key} source={s} />)}
+              </PictureGroup>
             </>}
           </div>) : (
             <p className="work-muted">No message from you in the loaded history.</p>
           )}
           {timeline?.hasMore && (
-            <Button
+            <Button pending={loadingEarlier} disabled={link.state !== "online"}
               onClick={async () => {
+                setReadingEarlier(true);
+                setError(null);
                 try {
                   await session.loadTimeline(task.task_id, true);
                 } catch (e) {
                   setError(describeError(e, profile.name));
+                } finally {
+                  setReadingEarlier(false);
                 }
               }}
             >
-              Load earlier messages
+              {loadingEarlier ? "Loading earlier messages…" : "Load earlier messages"}
             </Button>
           )}
         </Section>}
-        {timeline && <Section title="Steps" id={stepsId}>
+        {(!summary || showSteps) && timeline && <Section title="Steps" id={stepsId}>
           {steps.length ? steps.map(row => <Steps key={row.key} taskId={task.task_id} steps={row.steps} ended={row.ended} stopped={row.stopped} />)
             : <p className="work-muted">{!timeline.loaded ? (link.state === "online" ? "Loading the steps…" : "Connect to load the steps.")
               : timeline.hasMore ? "No steps in the loaded history." : "No steps reported."}</p>}
         </Section>}
-        {decisions.length > 0 && <Section title="Approval decisions">
+        {!summary && decisions.length > 0 && <Section title="Approval decisions">
           {decisions.map(approval => {
             const decision = settledText(approval, profile.deviceId);
             return <div className="work-card work-stack" key={approval.approval_id}>
@@ -672,31 +820,19 @@ function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task
             </div>;
           })}
         </Section>}
-        <Section title="Changed files" id={changesId}>
-          {changedFiles.length ? <div className="group">
-            {changedFiles.map((f) => (
-              <ListRow
-                key={f.path}
-                icon={FileDiff}
-                title={<span className="mono">{f.path}</span>}
-                subtitle={<>{f.change} · +{f.added ?? "?"} / −{f.removed ?? "?"}<br />
-                  {f.provenance === "native" ? "Observed from the agent’s tools" : "The computer didn’t record how this file change was identified"}<br />
-                  {f.diff ? "Open the recorded diff" : fileRoute(f) ? "Open the current file" : "No diff was recorded by the agent."}</>}
-                chevron={!!f.diff || !!fileRoute(f)}
-                onClick={f.diff ? () => setDiff(f) : fileRoute(f) ? () => { const route = fileRoute(f); if (route) ui.push(route); } : undefined}
-              />
-            ))}
-          </div> : observed.edits.count ? <ObservedEdits edits={observed.edits} />
-            : <p className="work-muted">No changed files reported.</p>}
-        </Section>
-        <RequestedChecks requests={task.mission?.completion_checks ?? []} checks={run?.outcome?.checks ?? []} />
-        {checkJobs.length === 0 && checksSection}
-        {unsure && <Section title="Still running / unknown" id={helpersId}>
-          <Remaining run={run} stopped={stopUnknowns(stop)} />
+        {!summary && fileList}
+        {!summary && <RequestedChecks requests={task.mission?.completion_checks ?? []} checks={run?.outcome?.checks ?? []} />}
+        {!summary && checkJobs.length === 0 && checksSection}
+        {unsure && <Section title="May not be finished" id={helpersId}>
+          <Remaining run={run} stopped={stopped} unknown={unknown} />
         </Section>}
-        {run && <details className="work-details">
+        {!summary && run && <details className="work-details">
           <summary>{scheduled ? "Agent details" : "Run details"}</summary>
           <dl className="work-facts">
+            {recordGaps(run).length > 0 && <div>
+              <dt>Missing from the record</dt>
+              <dd>{recordGaps(run).join(" ")}</dd>
+            </div>}
             <div>
               <dt>Requested</dt>
               <dd>
@@ -718,7 +854,7 @@ function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task
             <div>
               <dt>Elapsed time</dt>
               <dd>
-                {runDuration(run, timeline?.items ?? [], now)}
+                {recordedDuration(run, timeline?.items ?? []) ?? <RunningTime admittedAt={run.admitted_at} />}
               </dd>
             </div>
             {run.outcome?.usage && <div>
@@ -728,19 +864,9 @@ function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task
           </dl>
           {ended.map(group => <p key={group.reason} className="work-caption">{group.labels.map(([label, n]) => n > 1 ? `${label} ×${n}` : label).join(", ")} · {group.reason} · Observed on the computer</p>)}
         </details>}
-        <Section title="Continue from this result">
-          <div className="work-actions">
-            {project && task.state !== "archived" && (
-              <Button icon={MessageSquare} pending={retesting} disabled={!canWork || inDoubt} onClick={() => void retest()}>
-                {hold ? "Retest in Next up" : "Retest"}
-              </Button>
-            )}
-            <Button onClick={() => ui.push({ screen: "reusable", taskId: task.task_id })}>Make reusable…</Button>
-            <RepeatScheduleAction task={task} />
-            <Button onClick={() => setBrief(true)}>Portable brief…</Button>
-          </div>
-          {retestError && <Notice tone="stop">{retestError}</Notice>}
-        </Section>
+        {!summary ? <Section title="Continue from this result">{moreActions}</Section>
+          : !showCard && (run || !selectedRun) && <SecondaryActions fold>{moreActions}</SecondaryActions>}
+        {retestError && <Notice tone="stop">{retestError}</Notice>}
         </ReceiptDetails>
         <CommandFeedback
           match={(c) =>
@@ -754,11 +880,16 @@ function TaskReceipt({ task, initialRunId, fromSchedule, section }: { task: Task
           size="tall"
           open={diff !== null}
           onClose={() => setDiff(null)}
-          title="Agent-reported diff"
+          title="What changed"
           subtitle={diff?.path}
         >
           <div className="work-stack">
-            <p className="work-muted">Recorded from the agent’s file tool. The file may have changed since this run.</p>
+            {diffs.length > 1 && diffAt >= 0 && <div className="work-actions work-diff-nav">
+              <span className="work-caption" role="status">File {diffAt + 1} of {diffs.length}</span>
+              <Button size="sm" icon={ChevronLeft} aria-label="Previous file" disabled={diffAt === 0} onClick={() => setDiff(diffs[diffAt - 1]!)}>Previous</Button>
+              <Button size="sm" trailingIcon={ChevronRight} aria-label="Next file" disabled={diffAt === diffs.length - 1} onClick={() => setDiff(diffs[diffAt + 1]!)}>Next</Button>
+            </div>}
+            <p className="work-muted">What the agent changed in this run. The file may have changed again since.</p>
             {diff?.diff?.truncated && <Notice>Only the beginning of this diff was retained.</Notice>}
             {diff?.diff && <UnifiedDiff text={diff.diff.text} label="Recorded file changes" />}
           </div>
@@ -794,56 +925,53 @@ function ObservedEdits({ edits }: { edits: ObservedWork["edits"] }) {
 }
 function ObservedCommands({ commands }: { commands: ObservedWork["commands"] }) {
   const failed = commands.filter(c => c.status === "failed" && !c.notRun).length;
-  const notRun = (["denied", "stopped"] as const).map(why => [why, commands.filter(c => c.notRun === why).length] as const);
+  const ran = commands.filter(c => !c.notRun).length;
+  const notRun = (["denied", "stopped"] as const).flatMap(why => {
+    const n = commands.filter(c => c.notRun === why).length;
+    return n ? `${n} ${NOT_RUN[why].counted}` : [];
+  }).join(", ");
   return (
     <div className="work-observed">
       <p className="work-muted">
-        The agent hasn’t reported checks. Steps show {commands.length} {commands.length === 1 ? "command" : "commands"}
+        The agent didn’t say how it checked this work. It ran {ran || "no"} {ran === 1 ? "command" : "commands"}
         {failed > 0 && `, ${failed} failed`}
-        {notRun.map(([why, n]) => n > 0 && `, ${n} ${NOT_RUN[why].counted}`)}:
+        {notRun && `; ${notRun}`}:
       </p>
       <ul role="list">
         {commands.map(c => (
           <li key={c.key} className="work-observed__command">
-            {c.notRun ? <CircleSlash aria-hidden /> : c.status === "succeeded" ? <CircleCheck aria-hidden /> : c.status === "failed" ? <CircleX className="work-observed__failed" aria-hidden /> : <CircleHelp aria-hidden />}
+            {c.notRun ? <CircleSlash aria-hidden /> : <StatusMark kind={COMMAND_KIND[c.status]} label={COMMAND_STATUS[c.status]} />}
             <code className="work-command">{c.text}</code>
-            <span className="work-caption">{c.notRun ? NOT_RUN[c.notRun].label : COMMAND_STATUS[c.status]}</span>
+            {c.notRun && <span className="work-caption">{NOT_RUN[c.notRun].label}</span>}
           </li>
         ))}
       </ul>
     </div>
   );
 }
+const COMMAND_KIND = { running: "working", succeeded: "done", failed: "failed", unknown: "unknown" } as const;
 const COMMAND_STATUS: Record<ActivityStatus, string> = {
   running: "Running",
   succeeded: "Succeeded",
   failed: "Failed",
   unknown: "Result unknown",
 };
-/** Whether anything is left running or unconfirmed, or an ended run's
- * outcome is missing; a receipt with nothing to say leaves the section out. */
-function remains(run: Run | undefined, stopped: ReceiptFact[]): boolean {
-  if (stopped.length || run?.children.some((c) => c.state === "active" || c.state === "unknown")) return true;
-  if (!run?.outcome) return !!run?.ended_at;
-  return run.outcome.still_active.length > 0 || run.outcome.unknowns.length > 0;
-}
-function Remaining({ run, stopped }: { run: Run | undefined; stopped: ReceiptFact[] }) {
+function Remaining({ run, stopped, unknown }: { run: Run | undefined; stopped: ReceiptFact[]; unknown: string[] }) {
   const children =
     run?.children.filter(
       (c) => c.state === "active" || c.state === "unknown",
     ) ?? [];
   const active = run?.outcome?.still_active ?? [];
-  const unknown = run?.outcome?.unknowns ?? [];
   // A helper already listed from the run keeps one row; Stop adds what only it knows.
   const fromStop = stopped.filter((f) => !children.some((c) => f.label === `Child: ${c.label}`));
   return (
     <>
-      {(run?.human_resolution || run?.helpers_checked) && children.length > 0 && <p className="work-caption">These are the helper facts the computer last reported. Your decision covers this run and its helper unknowns; their results remain unverified.</p>}
+      {(run?.human_resolution || run?.helpers_checked) && children.length > 0 && <p className="work-caption">This is the last the computer saw of its helpers. What you marked covers them too; the computer hasn’t checked their work.</p>}
       {children.map((c) => (
         <Notice
           key={c.child_id}
           tone="unknown"
-          title={`${c.label} · ${c.state === "active" ? "Still running" : "State unknown"}`}
+          title={`${c.label} · ${c.state === "active" ? "Still running" : "Didn’t say how it ended"}`}
         >
           {run && childProvenance(c, run)} ·{" "}
           <Age at={c.started_at} suffix=" ago" />
@@ -851,7 +979,7 @@ function Remaining({ run, stopped }: { run: Run | undefined; stopped: ReceiptFac
         </Notice>
       ))}
       {active.map((s, i) => (
-        <Notice key={`a${i}`} tone="unknown" title="Still active">
+        <Notice key={`a${i}`} tone="unknown" title="Still running">
           {s}
         </Notice>
       ))}
@@ -862,15 +990,15 @@ function Remaining({ run, stopped }: { run: Run | undefined; stopped: ReceiptFac
       ))}
       {fromStop.map((f, i) => (
         <Notice key={`s${i}`} tone="unknown" title={`${f.label.replace(/^Child: /, "")} · ${stopFactWord(f)}`}>
-          <p className="work-caption">From the Stop receipt</p>
+          <p className="work-caption">From when you stopped it</p>
           {f.detail && <p>{f.detail}</p>}
         </Notice>
       ))}
       {!children.length && !active.length && !unknown.length && !fromStop.length && (
         <p className="work-muted">
           {run?.outcome
-            ? "No remaining work or unknowns reported in this result."
-            : "The computer hasn’t provided a complete outcome."}
+            ? "Nothing it knows of is still running."
+            : "The computer didn’t hear how it ended."}
         </p>
       )}
     </>
@@ -889,7 +1017,9 @@ function MarkResult({
   onCorrect,
   busy,
   received,
+  summary,
 }: {
+  summary?: boolean;
   received: boolean;
   evidence: MarkEvidence;
   onCorrect: () => void;
@@ -919,16 +1049,16 @@ function MarkResult({
           {status}
         </Pill>
       </div>
-      {e.comments.map((c) => (
+      {!summary && e.comments.map((c) => (
         <p className="work-original" key={c.comment_id}>
           {c.text}
         </p>
       ))}
-      {!e.comments.length && (
+      {!summary && !e.comments.length && (
         <p className="work-muted">No comment attached to this mark.</p>
       )}
-      <p className="work-caption">{e.reason}</p>
-      {e.before && (
+      {(!summary || e.status !== "Evidence found") && <p className="work-caption">{e.reason}</p>}
+      {!summary && e.before && (
         <p className="work-caption">
           {previewCaptureWords(e.before.origin) ?? `Original ${e.before.key}`} · {e.before.width} × {e.before.height} ·{" "}
           <Age at={e.before.captured_at} suffix=" ago" />
@@ -950,6 +1080,9 @@ function MarkResult({
       ) : picture.picture ? (
         <PictureView
           picture={picture.picture}
+          pages={before.picture && after.picture ? {
+            index: side === "before" ? 0 : 1, count: 2, onSelect: i => setSide(i === 0 ? "before" : "after"),
+          } : undefined}
           label={`${side === "before" ? "Original" : "Returned"} picture for mark ${e.mark.label}`}
         />
       ) : picture.error ? (
@@ -960,7 +1093,7 @@ function MarkResult({
           {picture.error}
         </Notice>
       ) : (
-        <div className="work-picture-empty">Loading picture…</div>
+        <div className="work-picture-empty">{picture.waiting ?? "Loading picture…"}</div>
       )}
       {different && (
         <Notice>
@@ -980,10 +1113,13 @@ function MarkResult({
     </article>
   );
 }
-function PictureView({ picture, label }: { picture: Picture; label: string }) {
+function PictureView({ picture, label, pictureKey, pages }: { picture: Picture; label: string; pictureKey?: string; pages?: PicturePages }) {
   return (
     <figure className="work-picture">
-      <PicturePreview src={picture.url} alt={label} imageClassName="work-picture__image" />
+      <PicturePreview pictureKey={pictureKey} pages={pages} src={picture.url} alt={label} imageClassName="work-picture__image" action={<>
+        <MediaDownload key={picture.url} name={label} type={picture.blob.type} read={() => picture.blob} />
+        <RecordVideo variant="icon" />
+      </>} />
       <figcaption>
         {picture.width} × {picture.height}
       </figcaption>
@@ -1000,9 +1136,9 @@ function StopProgressLines({ progress: { said, finished, failed, last } }: { pro
   </div>;
 }
 
-function requestDelivery(state: DeliveryState, run?: Run): string {
+function requestDelivery(state: DeliveryState, run?: Run): ReactNode {
   switch (state) {
-    case "native_delivered": return "Delivered to the agent";
+    case "native_delivered": return <StatusMark kind="delivered" label="Delivered to the agent" />;
     case "failed": return run?.state === "interrupted" ? "Not delivered · task stopped" : "Not delivered · delivery failed";
     case "cancelled": return "Not delivered · cancelled";
     case "queued_for_boundary": return "Waiting to send · held until the turn ends";
@@ -1011,11 +1147,11 @@ function requestDelivery(state: DeliveryState, run?: Run): string {
   }
 }
 function ReceiptSource({ source }: { source: AnnotationSource }) {
-  const { picture, error, retry } = usePicture(source.artifact_id, source.sha256);
+  const { picture, error, waiting, retry } = usePicture(source.artifact_id, source.sha256);
   return <div className="work-stack">
     <p className="work-caption">{previewCaptureWords(source.origin) ?? `Original ${source.key} · ${new Date(source.captured_at).toLocaleString()}`}</p>
-    {picture ? <PictureView picture={picture} label={`Original picture ${source.key}`} />
+    {picture ? <PictureView pictureKey={source.key} picture={picture} label={`Original picture ${source.key}`} />
       : error ? <Notice action={<Button onClick={retry}>Load picture again</Button>}>{error}</Notice>
-      : <p className="work-caption">Loading picture…</p>}
+      : <p className="work-caption">{waiting ?? "Loading picture…"}</p>}
   </div>;
 }

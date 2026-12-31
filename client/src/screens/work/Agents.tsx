@@ -3,6 +3,7 @@ import { taskActivity, taskStatus } from "./taskActivity";
 import { Bot } from "lucide-react";
 import { shallowEqual, useHost, useUi, useLink } from "../../app/context";
 import { ExternalMarkdown } from "../../app/Markdown";
+import { StatusBadge, StatusMark } from "../../design/StatusMark";
 import { Age } from "../../design/Age";
 import { Empty, Section } from "../../design/ListRow";
 import { CapabilityNote, Notice } from "../../design/Notice";
@@ -20,13 +21,15 @@ import {
 } from "./logic";
 import {
   AttentionList,
-  listedAttention,
   ConnectionNote,
   TaskPermissionNote,
   useOpenTask,
 } from "./shared";
+import { needsCount, needsYouIn, useNeeds } from "./needsYou";
+import { QuestionsForYou } from "./QuestionsForYou";
 import { StopTask } from "../control/StopTask";
 import { AgentChildren, liveChild } from "./AgentChildren";
+import { HelpersMark } from "./HelpersMark";
 import { OutsideAgents } from "./OutsideAgents";
 import { ReadinessCheck } from "./ReadinessCheck";
 import "./work.css";
@@ -52,24 +55,25 @@ export default function Agents(_: RouteProps<"agents">) {
         : [],
     shallowEqual,
   );
-  const attentionCount = useHost(s => projectId ? listedAttention(s, projectId).length : 0);
+  const attentionCount = useNeeds(s => projectId ? needsCount(needsYouIn(s, projectId)) : 0);
   const finished = recent.filter(t => !tasks.some(active => active.task_id === t.task_id));
   return (
     <Screen title="Live agents" className="work-screen agents-screen">
       <ConnectionNote />
       <TaskPermissionNote />
-      <Section title="Running and unresolved" action={attentionCount > 0 && <a className="agents-needs-link" href="#agents-needs">Needs you · {attentionCount}</a>}>
+      <Section title="Running or needs checking" action={attentionCount > 0 && <a className="agents-needs-link" href="#agents-needs">Needs you · {attentionCount}</a>}>
         {tasks.length ? (
           tasks.map((t) => <AgentTask key={t.task_id} task={t} />)
         ) : (
           <Empty icon={Bot} title="No active agents">
-            New tasks start from an explicit review, from New task in Tasks.
+            Choose New task in Tasks to review and start one.
           </Empty>
         )}
       </Section>
       {projectId && attentionCount > 0 && (
         <Section title={`Needs you · ${attentionCount}`} id="agents-needs" className="agents-attention">
           <AttentionList projectId={projectId} quiet />
+          <QuestionsForYou projectId={projectId} />
         </Section>
       )}
       {finished.length > 0 && <Section title="Recently finished">
@@ -99,28 +103,33 @@ function AgentTask({ task, recent = false }: { task: Task; recent?: boolean }) {
   const input = useHost((s) =>
     task.target_id ? s.control[task.target_id] : undefined,
   );
+  const reported = activity?.at ?? task.updated_at;
+  const at = recent ? run?.ended_at ?? reported : reported;
+  // An agent’s activity is free text, even if it looks like a status label.
+  const checking = task.state === "working" && task.checking;
+  const detail = running && (activity?.text ?? (checking ? null : status));
+  const active = running && !status && run?.state === "working" && task.state === "working";
   return (
     <article className="work-card work-stack">
       <h3 className="work-card-title">{task.title}</h3>
       <p className="work-muted">
-        {agent} · {modelLabel(run, catalog, undefined, agent)} ·{" "}
-        <Age at={(recent ? run?.ended_at : activity?.at) ?? task.updated_at} suffix=" ago" />
+        {!running ? <StatusBadge label={receiptHeadline(task, run)} />
+          : checking && status ? <StatusBadge label={status} muted={!online} />
+          : !detail ? <StatusMark kind="waiting" label="Waiting for a status from the agent" muted={!online} />
+          : active ? <StatusMark kind="working" label="Working" muted={!online} /> : null}
+        <HelpersMark task={task} run={run} muted={!online} />{" "}
+        {agent} · {modelLabel(run, catalog, undefined, agent)} · {(!online && at === reported) && "last reported "}
+        <Age at={at} suffix=" ago" />
+        {!online && at !== reported && <> · last reported <Age at={reported} suffix=" ago" /></>}
       </p>
-      <p>
-        {running
-          ? (activity?.text ??
-            status ??
-            "Waiting for a status from the agent")
-          : receiptHeadline(task, run)}
-        {!online && <> · last reported <Age at={activity?.at ?? task.updated_at} suffix=" ago" /></>}
-      </p>
+      {detail && <p>{detail}</p>}
       {recent && run?.outcome?.summary && <ExternalMarkdown className="work-muted" text={run.outcome.summary} />}
       {harness && harness.integration !== "managed" && (
         <Notice title="Observed only">The computer reports this agent’s activity. This connection does not manage its work or provide Stop.</Notice>
       )}
       {input?.input_state === "agent" && (
-        <Notice title={online ? "Agent has desktop input" : "Agent last reported with desktop input"}>
-          {online ? "This task can move the pointer and type on its target." : "The computer hasn’t confirmed its current input state."}
+        <Notice title={online ? "Using this computer’s screen" : "Last seen using this computer’s screen"}>
+          {online ? "It can move the pointer and type." : "The computer hasn’t said whether it still is."}
         </Notice>
       )}
       <AgentChildren task={task} />

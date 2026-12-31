@@ -401,6 +401,8 @@ impl CompanionHub {
             return Ok(false);
         }
         tx.put(HELPERS_END, run.run_id, &end)?;
+        let report = end.outcome.as_ref().and_then(|o| o.report.as_ref());
+        crate::reported::remember(tx, run.run_id, report)?;
         run.state = end.state;
         run.ended_at = Some(self.inner.clock.now());
         run.outcome = end.provisional_outcome();
@@ -492,7 +494,20 @@ impl CompanionHub {
         // Native statements can exclude checks, but are not execution evidence.
         end.outcome = end.outcome.or_else(|| run.outcome.clone());
         let mut effective = end.outcome.clone().unwrap_or_else(empty_outcome);
-        crate::reported::keep(read, task.task_id, run.run_id, &mut effective)?;
+        crate::reported::keep(
+            read,
+            task.task_id,
+            run.run_id,
+            &mut effective,
+            &self.receipt_masking(run.run_id),
+        )?;
+        // One asked beside a page it showed waits for the person as one in its
+        // report does. Nobody answers a goal's questions.
+        if end.state == RunState::Completed
+            && !(crate::goal::active(task) && crate::goal::is_turn(read, run.run_id)?)
+        {
+            crate::reported::asked_on_page(read, task.task_id, run.run_id, &mut effective)?;
+        }
         if effective.report.as_ref().is_some_and(|report| {
             report.status == ReportStatus::NeedsYou || !report.questions.is_empty()
         }) || crate::carry_on::run_blocked(read, run.run_id)?

@@ -38,9 +38,11 @@ export async function flattenPicture(picture: ReportScreenshot, svg: SVGSVGEleme
 export function Markup({ picture, onSave, onClose }: { picture: ReportScreenshot; onSave(p: ReportScreenshot): void; onClose(): void }) {
   const [tool, setTool] = useState<Tool>("stroke"), [marks, setMarks] = useState<Mark[]>([]), [selected, setSelected] = useState<string[]>([]);
   const [viewport, setViewport] = useState({ zoom: 1, panX: 0, panY: 0 }), [error, setError] = useState<string | null>(null);
+  // Closing drops the marks, so with any drawn it asks first.
+  const [leaving, setLeaving] = useState(false);
   const root = useRef<HTMLDivElement>(null);
   const source: SourceDraft = useMemo(() => ({ key: "S1", blobKey: null, artifactId: null, sha256: null, mediaType: picture.media_type, width: picture.width, height: picture.height, durationMs: null, origin: { kind: "phone_import", original_name: null }, capturedAt: 0, derivedFrom: null, derivation: null }), [picture]);
-  return <Sheet open title="Mark this screen" size="full" onClose={onClose} footer={<Button variant="primary" onClick={() => {
+  return <><Sheet open title="Mark this screen" size="full" onClose={() => marks.length > 0 ? setLeaving(true) : onClose()} footer={<Button variant="primary" onClick={() => {
     const svg = root.current?.querySelector("svg"); if (!svg) return;
     void flattenPicture(picture, svg).then(onSave).catch((e: Error) => setError(e.message));
   }}>Keep marks</Button>}>
@@ -52,5 +54,9 @@ export function Markup({ picture, onSave, onClose }: { picture: ReportScreenshot
       {marks.length > 0 && <ul aria-label="Marks">{marks.map(m => <li key={m.mark_id}><Button size="sm" aria-pressed={selected.includes(m.mark_id)} onClick={() => setSelected([m.mark_id])}>Select mark {m.label}</Button><Button size="sm" variant="quiet" aria-label={`Remove mark ${m.label}`} onClick={() => setMarks(all => all.filter(mark => mark !== m))}>Remove</Button></li>)}</ul>}
     </div>
     {error && <p role="status" className="error-text">{error}</p>}
-  </Sheet>;
+  </Sheet>
+  <Sheet open={leaving} title="Discard these marks?" onClose={() => setLeaving(false)}
+    footer={<><Button onClick={() => setLeaving(false)}>Keep marking</Button><Button variant="stop" onClick={onClose}>Discard</Button></>}>
+    <p>The picture stays in your report without them.</p>
+  </Sheet></>;
 }

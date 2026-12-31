@@ -58,8 +58,10 @@ async fn message_after_boundary_before_exit_is_definitely_rejected() {
             .send_message(
                 MessageRef(protocol::CommandId::new()),
                 PromptInput {
+                    feedback: None,
                     text: "too late".into(),
-                    images: vec![]
+                    images: vec![],
+                    media: vec![],
                 },
                 MessageDelivery::NextTurn
             )
@@ -88,8 +90,10 @@ async fn queued_followup_runs_in_same_process_before_automatic_exit() {
             .send_message(
                 MessageRef(protocol::CommandId::new()),
                 PromptInput {
+                    feedback: None,
                     text: "later".into(),
-                    images: vec![]
+                    images: vec![],
+                    media: vec![],
                 },
                 MessageDelivery::NextTurn
             )
@@ -134,8 +138,10 @@ async fn closed_admission_withdraws_a_held_followup_at_the_boundary() {
     let send = |text: &str| {
         let message_ref = MessageRef(protocol::CommandId::new());
         let input = PromptInput {
+            feedback: None,
             text: text.into(),
             images: vec![],
+            media: vec![],
         };
         let sent = run
             .control
@@ -331,8 +337,10 @@ async fn completion_before_start_ack_still_delivers_a_queued_followup() {
             .send_message(
                 MessageRef(protocol::CommandId::new()),
                 PromptInput {
+                    feedback: None,
                     text: "later".into(),
-                    images: vec![]
+                    images: vec![],
+                    media: vec![],
                 },
                 MessageDelivery::NextTurn
             )
@@ -366,8 +374,10 @@ async fn process_exit_cannot_certify_an_undelivered_queued_turn() {
             .send_message(
                 MessageRef(protocol::CommandId::new()),
                 PromptInput {
+                    feedback: None,
                     text: "later".into(),
-                    images: vec![]
+                    images: vec![],
+                    media: vec![],
                 },
                 MessageDelivery::NextTurn
             )

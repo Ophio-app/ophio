@@ -26,8 +26,10 @@ fn var(name: &str) -> PathBuf {
 
 fn input(text: &str) -> PromptInput {
     PromptInput {
+        feedback: None,
         text: text.into(),
         images: vec![],
+        media: vec![],
     }
 }
 

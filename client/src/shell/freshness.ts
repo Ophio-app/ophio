@@ -5,6 +5,20 @@
 
 import type { LinkState } from "../host/link";
 import { shortAge } from "../design/time";
+import type { StatusKind } from "../design/StatusMark";
+
+/** Routine labels have their own shapes. A specific fault still needs its
+ * explanation in the computer picker and connection details. */
+export function connectionKind(label: string): StatusKind | undefined {
+  switch (label) {
+    case "Live": case "Connected": return "online";
+    case "Catching up": return "syncing";
+    case "Connecting": return "connecting";
+    case "Checking": case "Checking…": return "checking";
+    case "Offline": return "offline";
+    case "Not connected": return "inactive";
+  }
+}
 
 export interface Freshness {
   label: string;
@@ -30,6 +44,8 @@ export function freshness(link: LinkState, caughtUp: boolean, lastHeardAt: numbe
       if (!caughtUp) return { label: "Catching up", tone: "neutral", live: false, detail: sentences(`Loading what changed on ${computer}`) };
       if (unanswered) return { label: "Checking…", tone: "neutral", live: false, detail: sentences(`Waiting for ${computer} to answer`, heard) };
       return { label: "Live", tone: "ok", live: true, detail: sentences(`Connected to ${computer}`) };
+    case "parked":
+      return { label: "Connecting", tone: "neutral", live: false, detail: sentences(heard) };
     case "connecting":
       return { label: "Connecting", tone: "neutral", live: false, detail: sentences(link.attempt > 1 ? `Attempt ${link.attempt}` : "", heard) };
     case "authenticating":

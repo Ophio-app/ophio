@@ -4,7 +4,7 @@ use crate::{
     CompanionHub,
     api::{Caller, DownloadSource, UploadDone, UploadSink},
     error, internal,
-    project_folders::open_project_root,
+    project_folders::{open_project_root, open_scratch_root},
     unsupported,
 };
 use async_trait::async_trait;
@@ -103,6 +103,7 @@ impl UploadSink for CompletedUpload {
             .authorize(&self.caller, |g| g.transfers && (!self.project || g.tasks))?;
         self.hub.transfer_owner(&caller, self.id)?;
         let artifact_id = self.hub.read(|r| {
+            crate::feedback::check_upload(r, self.id, &caller)?;
             // Older completed artifacts have no saved association. Do not
             // guess from the digest: different uploads can have identical bytes.
             let id: Option<ArtifactId> = r.get("transfer_artifact", self.id)?;
@@ -114,6 +115,7 @@ impl UploadSink for CompletedUpload {
             }
             Ok(None)
         })?;
+        self.hub.place_movie(self.id).await?;
         Ok(UploadDone {
             sha256: self.sha256,
             artifact_id,
@@ -758,7 +760,10 @@ impl CompanionHub {
         let caller = self.authorize(caller, |g| g.transfers)?;
         self.transfer_owner(&caller, id)?;
         let guard = self.transfer_lock(id)?.try_lock_owned().ok();
-        let record: TransferRecord = self.read(|r| r.require("transfer", id))?;
+        let record: TransferRecord = self.read(|r| {
+            crate::feedback::check_upload(r, id, &caller)?;
+            r.require("transfer", id)
+        })?;
         // The committed receipt can be read even while the original writer
         // still holds its lock to finish cleaning up staging.
         if guard.is_none() && record.state != TransferState::Completed {
@@ -850,6 +855,9 @@ impl CompanionHub {
                 return Err(error(ErrorCode::Conflict, "Transfer cancelled").into());
             }
             t.transferred = offset;
+            if matches!(state, TransferState::Failed { .. }) {
+                crate::feedback::release(tx, id)?;
+            }
             t.state = state;
             t.updated_at = self.inner.clock.now();
             tx.put("transfer", id, &t)?;
@@ -920,6 +928,15 @@ impl CompanionHub {
             }),
         })
     }
+    /// Only after a cancellation commits. A still-attached writer removes
+    /// its stage on drop; the periodic collector handles interrupted cleanup.
+    pub(crate) async fn remove_retired_stage(&self, id: TransferId) {
+        if let Ok(lock) = self.transfer_lock(id)
+            && let Ok(_guard) = lock.try_lock_owned()
+        {
+            let _ = remove_if_present(&self.stage_path(id)).await;
+        }
+    }
     pub(crate) async fn cancel_upload(
         &self,
         caller: &Caller,
@@ -942,6 +959,7 @@ impl CompanionHub {
                 .into());
             }
             t.state = TransferState::Cancelled;
+            crate::feedback::release(tx, id)?;
             t.updated_at = self.inner.clock.now();
             tx.put("transfer", id, &t)?;
             tx.emit(Event::TransferUpserted { transfer: t })?;
@@ -974,6 +992,7 @@ impl CompanionHub {
                     return Ok(false);
                 }
                 t.state = TransferState::Cancelled;
+                crate::feedback::release(tx, id)?;
                 t.updated_at = now;
                 tx.put("transfer", id, &t)?;
                 tx.emit(Event::TransferUpserted { transfer: t })?;
@@ -1399,6 +1418,9 @@ impl Upload {
         let hub = self.hub.clone();
         let id = self.id;
         let outcome = self.publish().await;
+        if outcome.is_ok() {
+            hub.place_movie(id).await?;
+        }
         if let Err(failure) = &outcome {
             let _ = hub.write(|tx| {
                 let mut t: TransferRecord = tx.read().require("transfer", id)?;
@@ -1410,6 +1432,7 @@ impl Upload {
                     } else {
                         TransferState::Failed { reason: failure.message.clone() }
                     };
+                    crate::feedback::release(tx, id)?;
                     t.updated_at = hub.inner.clock.now();
                     tx.put("transfer", id, &t)?;
                     tx.emit(Event::TransferUpserted { transfer: t })?;
@@ -1444,6 +1467,12 @@ impl Upload {
     fn record_publication(&self, publication: TransferPublication) -> Result<(), ProtocolError> {
         self.hub.write(|tx| {
             let mut t: TransferRecord = tx.read().require("transfer", self.id)?;
+            // If recording permission was withdrawn during the upload, fail
+            // before a blob or an uncertain publication can be left behind.
+            // Publication checks again when committing the actual attachment.
+            if t.destination == Some(TransferDestination::Artifact) {
+                crate::feedback::check_upload(&tx.read(), self.id, &self.caller)?;
+            }
             t.publication = Some(publication);
             tx.put("transfer", self.id, &t)?;
             tx.put("publication_started", self.id, &true)?;
@@ -1669,7 +1698,7 @@ impl Upload {
         }
         self.hub.write(|tx| {
             if let Some(id) = artifact_id {
-                let artifact = ArtifactMeta {
+                let mut artifact = ArtifactMeta {
                     artifact_id: id,
                     media_type: media_type(&t.name).into(),
                     size: t.size,
@@ -1687,6 +1716,9 @@ impl Upload {
                         .collect(),
                     capture: None,
                 };
+                crate::feedback::publish(tx, self.id, &self.caller, &mut artifact)?;
+                let id = artifact.artifact_id;
+                artifact_id = Some(id);
                 tx.put("artifact", id, &artifact)?;
                 tx.put("transfer_artifact", self.id, &id)?;
                 tx.put("artifact_creator", id, &self.caller.principal)?;
@@ -1723,6 +1755,7 @@ fn media_type(name: &str) -> &'static str {
         "png" => "image/png",
         "jpg" | "jpeg" => "image/jpeg",
         "webp" => "image/webp",
+        "wav" => "audio/wav",
         "md" => "text/markdown",
         "txt" => "text/plain",
         _ => "application/octet-stream",
@@ -1797,7 +1830,7 @@ pub(crate) fn open_scratch_file(
     path: &str,
 ) -> Result<std::fs::File, ProtocolError> {
     relative(path, false)?;
-    let dir = Dir::open_ambient_dir(scratch, cap_std::ambient_authority()).map_err(path_error)?;
+    let dir = open_scratch_root(scratch).map_err(path_error)?;
     open_file_in(&dir, path)
 }
 fn open_file_in(dir: &Dir, path: &str) -> Result<std::fs::File, ProtocolError> {

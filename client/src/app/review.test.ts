@@ -33,6 +33,14 @@ describe("numbers and lists", () => {
 });
 
 describe("the headline", () => {
+  it("says a review that was started doesn't count, not that there was none", () => {
+    const started = reviewResult(input({ review: { round: 1, task: "0192f7a1-0000-7000-8000-000000000001" } }));
+    expect(started.headline[0]).toBe("A review of this change was started, but it doesn’t count toward merging.");
+    expect(started.review).toMatchObject({ word: "Doesn’t count", tone: "neutral" });
+    const none = reviewResult(input({ review: null, approval: null }));
+    expect(none.headline[0]).toBe("No review of this change has been recorded.");
+    expect(none.review.word).toBe("Not yet");
+  });
   it("says a clean review found no problems, never that the change is right", () => {
     const r = reviewResult(input());
     expect(r.headline.join(" ")).toBe("The review found no problems. The pull request’s checks passed.");

@@ -511,6 +511,19 @@ pub struct PrSummary {
     pub unresolved: u32,
     /// GitHub reports a merge conflict.
     pub conflict: bool,
+    // GitHub refused to start a check because of billing. Included in
+    // pending, never failed or passed, for phones that predate this field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub billing_blocked: bool,
+    // GitHub did not assign a hosted machine. Included in pending, not a test result.
+    #[serde(default, skip_serializing_if = "zero")]
+    #[ts(as = "Option<u32>", optional)]
+    pub runner_unavailable: u32,
+}
+
+fn zero(value: &u32) -> bool {
+    *value == 0
 }
 
 /// Where a linked task stands in the watcher.
@@ -758,6 +771,11 @@ pub struct GithubItem {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub head: Option<String>,
+    // GitHub refused to start a check because of billing. Included in
+    // pending, never failed or passed, for phones that predate this field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub billing_blocked: bool,
 }
 
 /// Whether a pull request can merge, as GitHub's merge box says.
@@ -806,6 +824,15 @@ pub struct PrCheck {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     #[ts(optional)]
     pub url: Option<String>,
+    // GitHub refused to start a check because of billing. Included in
+    // pending, never failed or passed, for phones that predate this field.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub billing_blocked: bool,
+    // GitHub did not assign a hosted machine. Included in pending, not a test result.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[ts(as = "Option<bool>", optional)]
+    pub runner_unavailable: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema, ts_rs::TS)]
@@ -979,4 +1006,21 @@ pub enum GithubAction {
         #[ts(optional)]
         when_green: Option<WhenGreen>,
     },
+}
+
+#[cfg(test)]
+#[test]
+fn billing_is_an_optional_detail_on_a_check_older_phones_can_read() {
+    use serde_json::json;
+    let old = json!({"name":"build", "state":"pending", "required":true});
+    let mut check: PrCheck = serde_json::from_value(old.clone()).unwrap();
+    assert!(!check.billing_blocked);
+    assert_eq!(serde_json::to_value(&check).unwrap(), old);
+    check.billing_blocked = true;
+    let mut new = serde_json::to_value(check).unwrap();
+    assert_eq!(
+        new.as_object_mut().unwrap().remove("billing_blocked"),
+        Some(json!(true))
+    );
+    assert_eq!(new, old);
 }

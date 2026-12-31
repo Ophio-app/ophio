@@ -6,6 +6,7 @@
 
 import { choices, unpicked, type Picked } from "../../design/ApprovalQuestions";
 import type { ApprovalQuestion, Task } from "../../protocol/types";
+import { Store } from "../../state/store";
 import { readLocal, writeLocal } from "../work/local";
 
 export interface PreviewAnswers {
@@ -35,13 +36,19 @@ export function readAnswers(taskId: string, at: number, questions: ApprovalQuest
     : { picked: unpicked(questions), submitted: false, sentAt: null };
 }
 
+/** Goes up whenever answers are saved, for what else on screen counts them. */
+export const answersSaved = new Store(0);
+
 export function writeAnswers(taskId: string, at: number, answers: PreviewAnswers): boolean {
-  return writeLocal(key(taskId), { ...saved(taskId), [at]: answers });
+  const kept = writeLocal(key(taskId), { ...saved(taskId), [at]: answers });
+  answersSaved.set((n) => n + 1);
+  return kept;
 }
 
-/** The task has answers the person finished and left to send later. */
-export function unsentAnswers(taskId: string): boolean {
-  return Object.values(saved(taskId)).some(a => a?.submitted === true && a.sentAt == null);
+/** The task has answers the person finished and left to send later, to
+ * something it asked since `turn` began: older ones it has gone on without. */
+export function unsentAnswers(taskId: string, turn = 0): boolean {
+  return Object.entries(saved(taskId)).some(([at, a]) => a?.submitted === true && a.sentAt == null && Number(at) >= turn);
 }
 
 /** Whether any question has an answer yet. */

@@ -5,7 +5,8 @@ import { SplitControl } from "../app/SplitControl";
 import { useApp, useHost, useLink, useUi } from "../app/context";
 import { useTodoBadge } from "../app/checklist";
 import { navigationInputState } from "../screens/control/ownership";
-import { openAttention } from "../state/projection";
+import { useReportQuestions } from "../reports/Questions";
+import { needsCount, needsYou, useNeeds } from "../screens/work/needsYou";
 import { TABS, tabLabel, type Tab } from "../app/ui";
 import { useAllCounts } from "../app/allCounts";
 
@@ -17,9 +18,10 @@ export function BottomNav() {
 }
 
 function OneNav() {
-  const attention = useHost((s) => openAttention(s).length);
+  const needs = useNeeds((s) => needsCount(needsYou(s)));
+  const asking = useReportQuestions();
   const todo = useTodoBadge();
-  return <Nav attention={attention} todo={todo} />;
+  return <Nav attention={needs + asking} todo={todo} />;
 }
 
 /** With All computers, the counts are what All's lists show on every one. */

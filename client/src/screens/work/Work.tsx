@@ -10,24 +10,26 @@ import { isActiveTask, openAttention, projectTasks, type HostState } from "../..
 import { useStore } from "../../state/store";
 import type { Command, QueueView, Run, Task } from "../../protocol/types";
 import type { RouteProps } from "../types";
-import { hasEndedTask } from "./logic";
+import { goesOn, hasEndedTask, latestRun } from "./logic";
 import { needsYouFirst, taskAttentionReasons } from "./taskActivity";
 import { projectAttention } from "./attention";
-import { buildBrief, digestSentences, stopChecks } from "./brief";
+import { needsYouIn, useNeeds } from "./needsYou";
+import { buildBrief, digestSentences } from "./brief";
 import { inboxStore } from "./inbox";
 import { useProjectPages, useProjectShown } from "./useProjectShown";
 import { useVisitCutoff } from "./local";
 import ProjectSheet from "./ProjectSheet";
-import { ConnectionNote, listedAttention, useCanWork, useOpenTask } from "./shared";
-import { writerHold, writerHoldText } from "../talk/intent";
-import { expectQueue, pendingQueueItems, queueItemState, queueState, useQueue } from "./useQueue";
+import { StatusBadge, StatusMark } from "../../design/StatusMark";
+import { ConnectionNote, useCanWork, useOpenTask } from "./shared";
+import { writerActivity, writerHold, writerHoldState, writerHoldText } from "../talk/intent";
+import { cutOffHold, expectQueue, frontHeld, heldSaid, pendingQueueItems, projectWriter, queueHold, queueItemState, queueState, useQueue } from "./useQueue";
 import "./work.css";
 import { ContextHeader } from "../../shell/ContextHeader";
 import { ProjectSheet as Projects } from "../../shell/ProjectSheet";
-import { WorkRoot, type WorkView } from "./WorkRoot";
+import { stillLeft, WorkRoot, type WorkView } from "./WorkRoot";
 import { ScheduledRow } from "./ScheduledRow";
 import { WaitingHandoffs } from "../contribute/Waiting";
-import { SignInNeedsYou } from "../settings/SignInAgain";
+import { ComputerNotices } from "./ComputerNotices";
 import { StarPrompt } from "./StarPrompt";
 // All's list loads only when All is chosen, so a project's Tasks stays as quick to open.
 const AllWork = lazy(() => import("./AllWork").then((m) => ({ default: m.AllWork })));
@@ -55,21 +57,24 @@ function ProjectWork({ projectId }: { projectId: string | null }) {
   const { active } = useRoute();
   const projects = useHost((s) => Object.values(s.projects), shallowEqual);
   const project = projects.find((p) => p.project_id === projectId);
-  const tasks = useHost(
-    (s) =>
-      projectId
-        ? projectTasks(s, projectId).filter((t) => t.state !== "archived" && !t.conversation)
-        : [],
-    shallowEqual,
-  );
-  // Archived conversations are Talk's to show.
-  const archived = useHost(
-    (s) => (projectId ? projectTasks(s, projectId).filter((t) => t.state === "archived" && !t.conversation) : []),
-    shallowEqual,
-  );
+  // Keep the sorted project list while live messages arrive. Conversations,
+  // archived or not, are Chat's to show.
+  const work = useHost(useMemo(() => {
+    let from: HostState["tasks"] | undefined;
+    let rows: Task[] = [];
+    return (s: HostState) => {
+      if (projectId && from !== s.tasks) {
+        from = s.tasks;
+        rows = projectTasks(s, projectId).filter((t) => !t.conversation);
+      }
+      return rows;
+    };
+  }, [projectId]), shallowEqual);
+  const tasks = useMemo(() => work.filter((t) => t.state !== "archived"), [work]);
+  const archived = useMemo(() => work.filter((t) => t.state === "archived"), [work]);
   const runs = useHost(useMemo(() => runsOf(tasks), [tasks]), shallowEqual);
   const attention = useHost((s) => openAttention(s).filter(a => a.task_id && s.tasks[a.task_id]?.project_id === projectId), shallowEqual);
-  const acrossProjects = useHost(projectAttention, (a, b) => JSON.stringify(a) === JSON.stringify(b));
+  const acrossProjects = useNeeds(projectAttention, (a, b) => a.length === b.length && a.every((group, i) => shallowEqual(group, b[i])));
   const heard = useHost((s) => !!s.lastHeardAt);
   const gap = useHost((s) => s.gaps.length > 0);
   const [settings, setSettings] = useState(false);
@@ -77,10 +82,8 @@ function ProjectWork({ projectId }: { projectId: string | null }) {
   const key = `${profile.profileId}.seen.${projectId}`;
   const since = useVisitCutoff(key, active && !!projectId, () => session.state.get().lastHeardAt);
   const { queue } = useQueue(projectId);
-  const brief = buildBrief(projectId ?? "", since, tasks, runs, attention, Infinity, queue);
-  const stopped = useHost((s) => stopChecks(s, attention), shallowEqual);
-  // What needs the person is listed on its own, so the brief doesn't count it.
-  const digest = digestSentences(brief, 0, stopped);
+  const brief = useMemo(() => buildBrief(projectId ?? "", since, tasks, runs, queue), [projectId, since, tasks, runs, queue]);
+  const digest = useMemo(() => digestSentences(brief), [brief]);
   const inboxCount = useStore(
     inboxStore(profile.profileId),
     (s) => s.items.length,
@@ -89,28 +92,45 @@ function ProjectWork({ projectId }: { projectId: string | null }) {
   const shown = useProjectShown(projectId);
   const pages = useProjectPages(projectId);
   const shownCount = shown.media.length + pages.length;
-  const reasons = useHost((s) => taskAttentionReasons(s, tasks), shallowEqual);
   // Each task shows in one place: one waiting on the person is under Needs
-  // you alone, not Running, To check or Next up as well.
-  const needsYou = useHost((s) => projectId ? [...new Set(listedAttention(s, projectId).flatMap((a) => a.task_id ?? []))].sort() : [], shallowEqual);
-  const going = tasks.filter(
-    (t) =>
-      isActiveTask(t) &&
-      !queue?.items.some(
-        (i) => i.task_id === t.task_id && i.state.state !== "started",
-      ),
-  );
-  const now = needsYouFirst(going.filter((t) => !needsYou.includes(t.task_id)), reasons);
+  // you alone, not Running, To check, Next up or Finished as well.
+  const needsYou = useMemo(() => new Set(attention.flatMap((a) => a.task_id ?? [])), [attention]);
+  const askIds = useNeeds((s) => {
+    const n = projectId ? needsYouIn(s, projectId) : null;
+    return n ? [...n.asks, ...n.older].map((a) => a.task.task_id) : [];
+  }, shallowEqual);
+  const asking = useMemo(() => new Set(askIds), [askIds]);
+  // Between turns, one whose helpers still work or that checks back by itself
+  // isn't finished: it goes on under Running.
+  const goingOn = useMemo(() => {
+    const byId = Object.fromEntries(runs.map((r) => [r.run_id, r]));
+    return tasks.filter((t) => goesOn(t, latestRun(t, byId)));
+  }, [tasks, runs]);
+  const ended = useMemo(() => {
+    const on = new Set(goingOn);
+    return tasks.filter((t) => hasEndedTask(t) && !on.has(t) && !asking.has(t.task_id));
+  }, [tasks, goingOn, asking]);
+  const items = useMemo(() => pendingQueueItems(queue), [queue]);
+  const going = useMemo(() => {
+    const waiting = new Set(items.map((item) => item.task_id));
+    return tasks.filter((t) => isActiveTask(t) && !waiting.has(t.task_id));
+  }, [tasks, items]);
+  const reasons = useHost((s) => taskAttentionReasons(s, going), shallowEqual);
+  const elsewhere = (t: Task) => needsYou.has(t.task_id) || asking.has(t.task_id);
+  const now = [...needsYouFirst(going.filter((t) => !elsewhere(t)), reasons), ...goingOn.filter((t) => !elsewhere(t))];
+  const left = useHost((s) => stillLeft(s, goingOn.filter(elsewhere)));
   const older = useHost((s) => !!projectId && projectId in s.olderTasks);
-  const queued = !!project && pendingQueueItems(queue).length > 0;
+  const queued = !!project && items.length > 0;
   // A run that ended without a known result keeps the project's writer, so
   // nothing is running and yet Work tasks can't start. Say which task it is.
   const held = useHost(
-    (s) => writerHold(projectId ? s.projects[projectId]?.active_writer : null, s),
+    (s) => writerHold(projectId ? projectWriter(s, projectId) : null, s),
     shallowEqual,
   );
   const openTask = useOpenTask();
-  const heldNotice = project && held?.unresolved && (
+  // Where Needs you already asks how it went, once is enough.
+  const askedAbove = attention.some((a) => a.kind === "reconciliation_required" && a.task_id === held?.task?.task_id);
+  const heldNotice = project && held?.unresolved && !askedAbove && (
     <Notice
       tone="warn"
       title="Waiting for you to check"
@@ -151,17 +171,18 @@ function ProjectWork({ projectId }: { projectId: string | null }) {
     any: tasks.length > 0 || archived.length > 0 || older,
     older,
     running: now,
-    runningNeedsYou: going.length - now.length,
-    open: tasks.filter((t) => !hasEndedTask(t)).length,
+    waitingAbove: going.filter((t) => needsYou.has(t.task_id)).map((t) => t.title),
+    leftRunning: held?.helpers ? `${writerActivity(held, project.name)}.` : left,
+    open: tasks.length - ended.length,
     // Ended without a known result: the one holding the project has its notice.
-    unsettled: tasks.filter((t) => t.state === "reconciliation_required" && t.task_id !== held?.task?.task_id && !needsYou.includes(t.task_id)),
-    finished: tasks.filter(hasEndedTask),
+    unsettled: tasks.filter((t) => t.state === "reconciliation_required" && t.task_id !== held?.task?.task_id && !needsYou.has(t.task_id)),
+    finished: ended,
     archived,
     queued,
-    nextUp: queued ? <QueuedWork queue={queue!} needsYou={needsYou} /> : <NothingNextUp queue={queue} />,
-    nextUpNote: queue ? `${queue.paused ? "Paused · " : ""}Nothing waiting` : "Queue not loaded",
+    nextUp: queued ? <QueuedWork queue={queue!} items={items} /> : <NothingNextUp queue={queue} />,
+    nextUpNote: queue ? queue.paused ? "Paused · Empty" : "Empty" : "Not loaded yet",
     held: heldNotice || null,
-    brief: { lead: digest.lead, more: [...new Set([...digest.details, ...brief.unknowns])].filter((s) => s !== digest.lead), since, gap },
+    brief: { lead: digest.lead, more: digest.details, since, gap },
     inboxCount,
     shownCount,
     others: acrossProjects.filter((group) => group.project.project_id !== projectId),
@@ -172,7 +193,7 @@ function ProjectWork({ projectId }: { projectId: string | null }) {
   return (
     <Screen header={<ContextHeader heading />} className="work-screen work-root">
       <ConnectionNote />
-      {view ? <WorkRoot v={view} /> : <><WaitingHandoffs /><SignInNeedsYou />{noProject}</>}
+      {view ? <WorkRoot v={view} /> : <><WaitingHandoffs /><ComputerNotices />{noProject}</>}
       {project && <StarPrompt covered={settings || switcher} />}
       {settings && <ProjectSheet project={project} onClose={() => setSettings(false)} />}
       <Projects open={switcher} onClose={() => setSwitcher(false)} />
@@ -180,16 +201,16 @@ function ProjectWork({ projectId }: { projectId: string | null }) {
   );
 }
 
-/** Next up while nothing waits in it, and how something comes to. */
+/** Next up while nothing waits in it. */
 function NothingNextUp({ queue }: { queue: QueueView | null | undefined }) {
   const { ui } = useApp();
   return (
     <div className="group">
       <ListRow
-        icon={Workflow}
-        title={queue ? "Nothing waiting" : "Queue not loaded"}
-        ariaLabel={`Open Next up: ${queue ? "Nothing waiting" : "Queue not loaded"}`}
-        subtitle={queue ? `${queue.paused ? "Paused · " : ""}When you review a task, Add to Next up lines it up here` : "What is waiting shows here once the computer sends it"}
+        icon={queue?.paused ? undefined : Workflow}
+        title={queue ? "No tasks lined up" : "Not loaded yet"}
+        ariaLabel={`Open Next up: ${queue ? "No tasks lined up" : "Not loaded yet"}`}
+        subtitle={queue ? queue.paused && <StatusMark kind="paused" label="Paused" /> : "Lined-up tasks show here once the computer sends them"}
         chevron
         onClick={() => ui.push({ screen: "next_up" })}
       />
@@ -199,35 +220,39 @@ function NothingNextUp({ queue }: { queue: QueueView | null | undefined }) {
 }
 
 /**
- * The first task waiting in Next up, since a paused queue starts nothing and
- * is easy to forget. One action: Resume while paused, otherwise open Next up.
- * Resume shows at once, and comes back with a stop toast if the computer
- * refuses.
+ * The first task waiting in Next up and the one thing it waits for, said
+ * once, since a paused queue starts nothing and is easy to forget. One
+ * action: Resume while paused, otherwise open Next up. Resume shows at once,
+ * and comes back with a stop toast if the computer refuses.
  */
-function QueuedWork({ queue, needsYou }: { queue: QueueView; needsYou: string[] }) {
+function QueuedWork({ queue, items }: { queue: QueueView; items: QueueView["items"] }) {
   const { ui, session } = useApp();
-  const items = pendingQueueItems(queue);
-  // One waiting on the person, as for its go-ahead, is under Needs you.
-  const index = items.findIndex((i) => !needsYou.includes(i.task_id));
-  const front = items[Math.max(index, 0)]!;
-  const taskTitle = useHost((s) => s.tasks[front.task_id]?.title);
-  const title = index < 0 ? "Under Needs you" : taskTitle ?? "Task details not reported";
-  const hold = useHost((s) => (s.tasks[front.task_id]?.mode ?? "work") === "work" ? writerHold(queue.writer, s) : null, shallowEqual);
+  const front = items[0]!;
+  const title = useHost((s) => s.tasks[front.task_id]?.title);
+  const hold = useHost((s) => frontHeld(front, (s.tasks[front.task_id]?.mode ?? "work") !== "work",
+    queueHold(s, queue.project_id, front.task_id), cutOffHold(s, queue.project_id)), shallowEqual);
   const can = useCanWork();
   const send = useCommand();
-  const state = queueState(queue);
+  const resuming = !queue.paused && session.state.base().queues[queue.project_id]?.paused;
+  const state = queueState(queue, items, hold);
   const resume = () => {
     const body: Command = { command: "queue_resume", project_id: queue.project_id };
     const expected = expectQueue(session.state, queue.project_id, body, queue.revision);
     expected.sending(queue.revision);
-    void send(body, { label: "Resume queue", expectedRevision: queue.revision }).then((r) => expected.settled(!!r));
+    void send(body, { label: "Resume Next up", expectedRevision: queue.revision }).then((r) => expected.settled(!!r));
   };
+  const why = state === "Blocked" && front.state.state === "blocked" ? heldSaid(front.state.reason)
+    : state === "Paused" ? queueItemState(front, 0, hold)
+    : hold ? writerHoldState(hold) : null;
   const row = (
     <ListRow
-      icon={Workflow}
-      title={title}
-      ariaLabel={`Open Next up: ${taskTitle || index < 0 ? title : "first task"}`}
-      subtitle={`${state} · ${items.length} waiting${index < 0 ? "" : ` · ${queueItemState(front, index, hold)}`}`}
+      title={title ?? "Task details not reported"}
+      ariaLabel={`Open Next up: ${title ?? "first task"}`}
+      subtitle={<>
+        {resuming ? <StatusMark kind="syncing" label="Resuming…" />
+          : state === "Waiting" ? <StatusMark kind="waiting" label={state} /> : <StatusBadge label={state} />} · {items.length} waiting
+        {why && why !== "Waiting" && <> · {why}</>}
+      </>}
       chevron
       onClick={() => ui.push({ screen: "next_up" })}
     />
@@ -236,7 +261,7 @@ function QueuedWork({ queue, needsYou }: { queue: QueueView; needsYou: string[] 
     <>
       <p className="work-muted">{queue.pause_reason ?? "Next up is paused. Resume it to let tasks start."}</p>
       <Button variant="secondary" icon={Play} disabled={!can} onClick={resume}>
-        Resume queue
+        Resume Next up
       </Button>
     </>
   );

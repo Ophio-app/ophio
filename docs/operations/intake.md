@@ -223,6 +223,7 @@ ophio-intake admin --data /srv/ophio-intake admit REPORT_ID
 ophio-intake admin --data /srv/ophio-intake claim worker-one --lease-ms 300000
 ophio-intake admin --data /srv/ophio-intake claim-check worker-one --lease-ms 2700000
 ophio-intake admin --data /srv/ophio-intake status REPORT_ID '{"state":"reproduced"}'
+ophio-intake admin --data /srv/ophio-intake status REPORT_ID '{"state":"fixed","build":"build-2"}'
 ophio-intake admin --data /srv/ophio-intake ask REPORT_ID '{"template":"happened_again"}'
 ophio-intake admin --data /srv/ophio-intake close-question REPORT_ID QUESTION_ID
 ophio-intake admin --data /srv/ophio-intake known known-issue.json
@@ -263,7 +264,8 @@ terminal and protect any redirected output.
 ## The owner's report inbox
 
 The owner's own companion can read the private API and show each new problem
-report as one Needs-you item on their devices. Add this to that companion's
+report as a Needs-you item on their devices. Two or more show as one line, "3
+new problem reports", that opens their list, and as one notification. Add this to that companion's
 `config.toml` only, never to a companion the token shouldn't reach:
 
 ```toml
@@ -309,9 +311,11 @@ intake_token_file = "/home/you/.local/share/ophio-intake/maintainer.token"
   person: it is never in a notification, never in an agent's or a linked
   chat's view, and never in a prompt. Inbox items are also withheld from
   event subscriptions on in-run agent connections, including the owner socket.
-- **It follows the report.** Its status shows on the item; when the report
-  closes the item goes. Putting it away (Done) only closes the owner's item,
-  never the report.
+- **It follows the report.** Its status shows on the item; when the report is
+  fixed, shipped, declined or closed the item goes, whether that was done on
+  the phone, with `ophio-intake admin … status`, or by publishing a release
+  that fixes it. Putting it away (Done) only closes the owner's item, never
+  the report.
 - **The owner answers.** On the item the owner can mark the problem
   Reproduced, Couldn't reproduce, Fixed in this build (the build their
   computer runs) or Declined with a reason. The verdict goes to every open
@@ -320,8 +324,8 @@ intake_token_file = "/home/you/.local/share/ophio-intake/maintainer.token"
   report is left alone. Only the person answers, from a paired device or at
   the computer with the admin grant; a linked chat can't. If the intake is
   out of reach the item says "not yet sent to reporters" and the companion
-  retries; a later verdict replaces one not yet sent. Declining closes the
-  reports, so the item goes.
+  retries; a later verdict replaces one not yet sent. Fixed and Declined
+  settle the problem, so the item goes.
 - **The fixer waits for the owner.** On a computer whose report fixer runs
   (`[pipeline]` in the same `config.toml`), the item also offers Look into
   it. Only that admits the group's first report at the intake, and the fixer

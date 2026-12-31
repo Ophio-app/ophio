@@ -128,3 +128,51 @@ fn project_checks_with_an_unfinished_job_round_trip() {
     let view: ProjectChecksView = serde_json::from_value(value.clone()).unwrap();
     assert_eq!(serde_json::to_value(view).unwrap(), value);
 }
+
+#[test]
+fn progress_and_answer_choices_are_additive() {
+    use protocol::model::RunReport;
+    let task: Task = serde_json::from_value(old_task()).unwrap();
+    assert!(
+        serde_json::to_value(task)
+            .unwrap()
+            .get("progress")
+            .is_none()
+    );
+    let mut current = old_task();
+    current["mission"] = json!({"goal":"Test the export", "bounds":[],
+        "completion_checks":["Tests pass"], "stop_point":null});
+    current["progress"] = json!({"run_id": protocol::RunId::new(), "at": 42,
+        "steps": [{"text":"Check the fix", "state":"working"}]});
+    let task: Task = serde_json::from_value(current.clone()).unwrap();
+    let encoded = serde_json::to_value(task).unwrap();
+    assert_eq!(encoded["progress"], current["progress"]);
+    assert_eq!(encoded["mission"], current["mission"]);
+
+    let mut report = json!({"status":"needs_you", "questions":["Where?", "Keep it?"],
+        "remaining":[], "new_work":[]});
+    let legacy: RunReport = serde_json::from_value(report.clone()).unwrap();
+    assert_eq!(serde_json::to_value(legacy).unwrap(), report);
+    report["question_options"] = json!([{"options":[]}, {"options":["Yes", "No"], "pick":0}]);
+    let current: RunReport = serde_json::from_value(report.clone()).unwrap();
+    assert_eq!(serde_json::to_value(current).unwrap(), report);
+}
+
+#[test]
+fn older_runs_without_a_failure_reason_still_decode() {
+    let mut run: protocol::model::Run = serde_json::from_value(json!({
+        "run_id":protocol::RunId::new(), "task_id":protocol::TaskId::new(),
+        "harness":"codex", "state":"failed", "admitted_at":1,
+        "holds_writer":false, "children":[]
+    }))
+    .unwrap();
+    assert!(run.failure.is_none());
+    assert!(serde_json::to_value(&run).unwrap().get("failure").is_none());
+    run.failure = Some("Codex closed unexpectedly.".into());
+    let value = serde_json::to_value(&run).unwrap();
+    assert_eq!(value["failure"], "Codex closed unexpectedly.");
+    assert_eq!(
+        serde_json::from_value::<protocol::model::Run>(value).unwrap(),
+        run
+    );
+}

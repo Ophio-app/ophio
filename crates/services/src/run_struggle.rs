@@ -38,6 +38,20 @@ pub(crate) fn admit(tx: &store::Write<'_>, run_id: RunId) -> store::Result<()> {
     )
 }
 
+/// Where a run that hasn't finished begins in its task's timeline, and the
+/// steps its agent said never ran.
+pub(crate) struct Began {
+    pub admitted_after: u64,
+    pub not_executed: HashSet<String>,
+}
+
+pub(crate) fn window(r: &store::Read<'_>, run_id: RunId) -> store::Result<Option<Began>> {
+    Ok(r.get::<Window>(WINDOW, run_id)?.map(|w| Began {
+        admitted_after: w.admitted_after,
+        not_executed: w.not_executed,
+    }))
+}
+
 /// Some adapters only disclose their own permission denials at turn end.
 pub(crate) fn mark_not_executed(
     tx: &store::Write<'_>,

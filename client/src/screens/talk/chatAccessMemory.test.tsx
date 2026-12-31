@@ -10,6 +10,7 @@ import { AppProvider, type App } from "../../app/context";
 import { UiStore } from "../../app/ui";
 import { HostSession } from "../../host/session";
 import { createSimPlatform } from "../../dev/sim/platform";
+import { openMore } from "../../dev/sim/showFull";
 import { ids } from "../../dev/sim/scenario";
 import { RouteProvider } from "../../shell/Screen";
 import { stopStore } from "../control/stops";
@@ -41,8 +42,11 @@ afterEach(() => { cleanup(); stopStore(app.session).dispose(); app.session.stop(
 const tide = () => window.__sim!.host.projects.find((p) => p.project_id === ids.pTide)!;
 const sent = (command: string) => Object.values(app.session.commands.get()).map((c) => c.body).filter((b) => b.command === command);
 const line = () => document.querySelector(".access__line");
+/** A control of what the agent may reach: under the heading before the first
+ * message, opened from its line; after it, in the sheet its ⋯ opens. */
 function control(name: string | RegExp): HTMLElement {
   if (line()?.getAttribute("aria-expanded") === "false") fireEvent.click(line()!);
+  if (!line() && !document.querySelector("dialog[open] .access__bar")) fireEvent.click(openMore().getByRole("button", { name: /^Access/ }));
   return screen.getByRole("button", { name });
 }
 
@@ -56,7 +60,7 @@ async function letChangeGarden() {
   fireEvent.click(control("Change & run: Nothing")); await tick(100);
   const sheet = screen.getByRole("dialog", { name: /What the agent may change and run/ });
   fireEvent.click(within(sheet).getByRole("checkbox", { name: /^garden-planner/ }));
-  fireEvent.click(within(sheet).getByRole("button", { name: "Done" })); await tick(100);
+  fireEvent.click(within(sheet).getByRole("button", { name: "Apply" })); await tick(100);
 }
 
 async function start(text: string) {

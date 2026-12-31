@@ -24,6 +24,11 @@
   justify-content: center;
   margin-bottom: var(--s3);
 }
+p.talk-log__earlier {
+  font-size: var(--text-sm);
+  color: var(--ink-2);
+  text-align: center;
+}
 .talk-log__earlier + .notice {
   margin-bottom: var(--s3);
 }
@@ -225,17 +230,56 @@ button.talk-user__file::after {
 }
 
 .talk-working {
-  display: flex;
-  align-items: center;
-  gap: var(--s2);
   margin-top: var(--s4);
   font-size: var(--text-sm);
   font-weight: 550;
   color: var(--ink-3);
-}
-.talk-working > span:last-child {
-  min-width: 0;
   overflow-wrap: break-word;
+}
+
+/* What the computer passed the agent: a line of its own, not the person's
+   bubble, that opens to the rest. */
+.talk-log__item--user:has(> .talk-relayed) {
+  display: block;
+  padding-left: 0;
+}
+.talk-relayed__head {
+  display: flex;
+  align-items: center;
+  gap: var(--s2);
+  width: 100%;
+  min-height: var(--target);
+  margin: 0;
+  padding: var(--s1) var(--s1) var(--s1) 0;
+  border-radius: var(--r-md);
+  text-align: start;
+  font-size: var(--text-sm);
+  color: var(--ink-2);
+}
+button.talk-relayed__head:active { background: var(--surface-pressed); }
+button.talk-relayed__head:focus-visible { outline: none; box-shadow: var(--focus-ring); }
+.talk-relayed__icon {
+  flex: none;
+  width: 1.05rem;
+  height: 1.05rem;
+  color: var(--ink-3);
+}
+.talk-relayed__text {
+  flex: 1;
+  min-width: 0;
+  display: -webkit-box;
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 2;
+  line-clamp: 2;
+  overflow: hidden;
+  overflow-wrap: anywhere;
+}
+.talk-relayed__title { font-weight: 600; color: var(--ink); }
+.talk-relayed__head[aria-expanded="true"] .talk-steps__chev { transform: rotate(180deg); }
+.talk-relayed__body {
+  padding-inline-start: var(--s3);
+  border-inline-start: 2px solid var(--line);
+  color: var(--ink-2);
 }
 
 /* Tool steps: one line while closed, the list when opened. */
@@ -381,6 +425,13 @@ button.talk-user__file::after {
   white-space: pre-wrap;
   overflow-wrap: anywhere;
 }
+/* As tall as the output that takes its place, so the steps below stay put. */
+.talk-steps__coming {
+  color: var(--ink-3);
+}
+.talk-steps__coming--output {
+  height: 14rem;
+}
 
 /* Run boundaries: a hairline with the state in the middle. */
 .talk-divider {
@@ -401,11 +452,12 @@ button.talk-user__file::after {
   height: 1px;
   background: var(--line);
 }
-.talk-divider--completed > span {
-  color: var(--ok-text);
-}
-.talk-divider--failed > span {
-  color: var(--stop-text);
+.talk-divider__stamp {
+  display: inline-flex;
+  align-items: center;
+  gap: var(--s2);
+  min-width: 0;
+  overflow-wrap: anywhere;
 }
 .talk-divider--reconciliation_required > span {
   color: var(--warn-text);
@@ -413,14 +465,17 @@ button.talk-user__file::after {
 .talk-divider__link {
   display: inline-flex;
   align-items: center;
+  justify-content: center;
   gap: 0.3em;
+  min-width: var(--target);
   min-height: var(--target);
   margin-block: calc((var(--target) - 1.3em) / -2);
   font-size: var(--text-xs);
 }
 .talk-divider__link svg {
-  width: 1.05em;
-  height: 1.05em;
+  width: 1.125rem;
+  height: 1.125rem;
+  flex: none;
 }
 
 .talk-note {
@@ -657,6 +712,10 @@ button.talk-user__file::after {
 .composer__notice .notice__action {
   margin-top: var(--s1);
 }
+/* A lone quiet choice starts where the words above it do. */
+.composer__notice .notice__action > .btn--quiet:only-child:not(.composer__notice-x) {
+  margin-inline-start: calc(-1 * var(--s4));
+}
 .composer__notice-actions {
   display: flex;
   flex: 1;
@@ -679,23 +738,13 @@ button.talk-user__file::after {
 .composer__chips:empty {
   display: none;
 }
-/* How to send and the task's agent share one line; a long agent name takes a
-   second line inside its chip rather than pushing the chip below. Summarize,
-   after them, goes below where the line has no room for it. */
-.composer__chips:has(> .composer__agent):not(:has(.composer__attach, .composer__summary)) {
-  flex-wrap: nowrap;
-}
 .composer__how {
   flex: none;
 }
-/* Switch to Work keeps its words on one line; the agent's name wraps first. */
+/* Switch to Work keeps its words on one line. */
 .composer__switch {
   flex: none;
   white-space: nowrap;
-}
-.composer__agent {
-  flex: 0 1 auto;
-  min-width: 0;
 }
 
 /* Quiet chips, like the words around a chat's field: no frame until pressed.
@@ -938,17 +987,24 @@ button.talk-user__file::after {
 }
 /* The end holds the screenshot while the field is empty and Send once there
    is something to send; one shrinks away as the other grows in its place. */
+/* Live sits before Attach, both giving way to Send. */
+.composer__bubble:not(.has-content):has(> .composer__live) .composer__field {
+  margin-right: calc(2 * var(--target));
+}
 .composer__pic,
+.composer__live,
 .composer__send {
   position: absolute;
   right: 0;
   bottom: 0;
   transition: opacity 220ms var(--ease), transform 220ms var(--ease), visibility 0s;
 }
-.composer__pic {
+.composer__pic,
+.composer__live {
   color: var(--ink-3);
 }
-.composer__bubble.has-content .composer__pic,
+.composer__live { right: var(--target); }
+.composer__bubble.has-content :is(.composer__pic, .composer__live),
 .composer__bubble:not(.has-content) .composer__send {
   visibility: hidden;
   opacity: 0;
@@ -1454,7 +1510,7 @@ button.talk-user__file::after {
   }
 }
 /* Large text on a phone: how a message goes keeps its line above the field;
-   the agent and where to start from are in Message tools. */
+   where to start from is in Message tools. */
 @container talkfoot (max-width: 18rem) {
   .composer .composer__extra { display: none; }
   .composer .composer__chips:not(:has(> :not(.composer__extra))) { display: none; }
@@ -1630,6 +1686,7 @@ button.talk-user__file::after {
   display: flex;
   align-items: center;
   padding-right: var(--s1);
+  container: chat-row / inline-size;
 }
 .talk-task-row > .row {
   flex: 1;
@@ -1648,10 +1705,22 @@ button.talk-user__file::after {
 .talk-task-row .row__pills { grid-column: 1 / -1; min-width: 0; }
 .talk-task-row .row__pills { max-width: 100%; justify-content: flex-start; }
 .talk-task-row .row__pills:empty { display: none; }
-/* The project shares the existing agent line, not another row of chrome. */
-.talk-conversation-line { display: flex; align-items: baseline; gap: 0.35em; min-width: 0; white-space: nowrap; }
-.talk-conversation-project { flex: 0 1 auto; min-width: 0; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
-.talk-conversation-agent { flex: none; }
+/* With large text the age would leave the title one word a line, so it goes
+   under it instead. */
+@container chat-row (max-width: 16rem) {
+  .talk-task-row .row__title,
+  .talk-task-row .row__meta { grid-area: auto; grid-column: 1 / -1; justify-self: start; }
+}
+.talk-task-counts,
+.talk-conversation-state {
+  display: inline-flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: var(--s1);
+  font-size: var(--text-sm);
+  color: var(--ink-2);
+}
+.talk-conversation-state .pill { white-space: normal; }
 .talk-conversation-destination { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 
 /* What the latest turn came to, closing the conversation as on the receipt,
@@ -1700,6 +1769,14 @@ button.talk-user__file::after {
   color: var(--ink-2);
   font-size: var(--text-sm);
   font-weight: 600;
+}
+/* Unusual results and instructions stay plain, wrapping text. */
+.task-report__line .pill {
+  padding: 0;
+  background: none;
+  color: inherit;
+  font-size: inherit;
+  white-space: normal;
 }
 .task-report__brief--needs-look { border-inline-start: 4px solid var(--warn); }
 .task-report__line {

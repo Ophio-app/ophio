@@ -1034,6 +1034,7 @@ mod tests {
         info.models = models
             .iter()
             .map(|id| protocol::capability::ModelOption {
+                input_modalities: Vec::new(),
                 id: (*id).into(),
                 label: (*id).into(),
                 suggested_for_computer_use: false,

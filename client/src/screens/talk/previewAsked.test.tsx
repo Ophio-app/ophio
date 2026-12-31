@@ -9,7 +9,7 @@ import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
 import { pickedFrom } from "../../host/preview";
 import { HostSession } from "../../host/session";
-import type { ApprovalQuestion, Shown, TaskState } from "../../protocol/types";
+import type { ApprovalQuestion, Run, Shown, TaskState } from "../../protocol/types";
 import { RouteProvider } from "../../shell/Screen";
 import { previewDrafts } from "../control/previewDrafts";
 import { PreviewCard } from "../control/Previews";
@@ -143,6 +143,36 @@ it("loads the task on demand when answering a preview from older Chat history", 
   await act(async () => fireEvent.click(within(sheet).getByRole("button", { name: "Put in Next up" })));
   await tick();
   expect(command.mock.calls[0]![0]).toMatchObject({ command: "queue_continuation", task_id: source.task_id });
+});
+
+it("points to the answers where the turn ended, and to nothing once the task has gone on", async () => {
+  const run = Object.values(app.session.state.get().runs)[0]!, before = { ...run, run_id: "shows", task_id: ids.tDash, state: "completed" as const, admitted_at: AT - 60_000, ended_at: AT + 1000,
+    outcome: { summary: "", changed_files: [], checks: [], still_active: [], unknowns: [], usage: null,
+      report: { status: "needs_you", questions: QUESTIONS.map((q) => q.question), remaining: [], new_work: [] } } } as unknown as Run;
+  const latest = (r: Run) => app.session.state.set((s) => ({ ...s, runs: { ...s.runs, [r.run_id]: r }, tasks: { ...s.tasks, [ids.tDash]: { ...s.tasks[ids.tDash]!, state: "completed", current_run: r.run_id } } }));
+  latest(before);
+  show(<ShownCard shown={SHOWN} taskId={ids.tDash} at={AT} />);
+  expect(screen.getByText("Answer its 2 questions beside the page as you try it, or below.")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Answer here" })).toBeNull();
+  act(() => latest({ ...before, run_id: "later", admitted_at: AT + 60_000, outcome: null }));
+  expect(screen.getByText("It asked 2 questions about this page earlier. The work has gone on since.")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Answer here" })).toBeNull();
+});
+
+it("doesn’t press for answers the task has gone on without", async () => {
+  setState("completed");
+  show(<ShownCard shown={SHOWN} taskId={ids.tDash} at={AT} />);
+  fireEvent.click(screen.getByRole("button", { name: "Answer here" }));
+  fireEvent.click(within(answer()).getByRole("button", { name: "Leave in Needs you" }));
+  await tick();
+  const run = Object.values(app.session.state.get().runs)[0]!, later = { ...run, run_id: "later", task_id: ids.tDash, state: "completed" as const, admitted_at: AT + 60_000, ended_at: AT + 90_000, outcome: null } as unknown as Run;
+  act(() => app.session.state.set((s) => ({ ...s, runs: { ...s.runs, later }, tasks: { ...s.tasks, [ids.tDash]: { ...s.tasks[ids.tDash]!, current_run: "later" } } })));
+  expect(screen.queryByText("Your answers aren’t sent yet")).toBeNull();
+  expect(screen.getByText("You didn’t send these answers")).toBeTruthy();
+  expect(screen.getByText("The work has gone on since.")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Send them anyway" }).className).not.toContain("primary");
+  expect(unsentAnswers(ids.tDash)).toBe(true);
+  expect(unsentAnswers(ids.tDash, later.admitted_at)).toBe(false);
 });
 
 it("sends answers to a working task for after its turn", async () => {

@@ -1,11 +1,12 @@
 // SPDX-License-Identifier: Apache-2.0
 //! Qualify the installed app-server's sandbox API without starting a thread.
 use crate::{io, *};
+use ports::program_facts::ProgramFact;
 
 pub(crate) const MISSING: &str = "This version of Codex cannot confirm that Ask and Plan will leave files unchanged. Update Codex on the computer to use these modes.";
 
-pub(crate) async fn probe(binary: &Path) -> Vec<ModeSupport> {
-    let supported = inspect(binary).await.read_only;
+pub(crate) fn availability(policy: &Policy) -> Vec<ModeSupport> {
+    let supported = policy.read_only;
     [TaskMode::Ask, TaskMode::Plan, TaskMode::Work]
         .into_iter()
         .map(|mode| ModeSupport {
@@ -64,27 +65,40 @@ pub(crate) fn is_own_feature_warning(message: &str) -> bool {
 /// know would only be warned about, but the instruction to use the tool
 /// would then name one the run doesn't have.
 pub(crate) async fn asks(binary: &Path) -> bool {
-    io::inspect(binary, &["features", "list"])
-        .await
-        .is_some_and(|output| {
-            output.status.success()
-                && String::from_utf8_lossy(&output.stdout)
+    // Whether the feature is listed at all, not whether it is on: that is the
+    // version's, whatever the person's settings say.
+    static ASKS: ProgramFact<bool> = ProgramFact::new();
+    ASKS.get(binary, async {
+        io::inspect(binary, &["features", "list"])
+            .await
+            .filter(|output| output.status.success())
+            .map(|output| {
+                String::from_utf8_lossy(&output.stdout)
                     .lines()
                     .any(|line| line.split_whitespace().next() == Some(QUESTIONS))
-        })
+            })
+    })
+    .await
+    .unwrap_or(false)
 }
 
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub(crate) struct Policy {
     pub read_only: bool,
     pub developer_instructions: bool,
     pub work_resume: bool,
     /// A turn can name a skill to use, by its name and `SKILL.md`.
     pub skill_input: bool,
+    pub image_input: bool,
+    pub audio_input: bool,
 }
 
 pub(crate) async fn inspect(binary: &Path) -> Policy {
-    schema_support(binary).await.unwrap_or_default()
+    static POLICY: ProgramFact<Policy> = ProgramFact::new();
+    POLICY
+        .get(binary, schema_support(binary))
+        .await
+        .unwrap_or_default()
 }
 
 async fn schema_support(binary: &Path) -> Option<Policy> {
@@ -100,7 +114,7 @@ async fn schema_support(binary: &Path) -> Option<Policy> {
     )
     .await?;
     if !output.status.success() {
-        return Some(Policy::default());
+        return None;
     }
     let mut schemas = Vec::new();
     for name in ["ThreadStartParams", "ThreadResumeParams", "TurnStartParams"] {
@@ -117,9 +131,12 @@ async fn schema_support(binary: &Path) -> Option<Policy> {
         }
         schemas.push((name, serde_json::from_slice::<Value>(&bytes).ok()?));
     }
-    let skill_input = schemas
-        .iter()
-        .any(|(name, schema)| *name == "TurnStartParams" && skill_input(schema));
+    let mut policy = Policy::default();
+    if let Some((_, turn)) = schemas.iter().find(|(name, _)| *name == "TurnStartParams") {
+        policy.skill_input = skill_input(turn);
+        policy.image_input = media_input(turn, "image", "url");
+        policy.audio_input = media_input(turn, "localAudio", "path");
+    }
     let mut developer_instructions = true;
     let mut work_resume = true;
     for (name, schema) in schemas {
@@ -134,18 +151,32 @@ async fn schema_support(binary: &Path) -> Option<Policy> {
             work_resume &= enum_contains(&schema["definitions"]["SandboxMode"], "workspace-write");
         }
         if !supports(&schema, name == "TurnStartParams") {
-            return Some(Policy {
-                skill_input,
-                ..Policy::default()
-            });
+            return Some(policy);
         }
     }
     Some(Policy {
         read_only: true,
         developer_instructions,
         work_resume: work_resume && developer_instructions,
-        skill_input,
+        ..policy
     })
+}
+
+// An incoming media item must have the exact field the adapter writes. Newer
+// schemas allow an image URL or an uploaded file ID through an `anyOf`.
+fn media_input(schema: &Value, kind: &str, field: &str) -> bool {
+    let supported = |v: &Value| v["properties"][field]["type"] == "string";
+    schema["definitions"]["UserInput"]["oneOf"]
+        .as_array()
+        .is_some_and(|variants| {
+            variants.iter().any(|v| {
+                enum_contains(&v["properties"]["type"], kind)
+                    && (supported(v)
+                        || v["anyOf"]
+                            .as_array()
+                            .is_some_and(|a| a.iter().any(supported)))
+            })
+        })
 }
 
 /// Whether a turn's input can be a skill, given by name and path.

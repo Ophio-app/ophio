@@ -133,6 +133,18 @@ it("shows nothing for a pull request the computer recorded no review for", () =>
   expect(screen.queryByRole("region", { name: "Review result" })).toBeNull();
 });
 
+it("keeps GitHub billing visible even without a review and clears it on a fresh read", () => {
+  const pr = { ...task(ids.tHeaders).github!.pr!, billing_blocked: true, pending: 1, passed: 2, failed: 1 };
+  view(<ReviewResultCard task={withReview({ pr, review: undefined, approval: undefined })} brief />);
+  expect(screen.getByText("Checks not running")).toBeTruthy();
+  expect(screen.getByText(/a payment failed or the spending limit was reached/)).toBeTruthy();
+  expect(screen.getByText(/One other check failed/)).toBeTruthy();
+  cleanup();
+  view(<ReviewResultCard task={withReview({ pr })} pr={task(ids.tHeaders).github!.pr} />);
+  expect(screen.queryByText(/Checks not running/)).toBeNull();
+  expect(screen.getByText(/the pull request’s checks passed/)).toBeTruthy();
+});
+
 it("says why a stopped review needs the person", async () => {
   view(<PrSheet open onClose={() => {}} projectId={ids.pTide} number={220} task={task(ids.tExport)} />); await tick();
   const sheet = within(screen.getByRole("dialog", { name: "#220 Stream the orders export" }));
@@ -226,4 +238,17 @@ it("shows a task's pull request review on its result", async () => {
   expect(screen.getByRole("region", { name: "Review result" })).toBeTruthy();
   expect(screen.getByText(/^Two confirmed problems were corrected\./)).toBeTruthy();
   expect(screen.getByRole("button", { name: "See pull request #214" })).toBeTruthy();
+});
+
+it("doesn't flash an earlier green GitHub billing result while refreshing a newly paused task", async () => {
+  const sheet = (t: Task) => <PrSheet open onClose={() => {}} projectId={ids.pTide} number={214} task={t} />;
+  view(sheet(task(ids.tHeaders))); await tick();
+  expect(screen.getByText(/the pull request’s checks passed/)).toBeTruthy();
+  cleanup();
+  const pr = { ...task(ids.tHeaders).github!.pr!, billing_blocked: true, pending: 1, passed: 2 };
+  view(sheet(withReview({ pr })));
+  expect(screen.queryByText(/the pull request’s checks passed/)).toBeNull();
+  expect(screen.getByRole("dialog").textContent).toContain("Checks not running");
+  await tick();
+  expect(screen.getByText(/the pull request’s checks passed/)).toBeTruthy();
 });

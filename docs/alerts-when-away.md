@@ -3,6 +3,16 @@
 
 **Alerts when away** lets your Android phone receive Øphio notifications even when it can't reach your computer directly. For example, it can help when you're on mobile data without Tailscale. Your computer and phone still need to be able to reach the push server. If the direct connection already works everywhere you need it, you can leave this off. It isn't supported on iPhone yet.
 
+## What happens when you leave the app
+
+Øphio can pause its idle screen connection after you switch away and reconnect when you return. Work on the computer keeps running. A short app switch or an operation that still needs the connection can keep it open.
+
+On Android, the screen connection pauses only when background alerts are on and their service is looking after that computer. If alerts are off, or Android stops the service, the screen connection stays open or reconnects so the app can still deliver notifications while it is in the background. Background alerts use a separate connection. If your phone can still reach the computer, questions and requests for permission can come through even when the screen connection is paused. **Alerts when away** gives Android another way to get them when the direct connection is out of reach.
+
+Some questions let you reply in the notification. The reply uses a connection of its own, so you don't have to open Øphio, but the phone must be able to reach the computer to send it. A push alert can arrive even when that reply can't be sent. If the question has changed or has already been answered, open Øphio to see what's current. For a request for permission, tap the notification to open Øphio and review the request; there is no approval button in the notification.
+
+On iPhone, Øphio can also reconnect its screen when you return, but iOS can suspend the app in the background. Don't count on alerts arriving while the app is closed, and **Alerts when away** isn't available there. An isolated companion test checks the separate connection and question replies, not the timing of the phone's native background behavior or delivery while away on iPhone.
+
 ## Set up alerts on Android
 
 1. Install [ntfy from F-Droid](https://f-droid.org/packages/io.heckel.ntfy/) or [Google Play](https://play.google.com/store/apps/details?id=io.heckel.ntfy). ntfy is a free app that delivers messages from a push server to Øphio, using a system called UnifiedPush.

@@ -33,9 +33,23 @@ internal class Microphone {
 
     @Volatile private var session: Session? = null
     private var generation = 0L
+    private var reserved = false
+
+    /** Reserve the same physical microphone without creating a speech session. */
+    @Synchronized
+    fun reserveForCapture(): Boolean {
+        if (session != null || reserved) return false
+        generation++
+        reserved = true
+        return true
+    }
 
     @Synchronized
-    fun prepare(): Long {
+    fun releaseCapture() { reserved = false }
+
+    @Synchronized
+    fun prepare(): Long? {
+        if (reserved) return null
         generation += 1
         return generation
     }
@@ -50,7 +64,7 @@ internal class Microphone {
     fun start(context: Context, id: Long, expectedGeneration: Long) {
         check(generation == expectedGeneration) { "This recording request was cancelled." }
         check(hasPermission(context)) { "Microphone permission was denied. Typing is still available." }
-        check(session == null) { "The microphone is already in use." }
+        check(session == null && !reserved) { "The microphone is already in use." }
         val minimum =
             AudioRecord.getMinBufferSize(
                 16000,

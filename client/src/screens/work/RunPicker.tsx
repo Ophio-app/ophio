@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useState } from "react";
+import { StatusBadge } from "../../design/StatusMark";
 import { ListRow } from "../../design/ListRow";
 import { Sheet } from "../../design/Sheet";
 import type { Run, Task, TaskMode } from "../../protocol/types";
@@ -20,17 +21,19 @@ function modeWord(task: Task, mode: TaskMode | null): string | null {
 function describe(task: Task, runs: Run[], run: Run, latest: Run | undefined) {
   const mode = runMode(task, run);
   const word = modeWord(task, mode);
-  const facts = [`Run ${runs.length - runs.findIndex(r => r.run_id === run.run_id)}`, ...(word ? [word] : []), decisionLabel(run) ?? runEnd(run.state, mode, !!task.conversation)];
+  const facts = [`Run ${runs.length - runs.findIndex(r => r.run_id === run.run_id)}`, ...(word ? [word] : [])];
+  const state = decisionLabel(run) ?? runEnd(run.state, mode, !!task.conversation);
   const at = new Date(run.admitted_at).toLocaleString([], { month: "short", day: "numeric", year: "numeric", hour: "numeric", minute: "2-digit" });
   const isLatest = run.run_id === latest?.run_id;
   return {
-    title: facts.join(" · "),
+    title: <>{facts.join(" · ")} <StatusBadge label={state} /></>,
     subtitle: `Started ${at}${isLatest ? " · Latest" : ""}`,
-    spoken: [...facts, `started ${at}`, ...(isLatest ? ["latest"] : [])].join(", "),
+    spoken: [...facts, state, `started ${at}`, ...(isLatest ? ["latest"] : [])].join(", "),
   };
 }
 
-export function RunPicker({ task, runs, latest, selectedId, onChange }: {
+export function RunPicker({ task, runs, latest, selectedId, onChange, compact }: {
+  compact?: boolean;
   task: Task;
   runs: Run[];
   latest: Run | undefined;
@@ -44,7 +47,9 @@ export function RunPicker({ task, runs, latest, selectedId, onChange }: {
   const choose = (id: string | null) => { onChange(id); setOpen(false); };
   return <>
     <div className="group">
-      <ListRow ariaLabel={`Choose a run: ${shown ? `showing ${shown.spoken}` : missing}`} title={shown?.title ?? missing} subtitle={shown?.subtitle ?? "Choose an available run"} chevron onClick={() => setOpen(true)} />
+      <ListRow ariaLabel={`Choose a run: ${shown ? `showing ${shown.spoken}` : missing}`}
+        title={compact && runs.length > 1 && selected === latest && shown ? `Latest run · ${runs.length} runs` : shown?.title ?? missing}
+        subtitle={compact && shown ? undefined : shown?.subtitle ?? "Choose an available run"} chevron onClick={() => setOpen(true)} />
     </div>
     <Sheet open={open} onClose={() => setOpen(false)} title="Choose a run">
       <div className="group">

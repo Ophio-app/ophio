@@ -12,8 +12,9 @@
 use async_trait::async_trait;
 use serde::{Deserialize, Serialize};
 
+use protocol::capability::HarnessKind;
 use protocol::control::{PointerButton, TargetPoint};
-use protocol::ids::{RunId, TargetId};
+use protocol::ids::{ProjectId, RunId, TargetId, TaskId};
 
 /// Environment variable carrying the run token into the bridge process.
 pub const RUN_TOKEN_ENV: &str = "OPHIO_BRIDGE_TOKEN";
@@ -117,6 +118,12 @@ pub const ASK_TOOL: &str = "ask_agent";
 pub const DELEGATE_HELPER_TOOL: &str = "delegate_helper";
 /// JSON Schema string lengths count Unicode characters, not UTF-8 bytes.
 pub const MAX_HELPER_PROMPT: usize = 12_000;
+
+/// The longest instructions a suggested task takes, in characters. Eight of
+/// them, the most one turn suggests, still fit one message to the phone.
+/// Longer ones are refused, never cut: `mcp.rs` and the outcome wording in
+/// `harness.rs` tell agents the limit.
+pub const MAX_BRIEF: usize = 20_000;
 
 pub fn valid_helper_prompt(prompt: &str) -> bool {
     prompt.chars().nth(MAX_HELPER_PROMPT).is_none() && !prompt.trim().is_empty()
@@ -311,6 +318,10 @@ pub enum BridgeRequest {
         needs: Vec<protocol::model::AccessNeed>,
         reason: String,
     },
+    /// The tool the companion added to this run ([`AddedTool`]).
+    Added {
+        arguments: serde_json::Value,
+    },
 }
 
 /// Checks the run reads or proposes. Drafts replace the task's open draft;
@@ -378,6 +389,10 @@ pub enum WorkCall {
         prompt: String,
         #[serde(default)]
         title: Option<String>,
+        /// Recordings, videos and pictures it is given with the question,
+        /// by path.
+        #[serde(default)]
+        files: Vec<String>,
     },
     /// Start a review that files the issues it finds, and has them fixed.
     StartReview {
@@ -468,6 +483,13 @@ pub enum PersonCall {
     /// The chat's goal is done, or the agent can't go on without the
     /// person: `note` is the summary or exactly what it needs.
     Goal { done: bool, note: String },
+    /// What the judges of the chat's goal made of the work this round. The
+    /// goal carries on.
+    GoalJudged {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        round: Option<u32>,
+        judges: Vec<protocol::model::JudgeVerdict>,
+    },
     /// The project's checklist as the agent reads it, with every id.
     ChecklistRead,
     /// Add items to a section of the project's checklist, making the
@@ -642,6 +664,9 @@ pub enum BridgeResponse {
         helper_exposure: HelperExposure,
         #[serde(default, skip_serializing_if = "ProposalExposure::is_off")]
         proposal_exposure: ProposalExposure,
+        /// A tool this companion adds to the run's own ([`AddedTool`]).
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        added: Option<AddedListing>,
     },
     /// Claude permission-prompt-tool answer, already in the shape Claude Code
     /// expects (`{"behavior":"allow","updatedInput":…}` or
@@ -705,6 +730,10 @@ pub enum BridgeResponse {
     ChecksResult {
         text: String,
     },
+    /// What the companion's added tool answered, for the model.
+    AddedResult {
+        text: String,
+    },
     /// Which app opened, for the model.
     AppOpened {
         text: String,
@@ -726,6 +755,48 @@ pub trait BridgeHandler: Send + Sync + 'static {
     async fn handle(&self, binding: &BridgeBinding, request: BridgeRequest) -> BridgeResponse;
     /// The bridge connection closed.
     async fn unbound(&self, binding: &BridgeBinding);
+    /// The tool this companion adds to its runs' own, if it adds one.
+    fn added(&self) -> Option<AddedListing> {
+        None
+    }
+}
+
+/// One tool the companion itself adds to the runs that take it
+/// ([`BridgeBinding::takes_added`]). Nothing here or in the bridge knows what
+/// it does: a companion that adds none offers none.
+#[async_trait]
+pub trait AddedTool: Send + Sync + 'static {
+    fn listing(&self) -> AddedListing;
+    /// When to call it, for the run's instructions.
+    fn instruction(&self) -> String;
+    /// Its answer for the model, or what the model should correct. The run's
+    /// keys and tokens are already hidden in `arguments`.
+    async fn call(
+        &self,
+        caller: AddedCaller,
+        arguments: serde_json::Value,
+    ) -> Result<String, String>;
+}
+
+/// An added tool as a model sees it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AddedListing {
+    pub name: String,
+    pub description: String,
+    /// JSON Schema of each argument, by name.
+    pub properties: serde_json::Value,
+    pub required: Vec<String>,
+}
+
+/// Whose call it is, from the run's record and never from its arguments.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddedCaller {
+    pub run_id: RunId,
+    pub task_id: TaskId,
+    pub project_id: ProjectId,
+    pub harness: HarnessKind,
+    pub model: Option<String>,
+    pub chat: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -749,6 +820,14 @@ pub struct BridgeBinding {
     /// The ordinary run has a project. This allows reading approved checks,
     /// including an empty list, and proposing drafts in Work runs only.
     pub checks: bool,
+}
+
+impl BridgeBinding {
+    /// Whether the run may use the companion's added tool. The computer
+    /// specialist and a turn answering on the checklist keep to their own.
+    pub fn takes_added(&self) -> bool {
+        !self.computer_use && !self.checklist_answers
+    }
 }
 
 #[cfg(test)]
@@ -783,6 +862,7 @@ mod tests {
             BridgeResponse::Welcome {
                 checks: false,
                 proposal_exposure: ProposalExposure::Off,
+                added: None,
                 ..
             }
         ));

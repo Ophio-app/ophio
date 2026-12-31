@@ -10,6 +10,7 @@ mod io;
 mod launch;
 mod limits;
 mod managed;
+mod media;
 mod modes;
 mod notifications;
 mod readiness;
@@ -56,6 +57,9 @@ const APP_SERVER_CHECK: Duration = Duration::from_secs(15);
 /// How long a request to the app-server may go unanswered before the run
 /// treats the app-server as stuck and ends.
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+/// How long sound and video sent into a running turn wait to learn whether
+/// its model takes them: well within the time a message has to be delivered.
+const CHECK_IN_TURN: Duration = Duration::from_secs(3);
 
 #[derive(Debug, Clone, Default)]
 pub struct CodexAdapter {
@@ -63,6 +67,8 @@ pub struct CodexAdapter {
     copy: Option<PathBuf>,
     readiness_warning: Arc<std::sync::Mutex<Option<String>>>,
     last_checks: Arc<std::sync::Mutex<LastChecks>>,
+    /// A recording arriving during startup can await the check in progress.
+    checking: Arc<tokio::sync::Mutex<()>>,
 }
 /// The last good answers of the checks that start the app-server, for when
 /// one of them misses its deadline (see [`remembered`]).
@@ -70,11 +76,20 @@ pub struct CodexAdapter {
 struct LastChecks {
     capability: Option<remembered::Remembered<readiness::Capability>>,
     catalog: Option<remembered::Remembered<(Vec<ModelOption>, CatalogObservation)>>,
+    /// Whether it offered the video viewer.
+    viewer: Option<remembered::Remembered<bool>>,
     /// Kept against the program file itself rather than a version, since it
     /// is the version.
     version: Option<remembered::Remembered<String>>,
 }
 impl LastChecks {
+    /// A missing check is different from a verified catalog without audio.
+    fn models(&self, program: &Path, file: &str) -> Option<&[ModelOption]> {
+        let version = remembered::current(&self.version, program, Some(file))?;
+        let (models, _) = remembered::current(&self.catalog, program, Some(version))?;
+        Some(models)
+    }
+
     /// The version check's answer or, when it fails, the last good one while
     /// the program file is unchanged and it may still stand in. Without it a
     /// slow `--version` showed Codex as not installed and threw away the
@@ -83,10 +98,27 @@ impl LastChecks {
         let file = program_file(program);
         match checked {
             Some(version) => {
+                // A replacement may report the same version. Its failed
+                // catalog check must not inherit the previous file's inputs.
+                if remembered::current(&self.version, program, file.as_deref()).is_none() {
+                    self.catalog = None;
+                    self.viewer = None;
+                }
                 remembered::keep(&mut self.version, program, file.as_deref(), version.clone());
                 Some(version)
             }
             None => remembered::recall(&mut self.version, program, file.as_deref()),
+        }
+    }
+    /// Whether the program offers the video viewer, from this check or the
+    /// last one that could tell.
+    fn viewer(&mut self, program: &Path, version: Option<&str>, checked: Option<bool>) -> bool {
+        match checked {
+            Some(viewer) => {
+                remembered::keep(&mut self.viewer, program, version, viewer);
+                viewer
+            }
+            None => remembered::recall(&mut self.viewer, program, version).unwrap_or(false),
         }
     }
     /// Keeps good answers, and puts the last good one in place of a failed
@@ -159,28 +191,27 @@ impl CodexAdapter {
 pub fn installed() -> Option<PathBuf> {
     io::locate(&None, "codex")
 }
-#[async_trait]
-impl HarnessAdapter for CodexAdapter {
-    fn kind(&self) -> HarnessKind {
-        HarnessKind::Codex
-    }
-    async fn probe(&self) -> HarnessInfo {
-        let binary = self.program();
+impl CodexAdapter {
+    async fn inspect(&self, binary: Option<PathBuf>) -> HarnessInfo {
         // Each check is a process of its own, and none needs another's answer.
         let (version, account, catalog, capability, modes) = match &binary {
             Some(path) => {
-                let (version, account, catalog, capability, modes) = tokio::join!(
+                let (version, account, (mut catalog, viewer), capability, policy) = tokio::join!(
                     version(path),
                     account(path),
                     catalog::probe(path),
                     readiness::inspect(path),
-                    modes::probe(path),
+                    modes::inspect(path),
                 );
+                let modes = modes::availability(&policy);
+                catalog::restrict_inputs(&mut catalog.0, &policy);
                 let mut last = self
                     .last_checks
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let version = last.version(path, version);
+                let viewer = last.viewer(path, version.as_deref(), viewer);
+                catalog::watchable(&mut catalog.0, viewer);
                 let (catalog, capability) =
                     last.settle(path, version.as_deref(), catalog, capability);
                 drop(last);
@@ -274,7 +305,114 @@ impl HarnessAdapter for CodexAdapter {
             },
         }
     }
-    async fn start_run(&self, mut spec: RunSpec) -> Result<RunStarted, HarnessError> {
+}
+
+/// The program that opened this run. A late check must never qualify it
+/// using a different copy installed while the conversation was running.
+#[derive(Clone)]
+struct RunAudio {
+    adapter: CodexAdapter,
+    program: PathBuf,
+    file: Option<String>,
+}
+impl RunAudio {
+    fn new(adapter: &CodexAdapter, program: &Path) -> Self {
+        Self {
+            adapter: adapter.clone(),
+            program: program.to_owned(),
+            file: program_file(program),
+        }
+    }
+
+    /// What `find` picks out of the models this program is known to have.
+    /// `None` until it has been checked.
+    fn models<T>(&self, find: impl FnOnce(&[ModelOption]) -> T) -> Option<T> {
+        let file = self.file.as_deref()?;
+        if program_file(&self.program).as_deref() != Some(file) {
+            return None;
+        }
+        let checks = self
+            .adapter
+            .last_checks
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        checks.models(&self.program, file).map(find)
+    }
+
+    /// What `model` takes itself, or the default model when none is named.
+    fn takes(&self, model: Option<&str>) -> media::Takes {
+        self.models(|models| {
+            let model = models.iter().find(|m| match model {
+                Some(id) => m.id == id,
+                None => m.is_default,
+            });
+            let lists = |kind: &str| {
+                model.is_some_and(|m| m.input_modalities.iter().any(|input| input == kind))
+            };
+            media::Takes {
+                sound: lists("audio"),
+                video: lists("video"),
+            }
+        })
+        .unwrap_or_default()
+    }
+
+    /// Only a message with sound or video needs to wait. Do it before starting
+    /// the agent or queueing a correction, never in the loop that handles Stop
+    /// and the CLI. A check that takes longer than `within` goes on for the
+    /// next message, and this one is sent as to a model not known to take them.
+    async fn ensure_checked(&self, message: &Message, within: Duration) {
+        if (message.media.is_empty() && !has_audio(&message.input)) || self.models(|_| ()).is_some()
+        {
+            return;
+        }
+        let this = self.clone();
+        let check = tokio::spawn(async move { this.check().await });
+        let _ = tokio::time::timeout(within, check).await;
+    }
+
+    async fn check(&self) {
+        let _checking = self.adapter.checking.lock().await;
+        if self.models(|_| ()).is_none()
+            && self.file.is_some()
+            && program_file(&self.program) == self.file
+            && self.adapter.program().as_ref() == Some(&self.program)
+        {
+            self.adapter.inspect(Some(self.program.clone())).await;
+        }
+    }
+}
+
+/// A message ready to send but for its sound and video, which wait until the
+/// model that reads it is known.
+struct Message {
+    input: Vec<Input>,
+    media: Vec<MediaInput>,
+}
+
+fn has_audio(input: &[Input]) -> bool {
+    input.iter().any(|i| matches!(i, Input::LocalAudio { .. }))
+}
+
+#[async_trait]
+impl HarnessAdapter for CodexAdapter {
+    fn kind(&self) -> HarnessKind {
+        HarnessKind::Codex
+    }
+    async fn probe(&self) -> HarnessInfo {
+        let _checking = self.checking.lock().await;
+        self.inspect(self.program()).await
+    }
+    async fn start_run(&self, spec: RunSpec) -> Result<RunStarted, HarnessError> {
+        self.start(spec, false).await
+    }
+    async fn start_live_run(&self, spec: RunSpec) -> Result<RunStarted, HarnessError> {
+        spec.require_live_route()?;
+        self.start(spec, true).await
+    }
+}
+impl CodexAdapter {
+    async fn start(&self, mut spec: RunSpec, live: bool) -> Result<RunStarted, HarnessError> {
         spec.fork_source()?;
         let binary = self
             .program()
@@ -358,16 +496,26 @@ impl HarnessAdapter for CodexAdapter {
         } else {
             run_instructions(&spec, asks)?
         };
-        let mut initial = prepare_framed(&spec.prompt, &spec.cwd, fallback.as_deref()).await?;
+        let mut initial = Message {
+            input: prepare_framed(&spec.prompt, &spec.cwd, fallback.as_deref()).await?,
+            media: spec.prompt.media.clone(),
+        };
+        let audio = Arc::new(RunAudio::new(self, &binary));
+        audio.ensure_checked(&initial, APP_SERVER_CHECK).await;
         if let Some((name, path)) = invoked_skill(&spec) {
-            if let Some(Input::Text { text, .. }) = initial.first_mut() {
+            if let Some(Input::Text { text, .. }) = initial.input.first_mut() {
                 *text = format!("${name} {text}");
             }
-            initial.push(Input::Skill {
+            initial.input.push(Input::Skill {
                 name: name.to_owned(),
                 path: path.to_owned(),
             });
         }
+        // A Work run has what the person's own Codex has. Any other is given
+        // the viewer from the start when its model can use it: a video may come
+        // with a later message, and Codex takes this only as it starts.
+        let viewer = may_watch(&spec)
+            && (spec.mode == TaskMode::Work || audio.takes(spec.model.as_deref()).video);
         let bridge = bridge_server(&spec)?;
         let visible: Vec<_> = bridge
             .as_ref()
@@ -412,6 +560,7 @@ impl HarnessAdapter for CodexAdapter {
                 asks,
                 computer.as_ref(),
                 &own,
+                viewer,
             )?)
             .envs(
                 spec.env
@@ -464,6 +613,8 @@ impl HarnessAdapter for CodexAdapter {
         let person_spoke = Arc::new(AtomicBool::new(false));
         let (computer_turn, turn_rx) = watch::channel(None);
         let control = Arc::new(Control {
+            audio: audio.clone(),
+            computer: computer.is_some(),
             computer_turn: turn_rx,
             normal: normal_tx,
             urgent: urgent_tx,
@@ -481,6 +632,7 @@ impl HarnessAdapter for CodexAdapter {
             let mut receipt = results::Results::default();
             receipt.kept_in(spec.sandbox.clone());
             let mut actor = Actor {
+                live,
                 computer_turn,
                 child,
                 stdin: Some(stdin),
@@ -491,6 +643,9 @@ impl HarnessAdapter for CodexAdapter {
                 asks,
                 computer,
                 initial: Some(initial),
+                audio,
+                viewer,
+                actual_model: None,
                 sequence: 0,
                 pending: HashMap::new(),
                 heard: tokio::time::Instant::now(),
@@ -650,12 +805,23 @@ async fn account(binary: &Path) -> AccountReadiness {
     }
 }
 
+/// Whether a run may have the video viewer, which sends the video to OpenAI
+/// to be read. A sandboxed run reaches nothing past its own model, and a
+/// computer-use or managed run has only the tools it was given.
+fn may_watch(spec: &RunSpec) -> bool {
+    spec.sandbox.is_none()
+        && !managed::active(spec)
+        && launch::relay(spec).is_none()
+        && !spec.bridge.as_ref().is_some_and(|b| b.computer_use)
+}
+
 fn arguments(
     spec: &RunSpec,
     bridge: Option<&str>,
     asks: bool,
     computer: Option<&computer::Launch>,
     own: &[String],
+    viewer: bool,
 ) -> Result<Vec<String>, HarnessError> {
     launch::validate(spec)?;
     let computer_use = spec.bridge.as_ref().is_some_and(|b| b.computer_use);
@@ -698,7 +864,11 @@ fn arguments(
         // External tools are not constrained by the command sandbox; the
         // person's own servers are switched off above.
         for setting in [
-            "apps={_default={enabled=false}}",
+            if viewer && may_watch(spec) {
+                media::ONLY_VIEWER
+            } else {
+                "apps={_default={enabled=false}}"
+            },
             "features.plugins=false",
             "features.hooks=false",
         ] {
@@ -806,6 +976,7 @@ fn bridge_server(
     };
     if ordinary {
         bridge.scope_proposal_tool(&mut tools);
+        tools.extend(bridge.added_tool());
     }
     if bridge.helper_exposure != HelperExposure::Native {
         tools.retain(|tool| *tool != ASK_TOOL);
@@ -947,6 +1118,7 @@ fn task_instructions(spec: &RunSpec) -> Result<Option<String>, HarnessError> {
         computer.as_deref(),
         scratch.as_deref(),
         checks.as_deref(),
+        ports::harness::added_instruction(spec),
     ]
     .into_iter()
     .flatten()
@@ -1010,12 +1182,66 @@ async fn prepare_framed(
     Ok(prepared)
 }
 
+/// Recording attachments have one fixed WAV format. Check the actual header
+/// and length before asking Codex to read a local file as microphone audio.
+async fn recording_audio(path: PathBuf, live: bool) -> Result<Input, HarnessError> {
+    use tokio::io::AsyncReadExt;
+    const HZ: u32 = 16_000;
+    let max_wav = if live {
+        ports::FeedbackInput::MAX_LIVE_WAV
+    } else {
+        44 + 300 * HZ * 2
+    };
+    let invalid = || {
+        HarnessError::Unsupported(
+        "The recording’s audio is missing or damaged. Record again or send a transcript instead.".into(),
+    )
+    };
+    let file = tokio::fs::symlink_metadata(&path).await?;
+    let len = u32::try_from(file.len()).map_err(|_| invalid())?;
+    if !file.is_file()
+        || !(46..=max_wav).contains(&len)
+        || !len.is_multiple_of(2)
+        || !path
+            .extension()
+            .is_some_and(|ext| ext.eq_ignore_ascii_case("wav"))
+    {
+        return Err(invalid());
+    }
+    let mut header = [0; 44];
+    tokio::fs::File::open(&path)
+        .await?
+        .read_exact(&mut header)
+        .await?;
+    if !ports::FeedbackInput::valid_wav(&header, len) {
+        return Err(invalid());
+    }
+    Ok(Input::LocalAudio { path })
+}
+
 async fn prepare(input: &PromptInput, cwd: &Path) -> Result<Vec<Input>, HarnessError> {
     let mut result = vec![Input::Text {
         text: input.text.clone(),
         text_elements: vec![],
     }];
-    for image in &input.images {
+    if let Some(feedback) = &input.feedback
+        && let Some(path) = &feedback.audio
+    {
+        // The service places a reviewed, read-only WAV in the conversation's
+        // attached folder. That folder is also visible for follow-up turns.
+        result.push(recording_audio(cwd.join(path), feedback.live_playback).await?);
+    }
+    for part in input.attachments(24)? {
+        let image = match part {
+            PromptPart::Image(image) => image,
+            PromptPart::Text(text) => {
+                result.push(Input::Text {
+                    text,
+                    text_elements: vec![],
+                });
+                continue;
+            }
+        };
         if !matches!(
             image.media_type.as_str(),
             "image/png" | "image/jpeg" | "image/webp" | "image/gif"
@@ -1055,7 +1281,7 @@ type Reply<T> = oneshot::Sender<Result<T, HarnessError>>;
 enum Normal {
     Send(
         MessageRef,
-        Vec<Input>,
+        Message,
         MessageDelivery,
         Option<ComputerTurn>,
         Reply<DeliveryState>,
@@ -1069,6 +1295,8 @@ enum Urgent {
     Terminate(Reply<()>),
 }
 struct Control {
+    computer: bool,
+    audio: Arc<RunAudio>,
     computer_turn: watch::Receiver<Option<ComputerTurn>>,
     normal: mpsc::Sender<Normal>,
     urgent: mpsc::Sender<Urgent>,
@@ -1093,7 +1321,11 @@ impl Control {
         if self.closed.load(Ordering::SeqCst) {
             return Err(HarnessError::NotActive);
         }
-        let input = prepare_framed(&input, &self.cwd, self.fallback.as_deref()).await?;
+        let input = Message {
+            input: prepare_framed(&input, &self.cwd, self.fallback.as_deref()).await?,
+            media: input.media,
+        };
+        self.audio.ensure_checked(&input, CHECK_IN_TURN).await;
         let (tx, rx) = oneshot::channel();
         self.normal
             .send(Normal::Send(message_ref, input, delivery, expected, tx))
@@ -1149,7 +1381,11 @@ impl RunControl for Control {
         input: PromptInput,
         delivery: MessageDelivery,
     ) -> Result<DeliveryState, HarnessError> {
-        let expected = self.computer_turn();
+        let expected = if self.computer {
+            self.computer_turn()
+        } else {
+            None
+        };
         self.send(message_ref, input, delivery, expected).await
     }
     async fn cancel_message(&self, message_ref: MessageRef) -> Result<(), HarnessError> {
@@ -1240,6 +1476,7 @@ enum Pending {
     Interrupt(Option<Reply<()>>),
 }
 struct Actor {
+    live: bool,
     computer_turn: watch::Sender<Option<ComputerTurn>>,
     child: Child,
     stdin: Option<ChildStdin>,
@@ -1251,7 +1488,12 @@ struct Actor {
     asks: bool,
     /// A computer-use run's settings and catalog, kept while Codex runs.
     computer: Option<computer::Launch>,
-    initial: Option<Vec<Input>>,
+    initial: Option<Message>,
+    audio: Arc<RunAudio>,
+    /// The run has the video viewer.
+    viewer: bool,
+    /// Check the model returned by the native thread, not just the requested one.
+    actual_model: Option<String>,
     sequence: u64,
     pending: HashMap<Id, (tokio::time::Instant, Pending)>,
     /// When the app-server last sent anything at all.
@@ -1294,7 +1536,7 @@ impl Actor {
     // A start response and notification can arrive in either order. They
     // describe the same native turn, so publish its identity only once.
     fn observe_turn(&mut self, id: String) {
-        if self.computer.is_some() && self.turn.as_ref() != Some(&id) {
+        if self.turn.as_ref() != Some(&id) {
             self.computer_turn.send_replace(Some(ComputerTurn::fresh()));
         }
         self.turn = Some(id);
@@ -1417,7 +1659,36 @@ impl Actor {
         )
         .await
     }
+    /// The message as this thread's model takes it. A recording the person
+    /// sent as sound needs a model that hears it; other sound and video only
+    /// add to what the message already says.
+    fn settle(&self, message: Message) -> Result<Vec<Input>, HarnessError> {
+        let Message { mut input, media } = message;
+        if media.is_empty() && !has_audio(&input) {
+            return Ok(input);
+        }
+        let takes = (self.actual_model.as_deref())
+            .map_or_else(Default::default, |model| self.audio.takes(Some(model)));
+        if has_audio(&input) && !takes.sound {
+            return Err(HarnessError::Unsupported(
+                "Codex didn’t confirm that this model can hear the recording. Send a transcript instead.".into(),
+            ));
+        }
+        media::give(&mut input, &media, takes, self.viewer);
+        Ok(input)
+    }
     async fn admit_thread(&mut self, response: ThreadResponse) -> Result<(), HarnessError> {
+        if self.live && self.spec.model.as_deref() != Some(response.model.as_str()) {
+            return Err(HarnessError::Unsupported(
+                "Codex selected a different model, so the Live question wasn’t sent.".into(),
+            ));
+        }
+        self.actual_model = Some(response.model.clone());
+        let input = self
+            .initial
+            .take()
+            .ok_or_else(|| HarnessError::Protocol("initial input already dispatched".into()))?;
+        let input = self.settle(input)?;
         self.thread = Some(response.thread.id.clone());
         self.emit(HarnessEvent::SessionStarted {
             native_session: response.thread.id,
@@ -1425,10 +1696,6 @@ impl Actor {
             actual_effort: response.reasoning_effort,
             account_label: self.account_label.clone(),
         })?;
-        let input = self
-            .initial
-            .take()
-            .ok_or_else(|| HarnessError::Protocol("initial input already dispatched".into()))?;
         if self.cancelled_before_start {
             self.turn_exit = Some(RunExit::Interrupted);
             Ok(())
@@ -2058,9 +2325,13 @@ impl Actor {
                         let person_spoke = self.person_spoke.swap(false, Ordering::SeqCst);
                         // After Stop nothing new may start a turn.
                         if self.thread.is_none() || stopping || self.closed.load(Ordering::SeqCst) { let _=reply.send(Err(HarnessError::NotActive)); continue; }
+                        let input = match self.settle(input) {
+                            Ok(input) => input,
+                            Err(error) => { let _ = reply.send(Err(error)); continue; }
+                        };
                         // A computer correction only applies to a known running
                         // turn. Never start one or hold it while one starts.
-                        let correction = self.computer.is_some() && delivery == MessageDelivery::Steer;
+                        let correction = (self.computer.is_some() || expected.is_some()) && delivery == MessageDelivery::Steer;
                         if correction && (self.turn.is_none() || expected.is_none() || expected != *self.computer_turn.borrow()) {
                             let _ = reply.send(Err(HarnessError::NotActive));
                             continue;

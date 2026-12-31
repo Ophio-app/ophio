@@ -189,6 +189,10 @@ struct Entry {
     check: Option<TestCheck>,
     #[serde(default)]
     sharing: Option<u64>,
+    /// Its item was put away because it is fixed. One sent again after that
+    /// brings it back, and it stays until the person puts it away.
+    #[serde(default)]
+    fixed: bool,
 }
 
 impl Entry {
@@ -372,7 +376,7 @@ impl CompanionHub {
             });
         }
         let status = status(&record);
-        if status.closed() {
+        if status.closed() || is_fixed(&status) {
             return Ok(());
         }
         // A repeat of a group whose first report closed reads as its own.
@@ -405,6 +409,7 @@ impl CompanionHub {
             code,
             check,
             sharing,
+            fixed: false,
         };
         let item = raise(&entry, group, now, backlog);
         let entry = Entry {
@@ -418,7 +423,7 @@ impl CompanionHub {
     }
 
     /// Follows each raised group's status: an item says where its report
-    /// is, and goes once nothing more will happen to it.
+    /// is, and goes once it is fixed or nothing more will happen to it.
     async fn refresh(&self, source: &dyn Source) -> Result<(), ProtocolError> {
         let groups: Vec<Entry> = self.read(|r| r.list(INBOX))?;
         for entry in groups.into_iter().take(REFRESH) {
@@ -451,6 +456,7 @@ impl CompanionHub {
             // A verdict that closed the report still has its item to put away.
             if status == entry.status
                 && !status.closed()
+                && is_fixed(&status) == entry.fixed
                 && record.group_count <= entry.count
                 && check == entry.check
                 && sharing == entry.sharing
@@ -475,16 +481,15 @@ impl CompanionHub {
                     .filter(|i| i.resolved_at.is_none());
                 if status.closed() {
                     tx.delete(INBOX, group)?;
-                    if let Some(mut item) = open {
-                        item.resolved_at = Some(now);
-                        tx.put("attention", item.attention_id, &item)?;
-                        tx.emit(Event::AttentionResolved {
-                            attention_id: item.attention_id,
-                        })?;
+                    if let Some(item) = open {
+                        crate::waiting::resolve(tx, item, now)?;
                     }
                     return Ok(());
                 }
+                let fixed = is_fixed(&status);
+                let put_away = fixed && !entry.fixed;
                 let entry = Entry {
+                    fixed,
                     count: entry.count.max(record.group_count),
                     status,
                     detail,
@@ -495,7 +500,11 @@ impl CompanionHub {
                 };
                 if let Some(mut item) = open {
                     item.body = Some(entry.body());
-                    put(tx, item)?;
+                    if put_away {
+                        crate::waiting::resolve(tx, item, now)?;
+                    } else {
+                        put(tx, item)?;
+                    }
                 }
                 tx.put(INBOX, group, &entry)
             })?;
@@ -524,7 +533,8 @@ impl CompanionHub {
     }
 
     /// Keeps the owner's verdict on a report in their inbox for the intake,
-    /// and shows it on the item at once.
+    /// and shows it on the item at once. One that ends the matter, fixed or
+    /// declined, puts the item away; the intake still hears it.
     pub(crate) fn set_report_verdict(
         &self,
         tx: &mut store::Write<'_>,
@@ -544,6 +554,8 @@ impl CompanionHub {
             },
             ReportVerdict::Declined { reason } => ReportProgress::Declined { reason: *reason },
         };
+        let over = status.closed() || is_fixed(&status);
+        entry.fixed = is_fixed(&status);
         entry.status = status.clone();
         entry.telling = Some(status);
         if let Some(mut item) = tx
@@ -552,7 +564,11 @@ impl CompanionHub {
             .filter(|i| i.resolved_at.is_none())
         {
             item.body = Some(entry.body());
-            put(tx, item)?;
+            if over {
+                crate::waiting::resolve(tx, item, self.inner.clock.now())?;
+            } else {
+                put(tx, item)?;
+            }
         }
         tx.put(INBOX, report_id, &entry)
     }
@@ -692,6 +708,12 @@ fn status(record: &ReportRecord) -> ReportProgress {
         .last()
         .map(|c| c.status.clone())
         .unwrap_or(ReportProgress::Queued)
+}
+
+/// Whether a report's problem is fixed, though the build with the fix may
+/// not be out yet: nothing more is asked of the owner.
+fn is_fixed(status: &ReportProgress) -> bool {
+    matches!(status, ReportProgress::Fixed { .. })
 }
 
 fn raise(entry: &Entry, group: ReportId, now: Timestamp, quiet: bool) -> AttentionItem {
@@ -1279,7 +1301,7 @@ mod tests {
         let other = intake.send(bundle("Something else"), None);
         hub.sync_report_inbox(&intake).await.unwrap();
 
-        // Out of reach: the item says so, and nobody hears yet.
+        // Out of reach: the item goes at once, and nobody hears yet.
         intake.deaf.store(true, std::sync::atomic::Ordering::SeqCst);
         let owner = Caller::local_owner();
         assert_eq!(
@@ -1288,20 +1310,13 @@ mod tests {
         );
         let build = hub.inner.reports.config.build.clone();
         let fixed = ReportProgress::Fixed { build };
-        let body = |hub: &CompanionHub| {
-            (open(hub).into_iter())
-                .find(|i| i.report_id == Some(first))
-                .and_then(|i| i.body)
-                .unwrap()
+        let left = |hub: &CompanionHub| -> Vec<Option<ReportId>> {
+            open(hub).into_iter().map(|i| i.report_id).collect()
         };
-        assert!(
-            body(&hub).ends_with(", not yet sent to reporters"),
-            "{}",
-            body(&hub)
-        );
+        assert_eq!(left(&hub), [Some(other)]);
         hub.sync_report_inbox(&intake).await.unwrap();
         assert_eq!(intake.status_of(again), ReportProgress::Received);
-        assert!(body(&hub).ends_with(", not yet sent to reporters"));
+        assert_eq!(left(&hub), [Some(other)]);
 
         intake
             .deaf
@@ -1311,11 +1326,46 @@ mod tests {
         assert_eq!(intake.status_of(again), fixed);
         assert_eq!(intake.status_of(gone), ReportProgress::Withdrawn);
         assert_eq!(intake.status_of(other), ReportProgress::Received);
-        let sent = body(&hub);
-        assert!(
-            sent.contains("status: fixed in ") && !sent.contains("not yet sent"),
-            "{sent}"
-        );
+        hub.sync_report_inbox(&intake).await.unwrap();
+        assert_eq!(left(&hub), [Some(other)]);
+        // Someone meets it again after the fix: that is news, and stays.
+        intake.send(bundle("Still broken"), Some(first));
+        for _ in 0..2 {
+            hub.sync_report_inbox(&intake).await.unwrap();
+            assert_eq!(left(&hub), [Some(other), Some(first)]);
+        }
+        hub.shutdown().await.unwrap();
+    }
+
+    #[tokio::test]
+    async fn a_report_fixed_at_the_intake_leaves_the_inbox() {
+        let dir = tempfile::tempdir().unwrap();
+        let hub = hub(&dir).await;
+        let intake = Fake::default();
+        hub.sync_report_inbox(&intake).await.unwrap();
+        let id = intake.send(bundle("Broke"), None);
+        let earlier = intake.send(bundle("Broke before"), None);
+        hub.sync_report_inbox(&intake).await.unwrap();
+        // One said to be fixed before a fix put its item away.
+        let build = "def456".to_owned();
+        hub.write(|tx| {
+            let entry: Entry = tx.read().require(INBOX, earlier)?;
+            let status = ReportProgress::Fixed {
+                build: build.clone(),
+            };
+            tx.put(INBOX, earlier, &Entry { status, ..entry })
+        })
+        .unwrap();
+        for id in [id, earlier] {
+            intake.set(
+                id,
+                ReportProgress::Fixed {
+                    build: build.clone(),
+                },
+            );
+        }
+        hub.sync_report_inbox(&intake).await.unwrap();
+        assert!(open(&hub).is_empty());
         hub.shutdown().await.unwrap();
     }
 
@@ -1521,6 +1571,7 @@ mod tests {
             code: report_code(&b),
             check: None,
             sharing: None,
+            fixed: false,
         }
     }
 

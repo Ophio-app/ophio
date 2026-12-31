@@ -102,6 +102,20 @@ impl CompanionHub {
             for task in r.list::<Task>("task")? {
                 let need = match task.state {
                     _ if queued.contains(&task.task_id) || running(r, &task) => Need::Running,
+                    // Cut off, and put away or taken out of Next up before it
+                    // carried on: its folder may hold the only copy of what
+                    // it changed, so archiving leaves time to bring it back.
+                    // One still to be carried on is running, above.
+                    state
+                        if r.get::<String>(crate::cut_off::WAITING, task.task_id)?
+                            .is_some() =>
+                    {
+                        if state == TaskState::Archived {
+                            Need::Finished(task.updated_at.millis())
+                        } else {
+                            Need::Running
+                        }
+                    }
                     TaskState::Archived => Need::Done,
                     TaskState::Completed | TaskState::Failed | TaskState::Interrupted => {
                         Need::Finished(task.updated_at.millis())

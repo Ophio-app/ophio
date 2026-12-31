@@ -12,12 +12,14 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import package_android
 import release_common
 import sign_android
 from release_common import ReleaseError
+from tests.apk_fixture import STANDARD_WEB, add_phone_shell
 
 
 class PolicyTests(unittest.TestCase):
@@ -96,13 +98,14 @@ class PolicyTests(unittest.TestCase):
         for name in ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt", "sbom.cdx.json", "license-report.json"):
             (licences / name).write_text("synthetic", encoding="utf-8")
         unsigned = self.root / "unsigned.apk"
-        unsigned.write_bytes(b"synthetic")
+        with zipfile.ZipFile(unsigned, "w") as apk:
+            add_phone_shell(apk)
         with mock.patch.object(package_android, "ROOT", self.root), mock.patch.object(package_android, "manifest", return_value=""):
-            package_android.publish_candidates([(unsigned, "unsigned.apk")], licences, "unsigned", public=True)
+            package_android.publish_candidates([(unsigned, "unsigned.apk")], licences, "unsigned", web=STANDARD_WEB, public=True)
             self.assertFalse((self.root / "dist/android").exists())
-            self.assertEqual((self.root / "dist/android-public-unsigned/unsigned.apk").read_bytes(), b"synthetic")
+            self.assertEqual((self.root / "dist/android-public-unsigned/unsigned.apk").read_bytes(), unsigned.read_bytes())
             with self.assertRaisesRegex(ReleaseError, "must be empty"):
-                package_android.publish_candidates([(unsigned, "unsigned.apk")], licences, "unsigned", public=True)
+                package_android.publish_candidates([(unsigned, "unsigned.apk")], licences, "unsigned", web=STANDARD_WEB, public=True)
 
 
 @unittest.skipUnless(os.environ.get("OPHIO_SIGNING_TEST_SDK"), "Set OPHIO_SIGNING_TEST_SDK for disposable real Android tool tests")
@@ -123,6 +126,8 @@ class RealSigningTests(unittest.TestCase):
         if not platform.is_file():
             platform = sdk / "platforms/android-37.0/android.jar"
         cls.command([str(cls.tools / "aapt2"), "link", "--manifest", str(cls.manifest), "-I", str(platform), "-o", str(cls.unsigned)])
+        with zipfile.ZipFile(cls.unsigned, "a") as archive:
+            add_phone_shell(archive)
         cls.certificates = {}
         for name in ("old", "new"):
             key = cls.root / f"{name}.p12"

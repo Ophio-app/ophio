@@ -142,6 +142,35 @@ describe("native platform IPC", () => {
       false,
     );
   });
+  it("sends a movie to native storage in order, including its last short chunk, before reporting the saved name", async () => {
+    // jsdom lacks Blob.slice().arrayBuffer(); exercise real binary slices.
+    const { Blob: BinaryBlob } = await vi.importActual<{ Blob: typeof Blob }>("node:buffer");
+    const bytes = new Uint8Array(19 * 1024 * 1024 + 73);
+    for (let i = 0; i < bytes.length; ++i) bytes[i] = i % 251;
+    const platform = createNativePlatform();
+    let received = 0;
+    native.invoke.mockImplementation(async (command, args, options) => {
+      if (command === "save_begin") {
+        expect(args).toEqual({ name: "clip.mp4", mime: "video/mp4", size: bytes.length });
+        return { id: "movie" };
+      }
+      if (command === "save_chunk") {
+        expect(options.headers["x-save-id"]).toBe("movie");
+        const chunk = new Uint8Array(args);
+        expect(chunk.length).toBe(Math.min(bytes.length - received, 256 * 1024));
+        expect(chunk.every((byte, i) => bytes[received + i] === byte)).toBe(true);
+        received += chunk.length;
+      }
+      if (command === "save_finish") {
+        expect(received).toBe(bytes.length);
+        expect(args).toEqual({ id: "movie" });
+        return { savedAs: "Downloads/clip (1).mp4" };
+      }
+    });
+    const movie = new BinaryBlob([bytes], { type: "video/mp4" });
+    await expect(platform.saveToPhone!(movie, "clip.mp4")).resolves.toEqual({ savedAs: "Downloads/clip (1).mp4" });
+    expect(native.invoke).not.toHaveBeenCalledWith("save_cancel", expect.anything());
+  });
   it("cleans up an incomplete MediaStore download when a chunk fails", async () => {
     const platform = createNativePlatform();
     native.invoke.mockImplementation(async (command: string) => {

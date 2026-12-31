@@ -4,7 +4,11 @@ import type { Command, Query } from "../protocol/types";
 export const OUTSIDE_CONVERSATIONS_FEATURE = "outside_conversations_v1";
 export const SCHEDULE_DIGEST_FEATURE = "schedule_digest_v1";
 export const CHAT_REPORTS_FEATURE = "chat_reports_v1";
+export const LIVE_TURNS_FEATURE = "live_turns_v1";
+export const RECORDED_FEEDBACK_FEATURE = "recorded_feedback_v1";
 export const STAR_PROMPT_FEATURE = "star_prompt";
+export const FAST_LOAD_FEATURE = "fast_load_v1";
+export const TIMELINE_MESSAGES_FEATURE = "timeline_messages_v1";
 
 export type RequestPolicy = { feature: string } | { allow: string };
 
@@ -37,6 +41,7 @@ export const commandPolicy = {
   cancel_contribution: { allow: contribution },
   set_contribution_root: { allow: contribution },
   add_project: { allow: administration },
+  create_project: { feature: "create_project" },
   update_project_defaults: { allow: administration },
   set_chat_access_default: { allow: task },
   set_auto_start: { allow: task },
@@ -48,6 +53,7 @@ export const commandPolicy = {
   remove_project: { allow: administration },
   delete_one_off: { allow: task },
   create_task: { allow: task },
+  live_turn: { feature: LIVE_TURNS_FEATURE },
   send_message: { allow: task },
   stop_task: { allow: task },
   resume_task: { allow: task },
@@ -85,6 +91,7 @@ export const commandPolicy = {
   open_terminal: { allow: control },
   close_terminal: { allow: control },
   create_upload: { allow: files },
+  retry_feedback_video: { feature: RECORDED_FEEDBACK_FEATURE },
   create_download: { allow: files },
   cancel_transfer: { allow: files },
   delete_artifact: { allow: files },
@@ -162,8 +169,12 @@ export const queryPolicy = {
   contribution_operation: { allow: contribution },
   contribution_policy: { allow: contribution },
   snapshot: { allow: baseline },
+  resume: { feature: FAST_LOAD_FEATURE },
   command_status: { allow: baseline },
   task_timeline: { allow: task },
+  timeline_brief: { feature: FAST_LOAD_FEATURE },
+  timeline_details: { feature: FAST_LOAD_FEATURE },
+  timeline_messages: { feature: TIMELINE_MESSAGES_FEATURE },
   project_folders: { allow: administration },
   harnesses: { allow: task },
   control_targets: { allow: control },

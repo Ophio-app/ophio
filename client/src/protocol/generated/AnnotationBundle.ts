@@ -4,6 +4,7 @@ import type { AnnotationSource } from "./AnnotationSource";
 import type { AttachedFile } from "./AttachedFile";
 import type { Comment } from "./Comment";
 import type { Mark } from "./Mark";
+import type { RecordedFeedback } from "./RecordedFeedback";
 import type { ReproStep } from "./ReproStep";
 import type { SpeechTrack } from "./SpeechTrack";
 
@@ -25,4 +26,4 @@ general_note: string | null, speech: SpeechTrack | null,
  * Files of any kind attached to the message, in the order chosen. A
  * bundle may carry only files. Advertised as `chat_files_v1`.
  */
-files?: Array<AttachedFile>, };
+files?: Array<AttachedFile>, feedback?: RecordedFeedback, };

@@ -77,10 +77,11 @@ it("records what happened from the receipt Check it opens, which frees the proje
   const title = await leaveWriterUnresolved();
   const taskId = window.__sim!.host.tasks.find((t) => t.title === title)!.task_id;
   render(<Receipt route={{ screen: "receipt", taskId }} />, { wrapper });
-  expect(screen.getByText("The outcome needs your decision")).toBeTruthy();
-  expect(screen.getByText(/This run ended without a known result\. Look over what it did below/)).toBeTruthy();
+  expect(screen.getByText("It stopped without saying whether it finished")).toBeTruthy();
+  expect(screen.getByText(/The computer lost track of this work.+Nothing else can change files in this project until you settle it\./)).toBeTruthy();
   // What it did is on the phone, a tap away; neither answer is the default.
-  expect(screen.getByRole("button", { name: /^Changed files/ })).toBeTruthy();
+  await advance();
+  expect(screen.getByRole("button", { name: "Steps" })).toBeTruthy();
   expect(screen.getByRole("button", { name: "Mark completed" }).className).toBe(screen.getByRole("button", { name: "Mark failed" }).className);
   expect(document.querySelector(".receipt-outcome")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "Mark completed" }));
@@ -88,7 +89,7 @@ it("records what happened from the receipt Check it opens, which frees the proje
   expect(app.session.state.get().tasks[taskId]?.state).toBe("completed");
   // Released: queued work in the project may now take the writer, but not this run.
   expect(app.session.state.get().projects[ids.pTide]?.active_writer).not.toBe(ids.rFlaky);
-  expect(screen.queryByText("The outcome needs your decision")).toBeNull();
+  expect(screen.queryByText("It stopped without saying whether it finished")).toBeNull();
   expect(screen.getByText("Marked completed. The computer hasn’t verified it.")).toBeTruthy();
   await advance(2000);
   // Then what it came to, and the way to archive it.
@@ -97,4 +98,31 @@ it("records what happened from the receipt Check it opens, which frees the proje
   cleanup();
   render(<Work route={{ screen: "work" }} />, { wrapper });
   expect(screen.queryByText(/ended without a known result/)).toBeNull();
+});
+
+it("asks the agent what happened: settles the run first, then sends a question it can only read files for", async () => {
+  const title = await leaveWriterUnresolved();
+  const taskId = window.__sim!.host.tasks.find((t) => t.title === title)!.task_id;
+  const command = vi.spyOn(app.session, "command");
+  render(<Receipt route={{ screen: "receipt", taskId }} />, { wrapper });
+  await advance();
+  fireEvent.click(screen.getByRole("button", { name: "Ask the agent what happened" }));
+  await advance(3000);
+  const sent = command.mock.calls.map(([c]) => c).filter((c) => c.command === "reconcile_task" || c.command === "resume_task" || c.command === "send_message");
+  expect(sent[0]).toMatchObject({ command: "reconcile_task", task_id: taskId, resolution: "mark_failed" });
+  expect(sent[1]).toMatchObject({ command: "resume_task", task_id: taskId, read_only: true });
+  expect(sent).toHaveLength(2);
+  expect(screen.queryByText("It stopped without saying whether it finished")).toBeNull();
+});
+
+it("claims the project is held only while this run really holds it", async () => {
+  const title = await leaveWriterUnresolved();
+  const taskId = window.__sim!.host.tasks.find((t) => t.title === title)!.task_id;
+  // The computer lets go in both places at once.
+  act(() => app.session.state.set((s) => ({ ...s,
+    projects: { ...s.projects, [ids.pTide]: { ...s.projects[ids.pTide]!, active_writer: null } },
+    queues: { ...s.queues, [ids.pTide]: { ...s.queues[ids.pTide]!, writer: null } } })));
+  render(<Receipt route={{ screen: "receipt", taskId }} />, { wrapper });
+  expect(screen.getByText(/The computer lost track of this work/)).toBeTruthy();
+  expect(screen.queryByText(/Nothing else can change files/)).toBeNull();
 });

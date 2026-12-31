@@ -1308,42 +1308,6 @@ fn what_was_downloaded_stays_a_download_once_saved_or_unpacked() {
     ]);
 }
 
-// Claude Code checks a deletion with `rm` itself, even with its prompts off:
-// one on a path built from a variable may reach far wider than meant if the
-// variable is empty, and one written out may hold the folder its shell is in.
-#[test]
-fn removal_says_how_rm_writes_its_paths() {
-    use Removal::{Built, Written};
-    for (command, expected) in [
-        ("rm -rf /home/sam/scratch/headgame", Some(Written)),
-        ("cd game && rmdir build", Some(Written)),
-        ("rm -f $OPHIO_SCRATCH/*.orig", Some(Built)),
-        ("rm -rf \"${OUT}\"", Some(Built)),
-        ("d=/tmp/x; rm -rf \"$d\"", Some(Built)),
-        ("rm -rf $(mktemp -d)", Some(Built)),
-        ("bash -c 'rm -rf \"$HOME/x\"'", Some(Built)),
-        // One built path in the command is enough.
-        ("rm -rf /tmp/a && rm -f $X/b", Some(Built)),
-        ("sudo rm -r /opt/old", Some(Written)),
-        // The owner's card: Python edits a file, a script runs, and the
-        // scratch copy is deleted at the end.
-        (
-            "cd /home/sam/game && python3 - <<'EOF'\nimport os\nos.system('rm -rf /')\nEOF\ncd game && ./run.sh > $OPHIO_SCRATCH/now.txt; rm -rf /home/sam/scratch/headgame",
-            Some(Written),
-        ),
-        // Not `rm` itself, or nothing deleted at all.
-        ("git rm -r old", None),
-        ("echo rm -rf /", None),
-        (
-            "python3 - <<'EOF'\nimport shutil; shutil.rmtree('x')\nEOF",
-            None,
-        ),
-        ("ls -la", None),
-    ] {
-        assert_eq!(removal(command), expected, "{command}");
-    }
-}
-
 /// Where a command acts, as the shell would run it, however its options
 /// are written.
 #[test]

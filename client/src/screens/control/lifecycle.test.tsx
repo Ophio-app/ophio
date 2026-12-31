@@ -567,8 +567,8 @@ it("a Stop's computer receipt names the held messages it withdrew, as its other 
   act(() => app.session.state.set((s) => ({ ...s, interventions: [{ ...stop, seq: 9100, at: Date.now() }] })));
   render(<InterventionDetails targetId={ids.tgDp1} taskId={ids.tDash} />, { wrapper });
   const outcomes = within(screen.getByRole("region", { name: "Computer receipt" })).getAllByRole("listitem").map((li) => li.textContent);
-  expect(outcomes).toContain("Desktop access withdrawn from the agentConfirmed");
-  expect(outcomes.at(-1)).toBe("Held messages withdrawn · 2Confirmed");
+  expect(outcomes).toContain("ConfirmedDesktop access withdrawn from the agent");
+  expect(outcomes.at(-1)).toBe("ConfirmedHeld messages withdrawn · 2");
 });
 
 it("active input on another display leads the rail and its accessible name", async () => {

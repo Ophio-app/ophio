@@ -26,7 +26,6 @@
 
   /* Green text/essential outlines deepen on paper; primary buttons keep acid. */
   --accent: #516600;
-  --accent-pressed: #405200;
   --accent-soft: #e9efd9;
   --accent-text: #3b4d00;
   --on-accent: #ffffff;
@@ -38,6 +37,11 @@
   --pulse: #a855ed;
   --spore: #dfbeff;
   --filament: #ad86bd;
+
+  /* Status marks: sky and pollen have a darker ink on paper. Shape always
+     carries the state too. These aren't button, link or annotation colors. */
+  --status-blue: #00609c;
+  --status-gold: #825700;
 
   /* Semantic. */
   --stop: #c62828;
@@ -114,7 +118,6 @@
   --target-intervention: max(56px, calc(1.5rem + 32px));
 
   --ease: cubic-bezier(0.2, 0.8, 0.2, 1);
-  --ease-in: cubic-bezier(0.4, 0, 1, 1);
   --dur-1: 120ms;
   --dur-2: 200ms;
   --dur-3: 280ms;
@@ -156,13 +159,14 @@
   --ink-disabled: #726473;
 
   --accent: #c3ff24;
-  --accent-pressed: #b2ec16;
   --accent-soft: #242d13;
   --accent-text: #c3ff24;
   --on-accent: #192006;
   --bloom: #c291ef;
   --bloom-soft: #291933;
   --filament: #76528b;
+  --status-blue: #77caff;
+  --status-gold: #ffda58;
 
   --stop: #c62828;
   --stop-pressed: #de3a3a;

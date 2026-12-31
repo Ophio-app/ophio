@@ -287,7 +287,21 @@ it("refreshes only the changed project's list, and all lists after resync", asyn
   query.mockClear();
   act(() => app.session.state.set(s => ({ ...s, checklistEpoch: s.checklistEpoch + 1 })));
   await tick();
-  expect(query.mock.calls.filter(([r]) => r.kind === "checklist")).toHaveLength(Object.keys(app.session.state.get().projects).length);
+  const asked = query.mock.calls.filter(([r]) => r.kind === "checklist").map(([r]) => (r as { project_id: string }).project_id);
+  expect(asked.sort()).toEqual([...sim().checklists.lists.keys()].sort());
+});
+
+it("asks once which projects have a checklist, and reads only those", async () => {
+  const names = Array.from({ length: 30 }, (_, i) => `p-${i}`);
+  act(() => app.session.state.set(s => {
+    const like = s.projects[ids.pNotes]!;
+    return { ...s, projects: { ...s.projects, ...Object.fromEntries(names.map((id) => [id, { ...like, project_id: id, name: id }])) } };
+  }));
+  const query = vi.spyOn(app.session, "query");
+  await view(true);
+  const asked = query.mock.calls.filter(([r]) => r.kind === "checklist").map(([r]) => (r as { project_id: string }).project_id);
+  expect(asked.sort()).toEqual([...sim().checklists.lists.keys()].sort());
+  expect(query.mock.calls.filter(([r]) => r.kind === "checklists").length).toBeLessThanOrEqual(1);
 });
 
 it("shows All's done items latest first, and not once they're over three days done", async () => {

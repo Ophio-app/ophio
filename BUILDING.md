@@ -295,6 +295,12 @@ separators. Keep using the same certificate for updates. There is no default,
 and the official certificate is not allowed. This selects trust, not a signing
 key. Do not commit the setting or pass it to public builds.
 
+Personal signing also adds a trouble log, which the public downloads leave out.
+The app records signs of trouble, such as taps that do nothing, slow requests
+and crashes, and agents get a tool for leaving notes. The records go to your
+paired computer, which keeps them for up to 60 days. There is no separate
+switch. See [what it records](client/src/diagnostics/trouble/PERSONAL-BUILDS.md).
+
 Android public preparation produces unsigned artifacts only, not a test-signed fallback. It
 requires empty `dist` (an existing empty `dist/android-public-unsigned/` is allowed)
 and rejects symlinked output directories; use a fresh throwaway checkout rather

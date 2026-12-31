@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
-import { clockTime, shortAge, spokenAge, useNow } from "./time";
+import { useMemo } from "react";
+import { clockTime, shortAge, spokenAge, useNowWords } from "./time";
 
 /** Relative time with a one-second present window, including future deadlines. */
 export function relativeAge(at: number, now: number, suffix = "", nowText = "now") {
@@ -20,17 +21,20 @@ export function relativeAge(at: number, now: number, suffix = "", nowText = "now
  * reader reads the pair as one value rather than in pieces.
  */
 export function Age({ at, suffix = "", now: nowText = "now", className, clock = false }: { at: number; suffix?: string; now?: string; className?: string; clock?: boolean }) {
-  const now = useNow();
-  const age = relativeAge(at, now, suffix, nowText);
-  const exact = clockTime(at, now);
+  // An age of hours changes once an hour, and a list holds hundreds of them.
+  const [text = "", spoken = "", today] = useNowWords((now) => {
+    const age = relativeAge(at, now, suffix, nowText);
+    return [age.text, age.spoken, Math.floor((now - new Date(now).getTimezoneOffset() * 60_000) / 86_400_000)].join("\n");
+  }).split("\n");
+  const exact = useMemo(() => clockTime(at), [at, today]);
   return (
     <time
       className={["num", className].filter(Boolean).join(" ")}
       dateTime={new Date(at).toISOString()}
       title={exact}
-      aria-label={clock ? `${exact}, ${age.spoken}` : age.spoken}
+      aria-label={clock ? `${exact}, ${spoken}` : spoken}
     >
-      {clock ? `${exact} (${age.text})` : age.text}
+      {clock ? `${exact} (${text})` : text}
     </time>
   );
 }

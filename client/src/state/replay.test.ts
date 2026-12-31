@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { expect, it } from "vitest";
+import { tasks, runs, approvals, attention } from "../dev/sim/scenario";
 import type { Event, EventEnvelope, TimelineItem } from "../protocol/types";
 import {
   applyEvent, applyLive, applyReplay, applyTimelinePage, emptyHostState,
@@ -96,6 +97,36 @@ it("preserves wire-order effects, delivery updates, duplicate suppression and it
   expect(next.timelines.task!.items[3]!.item).toMatchObject({ text: "Hello there" });
   expect(message.item).toMatchObject({ delivery: "queued_for_boundary" });
   expect(Object.values(next.liveText).map((l) => l.text)).toEqual(["After run"]);
+});
+
+it("matches sequential updates to mixed records without changing the published state", () => {
+  const task = tasks(1000)[0]!, run = runs(1000)[0]!, approval = approvals(1000)[0]!, item = attention(1000)[0]!;
+  const initial: typeof emptyHostState = Object.freeze({ ...emptyHostState,
+    tasks: Object.freeze({ [task.task_id]: Object.freeze(task) }),
+    runs: Object.freeze({ [run.run_id]: Object.freeze(run) }),
+    approvals: Object.freeze({ [approval.approval_id]: Object.freeze(approval) }),
+    attention: Object.freeze({ [item.attention_id]: Object.freeze(item) }),
+    commandStages: Object.freeze({ c: { stage: "observed" as const, detail: null, at: 1 } }),
+  });
+  const events: Event[] = [];
+  for (let i = 0; i < 100; i++) events.push(
+    { type: "task_upserted", task: { ...task, task_id: `t${i % 20}`, title: String(i) } },
+    { type: "run_upserted", run: { ...run, run_id: `r${i % 20}`, admitted_at: i } },
+    { type: "approval_upserted", approval: { ...approval, requested_at: i } },
+    { type: "attention_upserted", item: { ...item, resolved_at: null } },
+    { type: "attention_resolved", attention_id: item.attention_id },
+    { type: "command_progress", command_id: i % 2 ? "c" : "d", stage: "observed", detail: String(i) },
+  );
+  const frames = events.map((body, i) => ({ env: event(i + 1, body), now: i + 1 }));
+  const expected = frames.reduce((s, f) => applyEvent(s, f.env, f.now), { ...initial });
+  const next = applyReplay(initial, frames);
+  expect(next).toEqual(expected);
+  expect(next.attention[item.attention_id]?.resolved_at).toBe(events.length - 1);
+  expect(Object.keys(next.commandStages)).toEqual(["d", "c"]);
+  expect(next.tasks.t0?.title).toBe("80");
+  expect(next.projects).toBe(initial.projects);
+  expect(applyReplay(next, frames)).toBe(next);
+  expect(applyReplay(initial, frames.slice(0, 1))).toEqual(applyEvent(initial, frames[0]!.env, 1));
 });
 
 it("releases paged history to a contiguous tail and restores delivery when older messages are read", () => {

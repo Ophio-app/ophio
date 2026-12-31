@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: Apache-2.0
+import { showFull } from "../../dev/sim/showFull";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../../app/context";
 import { UiStore, type Route } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { workIds } from "../../dev/sim/work";
+import { ids } from "../../dev/sim/scenario";
 import { HostSession } from "../../host/session";
 import { RouteProvider } from "../../shell/Screen";
 import { unresolvedAttention as openAttention } from "../../state/projection";
 import Receipt from "./Receipt";
 import { taskMatches } from "./logic";
 import * as pictures from "./pictures";
+import * as history from "./receiptRequests";
 import type { AnnotationBundle, TimelineItem } from "../../protocol/types";
 
 let app: App;
@@ -30,6 +33,208 @@ const tick = async (ms = 250) => { await act(async () => { await vi.advanceTimer
 function view(child: React.ReactNode, route: Route = { screen: "talk" }) {
   return render(<AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: 1, active: true, route }}>{child}</RouteProvider></AppProvider>);
 }
+it("opens with the result and files instead of requests, logs and run details", async () => {
+  const host = window.__sim!.host;
+  host.emit({ type: "timeline_appended", task_id: workIds.receipt, item: { seq: host.seq + 1, at: Date.now(), run_id: workIds.run,
+    item: { kind: "user_message", text: "Please adjust checkout.", bundle: null, delivery: "native_delivered" } } });
+  const route = { screen: "receipt", taskId: workIds.receipt } as const;
+  view(<Receipt route={route} />, route);
+  await tick(900);
+  const toggle = screen.getByRole("switch", { name: "Summary mode for tasks" });
+  const result = app.session.state.get().runs[workIds.run]!.outcome!;
+  const details = ["Please adjust checkout.", "Your messages in this run", "Steps", "Checks", "Run details", "9 steps failed along the way", "npm run test:keyboard"];
+  expect(toggle.getAttribute("aria-checked")).toBe("true");
+  expect(screen.getByText(result.summary!)).toBeTruthy();
+  expect(screen.getByText("src/checkout.css")).toBeTruthy();
+  expect(screen.getByText("“Keyboard navigation” failed.")).toBeTruthy();
+  for (const label of details) expect(screen.queryByText(label)).toBeNull();
+  showFull();
+  expect(toggle.getAttribute("aria-checked")).toBe("false");
+  for (const label of details) expect(screen.getAllByText(label).length).toBeGreaterThan(0);
+  fireEvent.click(toggle);
+  expect(screen.queryByText("Steps")).toBeNull();
+  expect(screen.getByText(result.summary!)).toBeTruthy();
+});
+
+it("shows a failed run’s unconfirmed item once while keeping separate work still running", async () => {
+  const host = window.__sim!.host;
+  const run = host.runs.find(r => r.run_id === workIds.run)!;
+  const task = host.tasks.find(t => t.task_id === workIds.receipt)!;
+  const warning = "The copy was not verified.";
+  const active = "A separate check is still running.";
+  host.emit({ type: "run_upserted", run: { ...run, state: "failed", outcome: { ...run.outcome!, unknowns: [warning], still_active: [active] } } });
+  host.emit({ type: "task_upserted", task: { ...task, state: "failed", revision: task.revision + 1 } });
+  const route = { screen: "receipt", taskId: workIds.receipt } as const;
+  view(<Receipt route={route} />, route);
+  await tick(900);
+  const check = () => {
+    expect(screen.getAllByText(warning)).toHaveLength(1);
+    expect(within(screen.getByRole("region", { name: "Didn’t finish" })).getByText(warning)).toBeTruthy();
+    expect(screen.getByText(active)).toBeTruthy();
+  };
+  check();
+  showFull();
+  check();
+});
+
+it("keeps the receipt history in place across clock ticks and Summary changes", async () => {
+  const requests = vi.spyOn(history, "receiptRequests");
+  const route = { screen: "receipt", taskId: workIds.receipt } as const;
+  view(<Receipt route={route} />, route);
+  await tick(900);
+  expect(requests).toHaveBeenCalled();
+  requests.mockClear();
+  await tick(1100);
+  showFull();
+  expect(screen.getByText("Elapsed time")).toBeTruthy();
+  await tick(1100);
+  expect(requests).not.toHaveBeenCalled();
+});
+
+it("allows a manual retry after automatic history loading fails, not a duplicate read while it is busy", async () => {
+  const taskId = workIds.receipt;
+  const load = app.session.loadTimeline.bind(app.session);
+  let olderReads = 0;
+  vi.spyOn(app.session, "loadTimeline").mockImplementation(async (id, older) => {
+    if (id !== taskId) return load(id, older);
+    if (older) {
+      olderReads++;
+      await new Promise(resolve => setTimeout(resolve, 1200));
+      if (olderReads === 1) throw new Error("Earlier messages unavailable");
+    } else await load(id);
+    app.session.state.set(s => ({ ...s, timelines: { ...s.timelines, [id]: { ...s.timelines[id]!, hasMore: !older } } }));
+  });
+  const route = { screen: "receipt", taskId } as const;
+  view(<Receipt route={route} />, route);
+  await tick(900);
+  showFull();
+  const pending = () => screen.getByRole<HTMLButtonElement>("button", { name: "Loading earlier messages…" });
+  expect(pending().disabled).toBe(true);
+  fireEvent.click(pending());
+  expect(olderReads).toBe(1);
+  await tick(1500);
+  fireEvent.click(screen.getByRole("button", { name: "Load earlier messages" }));
+  expect(pending().disabled).toBe(true);
+  await tick(1500);
+  expect(olderReads).toBe(2);
+  expect(screen.queryByRole("button", { name: /Load(ing)? earlier messages/ })).toBeNull();
+});
+
+it.each(["question", "command"] as const)("answers the pending %s from the receipt without opening the conversation", async kind => {
+  const host = window.__sim!.host;
+  const ask = host.approvals.find(a => a.approval_id === ids.aTest)!;
+  const approval = kind === "question" ? { ...ask, kind, title: "Which tab?", detail: "Choose a tab.", detail_lines: undefined, facts: undefined, headline: undefined, questions: undefined, raw_request: null } : ask;
+  host.approvals = host.approvals.map(a => a === ask ? approval : a);
+  host.emit({ type: "approval_upserted", approval });
+  const route = { screen: "receipt", taskId: ask.task_id } as const;
+  view(<Receipt route={route} />, route);
+  await tick(500);
+  expect(screen.queryByText("Steps")).toBeNull();
+  expect(screen.queryByText("Open the conversation")).toBeNull();
+  const send = vi.spyOn(app.session, "command");
+  if (kind === "question") {
+    expect(screen.getByText("Which tab?")).toBeTruthy();
+    fireEvent.change(screen.getByRole("textbox"), { target: { value: "Account" } });
+    fireEvent.click(screen.getByRole("button", { name: "Send answer" }));
+  } else {
+    expect(screen.getByRole("button", { name: "Allow" })).toBeTruthy();
+    expect(screen.getAllByText("printf fixture").some(line => !line.closest("details:not([open])"))).toBe(true);
+    fireEvent.click(screen.getByRole("button", { name: "Reject" }));
+  }
+  await tick(700);
+  expect(send.mock.calls[0]?.[0]).toEqual({ command: "resolve_approval", approval_id: ask.approval_id,
+    decision: kind === "question" ? { decision: "answer", text: "Account" } : { decision: "deny", reason: null } });
+  expect(screen.queryByRole("button", { name: "Reject" })).toBeNull();
+});
+
+it("opens a reply field for the current question and expands lengthy results in place", async () => {
+  const host = window.__sim!.host;
+  const run = host.runs.find(r => r.run_id === workIds.run)!;
+  const question = "Should I keep the new button?";
+  const summary = `I fixed the heading.\n\n${"I checked all the screen sizes. ".repeat(80)}\n\n${question}`;
+  const report = { status: "needs_you" as const, questions: [question], remaining: [], new_work: [] };
+  host.emit({ type: "run_upserted", run: { ...run, outcome: { ...run.outcome!, summary, report } } });
+  const route = { screen: "receipt", taskId: workIds.receipt } as const;
+  view(<Receipt route={route} />, route);
+  await tick(900);
+  const ask = screen.getByText(question);
+  expect(ask.compareDocumentPosition(screen.getByText("I fixed the heading.")) & Node.DOCUMENT_POSITION_FOLLOWING).toBeTruthy();
+  expect(screen.queryByText(/I checked all the screen sizes/)).toBeNull();
+  const field = screen.getByRole("textbox");
+  fireEvent.change(field, { target: { value: "Yes, keep it" } });
+  fireEvent.click(screen.getByRole("button", { name: "Full reply" }));
+  expect(screen.getByText(/I checked all the screen sizes/)).toBeTruthy();
+  expect(screen.getByRole("textbox")).toHaveProperty("value", "Yes, keep it");
+  expect(screen.queryByText("Steps")).toBeNull();
+});
+
+it("shows only the first three changed files until asked for the rest", async () => {
+  const host = window.__sim!.host;
+  const run = host.runs.find(r => r.run_id === workIds.run)!;
+  const changed_files = Array.from({ length: 4 }, (_, i) => ({ ...run.outcome!.changed_files[0]!, path: `example-${i}.css` }));
+  host.emit({ type: "run_upserted", run: { ...run, outcome: { ...run.outcome!, changed_files } } });
+  const route = { screen: "receipt", taskId: workIds.receipt } as const;
+  view(<Receipt route={route} />, route);
+  await tick(900);
+  expect(screen.getByText("example-2.css")).toBeTruthy();
+  expect(screen.queryByText("example-3.css")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: "Show all 4 files" }));
+  expect(screen.getByText("example-3.css")).toBeTruthy();
+  expect(screen.queryByText("Steps")).toBeNull();
+});
+
+it("does not offer a pending decision without the approvals permission", async () => {
+  window.__sim!.permissions({ approvals: false, admin: false });
+  await tick(2500);
+  const route = { screen: "receipt", taskId: ids.tFlaky } as const;
+  view(<Receipt route={route} />, route);
+  await tick(900);
+  expect(screen.queryByRole("button", { name: "Allow" })).toBeNull();
+  expect(screen.queryByRole("button", { name: "Reject" })).toBeNull();
+  expect(screen.getByRole("button", { name: "Open the conversation" })).toBeTruthy();
+});
+
+it("never substitutes the latest run’s approval or file list when a link is unavailable", async () => {
+  const route = { screen: "receipt", taskId: ids.tFlaky, runId: "missing", section: "changes" } as const;
+  view(<Receipt route={route} />, route);
+  await tick(900);
+  expect(screen.getByText("This run isn’t in the computer’s available records.")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Allow" })).toBeNull();
+  expect(screen.queryByText("Changed files")).toBeNull();
+  expect(screen.queryByText("Continue this task")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /^Choose a run:/ }));
+  fireEvent.click(screen.getByRole("button", { name: /, latest$/ }));
+  expect(screen.getByRole("button", { name: "Allow" })).toBeTruthy();
+});
+
+it("shows only the requested run’s files and media on a link to earlier changes, never the latest decision", async () => {
+  const host = window.__sim!.host;
+  const live = host.runs.find(r => r.run_id === ids.rFlaky)!;
+  const old = host.runs.find(r => r.run_id === workIds.run)!;
+  const earlier = { ...old, run_id: "past", task_id: live.task_id, admitted_at: live.admitted_at - 120_000, ended_at: live.admitted_at - 60_000 };
+  host.runs.push(earlier);
+  host.emit({ type: "run_upserted", run: earlier });
+  const addVideo = (runId: string, path: string) => host.emit({ type: "timeline_appended", task_id: live.task_id, item: {
+    seq: host.seq + 1, at: Date.now(), run_id: runId, item: { kind: "shown", shown: { what: "media", artifact_id: path, media_type: "video/mp4", path, caption: null, invite: null } },
+  } });
+  addVideo(earlier.run_id, "earlier.mp4");
+  addVideo(live.run_id, "latest.mp4");
+  const route = { screen: "receipt", taskId: live.task_id, runId: earlier.run_id, section: "changes" } as const;
+  view(<Receipt route={route} />, route);
+  await tick(900);
+  expect(screen.getByText(/Earlier run/)).toBeTruthy();
+  expect(screen.getByText("src/checkout.css")).toBeTruthy();
+  expect(screen.getByRole("button", { name: /Watch .*earlier\.mp4/ })).toBeTruthy();
+  expect(screen.queryByText(/latest\.mp4/)).toBeNull();
+  expect(screen.queryByRole("button", { name: "Allow" })).toBeNull();
+  expect(screen.queryByText("Steps")).toBeNull();
+  fireEvent.click(screen.getByRole("button", { name: /^Choose a run:/ }));
+  fireEvent.click(screen.getByRole("button", { name: /, latest$/ }));
+  expect(screen.getByRole("button", { name: "Allow" })).toBeTruthy();
+  expect(screen.queryByText("src/checkout.css")).toBeNull();
+  expect(screen.queryByText(/earlier\.mp4/)).toBeNull();
+});
+
 it("keeps earlier receipts reachable and settles every completion for the task on open", async () => {
   const host = window.__sim!.host;
   const task = host.tasks.find(t => t.task_id === workIds.receipt)!;
@@ -76,6 +281,7 @@ it("finds removed queue work in Archived with its original request and attachmen
   const route = { screen: "receipt", taskId: original.taskId } as const;
   view(<Receipt route={route} />, route);
   await tick(900);
+  showFull();
   expect(screen.getByText("Polish the empty states shown in this screenshot.")).toBeTruthy();
   const request = app.session.state.get().timelines[original.taskId]?.items.find(i => i.item.kind === "user_message" && i.item.bundle?.bundle_id === bundle.bundle_id);
   expect(request?.item.kind === "user_message" && request.item.bundle).toEqual(original.bundle);
@@ -125,6 +331,7 @@ it("the Stop receipt says how far the run had got before Stop", async () => {
   const route = { screen: "receipt", taskId: task.task_id } as const;
   view(<Receipt route={route} />, route);
   await tick(900);
+  showFull();
   const summary = screen.getByText("The agent confirmed Stop.").closest(".agent-stop-summary") as HTMLElement;
   expect(within(summary).getByText("The agent’s last message before Stop: “3 of 7 files read; checking src/retry.rs next.”")).toBeTruthy();
   expect(summary.textContent).toContain("1 step finished before Stop. Last step: Read src/retry.rs · did not finish");
@@ -188,6 +395,7 @@ it("offers what to do next only once the run has ended", async () => {
   await tick(1000);
   expect(document.querySelector(".receipt-outcome")).toBeNull();
   expect(screen.getByText(/This run is still working/)).toBeTruthy();
+  showFull();
   expect(screen.getByText("Running · 1 min so far")).toBeTruthy();
   act(() => {
     host.emit({ type: "run_upserted", run: { ...run, state: "completed", ended_at: Date.now(), outcome: completed.outcome } });
@@ -197,8 +405,9 @@ it("offers what to do next only once the run has ended", async () => {
   // unknown, so it is finished, not done, and Archive is not the lead.
   const outcome = screen.getByRole("region", { name: "Finished, needs a look" });
   expect(outcome.className).toContain("receipt-outcome--doubt");
-  expect(within(outcome).getByText("1 check failed · 1 helper still running · work still active · unknowns remain.")).toBeTruthy();
-  expect(within(outcome).getByText("npm run test:keyboard failed")).toBeTruthy();
+  // Each is named, not counted.
+  for (const said of [/^“Keyboard navigation” failed\.$/, /^Its helper “.*” is still working\.$/, /^Still running: Small-screen layout review\.$/, /^Not confirmed: Coupon field focus order/])
+    expect(within(outcome).getByText(said)).toBeTruthy();
   expect(within(outcome).getByRole("button", { name: "Archive" }).className).not.toContain("btn--primary");
   for (const name of ["Archive", "Archive and start new"]) expect(within(outcome).getByRole("button", { name })).toBeTruthy();
   // Continuing is the button under the receipt, not a second one in the card.
@@ -239,6 +448,7 @@ it.each(["start_now", "queue", "continue"] as const)("keeps the annotated reques
   const route = { screen: "receipt", taskId } as const;
   view(<Receipt route={route} />, route);
   await tick(900);
+  showFull();
   expect(screen.getByText(`Annotated ${path} request`)).toBeTruthy();
   expect(screen.getByText("Keep this general comment")).toBeTruthy();
   expect(screen.getByText(path === "continue" ? "Continuation request" : "Original request")).toBeTruthy();
@@ -270,6 +480,9 @@ it("keeps non-delivery and preview origin, and restores the exact picture to a r
   view(<Receipt route={route} />, route);
   await tick(900);
   expect(screen.getByText("Not delivered · task stopped")).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Put back in composer" })).toBeTruthy();
+  expect(screen.queryByText(/Taken from the Notes preview/)).toBeNull();
+  showFull();
   expect(screen.getByText(/Taken from the Notes preview on studio/).textContent).toContain(new Date(1000).toLocaleString());
   expect(document.querySelector(".receipt-request")?.textContent).not.toContain("No after picture");
   expect(screen.queryByRole("button", { name: "Not quite — A" })).toBeNull();
@@ -312,17 +525,22 @@ it("opens either side of a receipt's picture comparison in zoom", async () => {
   view(<Receipt route={route} />, route);
   await tick(900);
 
-  const openZoom = (label: string, id: string) => {
+  const openZoom = async (label: string, id: string) => {
     fireEvent.click(screen.getByRole("button", { name: `View picture: ${label}` }));
     const viewer = screen.getByRole("dialog", { name: label });
     expect(within(viewer).getByRole("img", { name: label }).getAttribute("src")).toBe(`blob:${id}`);
+    fireEvent.click(within(viewer).getByRole("button", { name: `Download picture: ${label}.png` }));
+    await tick();
+    expect(within(viewer).getByText(`Saved to Downloads/${label}.png`)).toBeTruthy();
     fireEvent.click(within(viewer).getByRole("button", { name: /^close/i }));
     expect(screen.queryByRole("dialog", { name: label })).toBeNull();
   };
-  openZoom("Returned picture for mark Z", after.artifact_id);
+  expect(screen.getByRole("button", { name: "Not quite — Z" })).toBeTruthy();
+  expect(screen.queryByText("Your messages in this run")).toBeNull();
+  await openZoom("Returned picture for mark Z", after.artifact_id);
   const sides = screen.getByRole("radiogroup", { name: "Picture for Z" });
   fireEvent.click(within(sides).getByRole("radio", { name: "Before" }));
-  openZoom("Original picture for mark Z", source.artifact_id);
+  await openZoom("Original picture for mark Z", source.artifact_id);
   expect(screen.getByRole("button", { name: "Not quite — Z" })).toBeTruthy();
 });
 
@@ -336,6 +554,7 @@ it("a receipt says so when a run reported no steps, files or checks, and draws n
   const route = { screen: "receipt", taskId: task.task_id } as const;
   view(<Receipt route={route} />, route);
   await tick(900);
+  showFull();
   const section = (title: string) => screen.getByRole("heading", { name: title }).closest("section")!;
   expect(section("Steps").textContent).toContain("No steps reported.");
   expect(section("Changed files").textContent).toContain("No changed files reported.");
@@ -357,6 +576,7 @@ it("a receipt shows a denied check as not run, with the reason, apart from one t
   const route = { screen: "receipt", taskId: task.task_id } as const;
   view(<Receipt route={route} />, route);
   await tick(900);
+  showFull();
   const [notRun, failed] = [...document.querySelectorAll(".work-check-result")].map(c => c.textContent);
   expect(notRun).toContain("npm test");
   expect(notRun).toContain("Not run");
@@ -407,6 +627,7 @@ it("what the run came to sits under the receipt's headline, and nothing is saved
   const route = { screen: "receipt", taskId: task.task_id } as const;
   view(<Receipt route={route} />, route);
   await tick(900);
+  showFull();
   const outcome = document.querySelector(".receipt-outcome")!;
   expect(document.querySelector(".work-receipt-head")?.nextElementSibling).toBe(outcome);
   expect(!!(outcome.compareDocumentPosition(screen.getByRole("heading", { name: "Result" })) & Node.DOCUMENT_POSITION_FOLLOWING)).toBe(true);
@@ -426,6 +647,8 @@ it("shows verification, follow-up, and collapsed check output on a receipt", asy
   const route = { screen: "receipt", taskId: task.task_id } as const;
   view(<Receipt route={route} />, route);
   await tick(900);
+  expect(screen.getByText("Not verified: no check ran after its last change.")).toBeTruthy();
+  showFull();
   const checks = screen.getByRole("heading", { name: "Checks" }).closest("section")!;
   expect(within(checks).getByText("Not verified: no check ran after its last change.")).toBeTruthy();
   expect(within(checks).getByText("Ran before its last change")).toBeTruthy();

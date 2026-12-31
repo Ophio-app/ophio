@@ -32,6 +32,26 @@ fn rule<'a>(
         .find(|r| r.harness == harness && r.model == model)
 }
 
+/// Pinning a moving name may not turn native helpers back on or add any
+/// helper the person disabled for that name. Check at admission and again
+/// in the same transaction that freezes the actual launch permissions.
+pub(crate) fn allows_pin(
+    rules: &ModelToolRules,
+    harness: HarnessKind,
+    selected: &str,
+    pin: &str,
+) -> bool {
+    let Some(source) = rule(rules, harness, selected) else {
+        return true;
+    };
+    source.show_route != Some(false)
+        && source.helpers.as_ref().is_none_or(|allowed| {
+            rule(rules, harness, pin)
+                .and_then(|r| r.helpers.as_ref())
+                .is_some_and(|pinned| pinned.iter().all(|h| allowed.contains(h)))
+        })
+}
+
 /// Only exact, recognizably provider-owned IDs are grouped automatically. A
 /// tool can report a verified mapping for its own noncanonical route IDs (for
 /// example an operator-configured gateway), but labels and moving aliases
@@ -252,12 +272,13 @@ impl CompanionHub {
         run_id: RunId,
         task: &Task,
         managed_helpers_allowed: bool,
+        live_pin: Option<&str>,
     ) -> Result<ModelLaunch, ProtocolError> {
         self.write(|tx| {
             let r = tx.read();
             let infos: Vec<HarnessInfo> = r.get("meta", crate::CATALOG)?.unwrap_or_default();
             let mut plan = FrozenLaunch {
-                model: task.model.clone(),
+                model: live_pin.or(task.model.as_deref()).map(str::to_owned),
                 helpers: None,
                 unavailable_helpers: vec![],
             };
@@ -273,12 +294,16 @@ impl CompanionHub {
             let h = infos.iter().find(|h| h.kind == task.harness);
             let default = h.and_then(|h| h.catalog.as_ref().and_then(|c| c.default_model.as_deref())
                 .or_else(|| h.models.iter().find(|m| m.is_default).map(|m| m.id.as_str())));
-            let Some(id) = task.model.as_deref().or(default) else {
-                if stored.rules.iter().any(|r| r.harness == task.harness && (r.helpers.is_some() || r.show_route == Some(false))) {
+            let Some(choice) = task.model.as_deref().or(default) else {
+                if live_pin.is_some() || stored.rules.iter().any(|r| r.harness == task.harness && (r.helpers.is_some() || r.show_route == Some(false))) {
                     return Err(error(ErrorCode::Unsupported, "Ophio cannot confirm this tool’s default model and its Library rules. Choose a specific model before starting.").into());
                 }
                 return Ok(plan.plan(false));
             };
+            let id = live_pin.unwrap_or(choice);
+            if choice != id && !allows_pin(&stored, task.harness, choice, id) {
+                return Err(error(ErrorCode::PermissionDenied, "The Live model would bypass the conversation’s Library rules. Choose a specific model before starting.").into());
+            }
             let selected = rule(&stored, task.harness, id);
             if selected.and_then(|r| r.show_route) == Some(false) || h.is_some_and(|h| !visible(h, id)) {
                 return Err(error(ErrorCode::PermissionDenied, "This model route is turned off in Library. Choose another model or tool, or turn the route back on.").into());

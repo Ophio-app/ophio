@@ -121,6 +121,7 @@ fn harness(kind: HarnessKind, name: &str) -> HarnessInfo {
             id: model.clone(),
             label: name.into(),
             suggested_for_computer_use: false,
+            input_modalities: Vec::new(),
             is_default: true,
             details: None,
         }],

@@ -467,6 +467,10 @@ class WindowsArchiveTests(unittest.TestCase):
                     with self.assertRaisesRegex(ReleaseError, "rebuild.*OPHIO_PERSONAL_SIGNING"):
                         package_windows.assemble(root, target, 1700000000)
                     self.assertFalse((root / "dist").exists())
+            (release / "ophio.exe").write_bytes(executable + public + b"trouble_batch")
+            with self.assertRaisesRegex(ReleaseError, "Personal build content"):
+                package_windows.assemble(root, target, 1700000000)
+            self.assertFalse((root / "dist").exists())
             (release / "ophio.exe").write_bytes(executable + public)
             archive = package_windows.assemble(root, target, 1700000000)
             first = archive.read_bytes()

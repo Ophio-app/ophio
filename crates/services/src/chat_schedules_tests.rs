@@ -215,6 +215,7 @@ async fn a_chat_suggests_a_schedule_the_person_saves_once() {
             chat,
             run,
             index: 1,
+            after: None,
             auto: false,
             reviewed,
         };

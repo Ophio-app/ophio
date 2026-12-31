@@ -811,6 +811,7 @@ async fn run_all_from_a_chats_card_starts_once_and_not_from_an_archived_chat() {
         chat,
         run,
         index: 0,
+        after: None,
         auto: false,
         reviewed: false,
     };
@@ -997,6 +998,7 @@ async fn run_all_card(r: &Repo) -> protocol::work_cards::TaskOrigin {
         chat,
         run,
         index: 0,
+        after: None,
         auto: false,
         reviewed: false,
     }

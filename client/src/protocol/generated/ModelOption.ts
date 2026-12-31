@@ -9,4 +9,4 @@ id: string, label: string,
 /**
  * Suggested for GUI computer-use specialists.
  */
-suggested_for_computer_use: boolean, is_default: boolean, details?: ModelDetails, };
+suggested_for_computer_use: boolean, is_default: boolean, input_modalities?: Array<string>, details?: ModelDetails, };

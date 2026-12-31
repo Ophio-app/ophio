@@ -219,6 +219,8 @@ export class ContributionSim {
     };
     this.host.projects = [...this.host.projects, p];
     this.host.emit({ type: "project_upserted", project: p });
+    // As on the computer: a game's project arrives with Next up paused.
+    this.host.talk.put({ project_id: p.project_id, revision: 1, paused: true, writer: null, items: [] });
     return p.project_id;
   }
 

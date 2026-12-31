@@ -425,7 +425,10 @@ it("Send waits for the bytes of the file chosen, and a slow read of an earlier o
   expect(await startUpload.mock.calls[0]![1].text()).toBe("two");
 });
 
-it("Send again replaces equal-metadata bytes across views and waits for the replacement read", async () => {
+const failedUpload = (): TransferJob => { const now = Date.now(); return { id: "failed-upload", name: "notes.txt", direction: "upload", size: 3, transferred: 0, phase: "failed", createdAt: now, updatedAt: now, transferId: null, sha256: null, destination: { kind: "inbox" }, source: null, artifactId: null, hostPath: null, error: "Interrupted", storageError: null, resumable: false }; };
+const addJob = (job: TransferJob) => act(() => transferManager(app).set((m) => ({ ...m, jobs: { ...m.jobs, [job.id]: job } })));
+
+it("Review and send again replaces equal-metadata bytes across views and waits for the replacement read", async () => {
   const startUpload = vi.spyOn(TransferManager.prototype, "startUpload").mockReturnValue("retry-job");
   const composer = emptyFileDraft();
   const library = render(<Transfers route={{ screen: "transfers" }} />, { wrapper: inTab("library") });
@@ -433,12 +436,17 @@ it("Send again replaces equal-metadata bytes across views and waits for the repl
   await advance();
   await pickIn(library.container, new File(["old"], "notes.txt"));
   const first = composer.get().fileId;
-  const manager = transferManager(app), now = Date.now();
-  const failed: TransferJob = { id: "failed-upload", name: "notes.txt", direction: "upload", size: 3, transferred: 0, phase: "failed", createdAt: now, updatedAt: now, transferId: null, sha256: null, destination: { kind: "inbox" }, source: null, artifactId: null, hostPath: null, error: "Interrupted", storageError: null, resumable: false };
-  act(() => manager.set((m) => ({ ...m, jobs: { ...m.jobs, [failed.id]: failed } })));
+  const manager = transferManager(app);
+  addJob(failedUpload());
   vi.spyOn(manager, "blob").mockResolvedValue(new Blob(["new"]));
   const reads = slowReads();
-  fireEvent.click(within(tasks.container).getByRole("button", { name: "Send again…" }));
+  fireEvent.click(within(tasks.container).getByRole("button", { name: "Review and send again" }));
+  await advance();
+  // The same name and size, but other bytes, and not sent yet: asked about first.
+  await vi.waitFor(() => expect(within(tasks.container).getByRole("button", { name: "Replace notes.txt" })).toBeTruthy());
+  expect(composer.get().fileId).toBe(first);
+  fireEvent.click(within(tasks.container).getByRole("button", { name: "Replace notes.txt" }));
+  await vi.waitFor(() => expect(composer.get().fileId).not.toBe(first));
   await advance();
   expect(composer.get()).toMatchObject({ fileName: "notes.txt", fileSize: 3 });
   expect(composer.get().fileId).not.toBe(first);
@@ -451,6 +459,63 @@ it("Send again replaces equal-metadata bytes across views and waits for the repl
   await advance(1000);
   expect(startUpload).toHaveBeenCalledOnce();
   expect(await startUpload.mock.calls[0]![1].text()).toBe("new");
+});
+
+it("Review and send again keeps an unsent file unless the person agrees to replace it", async () => {
+  const startUpload = vi.spyOn(TransferManager.prototype, "startUpload").mockReturnValue("job");
+  const composer = emptyFileDraft();
+  const { container } = render(<Transfers route={{ screen: "transfers" }} />, { wrapper: inTab("library") });
+  await advance();
+  await pickIn(container, new File(["unsent plan"], "plan.txt"));
+  const before = composer.get().fileId;
+  addJob(failedUpload());
+  const blob = vi.spyOn(transferManager(app), "blob").mockResolvedValue(new Blob(["old"]));
+  const again = () => screen.getByRole("button", { name: "Review and send again" });
+  fireEvent.click(again());
+  await advance();
+  await vi.waitFor(() => expect(screen.getByRole("button", { name: "Keep plan.txt" })).toBeTruthy());
+  fireEvent.click(screen.getByRole("button", { name: "Keep plan.txt" }));
+  await advance();
+  expect(screen.queryByRole("button", { name: "Replace plan.txt" })).toBeNull();
+  expect(composer.get()).toMatchObject({ fileName: "plan.txt", fileId: before });
+  // Nothing was given up: the failed upload can still be sent.
+  expect(again()).toBeTruthy();
+  // Its bytes are gone: there is nothing to put in the form, so the file there stays.
+  blob.mockResolvedValue(null);
+  fireEvent.click(again());
+  await advance();
+  await vi.waitFor(() => expect(screen.getByText("notes.txt is no longer on this device. Choose it again to send it.")).toBeTruthy());
+  expect(composer.get()).toMatchObject({ fileName: "plan.txt", fileId: before });
+  expect(startUpload).not.toHaveBeenCalled();
+});
+
+it("Review and send again asks nothing when the form holds the same file", async () => {
+  const composer = emptyFileDraft();
+  const { container } = render(<Transfers route={{ screen: "transfers" }} />, { wrapper: inTab("library") });
+  await advance();
+  await pickIn(container, new File(["old"], "notes.txt"));
+  const before = composer.get().fileId;
+  addJob(failedUpload());
+  vi.spyOn(transferManager(app), "blob").mockResolvedValue(new Blob(["old"]));
+  fireEvent.click(screen.getByRole("button", { name: "Review and send again" }));
+  await vi.waitFor(() => expect(composer.get().fileId).not.toBe(before));
+  expect(screen.queryByRole("button", { name: "Replace notes.txt" })).toBeNull();
+  await advance();
+});
+
+it("says beside Send which project a file is going to", async () => {
+  emptyFileDraft();
+  const { container } = render(<Transfers route={{ screen: "transfers" }} />, { wrapper: inTab("library") });
+  await advance();
+  await pickIn(container, new File(["old"], "notes.txt"));
+  const footer = () => container.querySelector(".transfer-footer .transfer-path")?.textContent;
+  expect(footer()).toMatch(/^notes\.txt · .+ · to Inbox$/);
+  // Choosing "A project folder" starts on the first project by name.
+  fireEvent.click(screen.getByRole("radio", { name: "A project folder" }));
+  const project = /^Project: (.+)\. Choose another$/.exec(screen.getByRole("button", { name: /^Project: / }).getAttribute("aria-label")!)![1]!;
+  expect(footer()?.endsWith(` · to ${project}`)).toBe(true);
+  fireEvent.change(screen.getByLabelText("Folder within project"), { target: { value: "docs/in" } });
+  expect(footer()?.endsWith(` · to ${project}/docs/in`)).toBe(true);
 });
 
 it("a file this device couldn't keep is still sent from the view that chose it, not replaced by a late read", async () => {

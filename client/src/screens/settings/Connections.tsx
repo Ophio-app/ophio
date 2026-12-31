@@ -19,7 +19,8 @@ import { Button } from "../../design/Button";
 import { TextField } from "../../design/Field";
 import { Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
-import { CHECK_WORD } from "../../design/remedy";
+import { StatusMark } from "../../design/StatusMark";
+import { ReadinessMark } from "./ReadinessMark";
 import { Remedy } from "../../design/RemedyNotice";
 import { Sheet } from "../../design/Sheet";
 import { StateLine } from "../../design/StateLine";
@@ -429,6 +430,7 @@ export default function Connections(_props: RouteProps<"connections">) {
                   <p className="settings-meta">
                     {device.platform} · Paired{" "}
                     {new Date(device.paired_at).toLocaleDateString()}
+                    {!device.revoked_at && device.is_current && online && <> <StatusMark kind="online" label="Connected" /></>}
                   </p>
                 </div>
                 {device.revoked_at ? (
@@ -438,14 +440,11 @@ export default function Connections(_props: RouteProps<"connections">) {
                   </p>
                 ) : (
                   <>
-                    <p className="settings-meta">
-                      {device.is_current && online ? "Connected" : "Last seen "}
-                      {device.is_current && online ? null : device.last_seen_at ? (
-                        <Age at={device.last_seen_at} suffix=" ago" />
-                      ) : (
-                        "unknown"
-                      )}
-                    </p>
+                    {!(device.is_current && online) && (
+                      <p className="settings-meta">
+                        Last seen {device.last_seen_at ? <Age at={device.last_seen_at} suffix=" ago" /> : "unknown"}
+                      </p>
+                    )}
                     <p className="settings-meta">{grantWords(device.grants)}</p>
                     {notSeenSince(device, devices, now) !== null && <Notice tone="warn"
                       title={`Not seen since ${new Date(notSeenSince(device, devices, now) ?? 0).toLocaleDateString()}`}>
@@ -593,7 +592,7 @@ export default function Connections(_props: RouteProps<"connections">) {
                         .map((c) => (
                           <li key={c.label}>
                             <strong>
-                              {c.summary ?? `${c.label} · ${CHECK_WORD[c.status]}`}
+                              {c.summary ?? <>{c.label} <ReadinessMark status={c.status} /></>}
                             </strong>
                             {c.detail && <span>{c.detail}</span>}
                             {c.remedy && <span><Remedy text={c.remedy} /></span>}

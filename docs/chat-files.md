@@ -11,6 +11,13 @@ Plain files don't need Review: Send sends them with the words. Pictures,
 clips and markup work as before; a picture chosen under Files is sent as a
 file, not as a picture to mark up.
 
+On Android, **Record video** in an existing chat or task works differently
+from attaching a file or importing a clip. It records Øphio while you use it,
+with optional narration. You review the recording, then send a separate reply.
+The agent gets timed pictures and, when available, the audio or a transcript.
+The computer saves the full movie afterward. See
+[Record feedback](recorded-feedback.md).
+
 ## Limits
 
 | | Limit | Why |
@@ -73,6 +80,27 @@ phone, and sending again reuses every copy already made.
 The conversation's folder is made each time an agent starts. In the rare case
 that it can't be, files sent while that agent works are refused with the
 reason, and words alone still go.
+
+## Sound and video
+
+Some models can listen to a recording or watch a video. Others are told where
+the file is, and may work from still pictures or a transcript. Øphio goes by
+what the agent's own program says the chosen model takes.
+
+- **Codex, sound:** a model that takes sound hears MP3, M4A, WAV, Ogg or WebM
+  files, up to 40 MB together in one message. Other kinds, such as FLAC, reach
+  it as a file it can't hear.
+- **Codex, video:** a model that takes video can watch MP4 or WebM with
+  OpenAI's own video viewer, which uploads the video to OpenAI. The viewer is
+  off in a chat with limited access, and the agent is told to say so rather
+  than guess.
+- **Antigravity** can't hear recordings yet, because its own program doesn't
+  accept sound from other apps. If a later version does, Øphio sends it
+  recordings of up to 20 MB each. It doesn't watch video files.
+- **Claude Code** reads text and pictures, not sound or video.
+
+An agent can send recordings, videos and pictures to another agent it asks for
+help, such as a judge of a goal's work, and the same applies.
 
 ## Permission
 

@@ -43,6 +43,43 @@ impl BridgeConfig {
         }
     }
 }
+/// What an agent carrying on by itself hears when it asks for what needs its
+/// turn: the person was told that turn ended, so nobody is waiting to answer.
+const TURN_ENDED: &str = "Your turn has already ended and you're carrying on by yourself, so this can't be asked for or used now. Finish what you can without it, then say in your last message what is left for the person.";
+
+/// Whether an agent whose turn has ended while it carries on by itself
+/// ([`crate::runs::carrying_on`]) may still make `request`: what shows, notes,
+/// posts or looks something up, but nothing that waits for the person, takes
+/// a screen, starts a helper the turn's end stopped, or belongs on the card
+/// the turn's end made.
+fn kept_after_turn(request: &BridgeRequest) -> bool {
+    match request {
+        // What the task may already do is answered without the person.
+        BridgeRequest::PermissionPrompt { .. }
+        | BridgeRequest::Browser { .. }
+        | BridgeRequest::Github { .. }
+        | BridgeRequest::Person { .. }
+        | BridgeRequest::Checks {
+            action: ChecksCall::Read,
+        }
+        | BridgeRequest::Added { .. } => true,
+        BridgeRequest::Work { action } => !matches!(action, WorkCall::Propose { .. }),
+        // A connection is bound once; the broker says so itself.
+        BridgeRequest::Hello { .. } => true,
+        BridgeRequest::Checks { .. }
+        | BridgeRequest::RequestHuman { .. }
+        | BridgeRequest::RequestAccess { .. }
+        | BridgeRequest::DelegateHelper { .. }
+        | BridgeRequest::ObserveTarget { .. }
+        | BridgeRequest::ObserveEvidence { .. }
+        | BridgeRequest::OpenApp { .. }
+        | BridgeRequest::Pointer { .. }
+        | BridgeRequest::Key { .. }
+        | BridgeRequest::TypeText { .. }
+        | BridgeRequest::Scroll { .. } => false,
+    }
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct TokenRecord {
     pub run_id: RunId,
@@ -51,6 +88,11 @@ pub(crate) struct TokenRecord {
 }
 
 impl CompanionHub {
+    /// Gives every run that takes one ([`BridgeBinding::takes_added`]) a tool
+    /// of the companion's own. Set once, before any run starts.
+    pub fn set_added_tool(&self, tool: std::sync::Arc<dyn AddedTool>) {
+        let _ = self.inner.added_tool.set(tool);
+    }
     pub async fn spawn_config(&self, run_id: RunId) -> Result<ports::ToolBridge, ProtocolError> {
         let config = self
             .inner
@@ -115,6 +157,13 @@ impl CompanionHub {
                     proposal_exposure,
                 ))
             })?;
+        let computer_use = task.kind == TaskKind::ComputerUse && !answers && !read_only;
+        let added = (self.inner.added_tool.get())
+            .filter(|_| !computer_use && !answers)
+            .map(|tool| ports::harness::AddedGuide {
+                name: tool.listing().name,
+                instruction: tool.instruction(),
+            });
         Ok(ports::ToolBridge {
             server_name: "computer".into(),
             command: config.executable.clone(),
@@ -124,7 +173,7 @@ impl CompanionHub {
                 (SOCKET_ENV.into(), config.socket.clone()),
             ],
             permission_tool: (!read_only).then(|| "permission_prompt".into()),
-            computer_use: task.kind == TaskKind::ComputerUse && !answers && !read_only,
+            computer_use,
             browser: self.browses(&task) && !answers && !read_only,
             github: github && !answers && !read_only,
             checklist_answers: answers,
@@ -133,6 +182,7 @@ impl CompanionHub {
             proposal_exposure,
             checks,
             check_names,
+            added,
             helper_exposure: self.read(|r| crate::model_tools::helper_exposure(r, run_id))?,
         })
     }
@@ -163,7 +213,7 @@ impl CompanionHub {
         let reports = matches!(
             request,
             BridgeRequest::Person {
-                action: PersonCall::Goal { .. }
+                action: PersonCall::Goal { .. } | PersonCall::GoalJudged { .. }
             }
         );
         let task = self.read(|r| {
@@ -191,7 +241,13 @@ impl CompanionHub {
             Ok(task)
         })?;
         if self.run_stopped(binding.run_id)? {
-            return Err(error(ErrorCode::Expired, "Run is no longer active"));
+            // Read first: a turn that ends in between counts as ended.
+            if self.run_tools_closed(binding.run_id)? {
+                return Err(error(ErrorCode::Expired, "Run is no longer active"));
+            }
+            if !kept_after_turn(&request) {
+                return Err(error(ErrorCode::Expired, TURN_ENDED));
+            }
         }
         // A turn answering on the checklist reads it and answers, and does
         // nothing else.
@@ -280,6 +336,7 @@ impl CompanionHub {
             && !matches!(
                 request,
                 BridgeRequest::RequestAccess { .. }
+                    | BridgeRequest::Added { .. }
                     | BridgeRequest::Checks {
                         action: ChecksCall::Read
                     }
@@ -355,6 +412,22 @@ impl CompanionHub {
                         decision: permission_reply(&tool_name, input, hold),
                     });
                 }
+                let unprompted = asked.kind != ApprovalKind::Question
+                    && self.read(|r| {
+                        let run: Run = r.require("run", binding.run_id)?;
+                        crate::runs::skips_prompts(r, &run, &task)
+                    })?;
+                // The person's settings already let this agent use the tool
+                // without asking, and a limited chat's sandbox holds it to
+                // its access either way. Claude Code still checks a few
+                // requests itself, mostly deletions: the answer is already
+                // known, so there is no card.
+                let internet = task.access.as_ref().is_none_or(|a| a.internet);
+                if unprompted && ports::tool_approval::governed_by_access(&tool_name, internet) {
+                    return Ok(BridgeResponse::Permission {
+                        decision: permission_reply(&tool_name, input, ApprovalDecision::Allow),
+                    });
+                }
                 let mut approval = self.bridge_approval(
                     ApprovalId::new(),
                     binding.run_id,
@@ -363,17 +436,10 @@ impl CompanionHub {
                     Some(raw_request(&shown)),
                     native_request_id.or(tool_use_id.clone()),
                 )?;
-                // Started with its prompts off, Claude Code still asks about
-                // a few requests itself; the card says so first, so it isn't
-                // read as Øphio's own question.
-                if approval.kind != ApprovalKind::Question
-                    && self.read(|r| {
-                        let run: Run = r.require("run", binding.run_id)?;
-                        crate::runs::skips_prompts(r, &run, &task)
-                    })?
-                {
-                    approval.why_asked =
-                        Some(ports::tool_approval::why_claude_asks(&tool_name, &input));
+                // The card says first who is asking, so it isn't read as
+                // Øphio's own question.
+                if unprompted {
+                    approval.why_asked = Some(ports::tool_approval::CLAUDE_ASKS.into());
                 }
                 let decision = self.bridge_wait_on(approval, tool_use_id).await?;
                 Ok(BridgeResponse::Permission {
@@ -492,6 +558,30 @@ impl CompanionHub {
                     text: self
                         .access_request(binding.run_id, &task, needs, reason)
                         .await?,
+                })
+            }
+            BridgeRequest::Added { mut arguments } => {
+                let tool = (self.inner.added_tool.get())
+                    .filter(|_| binding.takes_added())
+                    .ok_or_else(|| {
+                        error(
+                            ErrorCode::PermissionDenied,
+                            "This tool is not available for this run",
+                        )
+                    })?;
+                let run: Run = self.read(|r| r.require("run", binding.run_id))?;
+                self.masked_result(binding.run_id, &mut arguments)?;
+                let caller = AddedCaller {
+                    run_id: run.run_id,
+                    task_id: task.task_id,
+                    project_id: task.project_id,
+                    harness: run.harness,
+                    model: run.actual_model.or(run.requested_model),
+                    chat: task.conversation,
+                };
+                Ok(match tool.call(caller, arguments).await {
+                    Ok(text) => BridgeResponse::AddedResult { text },
+                    Err(message) => BridgeResponse::Error { message },
                 })
             }
             BridgeRequest::DelegateHelper { slot, prompt } => {
@@ -1002,6 +1092,9 @@ impl CompanionHub {
         let admitted =
             self.write(|tx| {
                 let run: Run = tx.read().require("run", run_id)?;
+                if crate::runs::carrying_on(&tx.read(), run_id)? {
+                    return Err(error(ErrorCode::Expired, TURN_ENDED).into());
+                }
                 if !matches!(
                     run.state,
                     RunState::Dispatching
@@ -1103,6 +1196,9 @@ fn read_only(run: &Run, task: &Task, answers: bool) -> bool {
 
 #[async_trait]
 impl BridgeHandler for CompanionHub {
+    fn added(&self) -> Option<AddedListing> {
+        self.inner.added_tool.get().map(|tool| tool.listing())
+    }
     async fn bind(&self, token: &str) -> Option<BridgeBinding> {
         if token.len() > 100 {
             return None;

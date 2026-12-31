@@ -56,7 +56,13 @@ class DevicePlugin(first: Activity) : Plugin(first) {
     private val shares = SharedFiles(activity)
     private val downloads = Downloads(activity)
     private val clips = ClipTrimmer(activity)
-    private val previews = PreviewBrowser { activity }
+    private val previews = PreviewBrowser(downloads) { activity }
+    private val live: LiveMedia = LiveMedia(
+        microphone, { foreground }, { it === activity && appLock.allowsLiveMedia() }, { web },
+    )
+    private val feedback: FeedbackRecorder = FeedbackRecorder(first.cacheDir, io, microphone) { screen ->
+        screen === activity && foreground && !appLock.state().optBoolean("locked")
+    }
     private val reports: Reports = Reports({ activity }, { foreground && !appLock.state().optBoolean("locked") }, io)
     private val notifications = Notifications(activity)
     private val links = AppLinks()
@@ -68,7 +74,9 @@ class DevicePlugin(first: Activity) : Plugin(first) {
             { event ->
                 val locked = event.optJSONObject("state")?.optBoolean("locked") == true
                 if (locked) {
+                    live.close()
                     reports.pause()
+                    feedback.pause()
                     previews.close()
                 } else reports.resume()
                 // Locked, the screen shows no alerts: the watcher raises them.
@@ -122,10 +130,12 @@ class DevicePlugin(first: Activity) : Plugin(first) {
     }
 
     private fun bind(screen: Activity, webView: WebView) {
+        if (activity !== screen || web !== webView) live.close()
         if (activity !== screen) releaseLocalNetworkRequest()
         AlertWatcher.attach(screen)
         reports.pause()
         if (activity !== screen) cancelMicRequest()
+        if (web != null && web !== webView) feedback.destroy()
         activity = screen
         web = webView
         shell = Shell(screen, webView)
@@ -180,6 +190,8 @@ class DevicePlugin(first: Activity) : Plugin(first) {
         if (activity !== this.activity) return
         if (scanning != null) scannerShown = true
         foreground = false
+        live.pause()
+        feedback.pause(allowPermission = true)
         reports.pause()
         appLock.pause()
         AlertWatcher.screen = false
@@ -198,6 +210,8 @@ class DevicePlugin(first: Activity) : Plugin(first) {
         }
         appLock.resume()
         foreground = true
+        live.resume()
+        feedback.resume()
         reports.resume()
         AlertWatcher.screen = !appLock.state().optBoolean("locked")
         // Without Unrestricted battery use, Android stops the service soon
@@ -217,12 +231,14 @@ class DevicePlugin(first: Activity) : Plugin(first) {
         if (activity !== this.activity) return
         // A permission or system dialog can pause an activity without stopping it.
         // A stopped activity is no longer watching the computer or recording.
+        feedback.pause()
         microphone.interrupt("Recording stopped when the app left the foreground.")
         microphone.cancelPending()
         events?.send(JSObject().put("type", "stopped") as JSObject)
     }
 
     override fun onConfigurationChanged(newConfig: Configuration) {
+        live.rotate()
         shell?.configure(newConfig)
         windowLayout.refresh()
     }
@@ -231,6 +247,8 @@ class DevicePlugin(first: Activity) : Plugin(first) {
         // A screen that was already replaced takes nothing of its successor's with it.
         if (activity !== this.activity) return
         foreground = false
+        live.close()
+        feedback.destroy()
         releaseLocalNetworkRequest()
         reports.pause()
         previews.close()
@@ -353,6 +371,10 @@ class DevicePlugin(first: Activity) : Plugin(first) {
             return
         }
         val expected = microphone.prepare()
+        if (expected == null) {
+            invoke.reject("Stop the other recording before starting live speech.")
+            return
+        }
         work(
             invoke,
             "The microphone could not start. Check its permission and whether another app is recording.",
@@ -1019,18 +1041,83 @@ class DevicePlugin(first: Activity) : Plugin(first) {
         appLock.credentialResult(invoke, result.resultCode == Activity.RESULT_OK)
     }
 
+    @Command fun liveMedia(invoke: Invoke) = live.command(activity, invoke)
+
+    @Command
+    fun feedbackRecord(invoke: Invoke) {
+        val screen = activity
+        screen.runOnUiThread {
+            feedback.record(screen, screen.window) { result ->
+                result.fold(
+                    { if (it == null) invoke.resolve() else invoke.resolveObject(it) },
+                    { invoke.reject(it.message ?: "Android couldn’t record this window.") },
+                )
+            }
+        }
+    }
+
+    @Command
+    fun feedbackStop(invoke: Invoke) {
+        val screen = activity
+        screen.runOnUiThread {
+            feedback.stop(screen.window)
+            invoke.resolve()
+        }
+    }
+
+    @Command
+    fun feedbackPlay(invoke: Invoke) {
+        val screen = activity
+        screen.runOnUiThread {
+            feedback.play(screen, invoke.getArgs().getString("id")) { error ->
+                if (error == null) invoke.resolve() else invoke.reject(error)
+            }
+        }
+    }
+
+    @Command
+    fun feedbackRead(invoke: Invoke) = work(invoke, "The recording is unavailable. Open and unlock the app to try again.") {
+        check(foreground && !appLock.state().optBoolean("locked"))
+        val args = invoke.getArgs()
+        val bytes = feedback.files.read(args.getString("id"), args.get("part"), args.getLong("offset"), args.getInt("length"))
+        mapOf("bytes" to Keys.encode(bytes))
+    }
+
+    @Command
+    fun feedbackDiscard(invoke: Invoke) {
+        activity.runOnUiThread {
+            val id = invoke.getArgs().getString("id")
+            feedback.closeReview(id)
+            work(invoke, "The private recording couldn’t be removed.") {
+                feedback.files.discard(id)
+                null
+            }
+        }
+    }
+
     @Command
     fun previewShow(invoke: Invoke) {
         if (!foreground || appLock.state().optBoolean("locked")) {
             invoke.reject("Unlock the app before opening a preview.")
             return
         }
-        previews.show(invoke)
+        previews.show(invoke, feedback, live::previewStop) { id ->
+            if (foreground && !appLock.state().optBoolean("locked")) {
+                events?.send(JSObject().put("type", "preview_activity").put("id", id) as JSObject)
+            }
+        }
     }
 
     @Command
     fun previewClose(invoke: Invoke) {
         previews.close(invoke.getArgs().getString("id"))
+        invoke.resolve()
+    }
+
+    @Command
+    fun previewLink(invoke: Invoke) {
+        val args = invoke.getArgs()
+        previews.link(args.getString("id"), args.getString("state"))
         invoke.resolve()
     }
 

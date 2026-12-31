@@ -8,6 +8,7 @@ import { AppProvider, type App } from "../../app/context";
 import { UiStore, type Route } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
+import { seeConversation } from "../../dev/sim/showFull";
 import { CommandError, HostSession, OutcomeUnknownError } from "../../host/session";
 import type { Task } from "../../protocol/types";
 import { Toasts } from "../../design/Toast";
@@ -15,11 +16,13 @@ import { RouteProvider } from "../../shell/Screen";
 import Review from "./Review";
 import Talk from "./Talk";
 import { planned } from "./WorkCard";
+import { PATIENCE_MS } from "./send";
+import { resetPath } from "./pathState";
 import { sendOnOpen } from "./sendOnOpen";
 
 let app: App;
 beforeEach(async () => {
-  localStorage.clear(); vi.useFakeTimers();
+  localStorage.clear(); resetPath(); vi.useFakeTimers();
   window.history.replaceState(null, "", "/?cards=1");
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
@@ -43,7 +46,7 @@ const view = (route: Route = { screen: "talk" }) => render(<AppProvider app={app
 const openChat = async (chat: string) => {
   app.ui.selectProject(ids.pTide);
   app.ui.selectTask(ids.pTide, chat);
-  view(); await tick(600);
+  view(); await tick(600); seeConversation();
 };
 
 it("keeps a card started from Review as that card's task: started once, linked to its chat", async () => {
@@ -70,6 +73,8 @@ it("keeps a card started from Review as that card's task: started once, linked t
   expect(within(card).getByText(task!.title)).toBeTruthy();
 });
 
+/** A computer from before a card's go-ahead could wait in a paused Next up. */
+const olderComputer = () => act(() => app.session.state.set((s) => ({ ...s, capabilities: { ...s.capabilities!, features: s.capabilities!.features.filter((f) => f !== "chat_start_waits_v1") } })));
 const setCard = () => screen.getByRole("button", { name: /^2 tasks, in order/ }).closest<HTMLElement>(".work-cards")!;
 const fromSet = () => Object.values(app.session.state.get().tasks).filter((t) => t.origin?.chat === ids.tSet).sort((a, b) => a.origin!.index - b.origin!.index);
 const orderedMerge = async () => {
@@ -84,7 +89,7 @@ const openSetReview = async () => {
   cleanup(); view(app.ui.route()); await tick(600);
 };
 const createButton = () => within(document.querySelector<HTMLElement>(".review-foot")!).getByRole<HTMLButtonElement>("button", { name: "Add to Next up" });
-const backToCard = async () => { cleanup(); view(); await tick(600); };
+const backToCard = async () => { cleanup(); view(); await tick(600); seeConversation(); };
 
 it("offers Review tasks on an ordered proposal that requires merge confirmation", async () => {
   await orderedMerge();
@@ -184,7 +189,27 @@ it("reviews the next task when a later step still needs its own changes, retaini
   expect(app.ui.route()).toEqual({ screen: "talk" });
 });
 
-it("never resumes paused Next up when creating a reviewed task or starting the rest", async () => {
+it("keeps a reviewed task's go-ahead, and the rest's, in a paused Next up without resuming it", async () => {
+  await orderedMerge();
+  act(() => host().talk.put({ ...app.session.state.get().queues[ids.pTide]!, paused: true }));
+  await openSetReview();
+  expect(app.ui.draft(ids.pTide, null)?.review?.authorization).toBe("auto_start");
+  fireEvent.click(screen.getByRole("button", { name: "I’ll merge them" })); await tick(900);
+  const command = vi.spyOn(app.session, "command");
+  expect(screen.getByRole<HTMLButtonElement>("radio", { name: "Start by itself" }).disabled).toBe(false);
+  expect(screen.getByText(/Next up is paused in this project; this starts once you resume it\./)).toBeTruthy();
+  expect(screen.getByText(/Next up, starts once you resume it/)).toBeTruthy();
+  fireEvent.click(createButton()); await tick(1500);
+  await backToCard();
+  fireEvent.click(within(setCard()).getByRole("button", { name: "Start the rest" })); await tick(1500);
+  const creates = command.mock.calls.map((c) => c[0]).filter((b) => b.command === "create_task");
+  expect(creates).toHaveLength(2);
+  for (const body of creates) expect(body.placement).toMatchObject({ mode: "queue", authorization: "auto_start" });
+  expect(app.session.state.get().queues[ids.pTide]!.paused).toBe(true);
+});
+
+it("on an older computer, never resumes paused Next up when creating a reviewed task or starting the rest", async () => {
+  olderComputer();
   await orderedMerge();
   act(() => {
     const q = { ...app.session.state.get().queues[ids.pTide]!, paused: true };
@@ -243,7 +268,8 @@ it("recovers a lost reviewed creation receipt after reconnect and reload without
   expect(within(setCard()).getByRole("button", { name: "Start the rest" })).toBeTruthy();
 });
 
-it("checks an unresolved ordered creation before repeating an earlier auto-start choice into paused Next up", async () => {
+it("on an older computer, checks an unresolved ordered creation before repeating an earlier auto-start choice into paused Next up", async () => {
+  olderComputer();
   await orderedMerge(); await openSetReview();
   fireEvent.click(screen.getByRole("button", { name: "I’ll merge them" })); await tick(900);
   // Keep the first request unresolved: the computer has not answered its status query yet.
@@ -256,6 +282,7 @@ it("checks an unresolved ordered creation before repeating an earlier auto-start
   act(() => host().talk.put({ ...app.session.state.get().queues[ids.pTide]!, paused: true }));
   await tick();
   expect(createButton().disabled).toBe(true);
+  await tick(PATIENCE_MS);
   const repeat = screen.getByRole<HTMLButtonElement>("button", { name: "Send again" });
   expect(repeat.disabled).toBe(true);
   fireEvent.click(createButton()); fireEvent.click(repeat); await tick();
@@ -374,13 +401,30 @@ it("keeps an explicit Not linked choice instead of restoring the proposal's GitH
   expect(fromSet()[0]!.github).toBeFalsy();
 });
 
-it("rejects a stale reviewed auto-start at host admission if Next up pauses during durable outbox storage", async () => {
+it("keeps a reviewed go-ahead if Next up pauses while the request is being stored, and leaves it paused", async () => {
   await orderedMerge(); await openSetReview();
   fireEvent.click(screen.getByRole("button", { name: "I’ll merge them" })); await tick(900);
   let release!: () => void;
   const pending = new Promise<void>((resolve) => { release = resolve; });
   app.platform.outbox = { put: vi.fn(() => pending), list: vi.fn(async () => []), remove: vi.fn(async () => {}) } as NonNullable<App["platform"]["outbox"]>;
-  const command = vi.spyOn(app.session, "command");
+  fireEvent.click(createButton()); await tick(100);
+  act(() => host().talk.put({ ...app.session.state.get().queues[ids.pTide]!, paused: true })); await tick(100);
+  await act(async () => { release(); }); await tick(1600);
+  expect(fromSet()).toHaveLength(1);
+  const queue = app.session.state.get().queues[ids.pTide]!;
+  expect(queue.paused).toBe(true);
+  expect(queue.items.find((i) => i.task_id === fromSet()[0]!.task_id)).toMatchObject({ authorization: "auto_start" });
+});
+
+it("offers a safe choice after an older computer refuses a reviewed auto-start because Next up paused meanwhile", async () => {
+  olderComputer();
+  await orderedMerge(); await openSetReview();
+  fireEvent.click(screen.getByRole("button", { name: "I’ll merge them" })); await tick(900);
+  let release!: () => void;
+  const pending = new Promise<void>((resolve) => { release = resolve; });
+  app.platform.outbox = { put: vi.fn(() => pending), list: vi.fn(async () => []), remove: vi.fn(async () => {}) } as NonNullable<App["platform"]["outbox"]>;
+  const command = vi.spyOn(app.session, "command")
+    .mockRejectedValueOnce(new CommandError({ code: "conflict", message: "Next up is paused. Add this to ask before it starts." }, null));
   expect(app.session.state.get().queues[ids.pTide]!.paused).toBe(false);
   fireEvent.click(createButton()); await tick(100);
   const original = app.ui.draft(ids.pTide, null)!.attempt!;
@@ -505,6 +549,7 @@ it.each(["not_received", "rejected"] as const)("keeps an unknown second-step req
   sendOnOpen(ids.pTide, null);
   cleanup(); view(app.ui.route()); await tick(600);
   expect(app.ui.draft(ids.pTide, null)?.attempt).toMatchObject({ phase: "unknown", commandId: original.commandId, body: original.body });
+  await tick(PATIENCE_MS);
   const retryWasBlocked = screen.getByRole<HTMLButtonElement>("button", { name: "Send again" }).disabled;
   expect(command.mock.calls).toHaveLength(1);
   if (result === "rejected") host().receipts.set(original.commandId!, { command_id: original.commandId!, status: "rejected", seq: null, result: null,
@@ -596,7 +641,19 @@ const singleCardReview = async (paused = false) => {
   cleanup(); view(app.ui.route()); await tick(600);
 };
 
-it("adds a single-card reviewed task safely to paused Next up without promising or attempting resumption", async () => {
+it("adds a single-card reviewed task to paused Next up with its go-ahead, for when that is resumed", async () => {
+  await singleCardReview(true);
+  expect(screen.getByRole<HTMLButtonElement>("radio", { name: "Start by itself" }).disabled).toBe(false);
+  expect(screen.queryByText(/adding this resumes it/)).toBeNull();
+  expect(screen.getByText(/this starts once you resume it/)).toBeTruthy();
+  const command = vi.spyOn(app.session, "command");
+  fireEvent.click(createButton()); await tick(1500);
+  expect(command.mock.calls[0]![0]).toMatchObject({ origin: { chat: ids.tOneCard, reviewed: true }, placement: { mode: "queue", authorization: "auto_start" } });
+  expect(app.session.state.get().queues[ids.pTide]!.paused).toBe(true);
+});
+
+it("on an older computer, adds a single-card reviewed task safely to paused Next up without promising or attempting resumption", async () => {
+  olderComputer();
   await singleCardReview(true);
   expect(app.ui.draft(ids.pTide, null)?.review?.ordered).toBeUndefined();
   expect(screen.getByRole<HTMLButtonElement>("radio", { name: "Start by itself" }).disabled).toBe(true);
@@ -625,7 +682,8 @@ it("keeps an ordinary non-card Review’s deliberate option to resume paused Nex
   expect(app.session.state.get().queues[ids.pTide]!.paused).toBe(false);
 });
 
-it("checks an unknown single-card auto-start before sending a fresh safe choice into paused Next up", async () => {
+it("on an older computer, checks an unknown single-card auto-start before sending a fresh safe choice into paused Next up", async () => {
+  olderComputer();
   await singleCardReview();
   const query = app.session.query.bind(app.session);
   let holdStatus = true;
@@ -637,6 +695,7 @@ it("checks an unknown single-card auto-start before sending a fresh safe choice 
   expect(original.body).toMatchObject({ placement: { mode: "queue", authorization: "auto_start" } });
   expect(app.ui.draft(ids.pTide, null)?.attempt).toMatchObject({ phase: "unknown", commandId: original.commandId, body: original.body });
   expect(createButton().disabled).toBe(true);
+  await tick(PATIENCE_MS);
   const repeat = screen.getByRole<HTMLButtonElement>("button", { name: "Send again" });
   expect(repeat.disabled).toBe(true);
   fireEvent.click(createButton()); fireEvent.click(repeat); await tick();

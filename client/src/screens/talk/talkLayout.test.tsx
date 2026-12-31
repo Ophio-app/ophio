@@ -11,8 +11,8 @@ import SafetyStrip from "../control/SafetyStrip";
 import { stopStore } from "../control/stops";
 import Talk from "./Talk";
 
-// A running task's Talk keeps to the conversation, how a message is sent and
-// which agent reads it, the task's state, and Stop.
+// A running task's Talk keeps to the conversation, the task's state and agent, how a
+// typed message is sent, and Stop.
 let app: App;
 const tick = async () => act(async () => { await vi.advanceTimersByTimeAsync(900); });
 beforeEach(async () => {
@@ -35,12 +35,16 @@ function view() {
   return render(<AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: 0, active: true, route }}><Talk route={route} /></RouteProvider></AppProvider>);
 }
 
-it("puts the task's agent beside how a message is sent and its launch flags only in its sheet", async () => {
+it("names the task's agent under its title, how a message is sent once one is typed, and its launch flags only in its sheet", async () => {
   const { container } = view(); await tick();
-  const chips = container.querySelector<HTMLElement>(".composer__chips")!;
-  const [how, agent] = within(chips).getAllByRole("button");
-  expect(how?.textContent).toBe("How to send: Steer now");
-  expect(agent?.textContent).toBe("Agent: Claude Code · Opus 5.5 · High");
+  const chips = () => [...container.querySelectorAll(".composer__chips button")].map((b) => b.textContent);
+  // An empty message box offers nothing about a message that isn't there.
+  expect(chips()).toEqual([]);
+  fireEvent.change(screen.getByRole("textbox"), { target: { value: "Also add the p95 line" } });
+  expect(chips()).toEqual(["How to send: Steer now"]);
+  const agent = container.querySelector<HTMLElement>(".chat-head__model");
+  expect(agent?.textContent).toBe("Opus 5.5");
+  expect(agent?.getAttribute("aria-label")).toBe("This task’s agent: Claude Code · Opus 5.5 · High");
   expect(screen.queryByText(/Permission prompts|Send to/)).toBeNull();
 
   fireEvent.click(agent!);
@@ -60,10 +64,14 @@ it("shows Stop as the symbol alone, still named for its task and display", async
 });
 
 it("drops this task's agent when the message will start another task", async () => {
-  const { container } = view(); await tick();
-  fireEvent.click(within(container.querySelector<HTMLElement>(".composer__chips")!).getByRole("button", { name: "How to send: Steer now" }));
+  view(); await tick();
+  const tools = () => { fireEvent.click(screen.getByRole("button", { name: "Message tools" })); return within(screen.getByRole("dialog", { name: "Message tools" })); };
+  let open = tools();
+  expect(open.getByRole("button", { name: /^Agent, model and effort/ })).toBeTruthy();
+  fireEvent.click(open.getByRole("button", { name: /^How to send/ }));
   fireEvent.click(screen.getByRole("radio", { name: /Add to Next up/ })); await tick();
-  expect(screen.queryByRole("button", { name: /^Agent: / })).toBeNull();
+  open = tools();
+  expect(open.queryByRole("button", { name: /^Agent, model and effort/ })).toBeNull();
 });
 
 it("leaves the rail without Chat's task but with that task's display and Pause input", async () => {

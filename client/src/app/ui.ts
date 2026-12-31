@@ -4,7 +4,7 @@
 // at and what they have typed but not sent. Persisted per computer so a
 // restart returns to the same place. Nothing here is host truth.
 
-import type { AgentFileGroup, Command, ConversationAccess, HarnessKind, MessageDelivery, QueueAuthorization, TaskBranch, TaskMode, UpdateNeeded } from "../protocol/types";
+import type { AgentFileGroup, Command, ConversationAccess, HarnessKind, MessageDelivery, QueueAuthorization, Task, TaskBranch, TaskMode, UpdateNeeded } from "../protocol/types";
 import { followRoutes } from "../diagnostics/instrumentation";
 import { uuidv7 } from "../protocol/ids";
 import { Store } from "../state/store";
@@ -220,8 +220,10 @@ export interface IssueDraft {
   /** Filed on GitHub already, so trying again only starts the work. */
   filed: { number: number; url: string } | null;
   /** Filing it or starting its work, on its way. Unknown once the app
-   * closed before it heard how that went. */
-  pending: { what: "filing" | "starting"; unknown: boolean } | null;
+   * closed before it heard how that went. `earlier`: so is a try before
+   * this one, which this one's answer says nothing about. `nothing_to_ask`:
+   * only that earlier one is left, and nobody can say how it went. */
+  pending: { what: "filing" | "starting"; unknown: boolean; earlier?: boolean; nothing_to_ask?: boolean } | null;
   updatedAt: number;
 }
 
@@ -257,6 +259,9 @@ export interface SendAttempt {
   /** A conversation carried on as a task. Its text is the task's words, so
    * trying again opens Turn into a task with them rather than replying. */
   asTask?: boolean;
+  /** An answer or a Carry on tapped where the work is shown. Its words were
+   * never in the message field, so trying again sends them, not the field. */
+  card?: boolean;
   /** The markup sent with it, cleared from the draft only if unchanged since. */
   annotationId?: string | null;
   /** The files sent with it, by key, cleared from the draft once it arrived. */
@@ -268,6 +273,13 @@ export interface SendAttempt {
   /** The markup exactly as submitted, so a confirmation learned after a
    * restart marks only that content as sent, never later edits. */
   markup?: { revision: number; content: string; labels?: number } | null;
+  /** The chat as the person saw it when they replied, so a refusal that only
+   * its version number had moved doesn't stop the message. */
+  seen?: Task;
+  /** The reply a message was sent into while it was running. */
+  run?: string | null;
+  /** The person chose that it shouldn't go again by itself. */
+  held?: boolean;
 }
 
 /** Markup taken off a message and not yet deleted: the message it came off
@@ -280,12 +292,23 @@ export interface RemovedMarkup {
 
 /** Where Back leaves a tab for: the tab, and in Talk the task, a screen
  * or task was opened from. */
-export interface Return {
+interface ReturnStep {
   tab: Tab;
   /** The tab's stack length at which Back leaves rather than steps back. */
   depth: number;
-  /** Opened from another task in Talk: the task to show again. */
-  task?: { projectId: string; taskId: string | null };
+  /** Opening a task can switch the project underneath the originating tab. */
+  projectId?: string;
+  /** Chat has just one root. Remember what it showed, including any screens
+   * above it that opening another task would otherwise replace. */
+  task?: {
+    projectId: string; taskId: string | null; list?: boolean; conversing?: boolean;
+    goalProjectId?: string | null; stack?: Route[];
+  };
+}
+
+export interface Return extends ReturnStep {
+  /** Older visits to this same tab, most recent first. */
+  earlier?: ReturnStep[];
 }
 
 export interface UiState {
@@ -310,6 +333,8 @@ export interface UiState {
   conversing: boolean;
   /** A new goal draft belongs only to the project it was opened for. */
   goalProjectId: string | null;
+  /** Recent goal results cleared from Chat. Never copy report text into navigation. */
+  dismissedGoals: string[];
   drafts: Record<string, Draft>;
   savedDrafts: Record<string, Draft[]>;
   /** Per project, the issue being written in New issue. */
@@ -334,6 +359,7 @@ const initial: UiState = {
   taskList: false,
   conversing: false,
   goalProjectId: null,
+  dismissedGoals: [],
   drafts: {},
   savedDrafts: {},
   issueDrafts: {},
@@ -359,6 +385,7 @@ function load(key: string): { state: UiState; recovered: boolean } {
   const v = value as { version: number; state: UiState } | null;
   if (!v || v.version !== VERSION) return { state: initial, recovered };
   const s = { ...initial, ...v.state };
+  if (!Array.isArray(s.dismissedGoals)) s.dismissedGoals = [];
   // A checklist link could have been opened from any tab before To-Do existed.
   // Preserve the underlying destinations and drafts, but put an active legacy
   // link on To-Do with its project and item selected.
@@ -388,7 +415,13 @@ function load(key: string): { state: UiState; recovered: boolean } {
     const opened = stack[r.depth - 1];
     if (opened && !kept(opened)) return [];
     const depth = r.depth - stack.slice(0, r.depth).filter((route) => !kept(route)).length;
-    return depth >= 1 && depth <= s.stacks[tab as Tab].length ? [[tab, { ...r, depth }]] : [];
+    if (depth < 1 || depth > s.stacks[tab as Tab].length) return [];
+    // Never bring back a retired screen from a task's saved caller, either.
+    const valid = (step: ReturnStep) => TABS.includes(step.tab) && step.depth >= 1 && step.depth <= STACK_LIMIT
+      && (!step.task?.stack || (Array.isArray(step.task.stack) && step.task.stack.every(kept)));
+    if (!valid(r)) return [];
+    const earlier = Array.isArray(r.earlier) && r.earlier.every(valid) ? r.earlier.slice(0, STACK_LIMIT - 1) : undefined;
+    return [[tab, { ...r, depth, earlier }]];
   })) as UiState["returns"];
   if (active?.screen === "checklist") s.returns = without(s.returns, "todo");
   // A send still in progress when the app last closed has an unknown fate.
@@ -431,6 +464,24 @@ const without = (returns: UiState["returns"], tab: Tab): UiState["returns"] => {
   return next;
 };
 
+/** Entering another task can revisit a tab already in the path, for example
+ * Chat → Next up → task → another task. Don't overwrite that earlier way back. */
+function remember(s: UiState, tab: Tab, depth: number): Return {
+  const from: Return = { tab: s.tab, depth };
+  if (s.tab === "talk" && s.projectId) {
+    const selected = s.taskByProject[s.projectId];
+    from.task = { projectId: s.projectId, taskId: selected ?? null, list: s.taskList || selected === undefined,
+      conversing: s.conversing, goalProjectId: s.goalProjectId,
+      ...(s.stacks.talk.length > 1 ? { stack: s.stacks.talk } : {}) };
+  } else if (tab === "talk" && s.projectId) from.projectId = s.projectId;
+  const previous = s.returns[tab];
+  if (previous) {
+    const { earlier = [], ...step } = previous;
+    from.earlier = [step, ...earlier].slice(0, STACK_LIMIT - 1);
+  }
+  return from;
+}
+
 /** Back to where the current tab's screen or task was opened from, once
  * Back has reached it; null while there are steps back within the tab. */
 function leave(s: UiState): UiState | null {
@@ -438,13 +489,17 @@ function leave(s: UiState): UiState | null {
   const stack = s.stacks[s.tab];
   if (!r || stack.length !== r.depth || (s.tab === "talk" && stack.length === 1 && s.taskList)) return null;
   const stacks = stack.length > 1 ? { ...s.stacks, [s.tab]: stack.slice(0, -1) } : s.stacks;
-  const returns = without(s.returns, s.tab);
+  const [previous, ...earlier] = r.earlier ?? [];
+  const returns = previous ? { ...s.returns, [s.tab]: { ...previous, earlier } } : without(s.returns, s.tab);
+  if (r.tab === "talk" && r.task) {
+    const { projectId, taskId, list, conversing, goalProjectId } = r.task;
+    return { ...s, tab: "talk", stacks: { ...stacks, talk: r.task.stack ?? [ROOT.talk] }, returns, projectId,
+      taskByProject: list ? s.taskByProject : { ...s.taskByProject, [projectId]: taskId },
+      taskList: !!list, conversing: !!conversing, goalProjectId: goalProjectId ?? null };
+  }
+  if (r.tab === s.tab) return null;
   // A task opened from elsewhere leaves Talk on its conversations, not on it.
-  if (r.tab !== s.tab) return { ...s, tab: r.tab, stacks, returns, taskList: s.tab === "talk" || s.taskList };
-  if (!r.task) return null;
-  // Another task in Talk: show it again, as it was.
-  const { projectId, taskId } = r.task;
-  return { ...s, stacks: { ...stacks, talk: [ROOT.talk] }, returns, projectId, taskByProject: { ...s.taskByProject, [projectId]: taskId }, taskList: false, conversing: false, goalProjectId: null };
+  return { ...s, tab: r.tab, stacks, returns, projectId: r.projectId ?? s.projectId, taskList: s.tab === "talk" || s.taskList };
 }
 
 const listTasks = (s: UiState): UiState =>
@@ -469,13 +524,13 @@ export type SourceStart = { kind: "screen" } | { kind: "files"; files: File[] };
 /** How long Talk waits for a task this device created to reach its record. */
 export const ARRIVAL_MS = 10_000;
 
-/** Work belongs to the computer; only these four fields are shared by its views. */
-const SHARED_FIELDS = ["drafts", "savedDrafts", "issueDrafts", "removedMarkup"] as const;
+/** Work and dismissed results belong to the computer, not to one of its views. */
+const SHARED_FIELDS = ["drafts", "savedDrafts", "issueDrafts", "removedMarkup", "dismissedGoals"] as const;
 function sharedFields(state: UiState) {
-  return { drafts: state.drafts, savedDrafts: state.savedDrafts, issueDrafts: state.issueDrafts, removedMarkup: state.removedMarkup };
+  return { drafts: state.drafts, savedDrafts: state.savedDrafts, issueDrafts: state.issueDrafts, removedMarkup: state.removedMarkup, dismissedGoals: state.dismissedGoals };
 }
 function navigationFields(state: UiState) {
-  const { drafts: _drafts, savedDrafts: _saved, issueDrafts: _issues, removedMarkup: _markup, ...navigation } = state;
+  const { drafts: _drafts, savedDrafts: _saved, issueDrafts: _issues, removedMarkup: _markup, dismissedGoals: _goals, ...navigation } = state;
   return navigation;
 }
 
@@ -748,7 +803,7 @@ export class UiStore extends Store<UiState> {
       if (next === stack && t === s.tab) return s;
       const removed = next === stack ? 0 : Math.max(0, stack.length + 1 - next.length);
       const origin = s.returns[t];
-      const returns = t !== s.tab ? { ...s.returns, [t]: { tab: s.tab, depth: next.length } }
+      const returns = t !== s.tab ? { ...s.returns, [t]: remember(s, t, next.length) }
         : removed && origin ? { ...s.returns, [t]: { ...origin, depth: Math.max(1, origin.depth - removed) } }
         : s.returns;
       return { ...s, tab: t, stacks: { ...s.stacks, [t]: next }, returns };
@@ -790,7 +845,7 @@ export class UiStore extends Store<UiState> {
   /** `talk` is what Talk's root shows, which only the host's tasks can say. */
   canGoBack(talk: TalkShows = "conversation"): boolean {
     const s = this.get();
-    return s.stacks[s.tab].length > 1 || s.tab !== "talk" || (!s.taskList && talk !== "list") || !!s.returns[s.tab];
+    return s.stacks[s.tab].length > 1 || s.tab !== "talk" || (!s.taskList && (talk !== "list" || s.returns.talk?.depth === 1));
   }
 
   /** Step back within the tab, or, at what was opened from elsewhere, back
@@ -811,7 +866,7 @@ export class UiStore extends Store<UiState> {
   /** Talk's back arrow: back to where the task was opened from, or else to
    * the project's conversations, or for a task to Work, where tasks are. */
   leaveTask(toWork = false): void {
-    this.set((s) => (s.tab === "talk" ? leave(s) : null) ?? (toWork ? { ...listTasks(s), tab: "work" } : listTasks(s)));
+    this.back(toWork ? "task" : "conversation");
   }
 
   /** Leave the task in Talk for the project's conversations, as a chat's back
@@ -923,7 +978,7 @@ export class UiStore extends Store<UiState> {
   openChecklist(projectId: string, itemId?: string): void {
     this.#firstRun = false;
     this.set((s) => {
-      const from: Return | undefined = s.tab !== "todo" ? { tab: s.tab, depth: 1 } : s.returns.todo;
+      const from = s.tab !== "todo" ? remember(s, "todo", 1) : s.returns.todo;
       return { ...s, projectId, todoAll: false, todoItemId: itemId ?? null,
         tab: "todo", stacks: { ...s.stacks, todo: [ROOT.todo] },
         returns: from ? { ...s.returns, todo: from } : without(s.returns, "todo") };
@@ -960,12 +1015,10 @@ export class UiStore extends Store<UiState> {
       // stop on that entry receipt. Explicit history/changes receipts stay.
       if (entry?.screen === "receipt" && entry.taskEntry && entry.taskId === taskId && stack.length > 1)
         s = leave(s) ?? { ...s, stacks: { ...s.stacks, [s.tab]: stack.slice(0, -1) } };
+      if (s.tab === "talk" && s.stacks.talk.length === 1 && !s.taskList && s.projectId === projectId
+        && s.taskByProject[projectId] === taskId && (taskId !== null || !s.conversing)) return s;
       const next = choose(s, projectId, taskId);
-      const from: Return | undefined = s.tab !== "talk" ? { tab: s.tab, depth: 1 }
-        : s.taskList ? s.returns.talk
-        : s.projectId && (s.projectId !== projectId || s.taskByProject[s.projectId] !== taskId)
-          ? { tab: "talk", depth: 1, task: { projectId: s.projectId, taskId: s.taskByProject[s.projectId] ?? null } }
-          : s.returns.talk;
+      const from = s.tab === "talk" && !s.projectId ? undefined : remember(s, "talk", 1);
       return { ...next, tab: "talk", stacks: { ...next.stacks, talk: [ROOT.talk] }, returns: from ? { ...s.returns, talk: from } : without(s.returns, "talk") };
     });
   }
@@ -975,6 +1028,12 @@ export class UiStore extends Store<UiState> {
    * instead of calling it removed. Back from it still leads to wherever its
    * Review was opened from. */
   selectCreated(projectId: string, taskId: string): void {
+    // Review from an existing chat/task opens a different thread. A sent
+    // draft, on the other hand, becomes the new thread in place.
+    const before = this.get();
+    const caller = before.stacks.talk.at(-1);
+    if (before.tab === "talk" && (caller?.screen === "receipt" || (caller?.screen === "talk" && before.projectId
+      && !before.taskList && before.taskByProject[before.projectId]))) return this.openTask(projectId, taskId, true);
     this.#created.set(taskId, Date.now());
     this.set((s) => {
       // A conversation just sent stays one while it arrives.

@@ -471,7 +471,7 @@ fn from_card(
         .and_then(|o| o.report.as_ref())
         .and_then(|r| r.new_work.get(origin.index as usize))
         .is_some_and(|w| w.all_issues);
-    if !asked {
+    if !asked || origin.after.is_some() {
         return Err(refuse(crate::work_card_binding::DIFFERS));
     }
     let key = format!("{}/{}/{}", origin.chat, origin.run, origin.index);

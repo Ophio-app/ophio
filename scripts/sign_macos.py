@@ -36,7 +36,10 @@ import subprocess
 import sys
 import tempfile
 
-from release_common import ROOT, TARGET_TRIPLES, ReleaseError, atomic_write, readable_output
+from release_common import (
+    ROOT, TARGET_TRIPLES, ReleaseError, atomic_write, personal_signing, readable_output,
+    require_companion_mode, require_standard,
+)
 
 PROGRAMS = ("ophio", "computer-mcp")
 # Each program's signing identifier: what a lasting signature's requirement
@@ -98,6 +101,7 @@ def details(path: Path) -> dict:
 
 
 def sign() -> dict:
+    personal = personal_signing()
     identity = os.environ.get("OPHIO_MACOS_SIGNING_IDENTITY", "").strip()
     keychain = os.environ.get("OPHIO_MACOS_KEYCHAIN", "").strip()
     if keychain and not Path(keychain).is_file():
@@ -113,6 +117,10 @@ def sign() -> dict:
         if source.is_symlink() or not source.is_file():
             raise ReleaseError(f"Build the Mac programs first: {name} is missing")
         shutil.copyfile(source, out / name)
+        if name == "ophio":
+            require_companion_mode((out / name).read_bytes(), personal)
+        elif not personal:
+            require_standard((out / name).read_bytes())
         (out / name).chmod(0o755)
         # The hardened runtime is on in every build, so an ad hoc build behaves
         # as a notarized one will; a secure timestamp needs a real certificate.
@@ -149,6 +157,8 @@ def sign() -> dict:
 
 
 def notarize() -> dict:
+    if personal_signing():
+        raise ReleaseError("Cannot notarize a personal build for public distribution")
     profile = os.environ.get("OPHIO_MACOS_NOTARY_PROFILE", "").strip()
     keychain = os.environ.get("OPHIO_MACOS_KEYCHAIN", "").strip()
     if not profile:
@@ -157,6 +167,7 @@ def notarize() -> dict:
     if record.get("signature") != "developer-id" or not record.get("authority", "").startswith(DEVELOPER_ID):
         raise ReleaseError("Only programs signed with a Developer ID can be notarized")
     for name in PROGRAMS:
+        require_standard((folder() / "bin" / name).read_bytes())
         if sha256(folder() / "bin" / name) != record["programs"][name]["sha256"]:
             raise ReleaseError(f"{name} changed after it was signed; sign again")
     credentials = ["--keychain-profile", profile] + (["--keychain", keychain] if keychain else [])

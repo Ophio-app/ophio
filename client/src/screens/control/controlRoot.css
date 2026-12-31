@@ -35,7 +35,7 @@
   display: none;
 }
 .preview-card--compact .preview-content {
-  padding: 0 var(--s3) var(--s3);
+  padding: 0 var(--s4) var(--s3);
 }
 .preview-card--compact + .preview-card--compact,
 .group > .row + .preview-card--compact,

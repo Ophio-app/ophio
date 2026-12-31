@@ -56,6 +56,9 @@ function useFitRow(ref: RefObject<HTMLElement | null>, labels: string) {
       // Its height follows the fit; only a new width asks for another.
       if (row.clientWidth === width) return;
       width = row.clientWidth;
+      // A covered screen has no width. Keep its last fit until it returns;
+      // resetting it here makes enlarged labels jump on the way back.
+      if (!width) return;
       const spans = [...row.querySelectorAll<HTMLElement>(".segmented__label")];
       row.dataset.fit = "fit";
       row.style.removeProperty("--fit");

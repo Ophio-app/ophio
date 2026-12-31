@@ -5,12 +5,13 @@
 // checklist's own screen reads one project's whole list. Both ask again
 // whenever the computer says a checklist changed.
 
-import { useCallback, useEffect, useState, useSyncExternalStore } from "react";
+import { useCallback, useEffect, useMemo, useState, useSyncExternalStore } from "react";
 import { commandResult } from "../host/commandResult";
 import type { HostSession } from "../host/session";
 import type { Checklist, ChecklistItem, ChecklistSummary, Command, FileDeliveryView } from "../protocol/types";
 import { PRODUCT_NAME } from "../brand";
-import { describeError, useApp, useHost, useLink, shallowEqual } from "./context";
+import { keepChecklists, keptChecklists } from "../platform/offline";
+import { describeError, useApp, useHost, useLink, type App } from "./context";
 
 /** The computer's word that it keeps checklists. */
 export const CHECKLIST_FEATURE = "checklist_v1";
@@ -33,15 +34,16 @@ export function useChecklistSupported(): boolean {
 
 type Summaries = { revision: number; read: Promise<ChecklistSummary[]> };
 const summaries = new WeakMap<HostSession, Summaries>();
-const known = new WeakMap<HostSession, ChecklistSummary[]>();
+const known = new WeakMap<HostSession, ChecklistSummary[] | undefined>();
 
 /** Every project's checklist at a glance. Rows in two tabs share one question
  * per change. */
-function readSummaries(session: HostSession, revision: number): Promise<ChecklistSummary[]> {
+function readSummaries({ session, profile }: Pick<App, "session" | "profile">, revision: number): Promise<ChecklistSummary[]> {
   const asked = summaries.get(session);
   if (asked && asked.revision === revision) return asked.read;
   const read = session.query({ kind: "checklists" }).then((r) => {
     known.set(session, r.checklists);
+    keepChecklists(profile, r.checklists);
     return r.checklists;
   });
   // A failed question is asked again next time.
@@ -50,23 +52,29 @@ function readSummaries(session: HostSession, revision: number): Promise<Checklis
   return read;
 }
 
+function lastKnown({ session, profile }: App): ChecklistSummary[] | undefined {
+  if (!known.has(session)) known.set(session, keptChecklists(profile));
+  return known.get(session);
+}
+
 /**
  * `projectId`'s checklist at a glance: null while it has none, undefined
  * until the computer has said.
  */
 export function useChecklistSummary(projectId: string): ChecklistSummary | null | undefined {
-  const { session } = useApp();
+  const app = useApp();
+  const { session } = app;
   const online = useLink().state === "online";
   const supported = useChecklistSupported();
   const allowed = useHost((s) => s.grants?.tasks !== false);
   const revision = useHost((s) => s.checklistsRevision);
   const find = (all: ChecklistSummary[] | undefined) => all && (all.find((c) => c.project_id === projectId) ?? null);
-  const [summary, setSummary] = useState(() => find(known.get(session)));
+  const [summary, setSummary] = useState(() => find(lastKnown(app)));
   useEffect(() => {
-    setSummary(find(known.get(session)));
+    setSummary(find(lastKnown(app)));
     if (!online || !supported || !allowed) return;
     let alive = true;
-    readSummaries(session, revision).then((all) => { if (alive) setSummary(find(all)); }, () => {});
+    readSummaries(app, revision).then((all) => { if (alive) setSummary(find(all)); }, () => {});
     return () => { alive = false; };
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [session, projectId, online, supported, allowed, revision]);
@@ -130,16 +138,30 @@ function readList(session: HostSession, id: string, revision: string, computer: 
   return read;
 }
 
+/** Notes that a project has no checklist, as the overview says. True when that is news. */
+function hasNone(entry: CachedList, revision: string): boolean {
+  if (entry.revision === revision) return false;
+  entry.revision = revision;
+  entry.serial++;
+  entry.read = undefined;
+  const news = entry.list !== null || entry.error !== null;
+  entry.list = null;
+  entry.error = null;
+  return news;
+}
+
 /** Shared per-project reads and optimistic ticks. All, project views and the
  * tab badge see the very same pending state, including before a reply. */
 export function useChecklists(projectIds: readonly string[]) {
-  const { session, profile } = useApp();
+  const app = useApp();
+  const { session, profile } = app;
   const online = useLink().state === "online";
   const supported = useChecklistSupported();
   const allowed = useHost((s) => s.grants?.tasks !== false);
   const epoch = useHost((s) => s.checklistEpoch);
   const projectRevisions = useHost((s) => s.checklistProjects);
-  const revisionFor = (id: string) => `${epoch}/${projectRevisions[id] ?? 0}`;
+  const listed = useHost((s) => s.checklistsRevision);
+  const revisionFor = useCallback((id: string) => `${epoch}/${projectRevisions[id] ?? 0}`, [epoch, projectRevisions]);
   const cache = cacheFor(session);
   const subscribe = useCallback((listener: () => void) => {
     cache.listeners.add(listener);
@@ -149,12 +171,27 @@ export function useChecklists(projectIds: readonly string[]) {
   const key = JSON.stringify(projectIds);
   useEffect(() => {
     if (!online || !supported || !allowed) return;
-    for (const id of JSON.parse(key) as string[]) void readList(session, id, revisionFor(id), profile.name).catch(() => {});
-  }, [session, key, online, supported, allowed, epoch, projectRevisions, profile.name]);
+    const ids = JSON.parse(key) as string[];
+    const read = (id: string) => void readList(session, id, revisionFor(id), profile.name).catch(() => {});
+    if (ids.length < 2) { ids.forEach(read); return; }
+    // Most projects have no checklist. One question says which do, instead of
+    // a question for every project each time the phone connects.
+    let alive = true;
+    readSummaries({ session, profile }, listed).then((all) => {
+      if (!alive) return;
+      const kept = new Set(all.map((c) => c.project_id));
+      const without = ids.filter((id) => !kept.has(id));
+      ids.filter((id) => kept.has(id)).forEach(read);
+      if (without.filter((id) => hasNone(entryFor(cache, id), revisionFor(id))).length) changed(cache);
+    }, () => { if (alive) ids.forEach(read); });
+    return () => { alive = false; };
+  }, [session, profile, cache, key, online, supported, allowed, revisionFor, listed]);
   // Reconnecting asks again even if no revision event was delivered offline.
   useEffect(() => {
-    if (!online) for (const entry of cache.entries.values()) entry.revision = undefined;
-  }, [cache, online]);
+    if (online) return;
+    summaries.delete(session);
+    for (const entry of cache.entries.values()) entry.revision = undefined;
+  }, [session, cache, online]);
 
   const sendFor = (projectId: string) => async (command: Command, label: string, change?: Pending, waitMs = ACT_WAIT_MS) => {
     const entry = entryFor(cache, projectId);
@@ -197,7 +234,8 @@ export function waitingOnPerson(list: Checklist): ChecklistItem[] {
 
 export function useTodoBadge(): number {
   const allowed = useHost((s) => s.grants?.tasks !== false && !!s.capabilities?.features.includes(CHECKLIST_FEATURE));
-  const ids = useHost((s) => Object.keys(s.projects).sort(), shallowEqual);
+  const projects = useHost(s => s.projects);
+  const ids = useMemo(() => allowed ? Object.keys(projects) : [], [projects, allowed]);
   const lists = useChecklists(ids);
   if (!allowed) return 0;
   return [...lists.values()].reduce((n, value) => n + (value.list ? waitingOnPerson(value.list).length : 0), 0);
@@ -276,12 +314,19 @@ export function checklistUrgency(list: Checklist, day = today()): Map<string, Ch
   // Ranking stays sticky after completion, though it no longer places a done
   // item: those go last, in Done. The badge and task entries still use
   // open-only waitingOnPerson.
-  const waiting = new Set(items.filter((item) => item.owner !== "agent" && (item.waiting || items.some((dependent) =>
-    dependent.owner === "agent" && dependent.after?.includes(item.item_id)
-    && (dependent.done_at === undefined || (item.done_at !== undefined && item.done_at <= dependent.done_at))
-  ))).map((item) => item.item_id));
+  // Walk each dependency once instead of looking through every agent item
+  // for each person. Finishing a prerequisite first keeps its priority.
+  const byId = new Map(items.map(item => [item.item_id, item]));
+  const waiting = new Set<string>();
+  for (const dependent of items) {
+    if (dependent.owner !== "agent") continue;
+    for (const id of dependent.after ?? []) {
+      const done = byId.get(id)?.done_at;
+      if (dependent.done_at === undefined || (done !== undefined && done <= dependent.done_at)) waiting.add(id);
+    }
+  }
   const ranks = new Map(items.map((item) => [item.item_id, {
-    tier: item.priority === "blocker" || waiting.has(item.item_id) ? 0 : dueNow(item, day) ? 1 : 2,
+    tier: item.priority === "blocker" || (item.owner !== "agent" && (item.waiting || waiting.has(item.item_id))) ? 0 : dueNow(item, day) ? 1 : 2,
     priority: item.priority, due: item.due,
   }]));
   for (let round = 0, changed = true; changed && round < items.length; round++) {

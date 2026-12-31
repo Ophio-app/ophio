@@ -241,7 +241,7 @@ mod unix {
                             let mut wire = Wire::local(stream);
                             let origin = started.origin(credential.pid().and_then(|pid| u32::try_from(pid).ok()));
                             let caller = services::api::Caller::local_owner();
-                            let result = crate::control::run(&mut wire, &deps, caller.clone(), &shutdown, origin).await;
+                            let result = crate::control::run(&mut wire, &deps, caller.clone(), &shutdown, origin, false).await;
                             deps.hub.control_disconnected(&caller).await;
                             if let Err(error) = result { let _ = wire::send_json(&mut wire.writer, &protocol::ServerFrame::Fatal(error.protocol()), deps.limits.write).await; }
                         });
@@ -384,7 +384,7 @@ mod windows {
                         tasks.spawn(async move {
                             let mut wire = local(stream);
                             let caller = services::api::Caller::local_owner();
-                            let result = crate::control::run(&mut wire, &deps, caller.clone(), &shutdown, origin).await;
+                            let result = crate::control::run(&mut wire, &deps, caller.clone(), &shutdown, origin, false).await;
                             deps.hub.control_disconnected(&caller).await;
                             if let Err(error) = result { let _ = wire::send_json(&mut wire.writer, &protocol::ServerFrame::Fatal(error.protocol()), deps.limits.write).await; }
                         });

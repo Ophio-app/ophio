@@ -102,10 +102,10 @@ category.
 
 ### Tell me when it's done
 
-The bell in a task's or a chat's header, **Tell me when it's done**, makes
+**Tell me when it's done**, in a task's or a chat's **⋯** menu, makes
 its finish, its failure or, in a chat, the agent's reply alert on every
-phone, whatever your choice for those types, even in a muted project: asking
-about one task is the more particular choice. The computer keeps it with the
+phone that allows Øphio's notifications, whatever your choice for those types,
+even in a muted project: asking about one task is the more particular choice. The computer keeps it with the
 task. Starting a task asks once whether to turn it on. A task with its bell
 on alerts for itself, without waiting for a chat's summary or a Run all.
 
@@ -123,6 +123,11 @@ project has a second notification, they fold into one note,
 "tidewater-api has 3 notifications", that says how many need you and how
 many are to look at. Tapping it opens that project's **Needs you**: what
 waits for you, and under **To look at**, results nobody has opened yet.
+
+Two kinds fold without that setting. **Pull requests that need you** become
+one note per project, unless the project is set to **Separate**. New problem
+reports, on the computer that receives them, become one note, "3 new problem
+reports", that opens their list.
 
 ### Stays gone
 
@@ -267,6 +272,8 @@ request held for you.
   than a day. It runs once the task can safely start again; an uncertain writer
   must be settled first. If you resume the task yourself, the wake waits until
   your turn finishes. Stop watching or archive the task to cancel it.
+  If the agent closes before it has done anything, Ophio wakes it once more a
+  minute later. You are told only if that fails too.
   A question it went on without was raised when it was asked, and stays open.
 - **Next up's go-ahead**: you are asked once for the item waiting at the
   front. Put away while the project is busy or Next up is paused, it comes

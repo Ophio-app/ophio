@@ -3,7 +3,7 @@
 // One authenticated session with one computer: the projection, queries,
 // commands and their honest delivery states.
 
-import { commandPolicy, OUTSIDE_CONVERSATIONS_FEATURE, SCHEDULE_DIGEST_FEATURE, STAR_PROMPT_FEATURE, queryPolicy, requestRefusal } from "./requestPolicy";
+import { commandPolicy, FAST_LOAD_FEATURE, TIMELINE_MESSAGES_FEATURE, RECORDED_FEEDBACK_FEATURE, OUTSIDE_CONVERSATIONS_FEATURE, SCHEDULE_DIGEST_FEATURE, STAR_PROMPT_FEATURE, queryPolicy, requestRefusal } from "./requestPolicy";
 import { FIX_LAUNCH_FEATURE, FIX_LAUNCH_UPDATE, LAUNCH_POLICY_FEATURE, LAUNCH_POLICY_UPDATE } from "../app/launchPolicy";
 import { TASK_BRANCH_FEATURE, TASK_BRANCH_UPDATE } from "../app/taskBranch";
 import { GITHUB_FEATURE, GITHUB_UPDATE } from "../app/githubFeature";
@@ -12,8 +12,10 @@ import { QUEUE_MARKUP_FEATURE, QUEUE_MARKUP_UPDATE } from "../app/queueMarkupFea
 import { SIGN_IN_ON_PHONE_FEATURE, SIGN_IN_ON_PHONE_UPDATE } from "../app/signInFeature";
 import { CHECKS_COMMANDS, CHECKS_FEATURE, CHECKS_QUERIES, CHECKS_UPDATE } from "../app/checksFeature";
 import { HostStateStore } from "../app/screenNames";
+import { AskedQueues, holdUnread } from "./askedQueues";
 import { reconcileCachedHistory } from "./history";
 import { REPORT_INBOX_FEATURE, REPORT_LOOK_INTO_FEATURE, REPORT_TASK_FEATURE, REPORTS_FEATURE } from "../diagnostics/constants";
+import { observe } from "../diagnostics/trouble";
 import { instrumentSession } from "../diagnostics/instrumentation";
 import { uuidv7 } from "../protocol/ids";
 import type {
@@ -28,6 +30,8 @@ import type {
   QueryData,
   Run,
   ServerFrame,
+  Snapshot,
+  TimelineItem,
 } from "../protocol/types";
 import {
   applyAuthenticated,
@@ -38,17 +42,21 @@ import {
   applySnapshot,
   applyTaskRecords,
   applyTimelinePage,
+  applyStepDetails,
   boundCommandStages,
   emptyHostState,
   interruptLive,
   readsHistory,
+  refreshFromSnapshot,
   releaseTimeline,
+  resumedSnapshot,
   retainTimeline,
+  type HostState,
   type ProjectionFrame,
 } from "../state/projection";
 import { Store } from "../state/store";
 import { retainedApproval, retainedDecision, retainedQuery } from "./secretAnswers";
-import type { ConnectAsk, ControlLink, LinkEvent, LinkState } from "./link";
+import type { ConnectAsk, ControlLink, LinkEvent, LinkState, Opening } from "./link";
 
 /** Phone-side delivery phase of one command. */
 export type CommandPhase =
@@ -120,7 +128,24 @@ export const ANSWER_MS = 5_000;
  * what has arrived so far. */
 const HOLD_MS = 3_000;
 const TIMELINE_PAGE = 80;
+/** A page of messages alone, and of everything when the computer can't leave
+ * out the steps between them. */
+const MESSAGE_PAGE = 40;
+const MESSAGE_PAGE_WITH_STEPS = 500;
+const MESSAGES = new Set<TimelineItem["item"]["kind"]>(["user_message", "agent_message", "delivery", "shown", "run_ended"]);
+/** What was said and shown in a conversation, without the steps between. */
+export const isMessage = (i: TimelineItem): boolean => MESSAGES.has(i.item.kind);
 const TASK_PAGE = 50;
+/** The most steps one `timeline_details` may name. */
+const DETAILS_AT_ONCE = 200;
+/** How many conversations are read before anyone opens them, one at a time,
+ * and how long nothing else may have been asked for first. */
+const READ_AHEAD = 4;
+const READ_AHEAD_QUIET_MS = 300;
+/** After a gap this short the replay alone is the quickest way back. */
+const SHORT_GAP_MS = 20_000;
+/** Conversations on screen when a connection opens; two with split view. */
+const OPENING_PAGES = 2;
 /** The native link and the companion each refuse a larger JSON frame. */
 export const MAX_FRAME_BYTES = 1024 * 1024;
 
@@ -130,6 +155,8 @@ function withheld(data: QueryData): string[] {
     case "snapshot":
     case "run":
       return data.withheld_approvals ?? [];
+    case "resume":
+      return data.snapshot.withheld_approvals ?? [];
     case "task":
     case "task_history":
       return data.records.withheld_approvals ?? [];
@@ -144,6 +171,8 @@ function putBack(data: QueryData, approvals: Approval[]): QueryData {
     case "snapshot":
     case "run":
       return { ...data, approvals: [...data.approvals, ...approvals] };
+    case "resume":
+      return { ...data, snapshot: { ...data.snapshot, approvals: [...data.snapshot.approvals, ...approvals] } };
     case "task":
     case "task_history":
       return { ...data, records: { ...data.records, approvals: [...data.records.approvals, ...approvals] } };
@@ -158,7 +187,72 @@ interface Waiter<T> {
   timer?: ReturnType<typeof setTimeout>;
 }
 
+type Data<K extends QueryData["kind"]> = Extract<QueryData, { kind: K }>;
+
+/**
+ * What the next connection asks first, made before it exists so the link can
+ * send it with the sign-in (`Opening`). It holds good only for the computer in
+ * the boot it was made for; any other sign-in drops it and asks afresh.
+ *
+ * - With everything up to a journal position in memory, it subscribes from
+ *   there. After a longer gap it also asks for a `resume` from the same
+ *   place, which brings the lists up to date in one step while the replay
+ *   comes in. The phone's place in the journal moves only with the replay.
+ * - Opened on a saved view, it asks for a `resume` from the saved position and
+ *   subscribes from the head of the answer. The answer is the whole of what
+ *   the phone starts from, so nothing before that head is needed.
+ * - Without a position to resume from, it asks for the whole snapshot.
+ *
+ * The newest page of each conversation on screen that may have moved on comes
+ * after that. The computer reads nothing asked for after the lists until it has
+ * read the lists, so such a page is never older than what the phone subscribes
+ * from.
+ */
+interface Plan {
+  bootEpoch: string;
+  frames: Opening["frames"];
+  waiters: Map<string, Waiter<QueryData>>;
+  base: Promise<Data<"resume"> | Data<"snapshot">> | null;
+  pages: { taskId: string; answer: Promise<Data<"timeline_brief">> }[];
+  harnesses: Promise<Data<"harnesses">>;
+}
+
 export class HostSession {
+  #backgroundHolds = 0;
+  #parked = false;
+  #knowsHarnesses = false;
+  #heldByApp = false;
+
+  /** Keep the page socket while a user operation still depends on it. */
+  holdOpen(): () => void {
+    this.#backgroundHolds++;
+    this.#parking();
+    let done = false;
+    return () => {
+      if (done) return;
+      done = true;
+      this.#backgroundHolds--;
+      this.#parking();
+    };
+  }
+
+  heldByApp(on: boolean): void {
+    this.#heldByApp = on;
+    this.#parking();
+  }
+
+  get parksNatively(): boolean {
+    return this.control.setParkable !== undefined;
+  }
+
+  get busyInBackground(): boolean {
+    return this.#heldByApp || this.#backgroundHolds > 0;
+  }
+
+  #parking(): void {
+    this.control.setParkable?.(!this.busyInBackground);
+  }
+
   readonly state = new HostStateStore(emptyHostState, () => this.profileId);
   readonly link = new Store<LinkState>({ state: "idle" });
   readonly negotiated = new Store<ProtocolVersion | null>(null);
@@ -183,6 +277,31 @@ export class HostSession {
   #askOrder = 0;
   #deviceOfflineSince: number | null = null;
   #snapshotLoaded = false;
+  /** Which state of the computer the restored view is, until something newer
+   * takes its place. */
+  #position: { bootEpoch: string; seq: number | null } | null = null;
+  #plan: Plan | null = null;
+  /** The plan was handed over before the link said it is connecting, and is
+   * still the one to use when it does. */
+  #planFresh = false;
+  /** Counts snapshots and newest pages as they are asked for, since a page
+   * asked for before the snapshot may lack what came in between. */
+  #order = 0;
+  #baseOrder = 0;
+  #pageOrders = new Map<string, number>();
+  #newestPages = new Map<string, Promise<void>>();
+  /** The lists already show the computer up to here, until a replay is done.
+   * One is not shown in part before it reaches that far, which would take
+   * them back: not after a while, nor when the connection goes. */
+  #shownThrough = 0;
+  /** The conversations on screen, which a connection asks for first. */
+  onScreen: () => readonly string[] = () => [];
+  #ahead: readonly string[] = [];
+  #aheadTimer: ReturnType<typeof setTimeout> | undefined;
+  /** Asked for once a connection: a refusal isn't repeated while it lasts. */
+  #aheadAsked = new Set<string>();
+  readonly #askedQueues = new AskedQueues({ state: () => this.state.base(), set: (change) => this.state.set(change), now: () => this.#now(),
+    read: async (project_id) => (await this.query({ kind: "queue", project_id })).queue });
   #generation = 0;
   #bootstrapError = false;
   #snapshotRequest: { generation: number; promise: Promise<void> } | null = null;
@@ -218,16 +337,31 @@ export class HostSession {
 
   }
 
+  /** Start from a view this device kept. `position` says which state of the
+   * computer it is exactly; without one everything is read again. */
+  restore(state: HostState, position: { bootEpoch: string; seq: number | null } | null): void {
+    this.state.set(state);
+    this.#position = position;
+  }
+
   start(connect = true): void {
     if (this.#unlisten) return;
     this.#canConnect = connect;
+    this.#parking();
     this.#unlisten = this.control.listen((e) => this.#onLink(e));
     this.#deviceOfflineSince = navigator.onLine ? null : this.#askOrder;
     window.addEventListener("offline", this.#networkLost);
     window.addEventListener("online", this.#networkBack);
     document.addEventListener("visibilitychange", this.#shown);
+    navigatorConnection()?.addEventListener?.("change", this.#networkChanged);
     this.#judge();
-    if (connect) this.control.connect();
+    if (connect) this.#dial();
+  }
+
+  #dial(): void {
+    this.#prepare();
+    this.#planFresh = this.#plan !== null;
+    this.control.connect();
   }
 
   stop(): void {
@@ -237,6 +371,10 @@ export class HostSession {
     window.removeEventListener("offline", this.#networkLost);
     window.removeEventListener("online", this.#networkBack);
     document.removeEventListener("visibilitychange", this.#shown);
+    navigatorConnection()?.removeEventListener?.("change", this.#networkChanged);
+    this.#plan = null;
+    this.#parked = false;
+    clearTimeout(this.#aheadTimer);
     this.#endHold();
     this.#stopPing();
     this.#asked.clear();
@@ -251,7 +389,7 @@ export class HostSession {
   allowConnection(): void {
     if (!this.#unlisten || this.#canConnect) return;
     this.#canConnect = true;
-    this.control.connect();
+    this.#dial();
   }
 
   /** Try now. `ask` says why, which the native link uses to tell the
@@ -276,19 +414,29 @@ export class HostSession {
    * arrive in a burst; it is shown in one step once the computer answers a
    * ping sent now, which comes after everything sent before it. */
   foreground(): void {
+    this.#check();
     if (!this.online || this.#bootstrapError || [...this.#holds].some((k) => k.startsWith("ping:"))) return;
     const key = this.#sendPing();
     if (key) this.#hold(key);
   }
 
   #shown = (): void => {
-    if (document.visibilityState === "visible") this.foreground();
+    if (document.visibilityState !== "visible") return;
+    this.foreground();
   };
+
+  /** Something says the network may have changed under the link. */
+  #check(): void {
+    if (this.#unlisten && this.#canConnect && !this.#bootstrapError) this.control.check?.();
+  }
 
   /** Both the local history id and boot epoch at send time, persisted as one
    * key with pending commands and outbox attempts. Legacy id-only keys fail
    * closed, since they cannot establish which boot received the command. */
   get commandHistory(): string { return JSON.stringify([this.#history.id, this.#commandEpoch]); }
+
+  /** Whether this connection has said which history it keeps. */
+  get knowsCommandHistory(): boolean { return this.#commandEpoch !== null; }
 
   sameCommandHistory(id: string | null | undefined): boolean {
     return this.#commandEpoch !== null && id === this.commandHistory;
@@ -321,34 +469,53 @@ export class HostSession {
     const refusal = requestRefusal(queryPolicy[q.kind], this.state.get().capabilities?.features);
     if (refusal) return Promise.reject(computerOutdated(refusal, !!queryPolicy[q.kind]));
     const query_id = uuidv7(this.#now());
-    // A computer that reads history names the pending approvals a snapshot
-    // leaves out only for a phone that says it reads them itself.
-    // This app shows the computer's notices about an account, so it asks
-    // for them (older computers ignore the word). It finishes sign-ins in
-    // its own browser, so it asks for their links where the computer can.
-    const query: Query = q.kind === "snapshot" ? {
-      kind: "snapshot", account_items: true,
-      ...(this.readsHistory ? { reads_withheld: true } : {}),
-      ...(this.state.get().capabilities?.features.includes(SCHEDULE_DIGEST_FEATURE) ? { schedule_digest: true } : {}),
-    }
-      : q.kind === "accounts" && this.state.get().capabilities?.features.includes(SIGN_IN_ON_PHONE_FEATURE) ? { kind: "accounts", on_phone: true }
-      : q;
+    const query = this.#shape(q);
     return new Promise((resolve, reject) => {
       if (!this.control.send({ type: "query", query_id, query })) {
+        if (__PERSONAL_BUILD__) observe(log => log.request(this, q.kind, "failed"));
         reject(new NotConnectedError());
         return;
       }
-      this.#ask(query_id);
-      const timer = setTimeout(() => {
-        this.#queries.delete(query_id);
-        reject(new Error("The computer did not answer in time"));
-      }, QUERY_TIMEOUT_MS);
-      this.#queries.set(query_id, {
-        resolve: resolve as (v: QueryData) => void,
-        reject,
-        timer,
-      });
+      this.#awaitAnswer(query_id, q.kind, { resolve: resolve as (v: QueryData) => void, reject });
     });
+  }
+
+  /** The query as this app asks it, with what it can show. */
+  #shape(q: Query): Query {
+    const features = this.state.get().capabilities?.features;
+    const digest = features?.includes(SCHEDULE_DIGEST_FEATURE) ? { schedule_digest: true } : {};
+    switch (q.kind) {
+      // A computer that reads history names the pending approvals a snapshot
+      // leaves out only for a phone that says it reads them itself.
+      // This app shows the computer's notices about an account, so it asks
+      // for them (older computers ignore the word). It finishes sign-ins in
+      // its own browser, so it asks for their links where the computer can.
+      case "snapshot": return { kind: "snapshot", account_items: true, ...(this.readsHistory ? { reads_withheld: true } : {}), ...digest };
+      case "resume": return { ...q, account_items: true, ...digest };
+      case "accounts": return features?.includes(SIGN_IN_ON_PHONE_FEATURE) ? { kind: "accounts", on_phone: true } : q;
+      default: return q;
+    }
+  }
+
+  #awaitAnswer(query_id: string, name: Query["kind"], waiter: Waiter<QueryData>): void {
+    if (__PERSONAL_BUILD__) observe(log => {
+      log.request(this, name, "pending");
+      const at = this.#now(), { resolve, reject } = waiter;
+      waiter.resolve = data => {
+        observe(r => r.request(this, name, "accepted", this.#now() - at));
+        resolve(data);
+      };
+      waiter.reject = error => {
+        observe(r => r.request(this, name, "failed", this.#now() - at, error instanceof CommandError ? error.error.code : undefined));
+        reject(error);
+      };
+    });
+    this.#ask(query_id);
+    waiter.timer = setTimeout(() => {
+      this.#queries.delete(query_id);
+      waiter.reject(new Error("The computer did not answer in time"));
+    }, QUERY_TIMEOUT_MS);
+    this.#queries.set(query_id, waiter);
   }
 
   /** A reply names the pending approvals too large to share one frame with
@@ -392,19 +559,111 @@ export class HostSession {
     };
   }
 
-  async loadTimeline(taskId: string, older = false): Promise<void> {
+  /** The newest page, or with `older` the one before what is held. */
+  loadTimeline(taskId: string, older = false): Promise<void> {
+    if (older) return this.#readPage(taskId, true);
+    return this.#newestPages.get(taskId) ?? this.#newestPage(taskId);
+  }
+
+  #newestPage(taskId: string, answer?: Promise<Data<"timeline_brief">>): Promise<void> {
+    const read = this.#readPage(taskId, false, answer).finally(() => {
+      if (this.#newestPages.get(taskId) === read) this.#newestPages.delete(taskId);
+    });
+    this.#newestPages.set(taskId, read);
+    return read;
+  }
+
+  /** The conversations most likely to be opened next, best first. Their newest
+   * page is read while nothing else is asked for. Returns how to stop. */
+  readAhead(taskIds: readonly string[]): () => void {
+    const ahead = taskIds.slice(0, READ_AHEAD);
+    this.#ahead = ahead;
+    this.#aheadSoon();
+    return () => { if (this.#ahead === ahead) { this.#ahead = []; clearTimeout(this.#aheadTimer); } };
+  }
+
+  /** A finger is on a conversation: its page is on its way when it opens. */
+  touched(taskId: string): void {
+    const s = this.state.get();
+    if (this.fast && this.online && s.caughtUp && !s.timelines[taskId]?.loaded && !this.#newestPages.size) void this.loadTimeline(taskId).catch(() => undefined);
+  }
+
+  #aheadSoon(): void {
+    clearTimeout(this.#aheadTimer);
+    const next = () => this.#ahead.find((id) => !this.#aheadAsked.has(id) && !this.state.get().timelines[id]?.loaded);
+    if (!this.fast || !next() || savesData()) return;
+    this.#aheadTimer = setTimeout(() => {
+      // Started again by `caught_up`.
+      if (!this.online || !this.state.get().caughtUp) return;
+      const taskId = next();
+      if (taskId === undefined) return;
+      if (this.#queries.size || this.#receipts.size || this.#holds.size || document.visibilityState !== "visible") return this.#aheadSoon();
+      this.#aheadAsked.add(taskId);
+      void this.loadTimeline(taskId).catch(() => undefined).then(() => this.#aheadSoon());
+    }, READ_AHEAD_QUIET_MS);
+  }
+
+  async #readPage(taskId: string, older: boolean, answer?: Promise<Data<"timeline_brief">>): Promise<void> {
     const release = this.watchTimeline(taskId);
     try {
-      const tl = this.state.get().timelines[taskId];
-      // Earlier items extend only a timeline known to be whole; after a gap the
-      // newest page comes first.
-      const earlier = older && !!tl?.loaded && tl.items.length > 0;
-      const before = earlier ? tl.items[0]!.seq : null;
-      const r = await this.query({ kind: "task_timeline", task_id: taskId, before_seq: before, limit: TIMELINE_PAGE });
-      this.state.set((s) => applyTimelinePage(s, taskId, r.items, r.has_more, earlier));
+      for (;;) {
+        const tl = this.state.get().timelines[taskId];
+        // Earlier items extend only a timeline known to be whole; after a gap the
+        // newest page comes first.
+        const earlier = older && !!tl?.loaded && tl.items.length > 0;
+        const before = earlier ? tl.items[0]!.seq : null;
+        const order = ++this.#order;
+        const r = await (answer ?? this.query({ kind: this.fast ? "timeline_brief" : "task_timeline", task_id: taskId, before_seq: before, limit: TIMELINE_PAGE }));
+        answer = undefined;
+        // Asked for before the snapshot this phone follows the journal from,
+        // it may lack what came between the two.
+        const behind = !earlier && order < this.#baseOrder;
+        if (!earlier) this.#pageOrders.set(taskId, order);
+        this.state.set((s) => {
+          const next = applyTimelinePage(s, taskId, r.items, r.has_more, earlier);
+          return behind ? { ...next, timelines: { ...next.timelines, [taskId]: { ...next.timelines[taskId]!, loaded: false } } } : next;
+        });
+        if (!behind) return;
+      }
     } finally {
       release();
     }
+  }
+
+  /** The messages just before `before`, without the steps between them. A page
+   * can hold few or none and still have a `next`, where the one before it
+   * starts; without a `next` the conversation's start was reached. They are the
+   * caller's: the conversation this phone follows stays as it was. */
+  async loadMessages(taskId: string, before: number): Promise<{ items: TimelineItem[]; next?: number }> {
+    if (this.state.get().capabilities?.features.includes(TIMELINE_MESSAGES_FEATURE)) {
+      const { items, next } = await this.query({ kind: "timeline_messages", task_id: taskId, before_seq: before, limit: MESSAGE_PAGE });
+      return { items, next };
+    }
+    const r = await this.query({ kind: this.fast ? "timeline_brief" : "task_timeline", task_id: taskId, before_seq: before, limit: MESSAGE_PAGE_WITH_STEPS });
+    return { items: r.items.filter(isMessage), next: r.has_more ? r.items[0]?.seq : undefined };
+  }
+
+  /** The long output of steps that arrived without it (`detail_bytes`). */
+  async loadStepDetails(taskId: string, seqs: readonly number[]): Promise<void> {
+    const release = this.watchTimeline(taskId);
+    try {
+      const wanted = [...seqs].sort((a, b) => a - b);
+      while (wanted.length) {
+        const asked = wanted.slice(0, DETAILS_AT_ONCE);
+        const r: { items: TimelineItem[]; more: boolean } = await this.query({ kind: "timeline_details", task_id: taskId, seqs: asked });
+        this.state.set((s) => applyStepDetails(s, taskId, r.items));
+        const last = r.items.at(-1)?.seq;
+        wanted.splice(0, r.more && last !== undefined ? Math.max(1, asked.indexOf(last) + 1) : asked.length);
+      }
+    } finally {
+      release();
+    }
+  }
+
+  /** The computer sends steps without their long output, and only what
+   * changed since a view this phone kept. */
+  get fast(): boolean {
+    return !!this.state.get().capabilities?.features.includes(FAST_LOAD_FEATURE);
   }
 
   /** The next page of a project's tasks older than those this phone holds. */
@@ -446,6 +705,7 @@ export class HostSession {
 
   async refreshHarnesses(): Promise<void> {
     const r = await this.query({ kind: "harnesses" });
+    this.#knowsHarnesses = true;
     this.state.set((s) => ({ ...s, harnesses: r.harnesses }));
   }
 
@@ -502,6 +762,10 @@ export class HostSession {
       && !this.state.get().capabilities?.features.includes(GITHUB_FEATURE)) {
       return Promise.reject(computerOutdated(GITHUB_UPDATE));
     }
+    if ("bundle" in body && body.bundle && typeof body.bundle === "object" && "feedback" in body.bundle && body.bundle.feedback
+      && !this.state.get().capabilities?.features.includes(RECORDED_FEEDBACK_FEATURE)) {
+      return Promise.reject(computerOutdated("Update Øphio on this computer to send a recording."));
+    }
     // An older computer would keep only the words and drop the markup.
     if (body.command === "queue_continuation" && body.bundle != null
       && !this.state.get().capabilities?.features.includes(QUEUE_MARKUP_FEATURE)) {
@@ -541,11 +805,16 @@ export class HostSession {
       return Promise.reject(new CommandError({ code: "limit_exceeded", message: `Nothing was sent: this is ${mb} MB and the computer accepts up to 1 MB at a time. Make it shorter.` }, null));
     }
     this.#rememberHistory();
+    const release = this.holdOpen();
     const sent = this.control.send(frame);
-    if (!sent) return Promise.reject(new NotConnectedError());
+    if (!sent) {
+      release();
+      if (__PERSONAL_BUILD__) observe(log => log.request(this, body.command, "failed"));
+      return Promise.reject(new NotConnectedError());
+    }
     this.#ask(id);
     this.commands.set((c) => ({ ...c, [id]: pending }));
-    return new Promise((resolve, reject) => this.#receipts.set(id, { resolve, reject }));
+    return new Promise<CommandReceipt>((resolve, reject) => this.#receipts.set(id, { resolve, reject })).finally(release);
   }
 
   /** Fire-and-report helper for UI actions that surface errors inline. */
@@ -582,9 +851,12 @@ export class HostSession {
   // ---- Link handling -----------------------------------------------------
 
   #onLink(e: LinkEvent): void {
+    if (__PERSONAL_BUILD__) observe(log => log.link(this, this.control, e));
     switch (e.type) {
       case "state":
         if (e.state.state === "online" && this.#bootstrapError) return;
+        if (e.state.state === "parked") this.#parked = true;
+        if (e.state.state === "failed") this.#parked = false;
         // What arrived before the link changed is shown before the change.
         if (e.state.state !== "online") this.#endHold();
         this.link.set(e.state);
@@ -593,44 +865,136 @@ export class HostSession {
           this.#generation++;
           this.#stopPing();
           this.#failWaiters();
+          this.#askedQueues.stop();
           this.#asked.clear();
           this.#judge();
+          if (e.state.state === "connecting") {
+            if (!this.#parked && !this.#planFresh) this.#prepare();
+            this.#planFresh = false;
+          } else if (e.state.state !== "authenticating") this.#plan = null;
+          if (e.state.state === "parked") {
+            this.state.set(s => ({ ...interruptLive(s), caughtUp: false }));
+            // Wait to see the computer's boot, grants and journal head
+            // before asking it to replay the retained view.
+            this.control.setOpening?.(null);
+            this.#planFresh = false;
+          }
         }
         return;
-      case "authenticated":
+      case "authenticated": {
         this.#endHold();
         this.#bootstrapError = false;
         this.#generation++;
         this.#failWaiters();
-        this.#commandEpoch = e.challenge.boot_epoch;
+        this.#askedQueues.stop();
+        const made = this.#plan;
+        this.#plan = null;
+        const { boot_epoch } = e.challenge;
+        if (this.#position && this.#position.bootEpoch !== boot_epoch) this.#position = null;
+        const base = this.state.base();
+        const sameHost = base.hostId === e.auth.host_id;
+        const sameBoot = base.bootEpoch === boot_epoch;
+        const grants = base.grants;
+        const sameGrants = !!grants && (Object.keys(e.auth.grants) as (keyof typeof grants)[])
+          .every(key => grants[key] === e.auth.grants[key]);
+        const reusable = sameHost && sameBoot && sameGrants;
+        if (!sameHost || !sameBoot || (this.#parked && !sameGrants)) {
+          this.#snapshotLoaded = false;
+          this.#knowsHarnesses = false;
+        }
+        const warm = this.#parked && reusable && this.#snapshotLoaded && this.#knowsHarnesses;
+        this.#parked = false;
+        this.#commandEpoch = boot_epoch;
         this.negotiated.set(e.challenge.selected);
-        this.state.set((s) => applyAuthenticated(s, e.auth, e.challenge.boot_epoch, this.#now()));
-        this.#checkHead(e.auth.journal_head);
+        this.state.set((s) => applyAuthenticated(s, e.auth, boot_epoch, this.#now()));
+        const replaced = this.#checkHead(e.auth.journal_head);
         this.#history.head = Math.max(this.#history.head, e.auth.journal_head);
         this.#rememberHistory();
         this.#asked.clear();
         this.#judge();
+        const plan = made?.bootEpoch === boot_epoch && sameHost && !replaced && this.fast && this.#adopt(made, e.opened === true) ? made : null;
         this.link.set({ state: "online", since: this.#now() });
-        void this.#resume();
+        void this.#resume(plan, warm && !replaced);
         return;
+      }
       case "frame":
         this.#onFrame(e.frame);
     }
   }
 
-  async #resume(): Promise<void> {
+  // ---- Opening -----------------------------------------------------------
+
+  /** Decide what the next connection asks first, and hand it to the link. */
+  #prepare(): void {
+    const plan = this.#plan = this.#makePlan();
+    this.control.setOpening?.(plan && { bootEpoch: plan.bootEpoch, frames: plan.frames });
+  }
+
+  #makePlan(): Plan | null {
+    const s = this.state.base();
+    const held = this.#snapshotLoaded ? { bootEpoch: s.bootEpoch, seq: s.journalHead } : this.#position ?? { bootEpoch: s.bootEpoch, seq: null };
+    if (!this.fast || !held.bootEpoch) return null;
+    const plan: Plan = { bootEpoch: held.bootEpoch, frames: [], waiters: new Map(), base: null, pages: [], harnesses: null! };
+    const ask = <K extends QueryData["kind"]>(q: Query & { kind: K }): Promise<Data<K>> => {
+      const query_id = uuidv7(this.#now());
+      plan.frames.push({ type: "query", query_id, query: this.#shape(q) });
+      return new Promise<QueryData>((resolve, reject) => plan.waiters.set(query_id, { resolve, reject })).then((d) => this.#complete(d as Data<K>));
+    };
+    const { seq } = held;
+    if (seq === null) plan.base = ask({ kind: "snapshot" });
+    else if (!this.#snapshotLoaded || this.#now() - (s.lastHeardAt ?? 0) >= SHORT_GAP_MS) plan.base = ask({ kind: "resume", boot_epoch: held.bootEpoch, seq });
+    if (this.#snapshotLoaded) plan.frames.push(this.#subscription(s.journalHead));
+    const shown = new Set([...this.onScreen(), ...Object.keys(s.timelineReaders)]);
+    plan.pages = [...shown].filter((taskId) => !this.#snapshotLoaded || !s.timelines[taskId]?.loaded).slice(0, OPENING_PAGES)
+      .map((taskId) => ({ taskId, answer: ask({ kind: "timeline_brief", task_id: taskId, before_seq: null, limit: TIMELINE_PAGE }) }));
+    plan.harnesses = ask({ kind: "harnesses" });
+    return plan;
+  }
+
+  /** Take the plan up on the connection now signed in. Its answers may be on
+   * their way already; otherwise this asks. */
+  #adopt(plan: Plan, opened: boolean): boolean {
+    if (!opened && !plan.frames.every((frame) => this.control.send(frame))) return false;
+    for (const frame of plan.frames) {
+      if (frame.type === "subscribe") this.#hold("caught_up");
+      else this.#awaitAnswer(frame.query_id, frame.query.kind, plan.waiters.get(frame.query_id)!);
+    }
+    if (!this.#snapshotLoaded) this.#baseOrder = ++this.#order;
+    for (const { taskId, answer } of plan.pages) void this.#newestPage(taskId, answer).catch(() => undefined);
+    const generation = this.#generation;
+    plan.harnesses.then((r) => {
+      if (generation !== this.#generation) return;
+      this.#knowsHarnesses = true;
+      this.state.set((s) => ({ ...s, harnesses: r.harnesses }));
+    }, () => undefined);
+    return true;
+  }
+
+  async #resume(plan: Plan | null = null, warm = false): Promise<void> {
     const generation = this.#generation;
     this.#startPing();
     try {
-      if (!this.#snapshotLoaded) await this.#loadSnapshot();
+      if (!this.#snapshotLoaded) await this.#loadSnapshot(plan);
+      else if (plan) plan.base?.then((r) => { if (generation === this.#generation) this.#showResumed(r); }, () => undefined);
       else if (!this.#subscribe(this.state.get().journalHead)) throw new NotConnectedError();
     } catch (error) {
       this.#bootstrapFailed(error, generation);
       return;
     }
     if (generation !== this.#generation) return;
-    void this.refreshHarnesses().catch(() => undefined);
+    if (!plan && !warm) void this.refreshHarnesses().catch(() => undefined);
     void this.#reconcileUnknownCommands().catch(() => undefined);
+  }
+
+  /** The lists as they are now, ahead of the replay that brings the rest.
+   * Without something the computer left out, the replay alone does it. */
+  #showResumed(r: Data<"resume"> | Data<"snapshot">): void {
+    if (!this.#holds.has("caught_up")) return;
+    const now = r.kind === "snapshot" ? r : resumedSnapshot(this.state.base(), r);
+    if (!now || now.journal_head <= this.state.base().journalHead) return;
+    this.#shownThrough = now.journal_head;
+    this.state.set((s) => holdUnread(s, refreshFromSnapshot(s, now, this.#now()), this.#now()));
+    this.#askedQueues.look();
   }
 
   #bootstrapFailed(error: unknown, generation: number): void {
@@ -640,44 +1004,82 @@ export class HostSession {
     this.#bootstrapError = true;
     this.#endHold();
     this.#failWaiters();
+    this.#askedQueues.stop();
     this.state.set(s => ({ ...interruptLive(s), caughtUp: false }));
     this.link.set({ state: "offline", since: this.#now(), retryAt: null,
       reason: `Could not load the computer: ${error instanceof Error ? error.message : "Reconnect to try again."}` });
   }
 
-  #loadSnapshot(): Promise<void> {
+  #loadSnapshot(plan: Plan | null): Promise<void> {
     const generation = this.#generation;
     if (this.#snapshotRequest?.generation === generation) return this.#snapshotRequest.promise;
-    const promise = this.#applyBootstrap(generation).finally(() => {
+    const promise = this.#applyBootstrap(generation, plan).finally(() => {
       if (this.#snapshotRequest?.promise === promise) this.#snapshotRequest = null;
     });
     this.#snapshotRequest = { generation, promise };
     return promise;
   }
 
-  async #applyBootstrap(generation: number): Promise<void> {
-    const snap = await this.query({ kind: "snapshot" });
+  #wholeSnapshot(): Promise<Data<"snapshot">> {
+    this.#baseOrder = ++this.#order;
+    return this.query({ kind: "snapshot" });
+  }
+
+  /** What the plan asked for, or the whole snapshot where that won't do. */
+  async #plannedSnapshot(plan: Plan, generation: number): Promise<Snapshot> {
+    try {
+      const r = await plan.base!;
+      const whole = r.kind === "snapshot" ? r : resumedSnapshot(this.state.base(), r);
+      if (whole) return whole;
+    } catch (error) {
+      if (!(error instanceof CommandError)) throw error;
+    }
+    if (generation !== this.#generation) throw new NotConnectedError();
+    return this.#wholeSnapshot();
+  }
+
+  async #applyBootstrap(generation: number, plan: Plan | null): Promise<void> {
+    const snap = await (plan?.base ? this.#plannedSnapshot(plan, generation) : this.#wholeSnapshot());
     if (generation !== this.#generation) throw new NotConnectedError();
     // The phone follows the journal from this snapshot on. A timeline kept from
-    // before it, from the offline cache or a page that arrived first, may lack
+    // before it, from the offline cache or a page asked for first, may lack
     // what the computer added in between; as after a gap, its newest page is
     // loaded again and nothing is left behind a hole.
+    this.#askedQueues.replaced(this.state.base().queues);
     this.state.set((s) => {
-      const next = applySnapshot(reconcileCachedHistory(s, snap), snap, this.#now());
-      return { ...next, timelines: Object.fromEntries(Object.entries(next.timelines).map(([id, tl]) => [id, { ...tl, loaded: false }])) };
+      const next = holdUnread(s, applySnapshot(reconcileCachedHistory(s, snap), snap, this.#now()), this.#now());
+      return { ...next, timelines: Object.fromEntries(Object.entries(next.timelines).map(([id, tl]) =>
+        [id, { ...tl, loaded: tl.loaded && (this.#pageOrders.get(id) ?? 0) > this.#baseOrder }])) };
     });
     this.#snapshotLoaded = true;
+    this.#position = null;
+    this.#shownThrough = 0;
     if (!this.#subscribe(snap.journal_head)) throw new NotConnectedError();
-    // Reload timelines the person has open.
-    for (const [taskId, tl] of Object.entries(this.state.get().timelines)) {
-      if (!tl.loaded) void this.loadTimeline(taskId).catch(() => undefined);
+    this.#askedQueues.look();
+    // Reload timelines the person has open. The others are read when opened.
+    const { timelines, timelineReaders } = this.state.get();
+    for (const [taskId, tl] of Object.entries(timelines)) {
+      if (!tl.loaded && timelineReaders[taskId]) void this.loadTimeline(taskId).catch(() => undefined);
     }
+  }
+
+  readonly #statuses = new Map<string, Promise<Extract<QueryData, { kind: "command_status" }>>>();
+
+  /** What became of a command, asked once however many wait for the answer. */
+  commandStatus(id: string): Promise<Extract<QueryData, { kind: "command_status" }>> {
+    const asked = this.#statuses.get(id);
+    if (asked) return asked;
+    const answer = this.query({ kind: "command_status", command_id: id });
+    this.#statuses.set(id, answer);
+    const done = () => { if (this.#statuses.get(id) === answer) this.#statuses.delete(id); };
+    void answer.then(done, done);
+    return answer;
   }
 
   async #reconcileUnknownCommands(): Promise<void> {
     const unknown = Object.values(this.commands.get()).filter((c) => c.phase === "unknown");
     for (const c of unknown) {
-      const r = await this.query({ kind: "command_status", command_id: c.id }).catch((error: unknown) => {
+      const r = await this.commandStatus(c.id).catch((error: unknown) => {
         // Lost access hides the outcome, not the original send's identity.
         // Other commands can still be reconciled under their own permissions.
         if (error instanceof CommandError && error.error.code === "permission_denied") return null;
@@ -759,12 +1161,13 @@ export class HostSession {
         if (this.#snapshotRequest) return;
         // The host's per-connection queue overflowed; nothing was lost from
         // the journal. Resubscribe from what this phone has applied.
-        this.#release();
+        this.#releaseCut();
         this.state.set((s) => ({ ...interruptLive(s), caughtUp: false, lastHeardAt: now }));
         this.#subscribe(Math.min(f.after_seq, this.state.get().journalHead));
         return;
       case "caught_up":
         // The whole backlog is shown at once, with the computer's head.
+        this.#shownThrough = 0;
         this.#unhold("caught_up");
         this.#release();
         if (this.#checkHead(f.head)) {
@@ -772,6 +1175,9 @@ export class HostSession {
           return;
         }
         this.state.set((s) => ({ ...s, caughtUp: true, lastHeardAt: now }));
+        this.#askedQueues.look();
+        this.#aheadAsked.clear();
+        this.#aheadSoon();
         return;
       case "pong":
         this.#answered(`ping:${f.nonce}`);
@@ -807,6 +1213,8 @@ export class HostSession {
     this.#rememberHistory();
     this.state.set((s) => applyJournalReset(s, head, this.#now()));
     this.#snapshotLoaded = false;
+    this.#position = null;
+    this.#shownThrough = 0;
     this.commands.set((commands) => Object.fromEntries(Object.entries(commands).map(([id, c]) => {
       const stage = this.state.get().commandStages[id]?.stage;
       return [id, c.phase !== "rejected" && stage !== "observed" && stage !== "failed" ? { ...c, phase: "unknown" } : c];
@@ -851,10 +1259,15 @@ export class HostSession {
    * up; the replay is held until then. */
   #subscribe(afterSeq: number): boolean {
     this.#hold("caught_up");
-    return this.control.send({
+    return this.control.send(this.#subscription(afterSeq));
+  }
+
+  #subscription(afterSeq: number): Extract<Opening["frames"][number], { type: "subscribe" }> {
+    return {
       type: "subscribe", after_seq: afterSeq, account_items: true,
       ...(this.state.get().capabilities?.features.includes(SCHEDULE_DIGEST_FEATURE) ? { schedule_digest: true } : {}),
-    });
+      ...(this.fast ? { brief: true } : {}),
+    };
   }
 
   #hold(key: string): void {
@@ -871,6 +1284,19 @@ export class HostSession {
     this.#holds.clear();
     if (this.#holdTimer) clearTimeout(this.#holdTimer);
     this.#holdTimer = null;
+    this.#releaseCut();
+  }
+
+  /** Whether what is held goes at least as far as the lists already do. */
+  #reaches(): boolean {
+    const events = this.#held.filter((f) => "env" in f);
+    return !events.length || events.some((f) => f.env.seq >= this.#shownThrough);
+  }
+
+  /** A replay that ends early is shown as far as it came, or else dropped:
+   * the next one starts from what is applied, and brings it again. */
+  #releaseCut(): void {
+    if (!this.#reaches()) this.#held = [];
     this.#release();
   }
 
@@ -878,7 +1304,7 @@ export class HostSession {
    * longer waited for. */
   #holdExpired = (): void => {
     this.#holdTimer = null;
-    this.#release();
+    if (this.#reaches()) this.#release();
     for (const key of this.#holds) if (key !== "caught_up") this.#holds.delete(key);
     if (this.#holds.size > 0) this.#holdTimer = setTimeout(this.#holdExpired, HOLD_MS);
   };
@@ -947,7 +1373,11 @@ export class HostSession {
     const { state } = this.link.get();
     if (state === "online") this.#sendPing();
     else if (state !== "idle" && state !== "failed" && this.#canConnect) this.control.connect("event");
+    this.#check();
   };
+
+  /** From Wi-Fi to mobile data, say, without a moment offline. */
+  #networkChanged = (): void => this.#check();
 
   #stopPing(): void {
     if (this.#ping) clearInterval(this.#ping);
@@ -974,3 +1404,7 @@ export function withoutSecret(body: Command, approval?: Approval): Command {
       return body;
   }
 }
+
+/** Not in every browser, and not in TypeScript's own list. */
+const savesData = (): boolean => (navigator as { connection?: { saveData?: boolean } }).connection?.saveData === true;
+const navigatorConnection = (): EventTarget | undefined => (navigator as { connection?: EventTarget }).connection;

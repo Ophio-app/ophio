@@ -5,11 +5,11 @@
 // all, and a new review, where one agent reviews the project, by reading it
 // or using it, and files issues for another to fix.
 
-import { useEffect, useId, useState } from "react";
+import { useEffect, useEffectEvent, useId, useState } from "react";
 import { AppWindow, Bot, KeyRound, Minus, Monitor, MousePointer2, Plus, Search, Wrench } from "lucide-react";
 import { describeError, shallowEqual, useApp, useHost, useLink, useUi } from "../../app/context";
 import {
-  FIX_HINT, FIX_WORDS, FOCUS_HINT, FOCUS_WORDS, MAX_ISSUES, OPEN_DIRECTION, USERS, fixSent, focusesFor, lastLimit, linkText, rememberLimit, rememberRole, useGithubAct,
+  FIX_HINT, FIX_WORDS, FOCUS_HINT, FOCUS_WORDS, MAX_ISSUES, OPEN_DIRECTION, USERS, fixSent, focusesFor, lastLimit, linkText, rememberLimit, rememberRole,
   useGithubIssuesSupported, useGithubProject, useGithubReviewSupported, useGithubUatSupported, usesIt,
 } from "../../app/github";
 import { GITHUB_ISSUES_UPDATE, GITHUB_REVIEW_UPDATE } from "../../app/githubFeature";
@@ -24,17 +24,23 @@ import { Notice, availabilityText } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
 import { toast } from "../../design/Toast";
 import { useWarning } from "../../app/warnings";
+import { commandResult } from "../../host/commandResult";
+import { CommandError } from "../../host/session";
 import type {
   Command, ControlTarget, FindFocus, FindScope, FixFindings, GithubLink, GithubProjectView, HarnessInfo, Project,
 } from "../../protocol/types";
 import { useMay } from "../../shell/NotAllowed";
+import { useStore } from "../../state/store";
 import { Screen } from "../../shell/Screen";
 import { AgentSheet } from "../talk/AgentSheet";
 import { agentLabel, createTaskCommand, writerActivity, writerHold, writerHoldText } from "../talk/intent";
 import { agentUnavailable, targetBlocker } from "../control/computerReview";
 import { Unlock, useLocked } from "../control/Unlock";
+import { inDoubt } from "../work/shared";
+import { ResumesNextUpNotice } from "../work/NextUpPausedNotice";
 import type { RouteProps } from "../types";
 import { Gate, TurnOn, agentBlocker, agentSent, startOrQueue, asLaunch, useDraftGithub, useGithubSettings, useRole, useStartTask, useUser, withDirection } from "./common";
+import { ACT_WAIT_MS, mayHaveHappened, unconfirmed, useGithubSend } from "./outcome";
 import { ReviewerPick, useReviewer } from "./Reviewer";
 import "../settings/settings.css";
 
@@ -92,15 +98,17 @@ const titleError = (t: string) => t.trim().length > MAX_TITLE ? `${MAX_TITLE} ch
 /**
  * Writes an issue and files it on GitHub in the person's name, then starts
  * an agent on it, adds it to Next up, or leaves it. Filed is filed: if the
- * start fails after, trying again only starts the work. What's written is
+ * start fails after, trying again only starts the work. When the answer to
+ * either is lost, the computer is asked what came of it once it's back, and
+ * until it says, sending again is a repeat the button names. What's written is
  * kept for the project on this phone until it's done with or discarded,
  * through a failed refresh, Back or a restart.
  */
 function NewIssue({ project, view }: { project: Project; view: GithubProjectView }) {
-  const { profile, ui } = useApp();
+  const { profile, session, ui } = useApp();
   const online = useLink().state === "online";
   const supported = useGithubIssuesSupported();
-  const act = useGithubAct();
+  const send = useGithubSend();
   const harnesses = useHost((s) => s.harnesses);
   const launchSupported = useHost((s) => !!s.capabilities?.features.includes(LAUNCH_POLICY_FEATURE));
   const writer = useHost((s) => writerHold(s.projects[project.project_id]?.active_writer, s), shallowEqual);
@@ -128,29 +136,80 @@ function NewIssue({ project, view }: { project: Project; view: GithubProjectView
   // On its way, even from a New issue left since: it can't go twice.
   const busy = (!!pending && !pending.unknown) || !!sending;
 
+  const leave = () => {
+    const r = ui.route();
+    if (r.screen === "github_new" && r.projectId === pid && r.kind === "issue") ui.back();
+  };
+
+  // What was sent whose answer was lost, as long as this app still has it.
+  const lost = pending?.unknown ? pending.what : null;
+  const sent = useStore(session.commands, (all) => !lost || pending?.nothing_to_ask ? undefined : Object.values(all)
+    .filter(({ body: c }) => lost === "filing"
+      ? c.command === "github" && c.action.action === "file_issue" && c.action.project_id === pid && c.action.title === title.trim() && c.action.body === body
+      : c.command === "create_task" && c.project_id === pid && c.github?.type === "issue" && c.github.number === filed?.number)
+    .sort((a, b) => b.issuedAt - a.issuedAt)[0]);
+  // Nothing goes again while the computer is being asked about the last one.
+  const [waiting, setWaiting] = useState(false);
+  const asking = !!sent && (waiting || (sent.phase === "unknown" && inDoubt(session, online, sent)));
+  const askingWords = online ? `Asking ${profile.name} what happened…` : `${profile.name} will say what happened once it’s connected.`;
+  const draftId = draft?.id;
+  const { id: sentId, phase, receipt } = sent ?? {};
+  const settled = (id: string, patch: Partial<IssueDraft>) => { ui.saveIssueDraft(pid, patch, id); ui.persistNow(); };
+  // This try did nothing. An earlier one still might have.
+  const leftBy = (what: "filing" | "starting", earlier: boolean): IssueDraft["pending"] =>
+    earlier ? { what, unknown: true, nothing_to_ask: true } : null;
+  const undelivered = useEffectEvent((id: string) => {
+    const earlier = !!pending?.earlier;
+    settled(id, { pending: leftBy(lost!, earlier) });
+    toast(earlier ? `This try didn’t reach ${profile.name}.` : `It didn’t reach ${profile.name}, so nothing was ${lost === "filing" ? "filed" : "started"}.`);
+  });
+  const answered = useEffectEvent((id: string, made: Awaited<ReturnType<typeof commandResult>>) => {
+    if (made?.kind === "issue_filed") settled(id, { filed: { number: made.number, url: made.url }, pending: null });
+    else if (made?.kind === "task_created") {
+      toast(made.queue_item_id ? `#${filed?.number} is in Next up` : `Work on #${filed?.number} did start`, { action: { label: "Open task", run: () => ui.openTask(pid, made.task_id) } });
+      ui.clearIssueDraft(pid, id);
+      leave();
+    }
+  });
+  const refused = useEffectEvent((id: string, e: unknown) => {
+    if (lost === "filing" ? mayHaveHappened(e) : unconfirmed(e)) return;
+    settled(id, { pending: leftBy(lost!, !!pending?.earlier) });
+    toast(describeError(e, profile.name), { tone: "stop" });
+  });
+  // Asked again only when what was sent, or the connection, changes.
+  useEffect(() => {
+    if (!lost || !sentId || !draftId || !online) return;
+    if (phase === "not_delivered") { undelivered(draftId); return; }
+    if (!receipt) return;
+    let live = true;
+    setWaiting(true);
+    commandResult(session, receipt, { waitMs: ACT_WAIT_MS })
+      .then((made) => { if (live) answered(draftId, made); }, (e: unknown) => { if (live) refused(draftId, e); })
+      .finally(() => { if (live) setWaiting(false); });
+    return () => { live = false; setWaiting(false); };
+  }, [session, lost, sentId, phase, receipt, draftId, online]);
+
   const go = async () => {
     if (!draft || busy) return;
     // What answers later changes only this draft, and leaves only this screen.
     const id = draft.id;
     const mine = (patch: Partial<Omit<IssueDraft, "id" | "updatedAt">>) => ui.saveIssueDraft(pid, patch, id);
-    const leave = () => {
-      const r = ui.route();
-      if (r.screen === "github_new" && r.projectId === pid && r.kind === "issue") ui.back();
-    };
     let issue = filed;
     if (!issue) {
       // Kept before it leaves, so a restart part way through says it may be filed.
-      mine({ pending: { what: "filing", unknown: false } });
+      const earlier = lost === "filing";
+      mine({ pending: { what: "filing", unknown: false, earlier } });
       ui.persistNow();
       try {
-        const made = await act({ action: "file_issue", project_id: pid, repo: `${repo.owner}/${repo.name}`, title: title.trim(), body }, FILING);
-        if (made?.kind !== "issue_filed") throw new Error("GitHub didn’t say which issue it filed. Look for it on GitHub before filing it again.");
+        const made = await send({ action: "file_issue", project_id: pid, repo: `${repo.owner}/${repo.name}`, title: title.trim(), body }, FILING);
+        if (made?.kind !== "issue_filed") throw new CommandError({ code: "outcome_unknown", message: "GitHub didn’t say which issue it filed." }, null);
         issue = { number: made.number, url: made.url };
         mine({ filed: issue, pending: null });
         ui.persistNow();
       } catch (e) {
-        mine({ pending: null });
-        toast(e instanceof Error ? e.message : String(e), { tone: "stop" });
+        mine({ pending: mayHaveHappened(e) ? { what: "filing", unknown: true, earlier } : leftBy("filing", earlier) });
+        ui.persistNow();
+        toast(describeError(e, profile.name), { tone: "stop" });
         return;
       }
     }
@@ -162,41 +221,48 @@ function NewIssue({ project, view }: { project: Project; view: GithubProjectView
     }
     if (!agent) return;
     const link: GithubLink = { type: "issue", number: issue.number, ...(reviewer.sent ? { review_with: reviewer.sent } : {}) };
-    const sent = agentSent(agent, launchSupported);
+    const worker = agentSent(agent, launchSupported);
     const queued = then === "next_up" || waits;
     const placement = startOrQueue(queued);
     const done = then === "next_up" ? `Filed #${issue.number} and added it to Next up`
       : waits ? `Filed #${issue.number}; it starts when the project is free` : `Filed #${issue.number} and started on it`;
     const command = createTaskCommand({
-      projectId: project.project_id, prompt: linkText(link, title.trim()), title: null, agent: sent, mode: "work", placement,
+      projectId: project.project_id, prompt: linkText(link, title.trim()), title: null, agent: worker, mode: "work", placement,
       mission: null, bundle: null, github: link,
     });
-    mine({ pending: { what: "starting", unknown: false } });
+    let maybe = false;
+    const earlier = lost === "starting";
+    mine({ pending: { what: "starting", unknown: false, earlier } });
     ui.persistNow();
-    if (await start(command, STARTING, done)) {
-      rememberRole(profile.profileId, pid, "fix", asLaunch(sent));
+    if (await start(command, STARTING, done, () => { maybe = true; })) {
+      rememberRole(profile.profileId, pid, "fix", asLaunch(worker));
       if (reviewer.sent) rememberRole(profile.profileId, pid, "review", reviewer.sent);
       ui.clearIssueDraft(pid, id);
       leave();
-    } else mine({ pending: null });
+    } else {
+      mine({ pending: maybe ? { what: "starting", unknown: true, earlier } : leftBy("starting", earlier) });
+      ui.persistNow();
+    }
   };
 
   const discard = () => { setDiscarding(false); if (draft) ui.clearIssueDraft(pid, draft.id); };
 
+  // Sending again what may have gone through is the person's to choose, by name.
+  const again = lost ? " again" : "";
   const label = filed
-    ? (then === "next_up" ? `Add #${filed.number} to Next up` : then === "start" ? (waits ? `Start #${filed.number} when free` : `Start work on #${filed.number}`) : "Done")
-    : then === "next_up" ? "File and add to Next up" : then === "start" ? (waits ? "File and start when free" : "File and start") : "File issue";
+    ? (then === "next_up" ? `Add #${filed.number} to Next up${again}` : then === "start" ? (waits ? `Start #${filed.number}${again} when free` : `Start work on #${filed.number}${again}`) : "Done")
+    : then === "next_up" ? `File${again} and add to Next up` : then === "start" ? (waits ? `File${again} and start when free` : `File${again} and start`) : `File issue${again}`;
   return <>
     {!supported && <Notice tone="info">{GITHUB_ISSUES_UPDATE}</Notice>}
     {pending?.unknown ? (
       pending.what === "filing"
-        ? <Notice tone="unknown" title="It may be filed already">The app closed before GitHub said. Look for it on GitHub before filing it again.</Notice>
+        ? <Notice tone="unknown" title="It may be filed already">{asking ? askingWords : "This phone never heard back. Look for it on GitHub before filing it again."}</Notice>
         : <Notice tone="unknown" title={filed ? `#${filed.number} is filed on GitHub` : undefined}>
-          The app closed before {profile.name} said whether its work started. Look in Tasks before starting it again.
+          {asking ? askingWords : `${profile.name} never said whether its work started. Look in Tasks before starting it again.`}
         </Notice>
     ) : filed && (
       <Notice tone="info" title={`#${filed.number} is filed on GitHub`}>
-        {works ? "The work didn’t start. Try again to start it; the issue won’t be filed twice." : "It’s on GitHub."}
+        {!works ? "It’s on GitHub." : busy ? (then === "next_up" ? "Adding it to Next up…" : "Starting its work…") : "Its work hasn’t started. Starting it won’t file the issue again."}
       </Notice>
     )}
     <div className="settings-stack">
@@ -224,10 +290,11 @@ function NewIssue({ project, view }: { project: Project; view: GithubProjectView
               : "It makes a branch, fixes the issue and opens a draft pull request.")}
           {!blocker && waits && writer && ` ${writerHoldText(writer, project.name)} It starts then.`}
         </p>
+        {!blocker && (then === "next_up" || waits) && <ResumesNextUpNotice projectId={project.project_id} button={label} />}
       </div>
     </Section>
     <div className="github-list__actions">
-      <Button variant="primary" disabled={!online || !ready || !!blocker || busy} pending={busy} onClick={() => void go()}>{label}</Button>
+      <Button variant="primary" disabled={!online || !ready || !!blocker || busy || asking} pending={busy} onClick={() => void go()}>{label}</Button>
       {/* Once filed, it's done with by starting its work, or by Just file it and Done. */}
       {draft && !filed && (
         <Button variant="quiet" disabled={busy} onClick={() => warn.ask(() => setDiscarding(true), discard)}>Discard{warn.more}</Button>

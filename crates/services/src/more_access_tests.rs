@@ -491,15 +491,16 @@ async fn declining_means_it_stops_asking() {
     assert_eq!(cards, 1);
     let task: Task = f.hub.read(|r| r.require("task", task_id)).unwrap();
     assert_eq!(task.access, Some(access));
-    // A native request the person declined is declined again at once too.
+    // A native request the person declined is declined again at once too:
+    // here one this chat's access, without the internet, doesn't allow.
     let permission = |binding: BridgeBinding| {
         let hub = f.hub.clone();
         tokio::spawn(async move {
             hub.handle(
                 &binding,
                 BridgeRequest::PermissionPrompt {
-                    tool_name: "Bash".into(),
-                    input: serde_json::json!({"command": "curl https://example.com"}),
+                    tool_name: "WebFetch".into(),
+                    input: serde_json::json!({"url": "https://example.com"}),
                     tool_use_id: None,
                     native_request_id: Some(uuid::Uuid::new_v4().to_string()),
                 },
@@ -509,7 +510,7 @@ async fn declining_means_it_stops_asking() {
     };
     let first = permission(binding.clone());
     let a = approval_where(&f, |a| {
-        a.kind == ApprovalKind::Command && a.state == ApprovalState::Pending
+        a.kind == ApprovalKind::Network && a.state == ApprovalState::Pending
     })
     .await;
     let receipt = decide(&f, &a, ApprovalDecision::Deny { reason: None }).await;
@@ -527,14 +528,14 @@ async fn declining_means_it_stops_asking() {
         panic!()
     };
     assert_eq!(decision["message"], crate::more_access::ASKED_AGAIN);
-    let commands = (f
+    let requests = (f
         .hub
         .read(|r| r.list::<Approval>("approval"))
         .unwrap()
         .into_iter())
-    .filter(|a| a.kind == ApprovalKind::Command)
+    .filter(|a| a.kind == ApprovalKind::Network)
     .count();
-    assert_eq!(commands, 1);
+    assert_eq!(requests, 1);
     f.close().await;
 }
 

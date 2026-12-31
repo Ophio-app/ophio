@@ -2,7 +2,10 @@
 //! The real bridge handler and store, without an agent process or check runner.
 use crate::{CompanionHub, bridge::BridgeConfig, testing::FakeClock};
 use ports::ToolBridge;
-use ports::bridge::{BridgeBinding, BridgeHandler, BridgeRequest, BridgeResponse, ChecksCall};
+use ports::bridge::{
+    AddedCaller, AddedListing, AddedTool, BridgeBinding, BridgeHandler, BridgeRequest,
+    BridgeResponse, ChecksCall,
+};
 use protocol::{auth::Principal, capability::HarnessKind, checks::*, model::*, time::Timestamp, *};
 use std::sync::Arc;
 
@@ -89,6 +92,7 @@ impl Fixture {
             target_id: None,
             mission: None,
             attention_count: 0,
+            progress: None,
             status_line: None,
             notify_done: false,
             repeat_offer: None,
@@ -99,6 +103,7 @@ impl Fixture {
             human_resolution: None,
             carried_on: None,
             force_stoppable: false,
+            failure: None,
             cleanup_pending: false,
             nothing_running: false,
             run_id,
@@ -125,6 +130,7 @@ impl Fixture {
             follow_up: None,
             reported: Vec::new(),
             chat_report: false,
+            answered_by: None,
         };
         self.hub
             .write(|tx| {
@@ -462,5 +468,100 @@ async fn a_run_launched_read_only_cannot_draft_after_a_mode_record_changes() {
         .unwrap();
     assert!(refused(f.call(&binding, add(check())).await).contains("only reads"));
     assert!(f.draft(task.task_id).is_none());
+    f.close().await;
+}
+
+/// A tool of the companion's own that remembers who called it.
+#[derive(Default)]
+pub(crate) struct Added(pub(crate) std::sync::Mutex<Vec<(AddedCaller, serde_json::Value)>>);
+#[async_trait::async_trait]
+impl AddedTool for Added {
+    fn listing(&self) -> AddedListing {
+        AddedListing {
+            name: "fixture_tool".into(),
+            description: "A fixture.".into(),
+            properties: serde_json::json!({}),
+            required: Vec::new(),
+        }
+    }
+    fn instruction(&self) -> String {
+        "Call fixture_tool.".into()
+    }
+    async fn call(
+        &self,
+        caller: AddedCaller,
+        arguments: serde_json::Value,
+    ) -> Result<String, String> {
+        let wrong = arguments.get("wrong").is_some();
+        self.0.lock().unwrap().push((caller, arguments));
+        if wrong {
+            Err("Not that".into())
+        } else {
+            Ok("Done.".into())
+        }
+    }
+}
+
+#[tokio::test]
+async fn a_companions_own_tool_reaches_ordinary_and_read_only_runs_alone() {
+    let call = |arguments| BridgeRequest::Added { arguments };
+    let empty = serde_json::json!({});
+    // A companion that adds nothing offers nothing and refuses the call.
+    let f = Fixture::new().await;
+    let (_, _, bridge, binding) = (f.run(TaskMode::Work, TaskKind::Coding, false, vec![])).await;
+    assert!(f.hub.added().is_none() && bridge.added.is_none());
+    assert!(matches!(
+        f.hub.handle(&binding, call(empty.clone())).await,
+        BridgeResponse::Refused { .. }
+    ));
+
+    let tool = Arc::new(Added::default());
+    f.hub.set_added_tool(tool.clone());
+    assert_eq!(f.hub.added().unwrap().name, "fixture_tool");
+    for (mode, kind, answering, takes) in [
+        (TaskMode::Work, TaskKind::Coding, false, true),
+        (TaskMode::Ask, TaskKind::Coding, false, true),
+        (TaskMode::Plan, TaskKind::Coding, false, true),
+        (TaskMode::Work, TaskKind::ComputerUse, false, false),
+        (TaskMode::Ask, TaskKind::Coding, true, false),
+    ] {
+        let (task, run, bridge, binding) = f.run(mode, kind, answering, vec![]).await;
+        assert_eq!(bridge.added_tool().is_some(), takes, "{mode:?} {kind:?}");
+        assert_eq!(bridge.added.is_some(), takes, "{mode:?} {kind:?}");
+        let response = f.hub.handle(&binding, call(empty.clone())).await;
+        let called = tool.0.lock().unwrap().pop();
+        if !takes {
+            assert!(
+                matches!(response, BridgeResponse::Refused { .. }),
+                "{mode:?} {kind:?}: {response:?}"
+            );
+            assert!(called.is_none());
+            continue;
+        }
+        let done = BridgeResponse::AddedResult {
+            text: "Done.".into(),
+        };
+        assert_eq!(response, done, "{mode:?}");
+        // Who called comes from the run's own record.
+        assert_eq!(
+            called.unwrap().0,
+            AddedCaller {
+                run_id: run.run_id,
+                task_id: task.task_id,
+                project_id: task.project_id,
+                harness: HarnessKind::ClaudeCode,
+                model: None,
+                chat: false,
+            }
+        );
+        let wrong = call(serde_json::json!({"wrong": 1}));
+        assert_eq!(
+            f.hub.handle(&binding, wrong).await,
+            BridgeResponse::Error {
+                message: "Not that".into()
+            }
+        );
+        tool.0.lock().unwrap().clear();
+    }
     f.close().await;
 }

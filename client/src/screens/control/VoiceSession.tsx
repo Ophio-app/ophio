@@ -8,6 +8,7 @@ import { Button } from "../../design/Button";
 import { TextArea } from "../../design/Field";
 import { Empty, Section } from "../../design/ListRow";
 import { CapabilityNote, Notice } from "../../design/Notice";
+import { RecordVideo } from "../feedback/RecordVideo";
 import { PicturePreview } from "../../design/PictureViewer";
 import { StateLine } from "../../design/StateLine";
 import type { VoiceOperation, VoiceSessionView } from "../../protocol/types";
@@ -100,6 +101,7 @@ export default function VoiceSession({ sessionId }: { sessionId: string }) {
                 src={`data:image/png;base64,${value.picture.png_base64}`}
                 alt="Last picture reported by the computer"
                 title="Latest picture"
+                action={!talk.listening && <RecordVideo variant="icon" />}
                 buttonClassName="voice-picture__preview"
                 imageClassName="voice-picture__still"
               />

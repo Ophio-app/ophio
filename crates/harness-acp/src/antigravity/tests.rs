@@ -149,8 +149,10 @@ impl Fixture {
 
 fn prompt(text: &str) -> PromptInput {
     PromptInput {
+        feedback: None,
         text: text.into(),
         images: vec![],
+        media: vec![],
     }
 }
 
@@ -244,6 +246,7 @@ fn bridge() -> ToolBridge {
         github: false,
         checks: false,
         check_names: vec![],
+        added: None,
         checklist_answers: false,
         read_only: false,
         chat: false,
@@ -1044,6 +1047,17 @@ async fn a_signed_out_person_is_informed_without_sending_the_prompt() {
     assert_eq!(wire_methods(&fixture.wire()), ["initialize", "session/new"]);
 }
 
+async fn live_never_starts_the_api_key_route_even_with_an_explicit_model() {
+    let mut fixture = Fixture::new("signed-out");
+    fixture.spec.model = Some("selected".into());
+    fixture.api_key_home();
+    assert!(matches!(
+        fixture.adapter.start_live_run(fixture.spec).await,
+        Err(HarnessError::AccountNotReady(_))
+    ));
+    assert!(!fixture.log.exists());
+}
+
 async fn ophio_can_start_an_api_key_run_and_authenticates_once_if_needed() {
     let mut fixture = Fixture::new("signed-out");
     fixture.spec.started_by = RunStarter::Ophio;
@@ -1306,6 +1320,45 @@ async fn agy_may_not_change_its_own_settings_while_it_runs() {
     }
 }
 
+/// A file the person handed the conversation is outside the project, so agy
+/// asks before opening it. It may, and nothing else out there.
+async fn a_read_only_turn_opens_the_files_it_was_handed_and_no_others() {
+    for mode in [TaskMode::Ask, TaskMode::Plan] {
+        for (file, answer) in [("handed/1_castle.jpg", "once"), ("private/key.txt", "no")] {
+            let mut fixture = Fixture::new("asks-to-read");
+            for file in ["handed/1_castle.jpg", "private/key.txt"] {
+                let path = fixture.dir.path().join(file);
+                fs::create_dir_all(path.parent().unwrap()).unwrap();
+                fs::write(path, "x").unwrap();
+            }
+            let path = fixture.dir.path().join(file);
+            fs::write(
+                fixture.dir.path().join("fake-agy.read"),
+                path.to_str().unwrap(),
+            )
+            .unwrap();
+            fixture.spec.mode = mode;
+            fixture.spec.attached = Some(fixture.dir.path().join("handed"));
+            let events = finish(&mut fixture.start().await).await;
+            assert_eq!(exit(&events), &RunExit::Completed);
+            assert!(
+                fixture.wire().contains(&selected(json!(71), answer)),
+                "{file}"
+            );
+            let declined = events.iter().any(|e| {
+                matches!(e, HarnessEvent::Warning { text }
+                if text == "This task is read-only, so Antigravity's request to use a tool was declined")
+            });
+            assert_eq!(declined, answer == "no", "{file}");
+            assert!(
+                !events
+                    .iter()
+                    .any(|e| matches!(e, HarnessEvent::ApprovalRequested(_)))
+            );
+        }
+    }
+}
+
 async fn a_turn_is_not_sent_until_the_permission_mode_is_confirmed() {
     for scenario in [
         "mode-wrong-report",
@@ -1376,6 +1429,38 @@ async fn assert_mode_escape(scenario: &str) {
     );
 }
 
+async fn native_plan_updates_are_bounded_snapshots_of_the_active_session() {
+    use protocol::model::ProgressState::{Done, Pending, Working};
+
+    let fixture = Fixture::new("progress");
+    let mut run = fixture.start().await;
+    let events = finish(&mut run).await;
+    assert_eq!(exit(&events), &RunExit::Completed);
+    let plans: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            HarnessEvent::PlanUpdated { steps } => Some(steps),
+            _ => None,
+        })
+        .collect();
+    let [first, revised, dropped] = plans.as_slice() else {
+        panic!("expected only the three valid updates: {plans:?}");
+    };
+    assert!(dropped.is_empty());
+    assert_eq!(first.len(), 20);
+    assert_eq!(
+        (first[0].text.as_str(), first[0].state),
+        ("Read the file", Done)
+    );
+    assert_eq!(
+        (first[1].text.as_str(), first[1].state),
+        ("Fix the typo", Working)
+    );
+    assert_eq!(first[2].state, Pending);
+    assert_eq!(first[2].text, "é".repeat(160));
+    assert_eq!(revised.as_slice(), &first[..1]);
+}
+
 async fn resume_is_preferred_and_load_history_is_not_shown() {
     for how in ["resume", "load"] {
         let mut fixture = Fixture::new(how);
@@ -1398,6 +1483,11 @@ async fn resume_is_preferred_and_load_history_is_not_shown() {
             })
             .collect::<Vec<_>>();
         assert_eq!(text, ["hello", " world", "hello world"]);
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, HarnessEvent::PlanUpdated { .. }))
+        );
         let method = format!("session/{how}");
         let wire = fixture.wire();
         assert_eq!(
@@ -1499,6 +1589,7 @@ async fn probe_discovers_session_models_thinking_levels_modes_and_account() {
         (GPT_OSS, None, &[][..]),
     ]) {
         assert_eq!(model.id, id);
+        assert_eq!(model.input_modalities, ["text", "image"]);
         assert_eq!(model.is_default, id == GEMINI);
         let details = model.details.as_ref().unwrap();
         assert_eq!(details.default_effort.as_deref(), default);
@@ -1582,6 +1673,7 @@ acp_tests!(
     model_text_that_looks_like_an_error_stays_visible_and_does_not_mark_the_account,
     a_sign_in_error_fails_the_turn_without_hiding_the_model_reply,
     a_signed_out_person_is_informed_without_sending_the_prompt,
+    live_never_starts_the_api_key_route_even_with_an_explicit_model,
     ophio_can_start_an_api_key_run_and_authenticates_once_if_needed,
     an_api_key_run_checks_the_folder_it_is_given,
     a_google_sign_in_runs_turns_ophio_or_another_agent_started,
@@ -1594,10 +1686,85 @@ acp_tests!(
     the_mode_report_can_arrive_before_the_successful_reply,
     a_plan_turn_is_cancelled_if_the_agent_leaves_plan_mode,
     a_mode_escape_is_terminated_even_if_the_agent_ignores_cancel,
+    native_plan_updates_are_bounded_snapshots_of_the_active_session,
     resume_is_preferred_and_load_history_is_not_shown,
     unlisted_model_and_unlisted_thinking_level_are_refused,
     an_unconfirmed_configuration_change_refuses_to_prompt,
     a_model_without_thinking_levels_runs_with_a_warning,
     probe_discovers_session_models_thinking_levels_modes_and_account,
     probe_reports_unknown_account_readiness_when_signed_out,
+    sound_goes_in_the_message_only_when_agy_takes_it,
+    a_read_only_turn_opens_the_files_it_was_handed_and_no_others,
 );
+
+/// The person's recording is a block of its own once agy says it takes
+/// sound. Until then, and for video,
+/// only the text names the file.
+async fn sound_goes_in_the_message_only_when_agy_takes_it() {
+    for (scenario, hears) in [("hears", true), ("deaf", false)] {
+        let mut fixture = Fixture::new(scenario);
+        let media = |name: &str, kind, media_type: &str| {
+            let path = fixture.dir.path().join(name);
+            fs::write(&path, [1, 2, 3]).unwrap();
+            ports::MediaInput {
+                kind,
+                path,
+                name: name.into(),
+                media_type: media_type.into(),
+                size: 3,
+            }
+        };
+        let mut gone = media("gone.mp3", ports::MediaKind::Sound, "audio/mpeg");
+        gone.path = fixture.dir.path().join("not-here.mp3");
+        let sent = vec![
+            media("mix.mp3", ports::MediaKind::Sound, "audio/mpeg"),
+            media("clip.mp4", ports::MediaKind::Video, "video/mp4"),
+            gone,
+        ];
+        fixture.spec.prompt.media = sent;
+        let mut run = fixture.start().await;
+        finish(&mut run).await;
+        let wire = fixture.wire();
+        let prompts = wire_method(&wire, "session/prompt");
+        let mut expected = vec![json!({"type": "text", "text": "start"})];
+        if hears {
+            expected.push(json!({"type": "audio", "mimeType": "audio/mpeg", "data": "AQID"}));
+        }
+        assert_eq!(
+            prompts[0]["params"]["prompt"],
+            json!(expected),
+            "{scenario}"
+        );
+    }
+}
+
+#[tokio::test]
+async fn recorded_feedback_sends_labelled_images_and_speech_not_audio_or_video() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("frame.jpg");
+    fs::write(&path, [1, 2, 3]).unwrap();
+    let input = PromptInput {
+        text: "recording".into(),
+        images: vec![ports::ImageInput {
+            path,
+            media_type: "image/jpeg".into(),
+        }],
+        feedback: Some(ports::FeedbackInput {
+            live_playback: false,
+            audio: Some(dir.path().join("not-sent.wav")),
+            frame_times_ms: vec![100],
+            transcript: vec![(50, "before".into()), (200, "after".into())],
+        }),
+        media: vec![],
+    };
+    assert_eq!(
+        adapter::prepare(&input, dir.path()).await.unwrap(),
+        [
+            json!({"type":"text", "text":"recording"}),
+            json!({"type":"text", "text":"[00:00.050] Speech: before"}),
+            json!({"type":"text", "text":"[00:00.100] Frame 1:"}),
+            json!({"type":"image", "mimeType":"image/jpeg", "data":"AQID"}),
+            json!({"type":"text", "text":"[00:00.200] Speech: after"}),
+        ]
+    );
+}

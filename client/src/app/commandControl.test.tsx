@@ -57,17 +57,19 @@ it("a refusal puts back what the computer has and names what didn't change", asy
   expect(screen.getByText("Couldn’t change questions alerts. It changed on the computer.")).toBeTruthy();
 });
 
-it("taps made while one is on its way go after it, as the latest choice", async () => {
+it("an instant choice that returns to the one already on its way needs no second write", async () => {
   mount("instant");
-  act(() => { void control.set(true, note("a")); });
-  act(() => { void control.set(false, note("a")); });
-  act(() => { void control.set(true, note("a")); });
+  const replies: Promise<boolean>[] = [];
+  act(() => { replies.push(control.set(true, note("a"))); });
+  act(() => { replies.push(control.set(false, note("a"))); });
+  expect(screen.getByText("shown false")).toBeTruthy();
+  act(() => { replies.push(control.set(true, { ...note("a"), done: "Final choice saved" })); });
   expect(screen.getByText("shown true")).toBeTruthy();
-  // One on its way; the rest wait for it, and only the latest goes.
-  expect(sent).toHaveLength(1);
-  await act(async () => { sent[0]!.resolve(); });
-  expect(sent.map((s) => s.value)).toEqual([true, true]);
-  await accept(1);
+  await accept(0);
+  expect(sent.map((s) => s.value)).toEqual([true]);
+  await expect(Promise.all(replies)).resolves.toEqual([true, true, true]);
+  expect(screen.getAllByText("Final choice saved")).toHaveLength(1);
+  expect(control.pending).toBeNull();
   expect(screen.getByText("shown true")).toBeTruthy();
 });
 

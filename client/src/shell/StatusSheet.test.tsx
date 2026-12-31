@@ -98,7 +98,7 @@ it("words each capability check for the person and keeps the tool's reason on re
   const delegation = row("Pi can’t use the computer for you");
   const reason = "Pi runs only in a terminal";
   // Unsupported is not a check that failed or didn't run.
-  expect(delegation.querySelector(".evidence__word")).toBeNull();
+  expect(delegation.querySelector(".status-mark")).toBeNull();
   expect(delegation.querySelector(".evidence__meta")?.textContent).not.toContain(reason);
   const details = delegation.querySelector("details");
   expect(details?.querySelector("summary")?.textContent).toBe("Details");
@@ -141,7 +141,7 @@ it("warns that another device answered, keeps trying, and returns to normal when
   await advance(1000);
   expect(screen.getByText("Another device answered at studio’s address")).toBeTruthy();
   expect(screen.getByText(/so nothing was sent to it\. .* The phone keeps trying and reconnects by itself once studio answers\./)).toBeTruthy();
-  expect(row("Computer identity").querySelector(".evidence__icon--failed")).toBeTruthy();
+  expect(row("Computer identity").querySelector('[data-status="failed"] .visually-hidden')?.textContent).toBe("Failed");
   expect(row("Computer identity").textContent).toContain("The device that answered didn’t have studio’s certificate");
   expect(row("Offline").textContent).toMatch(/Another device answered at the computer’s address.*Trying again/);
   // Trying again and forgetting are both there; neither is the only way on.

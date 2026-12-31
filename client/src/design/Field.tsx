@@ -12,13 +12,33 @@ interface TextAreaProps extends Omit<TextareaHTMLAttributes<HTMLTextAreaElement>
   maxRows?: number;
 }
 
+/** The browser grows a field with its text itself. Measuring it here instead
+ * lays the whole screen out twice for every letter typed. */
+const growsItself = typeof CSS !== "undefined" && !!CSS.supports?.("field-sizing", "content");
+
+/** React copies what is typed into the field's own markup as well, for a form
+ * reset nothing here uses. A change of markup has the browser check every
+ * `:has()` rule above it, which restyled half the screen for each letter. */
+function keepMarkup(el: HTMLTextAreaElement) {
+  if (Object.hasOwn(el, "defaultValue")) return;
+  const value = el.value;
+  el.textContent = "";
+  if (el.value !== value) el.value = value;
+  Object.defineProperty(el, "defaultValue", { configurable: true, get: () => el.value, set: () => {} });
+}
+
 /** Sizes a field to its text, up to `maxRows` lines. */
 function fitRows(el: HTMLTextAreaElement, maxRows: number) {
-  el.style.height = "auto";
+  if (!growsItself) el.style.height = "auto";
   const cs = getComputedStyle(el);
-  const lh = parseFloat(cs.lineHeight) || 22;
   const border = parseFloat(cs.borderTopWidth) + parseFloat(cs.borderBottomWidth);
   const pad = parseFloat(cs.paddingTop) + parseFloat(cs.paddingBottom);
+  if (growsItself) {
+    el.style.maxHeight = `calc(${maxRows} * 1lh + ${pad + border}px)`;
+    if (el.rows > 1) el.style.minHeight = `calc(${Math.min(el.rows, maxRows)} * 1lh + ${pad + border}px)`;
+    return;
+  }
+  const lh = parseFloat(cs.lineHeight) || 22;
   // border-box: scrollHeight covers content and padding, not borders.
   el.style.height = `${Math.min(el.scrollHeight + border, lh * maxRows + pad + border)}px`;
 }
@@ -38,12 +58,12 @@ export const TextArea = forwardRef<HTMLTextAreaElement, TextAreaProps>(function 
   useLayoutEffect(() => {
     rowsLimit.current = maxRows;
     if (inner.current) fitRows(inner.current, maxRows);
-  }, [value, maxRows]);
+  }, [growsItself || value, maxRows]);
   // The same text takes fewer lines in a wider field and more in a narrower
   // one, so the height follows the width too (the next frame, after layout).
   useEffect(() => {
     const el = inner.current;
-    if (!el || typeof ResizeObserver === "undefined") return;
+    if (growsItself || !el || typeof ResizeObserver === "undefined") return;
     let width = el.clientWidth;
     let frame = 0;
     const observer = new ResizeObserver(() => {
@@ -69,6 +89,7 @@ export const TextArea = forwardRef<HTMLTextAreaElement, TextAreaProps>(function 
         id={id}
         aria-label={hideLabel ? label : undefined}
         ref={(el) => {
+          if (el) keepMarkup(el);
           inner.current = el;
           if (typeof outer === "function") outer(el);
           else if (outer) outer.current = el;

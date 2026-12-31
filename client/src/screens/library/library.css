@@ -436,6 +436,12 @@
   border-right-color: color-mix(in srgb, var(--bloom) 35%, transparent);
 }
 
+/* The subtitle describes the named button for screen readers. Keep its eye beside the name. */
+.model-tools__route .row__text {
+  grid-template-columns: minmax(0, 1fr) auto;
+  align-items: center;
+  column-gap: var(--s3);
+}
 .model-tools__helpers,
 .model-tools__draft {
   min-width: 0;

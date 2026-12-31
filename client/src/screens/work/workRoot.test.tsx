@@ -8,13 +8,14 @@ import { AppProvider, type App } from "../../app/context";
 import { UiStore } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
+import { workIds } from "../../dev/sim/work";
 import { HostSession } from "../../host/session";
 import { RouteProvider } from "../../shell/Screen";
 import { attentionGroups } from "./attention";
-import { hasEndedTask } from "./logic";
+import { goesOn, hasEndedTask, latestRun } from "./logic";
 import { listedAttention } from "./shared";
 import { uuidv7 } from "../../protocol/ids";
-import type { AttentionItem } from "../../protocol/types";
+import type { AttentionItem, Run, Task } from "../../protocol/types";
 import Work from "./Work";
 
 let app: App;
@@ -37,6 +38,9 @@ afterEach(() => {
 });
 
 const tide = () => Object.values(app.session.state.get().tasks).filter((t) => t.project_id === ids.pTide && !t.conversation);
+/** Ended for now, with helpers still working or a time to check back. */
+const goingOn = () => { const { runs } = app.session.state.get(); return tide().filter((t) => goesOn(t, latestRun(t, runs))); };
+const finishedNow = () => { const on = new Set(goingOn()); return tide().filter((t) => hasEndedTask(t) && !on.has(t)); };
 function show() {
   const route = { screen: "work" } as const;
   return render(<AppProvider app={app}><RouteProvider value={{ tab: "work", route, depth: 0, active: true }}><Work route={route} /></RouteProvider></AppProvider>);
@@ -47,7 +51,7 @@ it("opens on Open, with what needs the person first, the first thing outlined al
   expect(groups.length).toBeGreaterThan(1);
   const { container } = show();
   await advance();
-  const open = tide().filter((t) => t.state !== "archived" && !hasEndedTask(t)).length;
+  const open = tide().filter((t) => t.state !== "archived" && !hasEndedTask(t)).length + goingOn().length;
   expect(screen.getByRole("radio", { name: `Open ${open}` }).getAttribute("aria-checked")).toBe("true");
   // The project's name is the screen's heading, and the body doesn't repeat it.
   expect(screen.getByRole("heading", { level: 1 }).textContent).toContain("tidewater-api");
@@ -59,8 +63,42 @@ it("opens on Open, with what needs the person first, the first thing outlined al
   expect(rest.textContent).not.toContain(groups[0]![0]!.title);
   // Nothing that has ended is here: results are Finished's.
   const part = container.querySelector<HTMLElement>(".work-part")!;
-  for (const t of tide().filter(hasEndedTask)) expect(part.textContent).not.toContain(t.title);
+  for (const t of finishedNow()) expect(part.textContent).not.toContain(t.title);
   expect(screen.queryByRole("button", { name: /^Archive/ })).toBeNull();
+});
+
+it("lists a task that goes on between turns under Running, and one that asks something under Needs you alone", async () => {
+  const host = window.__sim!.host;
+  const base = host.tasks.find((t) => t.task_id === ids.tHeaders)!;
+  const ran = host.runs.find((r) => r.run_id === workIds.run)!;
+  const ended = (title: string, over: Partial<Task>, run: Partial<Run>) => {
+    const task_id = uuidv7(), run_id = uuidv7();
+    const task = { ...base, wake: undefined, ...over, title, task_id, current_run: run_id, state: "completed" as const };
+    const done = { ...ran, children: [], ...run, task_id, run_id, state: "completed" as const, ended_at: Date.now() };
+    host.tasks.push(task); host.runs.push(done);
+    host.emit({ type: "run_upserted", run: done }); host.emit({ type: "task_upserted", task });
+  };
+  const outcome = ran.outcome!;
+  act(() => {
+    ended("Watch the nightly build", { wake: { at: Date.now() + 600_000, reason: "Look again" } as Task["wake"] }, {});
+    ended("Compare two layouts", {}, { cleanup_pending: true, children: [{ child_id: "c", native_ref: "c", label: "Wide layout", state: "active", started_at: 1, ended_at: null, provenance: "native" }] });
+    ended("Pick a cache size", {}, { outcome: { ...outcome, report: { status: "needs_you", questions: ["How large may it grow?"], remaining: [], new_work: [] } } });
+    ended("Rename the helper", {}, { outcome: { ...outcome, report: { status: "done", questions: [], remaining: [], new_work: [] } } });
+  });
+  show(); await advance();
+  const part = (name: string) => screen.getByRole("heading", { name }).closest("section")!.textContent!;
+  expect(part("Running")).toContain("Watch the nightly build");
+  expect(part("Running")).toContain("Compare two layouts");
+  expect(part("Running")).not.toContain("Pick a cache size");
+  expect(part("Needs you")).toContain("Pick a cache size");
+  expect(part("Needs you")).toContain("How large may it grow?");
+  fireEvent.click(screen.getByRole("radio", { name: /^Finished/ }));
+  const brief = document.querySelector(".work-brief-row")?.textContent ?? "";
+  const finished = (document.querySelector(".work-part")?.textContent ?? document.body.textContent!).replace(brief, "");
+  expect(finished).toContain("Rename the helper");
+  // What happened since names the one that asks, and counts it as nothing else.
+  expect(brief).toContain("“Pick a cache size” needs your answer.");
+  for (const title of ["Watch the nightly build", "Compare two layouts", "Pick a cache size"]) expect(finished).not.toContain(title);
 });
 
 /** More finished tasks in pTide: two the person opened, and one a pull
@@ -87,7 +125,7 @@ it("lists a finished task under Finished, never Needs you, unread until opened, 
   await advance();
   // What waits on a finished task is part of its result.
   expect(container.querySelector(".work-part")!.textContent).not.toContain(held.title);
-  const finished = tide().filter(hasEndedTask);
+  const finished = finishedNow();
   const unread = new Set(listedAttention(app.session.state.get(), ids.pTide, true).flatMap((a) => a.task_id ?? []));
   expect(unread.has(held.task_id)).toBe(true);
   expect(unread.has(read.task_id)).toBe(false);

@@ -55,6 +55,18 @@ it("lists a project's checks and uses the computer's factual lines in the ordere
   expect(dialog.getByText(/Expected Retry-After/)).toBeTruthy();
 });
 
+it("marks pass, failure and off without implying a skipped check has passed", async () => {
+  const checks = window.__sim!.host.checks;
+  checks.approved.get(ids.pTide)!.checks.find(c => c.check_id === checksIds.links)!.enabled = false;
+  checks.jobs.get(checksIds.receipt)!.results.find(r => r.check_id === checksIds.build)!.outcome = { kind: "skipped_paths" };
+  render(<Checks projectId={ids.pTide} />, { wrapper }); await tick(800);
+  const row = (name: RegExp) => screen.getByRole("button", { name });
+  expect(row(/^Unit tests.*Failed after/).querySelector('[data-status="failed"]')).toBeTruthy();
+  expect(row(/^Code consistency.*Passed after/).querySelector('[data-status="done"]')).toBeTruthy();
+  expect(row(/^Website links.*Off$/).querySelector('[data-status="inactive"]')).toBeTruthy();
+  expect(row(/^Build the app.*Not needed for these changes/).querySelector(".status-mark")).toBeNull();
+});
+
 it("reads the checks list once while a check's sheet is open, not again for the sheet", async () => {
   const query = vi.spyOn(app.session, "query");
   await openCheck();
@@ -445,7 +457,9 @@ it.each(["running", "uncertain"] as const)("uses the task's controls for a recov
   const dialog = await openCheck();
   const command = vi.spyOn(app.session, "command").mockResolvedValue({ command_id: "stop-task", status: "accepted", seq: null, result: { kind: "check_job", job: { ...job, state: "cancelling" } }, error: null });
   if (state === "running") {
-    fireEvent.click(dialog.getByRole("button", { name: "Stop check" })); await tick(20);
+    // It stops every check of that task, so it doesn't say it stops this one.
+    expect(dialog.queryByRole("button", { name: "Stop check" })).toBeNull();
+    fireEvent.click(dialog.getByRole("button", { name: "Stop all of that task’s checks" })); await tick(20);
     expect(command).toHaveBeenCalledWith({ command: "stop_task", task_id: job.task_id }, expect.anything());
   } else {
     expect(dialog.queryByRole("button", { name: "It has stopped" })).toBeNull();

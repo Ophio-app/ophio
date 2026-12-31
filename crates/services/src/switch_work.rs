@@ -435,7 +435,7 @@ impl CompanionHub {
                 Some(claim) if claim != command => {
                     return Err(error(
                         ErrorCode::AlreadyResolved,
-                        "Approval decision already admitted",
+                        "This request has already been answered",
                     )
                     .into());
                 }

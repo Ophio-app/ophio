@@ -5,6 +5,7 @@ import { AppProvider, type App } from "../../app/context";
 import { UiStore } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
+import { showFull } from "../../dev/sim/showFull";
 import { OUTSIDE_CONVERSATIONS_FEATURE } from "../../host/requestPolicy";
 import { HostSession } from "../../host/session";
 import type { Command, OutsideConversation } from "../../protocol/types";
@@ -109,7 +110,10 @@ it("names each app and agent, shows busy and waiting only where reported, and re
   expect(listReads()).toBe(first + 1);
   act(() => app!.ui.selectTalkProject(ids.pTide));
   await tick();
-  expect(button(/Decide how long to retry a webhook/).textContent).toContain("Waits for you on the computer");
+  const row = button(/Decide how long to retry a webhook/);
+  expect(row.querySelector('[data-status="attention"]')?.textContent).toBe("Needs you");
+  expect(row.textContent).toContain("Waits for you on the computer");
+  expect(row.querySelector('[data-status="desktop"]')?.textContent).toBe("Open on the computer");
 });
 
 it("puts only the three most recent matching chats in the quiet section, and opens the broader list", async () => {
@@ -160,6 +164,8 @@ it("shows the copied chat immediately, sends the exact first message, and reads 
   });
   const copied = sim().host.tasks.find(t => t.continued_from)!;
   expect(app!.ui.get().taskByProject[ids.pNotes]).toBe(copied.task_id);
+  expect(current().queryByRole("region", { name: /^Earlier, in/ })).toBeNull();
+  showFull(front()); await tick(100);
   expect(query).toHaveBeenCalledWith({ kind: "outside_conversation", ...body?.continue_outside, before: copied.continued_from!.at });
   expect(current().getByRole("heading", { name: "Earlier, in Terminal" })).toBeTruthy();
 });
@@ -168,10 +174,12 @@ it("opens T3 Code from the busy preview and collapses older history in the copie
   await start();
   const openExternal = vi.spyOn(app!.platform, "openExternal").mockResolvedValue(undefined);
   await open(/Make offline notes sync reliably/);
-  expect(current().getByText(/What's added there later won't appear here/i)).toBeTruthy();
+  expect(current().getByText(/^Reply here and .+ carries on in a copy\. The conversation on the computer stays as it is and won’t see your reply\.$/)).toBeTruthy();
   fireEvent.click(button("Open in T3 Code"));
   expect(openExternal).toHaveBeenCalledWith("t3code://thread/29f19846-515e-4281-ad21-f875681135ea");
   send("Please explain how to verify the order."); await tick(1400);
+  expect(current().queryByRole("region", { name: /^Earlier, in/ })).toBeNull();
+  showFull(front()); await tick(100);
   const earlier = within(current().getByRole("region", { name: "Earlier, in T3 Code" }));
   expect(earlier.getAllByRole("listitem")).toHaveLength(2);
   expect(earlier.queryByText(/^Two notes I wrote offline/)).toBeNull();
@@ -244,6 +252,8 @@ it("keeps the copied chat usable if the original transcript has gone", async () 
     return read(q);
   });
   send("Keep going with the copy."); await tick(1400);
+  expect(current().queryByRole("region", { name: /^Earlier, in/ })).toBeNull();
+  showFull(front()); await tick(100);
   expect(current().getByText("The original conversation is no longer on your computer.")).toBeTruthy();
   expect(current().getByText("Keep going with the copy.")).toBeTruthy();
 });

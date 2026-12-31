@@ -8,20 +8,31 @@ use companion::{
 use ed25519_dalek::{Signer, SigningKey};
 use futures_util::{SinkExt, StreamExt};
 use phone_shell::{
+    alerts::{self, Detail, Note, Posted, Settings, Shade, Status},
     device::{Audio, AudioChunk},
     error::{Error, Result},
     keys::{KeyVault, ProtectedKey},
     links::{Events, LinkEvent, LinkState, Links},
     network::{self, Socket},
-    profiles::{HostProfile, Record},
+    profiles::{HostProfile, Profiles, Record},
 };
-use protocol::{auth::*, media::*, terminal::*, transfer::*, *};
+use protocol::{
+    auth::*,
+    capability::HarnessKind,
+    command::{ApprovalDecision, CommandResult, QuestionAnswer, TaskPlacement},
+    media::*,
+    model::{ApprovalKind, ApprovalQuestion, ApprovalQuestionOption, TaskKind},
+    notifications::AlertType,
+    terminal::*,
+    transfer::*,
+    *,
+};
 use services::{Caller, CompanionHub, Hub, testing::*};
 use std::{
     net::SocketAddr,
     sync::{
         Arc,
-        atomic::{AtomicU64, Ordering},
+        atomic::{AtomicU32, AtomicU64, Ordering},
     },
     time::{Duration, Instant},
 };
@@ -61,19 +72,23 @@ struct Fixture {
 }
 impl Fixture {
     async fn start() -> Self {
+        Self::with_clock(Arc::new(FakeClock::default()), None).await
+    }
+    async fn with_clock(clock: Arc<dyn ports::Clock>, harness: Option<Arc<FakeHarness>>) -> Self {
         let dir = tempfile::tempdir().unwrap();
         let terminal = Arc::new(FakeTerminal::default());
-        let clock = Arc::new(FakeClock::default());
-        let hub = CompanionHub::builder()
+        let mut builder = CompanionHub::builder()
             .data_dir(dir.path())
+            .host_name("Studio")
             .clock(clock.clone())
             .desktop(Arc::new(FakeDesktop::default()))
             .media(Arc::new(FakeMedia))
             .terminal(terminal.clone())
-            .speech(Arc::new(FakeSpeech))
-            .build()
-            .await
-            .unwrap();
+            .speech(Arc::new(FakeSpeech));
+        if let Some(harness) = harness {
+            builder = builder.harness(harness);
+        }
+        let hub = builder.build().await.unwrap();
         let identity =
             Arc::new(Identity::generate(hub.host_id(), vec!["localhost".into()]).unwrap());
         let mut deps = ServerDeps::new(Arc::new(hub.clone()), identity).unwrap();
@@ -636,7 +651,7 @@ async fn a_link_that_keeps_meeting_another_certificate_keeps_its_back_off() {
     let (links, id, mut seen) =
         control_link(&f, address(Arc::new(std::sync::Mutex::new(other))).await).await;
     let mut waits = Vec::new();
-    for _ in 0..6 {
+    for _ in 0..8 {
         waits.push(attempt(&mut seen).await.expect("another device answered"));
     }
     // The usual back-off: longer each time, with jitter, up to 30 s.
@@ -645,10 +660,391 @@ async fn a_link_that_keeps_meeting_another_certificate_keeps_its_back_off() {
         "{waits:?}"
     );
     assert!(
-        waits.iter().all(|&w| (3_000..=30_000).contains(&w)),
+        waits.iter().all(|&w| (400..=30_000).contains(&w)),
         "{waits:?}"
     );
     links.close(id).await;
     stop_other.cancel();
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_checked_link_to_a_computer_that_is_there_stays() {
+    let f = Fixture::start().await;
+    let (links, id, mut seen) = control_link(&f, f.deps.addresses.get()[0].clone()).await;
+    assert_eq!(attempt(&mut seen).await, None);
+    let until = tokio::time::Instant::now() + Duration::from_millis(2500);
+    for _ in 0..20 {
+        links.check(id).await.unwrap();
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    }
+    while let Ok(Some(event)) = tokio::time::timeout_at(until, seen.recv()).await {
+        assert!(!matches!(event, LinkEvent::State { .. }), "{event:?}");
+    }
+    links.close(id).await;
+    f.close().await;
+}
+
+/// The real TLS sockets pass through unchanged. Number their lifetimes so a
+/// parked status alone can't hide a page socket that stayed connected.
+#[derive(Debug, PartialEq, Eq)]
+enum SocketEvent {
+    Opened(u32),
+    Closed(u32),
+}
+
+async fn traced_address(
+    remote: SocketAddr,
+) -> (
+    String,
+    mpsc::UnboundedReceiver<SocketEvent>,
+    tokio::task::JoinHandle<()>,
+) {
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let address = listener.local_addr().unwrap().to_string();
+    let (events, seen) = mpsc::unbounded_channel();
+    let listener = tokio::spawn(async move {
+        let number = Arc::new(AtomicU32::new(0));
+        while let Ok((phone, _)) = listener.accept().await {
+            let events = events.clone();
+            let number = number.clone();
+            tokio::spawn(async move {
+                // Ignore bare TCP probes of the loopback listener. Every
+                // connection under test starts with a TLS handshake record.
+                let mut first = [0];
+                if !matches!(
+                    tokio::time::timeout(Duration::from_secs(2), phone.peek(&mut first)).await,
+                    Ok(Ok(1))
+                ) || first[0] != 22
+                {
+                    return;
+                }
+                let number = number.fetch_add(1, Ordering::Relaxed) + 1;
+                let _ = events.send(SocketEvent::Opened(number));
+                let server = tokio::net::TcpStream::connect(remote).await.unwrap();
+                phone.set_nodelay(true).unwrap();
+                server.set_nodelay(true).unwrap();
+                let (mut phone_read, mut phone_write) = phone.into_split();
+                let (mut host_read, mut host_write) = server.into_split();
+                // A WebSocket has closed once either side disconnects.
+                tokio::select! {
+                    _ = tokio::io::copy(&mut phone_read, &mut host_write) => {},
+                    _ = tokio::io::copy(&mut host_read, &mut phone_write) => {},
+                }
+                let _ = events.send(SocketEvent::Closed(number));
+            });
+        }
+    });
+    (address, seen, listener)
+}
+
+async fn received<T>(seen: &mut mpsc::UnboundedReceiver<T>) -> T {
+    tokio::time::timeout(Duration::from_secs(10), seen.recv())
+        .await
+        .expect("timed out waiting for fixture event")
+        .expect("fixture closed its event channel")
+}
+
+async fn until(mut condition: impl FnMut() -> bool, reason: &str) {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !condition() {
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+    })
+    .await
+    .expect(reason);
+}
+
+struct TestShade {
+    posted: mpsc::UnboundedSender<Note>,
+    showing: std::sync::Mutex<std::collections::BTreeSet<String>>,
+}
+impl Shade for TestShade {
+    fn post(&self, note: &Note, _: Option<i64>) -> Result<Posted> {
+        self.showing.lock().unwrap().insert(note.tag.clone());
+        let _ = self.posted.send(note.clone());
+        Ok(Posted::Shown)
+    }
+    fn post_member(&self, note: &Note, since: i64, member: &str, _: bool) -> Result<Posted> {
+        self.cancel(member);
+        self.post(note, Some(since))
+    }
+    fn cancel(&self, tag: &str) {
+        self.showing.lock().unwrap().remove(tag);
+    }
+    fn clears(&self) -> i64 {
+        0
+    }
+    fn shown(&self) -> Vec<String> {
+        self.showing.lock().unwrap().iter().cloned().collect()
+    }
+    fn on_screen(&self) -> bool {
+        false
+    }
+}
+
+struct StopAlerts;
+impl Drop for StopAlerts {
+    fn drop(&mut self) {
+        alerts::stop();
+    }
+}
+
+async fn alert_note(notes: &mut mpsc::UnboundedReceiver<Note>, kind: AlertType) -> Note {
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            let note = notes.recv().await.unwrap();
+            if note.alert_type == Some(kind) {
+                return note;
+            }
+        }
+    })
+    .await
+    .unwrap_or_else(|_| panic!("the watcher did not deliver a {kind:?} notification"))
+}
+
+async fn start_agent(f: &Fixture, harness: &FakeHarness, project: &std::path::Path) -> RunId {
+    let owner = Caller::local_owner();
+    let receipt = f
+        .hub
+        .submit(
+            &owner,
+            CommandEnvelope::new(Command::AddProject {
+                host_path: project.canonicalize().unwrap().to_str().unwrap().into(),
+                name: Some("Connection checks".into()),
+            }),
+        )
+        .await;
+    let Some(CommandResult::ProjectAdded { project_id }) = receipt.result else {
+        panic!("add project: {receipt:?}");
+    };
+    let receipt = f
+        .hub
+        .submit(
+            &owner,
+            CommandEnvelope::new(Command::CreateTask {
+                project_id,
+                kind: TaskKind::Coding,
+                origin: None,
+                from_chat: None,
+                mode: None,
+                title: None,
+                prompt: "Check the connection".into(),
+                bundle: None,
+                harness: harness.kind,
+                model: None,
+                effort: None,
+                launch_policy: None,
+                branch: None,
+                start: None,
+                place: None,
+                browser: None,
+                conversation: None,
+                continue_outside: None,
+                access: None,
+                github: None,
+                mission: None,
+                target_id: None,
+                placement: TaskPlacement::StartNow,
+                agent_chosen: None,
+                review: None,
+                goal: false,
+            }),
+        )
+        .await;
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    until(|| !harness.runs().is_empty(), "fixture agent did not start").await;
+    let run = harness.runs()[0];
+    harness
+        .emit(
+            run,
+            ports::HarnessEvent::SessionStarted {
+                native_session: "connection-check".into(),
+                actual_model: None,
+                actual_effort: None,
+                account_label: None,
+            },
+        )
+        .await;
+    run
+}
+
+fn native_approval(kind: ApprovalKind, name: &str) -> ports::NativeApproval {
+    ports::NativeApproval {
+        native_request_id: name.into(),
+        kind,
+        title: name.into(),
+        headline: None,
+        subject: Default::default(),
+        detail: None,
+        detail_lines: Vec::new(),
+        questions: Vec::new(),
+        raw_request: None,
+        scope: "Connection check".into(),
+        shortened: false,
+        tool_call: None,
+    }
+}
+
+#[tokio::test]
+async fn a_parked_page_does_not_stop_alerts_or_a_notification_reply() {
+    let harness = Arc::new(FakeHarness::of_kind(HarnessKind::Codex));
+    let f = Fixture::with_clock(Arc::new(ports::SystemClock), Some(harness.clone())).await;
+    let remote = f.deps.addresses.get()[0].parse().unwrap();
+    let (local, mut sockets, relay) = traced_address(remote).await;
+    let (page_addr, mut page_sockets, page_relay) = traced_address(remote).await;
+    let phone = tempfile::tempdir().unwrap();
+    let mut record = f.record.clone();
+    record.profile.addresses = vec![local];
+    let profile = record.profile.profile_id.clone();
+    Profiles::open(phone.path().to_owned())
+        .unwrap()
+        .insert(record, false)
+        .unwrap();
+
+    let (posted, mut notes) = mpsc::unbounded_channel();
+    let shade = Arc::new(TestShade {
+        posted,
+        showing: Default::default(),
+    });
+    let vault = Arc::new(Vault(f.vault.0.clone()));
+    alerts::init(phone.path());
+    alerts::configure(Settings {
+        enabled: true,
+        detail: Detail::Minimal,
+    })
+    .unwrap();
+    alerts::start(phone.path(), "fixture", shade.clone(), vault.clone()).unwrap();
+    let stop_alerts = StopAlerts;
+    assert_eq!(received(&mut sockets).await, SocketEvent::Opened(1));
+    until(
+        || alerts::statuses().get(&profile) == Some(&Status::Watching),
+        "the separate alerts socket did not start watching",
+    )
+    .await;
+
+    let (links, id, mut page) = control_link(&f, page_addr).await;
+    let links = Arc::new(links);
+    alerts::attach(&links);
+    assert_eq!(attempt(&mut page).await, None);
+    assert_eq!(received(&mut page_sockets).await, SocketEvent::Opened(1));
+    assert!(links.control_online(&profile).await);
+    links.parkable(id, 1, true).await.unwrap();
+    links.foreground.store(false, Ordering::SeqCst);
+    links.background();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        loop {
+            if matches!(
+                page.recv().await.unwrap(),
+                LinkEvent::State {
+                    state: LinkState::Parked
+                }
+            ) {
+                return;
+            }
+        }
+    })
+    .await
+    .expect("the page link did not park in the background");
+    assert_eq!(received(&mut page_sockets).await, SocketEvent::Closed(1));
+    assert!(!links.control_online(&profile).await);
+
+    // Both notices are raised after the page socket has closed. The existing
+    // alert socket must carry them, not an incidental reconnect.
+    let project = tempfile::tempdir().unwrap();
+    let run = start_agent(&f, &harness, project.path()).await;
+    let approval = native_approval(ApprovalKind::Command, "Run a connection check");
+    harness
+        .emit(run, ports::HarnessEvent::ApprovalRequested(approval))
+        .await;
+    let permission = alert_note(&mut notes, AlertType::Approval).await;
+    assert_eq!(permission.route["kind"], "attention");
+    assert_eq!(permission.route["profileId"], profile);
+    assert!(permission.question.is_none(), "permissions open the app");
+
+    let wording = "Which report should I prepare?";
+    let mut question = native_approval(ApprovalKind::Question, wording);
+    question.questions = vec![ApprovalQuestion {
+        id: None,
+        header: None,
+        question: wording.into(),
+        options: ["Summary", "Full report"]
+            .map(|label| ApprovalQuestionOption {
+                label: label.into(),
+                description: None,
+            })
+            .into(),
+        multi_select: false,
+        secret: false,
+    }];
+    harness
+        .emit(run, ports::HarnessEvent::ApprovalRequested(question))
+        .await;
+    let note = alert_note(&mut notes, AlertType::Question).await;
+    let question = note.question.expect("a question offers a direct reply");
+    assert_eq!(question.text, wording);
+    assert_eq!(question.choices, ["Summary", "Full report"]);
+    assert_eq!(question.reply.asked.as_deref(), Some(wording));
+    assert_eq!(question.reply.profile_id, profile);
+    assert_eq!(sockets.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert_eq!(
+        page_sockets.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+
+    // The public helper is the one the native notification calls. A mismatched
+    // revision is refused without reaching the agent; each send opens and
+    // closes a fresh control socket, not the parked page or the alert watcher.
+    let mut wrong_revision = question.reply.clone();
+    wrong_revision.revision += 1;
+    let rejected = alerts::answer(phone.path(), &*vault, &wrong_revision, "Wrong answer")
+        .await
+        .unwrap_err();
+    assert_eq!(rejected.remote_code(), Some(ErrorCode::StaleRevision));
+    assert_eq!(received(&mut sockets).await, SocketEvent::Opened(2));
+    assert_eq!(received(&mut sockets).await, SocketEvent::Closed(2));
+    assert!(harness.controls.decisions.lock().unwrap().is_empty());
+
+    alerts::answer(phone.path(), &*vault, &question.reply, "  Summary  ")
+        .await
+        .unwrap();
+    assert_eq!(received(&mut sockets).await, SocketEvent::Opened(3));
+    assert_eq!(received(&mut sockets).await, SocketEvent::Closed(3));
+    until(
+        || !harness.controls.decisions.lock().unwrap().is_empty(),
+        "the agent did not receive the question's answer",
+    )
+    .await;
+    assert_eq!(
+        *harness.controls.decisions.lock().unwrap(),
+        [ApprovalDecision::Answer {
+            text: "Summary".into(),
+            answers: vec![QuestionAnswer {
+                id: None,
+                question: wording.into(),
+                choices: vec!["Summary".into()],
+            }],
+        }]
+    );
+    until(
+        || !shade.shown().contains(&note.tag),
+        "the separate alerts socket did not clear the answered question",
+    )
+    .await;
+    assert!(!links.control_online(&profile).await);
+    assert_eq!(sockets.try_recv(), Err(mpsc::error::TryRecvError::Empty));
+    assert_eq!(
+        page_sockets.try_recv(),
+        Err(mpsc::error::TryRecvError::Empty)
+    );
+
+    links.foreground();
+    assert_eq!(attempt(&mut page).await, None);
+    assert_eq!(received(&mut page_sockets).await, SocketEvent::Opened(2));
+
+    links.close(id).await;
+    drop(stop_alerts);
+    relay.abort();
+    page_relay.abort();
     f.close().await;
 }

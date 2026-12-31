@@ -2,8 +2,8 @@
 //! What an agent shows the person through its bridge, and what the person
 //! deletes of what they were shown or captured.
 use super::*;
-use ports::TerminalHost;
 use ports::bridge::{BridgeBinding, BridgeHandler, BridgeRequest, BridgeResponse, PersonCall};
+use ports::{HarnessEvent, TerminalHost};
 use protocol::annotation::{AnnotationBundle, AnnotationSource, SourceOrigin};
 
 pub(super) const PNG: &[u8] = b"\x89PNG\r\n\x1a\nsynthetic";
@@ -881,6 +881,7 @@ async fn a_picture_an_agent_showed_can_be_drawn_on_and_sent_back() {
     };
     let meta: ArtifactMeta = f.hub.read(|r| r.require("artifact", artifact_id)).unwrap();
     let bundle = |origin: SourceOrigin| AnnotationBundle {
+        feedback: None,
         bundle_id: AnnotationBundleId::new(),
         revision: 1,
         sources: vec![AnnotationSource {
@@ -1006,7 +1007,7 @@ async fn a_previews_server_stopped_with_its_run_is_started_again_with_its_comman
         });
         let id = command.command_id;
         fixture.hub.submit(&Caller::local_owner(), command).await;
-        settle(&fixture.hub, id).await;
+        settle_within(&fixture.hub, id, Duration::from_secs(45)).await;
         fixture.hub.read(|r| r.command(id)).unwrap().unwrap()
     };
     // Only checked, nothing answers and nothing is started.
@@ -1048,6 +1049,33 @@ async fn a_previews_server_stopped_with_its_run_is_started_again_with_its_comman
         terminal.input(t.terminal_id),
         format!("{start}\r").as_bytes()
     );
+    // A server that has since stopped leaves its shell open with nothing in
+    // it: it is started again, in a new shell in place of that one.
+    terminal.set_running_children(t.terminal_id, Some(false));
+    page.stopped
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let (page_again, old, shells) = (page.clone(), t.terminal_id, terminal.clone());
+    tokio::spawn(async move {
+        while shells
+            .list()
+            .await
+            .iter()
+            .any(|t| t.terminal_id == old && t.state == protocol::terminal::TerminalState::Running)
+        {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+        page_again
+            .stopped
+            .store(false, std::sync::atomic::Ordering::SeqCst);
+    });
+    assert!(check(true).await.error.is_none());
+    let running = async || -> Vec<_> {
+        (terminal.list().await.into_iter())
+            .filter(|t| t.state == protocol::terminal::TerminalState::Running)
+            .collect()
+    };
+    let [t] = &running().await[..] else { panic!() };
+    assert_ne!(t.terminal_id, old);
     // Once it is closed, the server is started anew.
     terminal.close(t.terminal_id).await.unwrap();
     page.stopped
@@ -1060,11 +1088,28 @@ async fn a_previews_server_stopped_with_its_run_is_started_again_with_its_comman
             .store(false, std::sync::atomic::Ordering::SeqCst);
     });
     assert!(check(true).await.error.is_none());
-    let running: Vec<_> = (terminal.list().await.into_iter())
-        .filter(|t| t.state == protocol::terminal::TerminalState::Running)
-        .collect();
-    assert_eq!(running.len(), 1);
-    assert_ne!(running[0].terminal_id, t.terminal_id);
+    let [again] = &running().await[..] else {
+        panic!()
+    };
+    assert_ne!(again.terminal_id, t.terminal_id);
+    // A command that ends without the page answering is said well before the
+    // minute a server has to start.
+    terminal.close(again.terminal_id).await.unwrap();
+    page.stopped
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    let shells = terminal.clone();
+    tokio::spawn(async move {
+        loop {
+            for t in shells.list().await {
+                shells.set_running_children(t.terminal_id, Some(false));
+            }
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    });
+    let asked = std::time::Instant::now();
+    let said = check(true).await.error.unwrap().message;
+    assert!(said.contains("ended before the page answered"), "{said}");
+    assert!(asked.elapsed() < Duration::from_secs(30));
     f.close().await;
 }
 
@@ -1169,6 +1214,45 @@ async fn a_previews_server_asked_for_twice_before_it_has_started_opens_one_shell
         );
     }
     assert_eq!(terminal.list().await.len(), 1);
+    f.close().await;
+}
+
+/// A command such as `docker compose up -d` ends before its page answers.
+#[tokio::test]
+async fn a_second_open_waits_for_a_server_still_starting_rather_than_starting_it_again() {
+    let terminal = Arc::new(FakeTerminal::default());
+    let page = Arc::new(Started {
+        terminal: terminal.clone(),
+        stopped: true.into(),
+    });
+    let f = Fixture::with(|b| b.terminal(terminal.clone()).preview_checker(page.clone())).await;
+    let (_, _, binding) = bound(&f).await;
+    let preview = startable(&f, &binding, 5182).await;
+    let one = start_server(&f, preview).await;
+    let two = start_server(&f, preview).await;
+    let first = loop {
+        let typed = (terminal.list().await.iter())
+            .map(|t| t.terminal_id)
+            .find(|id| !terminal.input(*id).is_empty());
+        if let Some(id) = typed {
+            break id;
+        }
+        tokio::time::sleep(Duration::from_millis(50)).await;
+    };
+    terminal.set_running_children(first, Some(false));
+    // Longer than a server started earlier is given once nothing runs.
+    tokio::time::sleep(Duration::from_millis(4500)).await;
+    page.stopped
+        .store(false, std::sync::atomic::Ordering::SeqCst);
+    for id in [one, two] {
+        settle(&f.hub, id).await;
+        let command = f.hub.read(|r| r.command(id)).unwrap().unwrap();
+        assert!(command.error.is_none(), "{:?}", command.error);
+    }
+    let open: Vec<_> = (terminal.list().await.iter())
+        .map(|t| t.terminal_id)
+        .collect();
+    assert_eq!(open, [first]);
     f.close().await;
 }
 
@@ -1406,5 +1490,262 @@ async fn a_preview_without_a_start_command_is_not_started() {
     assert_eq!(record.error.unwrap().code, ErrorCode::InvalidRequest);
     assert!(terminal.list().await.is_empty());
     assert_eq!(previews(&f)[0].reachable, Some(false));
+    f.close().await;
+}
+
+/// The turn ends as `exit` says while a helper it started still runs.
+async fn turn_ended(f: &Fixture, run: RunId, exit: ports::RunExit) {
+    for event in [
+        HarnessEvent::TurnStarted,
+        helper(ChildState::Active),
+        HarnessEvent::ParentEnded { exit },
+    ] {
+        f.hub.harness_event(run, event).await.unwrap();
+    }
+}
+fn helper(state: ChildState) -> HarnessEvent {
+    HarnessEvent::Child {
+        lifetime: Some(ChildLifetime::InProcess),
+        native_ref: "helper".into(),
+        label: "Helper".into(),
+        state,
+    }
+}
+fn wake() -> PersonCall {
+    PersonCall::Wake {
+        minutes: 30,
+        reason: "the build".into(),
+        person_reason: None,
+    }
+}
+async fn asks(f: &Fixture, binding: &BridgeBinding, request: BridgeRequest) -> String {
+    match f.hub.handle(binding, request).await {
+        BridgeResponse::Refused { reason } => reason,
+        other => panic!("{other:?}"),
+    }
+}
+
+/// An agent carries on by itself after its turn, answering each helper as it
+/// ends. It shows and notes things then as it did before, and asks nothing
+/// of a person who was told the turn ended.
+#[tokio::test]
+async fn an_agent_keeps_its_tools_while_it_carries_on_after_its_turn() {
+    for exit in [
+        ports::RunExit::Completed,
+        ports::RunExit::Failed {
+            reason: "It hit an error.".into(),
+        },
+    ] {
+        let f = Fixture::new().await;
+        let (task, run, binding) = bound(&f).await;
+        std::fs::write(f.project_dir().join("still.png"), PNG).unwrap();
+        turn_ended(&f, run, exit).await;
+        for event in [helper(ChildState::Completed), HarnessEvent::LateTurnStarted] {
+            f.hub.harness_event(run, event).await.unwrap();
+        }
+        for call in [
+            show("still.png", None),
+            preview("http://127.0.0.1:5173/"),
+            PersonCall::ChecklistRead,
+            PersonCall::CanAsk,
+            wake(),
+        ] {
+            let said = format!("{call:?}");
+            person(&f, &binding, call).await.expect(&said);
+        }
+        assert_eq!(shown(&f, task).len(), 2);
+        assert_eq!(previews(&f).len(), 1);
+        let woken: Task = f.hub.read(|r| r.require("task", task)).unwrap();
+        assert!(woken.wake.is_some());
+        for request in [
+            BridgeRequest::RequestHuman {
+                reason: "Sign in".into(),
+            },
+            BridgeRequest::PermissionPrompt {
+                tool_name: "Bash".into(),
+                input: serde_json::json!({"command": "git push"}),
+                tool_use_id: Some("late".into()),
+                native_request_id: Some("1".into()),
+            },
+            BridgeRequest::ObserveTarget { max_dim: None },
+            BridgeRequest::DelegateHelper {
+                slot: None,
+                prompt: None,
+            },
+            BridgeRequest::Work {
+                action: ports::bridge::WorkCall::Propose {
+                    tasks: vec![serde_json::json!({"title": "Next", "brief": "Do it."})],
+                    in_order: false,
+                    all_issues: false,
+                    schedule: None,
+                },
+            },
+        ] {
+            let said = format!("{request:?}");
+            let refused = asks(&f, &binding, request).await;
+            assert!(refused.contains("already ended"), "{said}: {refused}");
+        }
+        let approvals: Vec<Approval> = f.hub.read(|r| r.list("approval")).unwrap();
+        assert!(approvals.is_empty(), "{approvals:?}");
+        f.close().await;
+    }
+}
+
+/// What it kept goes with its process, with the person's Stop, and once a
+/// newer turn has the task.
+#[tokio::test]
+async fn an_agent_that_carried_on_loses_its_tools_at_its_real_end() {
+    for how in ["exit", "stop", "newer"] {
+        let f = Fixture::new().await;
+        let (task, run, binding) = bound(&f).await;
+        std::fs::write(f.project_dir().join("still.png"), PNG).unwrap();
+        turn_ended(&f, run, ports::RunExit::Completed).await;
+        match how {
+            "exit" => f
+                .hub
+                .harness_event(
+                    run,
+                    HarnessEvent::Exited {
+                        exit: ports::RunExit::Completed,
+                        outcome: None,
+                    },
+                )
+                .await
+                .unwrap(),
+            "stop" => f.hub.write(|tx| tx.put("stopped", run, &true)).unwrap(),
+            _ => f
+                .hub
+                .write(|tx| {
+                    let mut now: Task = tx.read().require("task", task)?;
+                    now.current_run = Some(RunId::new());
+                    tx.put("task", task, &now)
+                })
+                .unwrap(),
+        }
+        for call in [show("still.png", None), wake()] {
+            assert!(person(&f, &binding, call).await.is_err(), "{how}");
+        }
+        assert!(shown(&f, task).is_empty(), "{how}");
+        let token = f
+            .hub
+            .read(|r| r.get::<crate::bridge::TokenRecord>("run_token", run))
+            .unwrap();
+        assert_eq!(token.is_none(), how == "exit", "{how}");
+        f.close().await;
+    }
+}
+
+/// A late turn that asked to be woken has not finished: the news that the
+/// turn before it did goes, and nothing takes its place.
+#[tokio::test]
+async fn a_late_turn_that_asked_to_be_woken_raises_no_news() {
+    let f = Fixture::new().await;
+    let (task, run, binding) = bound(&f).await;
+    turn_ended(&f, run, ports::RunExit::Completed).await;
+    let open = |f: &Fixture| -> Vec<AttentionItem> {
+        let all: Vec<AttentionItem> = f.hub.read(|r| r.list("attention")).unwrap();
+        (all.into_iter())
+            .filter(|a| a.run_id == Some(run) && a.resolved_at.is_none())
+            .collect()
+    };
+    assert_eq!(open(&f).len(), 1);
+    f.hub
+        .harness_event(run, HarnessEvent::LateTurnStarted)
+        .await
+        .unwrap();
+    person(&f, &binding, wake()).await.unwrap();
+    f.hub
+        .harness_event(
+            run,
+            HarnessEvent::Exited {
+                exit: ports::RunExit::Completed,
+                outcome: None,
+            },
+        )
+        .await
+        .unwrap();
+    assert!(open(&f).is_empty(), "{:?}", open(&f));
+    let woken: Task = f.hub.read(|r| r.require("task", task)).unwrap();
+    assert!(woken.wake.is_some());
+    f.close().await;
+}
+
+/// A message to an agent carrying on by itself makes it the turn's agent
+/// again: it may ask the person, and use all the tools a turn has, until that
+/// turn ends too.
+#[tokio::test]
+async fn a_message_that_joins_a_running_agent_gives_it_a_turns_tools_back() {
+    let f = Fixture::new().await;
+    let (_, run, binding) = bound(&f).await;
+    turn_ended(&f, run, ports::RunExit::Completed).await;
+    let ask = || BridgeRequest::RequestHuman {
+        reason: "Which colour?".into(),
+    };
+    assert!(
+        asks(&f, &binding, ask()).await.contains("already ended"),
+        "before the message"
+    );
+    let message_ref = ports::MessageRef(protocol::CommandId::new());
+    f.hub
+        .harness_event(run, HarnessEvent::TurnResumed { message_ref })
+        .await
+        .unwrap();
+
+    for call in [PersonCall::ChecklistRead, wake()] {
+        person(&f, &binding, call).await.unwrap();
+    }
+    let (hub, of) = (f.hub.clone(), binding.clone());
+    let question = ask();
+    let answer = tokio::spawn(async move { hub.handle(&of, question).await });
+    let asked = tokio::time::timeout(std::time::Duration::from_secs(10), async {
+        loop {
+            let all: Vec<Approval> = f.hub.read(|r| r.list("approval")).unwrap();
+            if let Some(approval) = all.into_iter().find(|a| a.run_id == run) {
+                return approval;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(5)).await;
+        }
+    })
+    .await
+    .expect("the question reached the person");
+    assert_eq!(asked.title, "Which colour?");
+    // Whatever else these say, it isn't that the turn has ended.
+    for request in [
+        BridgeRequest::ObserveTarget { max_dim: None },
+        BridgeRequest::DelegateHelper {
+            slot: None,
+            prompt: None,
+        },
+        BridgeRequest::Work {
+            action: ports::bridge::WorkCall::Propose {
+                tasks: vec![serde_json::json!({"title": "Next", "brief": "Do it."})],
+                in_order: false,
+                all_issues: false,
+                schedule: None,
+            },
+        },
+    ] {
+        let said = format!("{request:?}");
+        if let BridgeResponse::Refused { reason } = f.hub.handle(&binding, request).await {
+            assert!(!reason.contains("already ended"), "{said}: {reason}");
+            assert!(!reason.contains("no longer active"), "{said}: {reason}");
+        }
+    }
+
+    // Its second end closes them as the first did, and answers the question.
+    f.hub
+        .harness_event(
+            run,
+            HarnessEvent::ParentEnded {
+                exit: ports::RunExit::Completed,
+            },
+        )
+        .await
+        .unwrap();
+    tokio::time::timeout(std::time::Duration::from_secs(10), answer)
+        .await
+        .expect("nothing is left waiting")
+        .unwrap();
+    assert!(asks(&f, &binding, ask()).await.contains("already ended"));
     f.close().await;
 }

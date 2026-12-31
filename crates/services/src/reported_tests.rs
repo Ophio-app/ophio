@@ -2,7 +2,15 @@
 //! An agent ends its turn with what it came to, and Øphio keeps that on the
 //! run, out of the summary the person reads, and in the notification.
 use super::*;
-use crate::reported::{ended, headline, read, take};
+use crate::reported::{headline, take};
+
+fn ended(run: &Run) -> Option<String> {
+    crate::reported::ended(run, &str::to_owned)
+}
+
+fn read(block: &str) -> Option<RunReport> {
+    crate::reported::read(block, &str::to_owned)
+}
 
 fn run(f: &Fixture, id: RunId) -> Run {
     f.hub.read(|r| r.require("run", id)).unwrap()
@@ -92,6 +100,105 @@ async fn a_run_s_report_is_kept_and_taken_out_of_what_the_person_reads() {
     f.close().await;
 }
 
+/// The agent is told to end its turn once it asks beside a page, so it may
+/// call the turn done. The person is told all the same.
+#[tokio::test]
+async fn a_question_asked_beside_a_page_needs_the_person_though_the_turn_is_called_done() {
+    use super::shown::{bound, person};
+    let ask = |question: &str, options: &[&str], multi_select: bool| ApprovalQuestion {
+        id: None,
+        header: None,
+        question: question.into(),
+        options: (options.iter())
+            .map(|label| ApprovalQuestionOption {
+                label: (*label).into(),
+                description: None,
+            })
+            .collect(),
+        multi_select,
+        secret: false,
+    };
+    let page = |port: u16, questions: Vec<ApprovalQuestion>| ports::bridge::PersonCall::Preview {
+        url: format!("http://127.0.0.1:{port}/"),
+        label: None,
+        note: None,
+        start: None,
+        questions,
+    };
+    let ends = async |f: &Fixture, run_id: RunId, said: &str| {
+        f.harness
+            .emit(
+                run_id,
+                ports::HarnessEvent::Exited {
+                    exit: ports::RunExit::Completed,
+                    outcome: Some(outcome(said)),
+                },
+            )
+            .await;
+        until("the run ended", || run(f, run_id).state.is_terminal()).await;
+        run(f, run_id).outcome.unwrap().report.unwrap()
+    };
+
+    let f = Fixture::new().await;
+    let (_, run_id, binding) = bound(&f).await;
+    let first = vec![ask("An older question?", &["Yes", "No"], false)];
+    let again = vec![
+        ask(
+            "Where should the Pay button sit?",
+            &["Top", "Bottom"],
+            false,
+        ),
+        ask("Which cards stay?", &["Visa", "Amex"], true),
+    ];
+    // Shown again, the page asks what it was last shown with.
+    for call in [page(5173, first), page(5173, again), page(8080, vec![])] {
+        person(&f, &binding, call).await.unwrap();
+    }
+    let done =
+        "Built the page.\n\n```ophio-outcome\n{\"status\":\"done\",\"remaining\":[\"Tidy\"]}\n```";
+    let report = ends(&f, run_id, done).await;
+    assert_eq!(report.status, ReportStatus::NeedsYou);
+    assert_eq!(
+        report.questions,
+        [
+            "Where should the Pay button sit?",
+            "Which cards stay? Any of these: Visa, Amex."
+        ]
+    );
+    assert_eq!(report.question_options[0].options, ["Top", "Bottom"]);
+    assert!(report.question_options[1].options.is_empty());
+    assert_eq!(report.remaining, ["Tidy"]);
+    assert_eq!(
+        completed_body(&f, run_id).as_deref(),
+        Some("It needs you: Where should the Pay button sit? (and 1 more)")
+    );
+    f.close().await;
+
+    // What its report asks comes first and is asked once; what only the page
+    // asks is still told.
+    let f = Fixture::new().await;
+    let (_, run_id, binding) = bound(&f).await;
+    let asked = vec![
+        ask("Does the old export need to stay?", &["Yes", "No"], false),
+        ask("Which color is the button?", &["Blue", "Green"], false),
+        // Another question, though it is about the same thing.
+        ask("Animate the old export?", &["Yes", "No"], false),
+    ];
+    person(&f, &binding, page(5173, asked)).await.unwrap();
+    let report = ends(&f, run_id, ASKS).await;
+    assert_eq!(
+        report.questions,
+        [
+            "Should the old export stay?",
+            "Which color is the button?",
+            "Animate the old export?"
+        ]
+    );
+    assert!(report.question_options[0].options.is_empty());
+    assert_eq!(report.question_options[1].options, ["Blue", "Green"]);
+    f.close().await;
+}
+
 #[tokio::test]
 async fn a_turn_called_done_with_a_failed_check_or_work_left_is_finished_needing_a_look() {
     let f = Fixture::new().await;
@@ -119,7 +226,7 @@ async fn a_turn_called_done_with_a_failed_check_or_work_left_is_finished_needing
     assert_eq!(
         ended(&failed).as_deref(),
         Some(
-            "Finished, needs a look: 1 check failed · unknowns remain. It suggests new work: Tidy"
+            "Finished, needs a look: 1 check failed, something it did couldn’t be confirmed. It suggests new work: Tidy"
         )
     );
     let mut helping = done.clone();
@@ -135,7 +242,9 @@ async fn a_turn_called_done_with_a_failed_check_or_work_left_is_finished_needing
     outcome.report = None;
     assert_eq!(
         ended(&helping).as_deref(),
-        Some("Finished, needs a look: 1 helper still running · work still active.")
+        Some(
+            "Finished, needs a look: 1 helper is still running, something it started is still running."
+        )
     );
     // What it needs from the person still leads.
     let mut asks = failed.clone();
@@ -180,7 +289,7 @@ async fn a_run_that_says_nothing_of_its_outcome_keeps_its_summary() {
     let outcome = run(&f, run_id).outcome.unwrap();
     assert_eq!(outcome.summary.as_deref(), Some("All done."));
     assert!(outcome.report.is_none());
-    assert_eq!(completed_body(&f, run_id), None);
+    assert_eq!(completed_body(&f, run_id).as_deref(), Some("All done."));
     f.close().await;
 }
 
@@ -387,6 +496,28 @@ async fn a_run_that_left_work_expects_the_next_one_to_change_files() {
 }
 
 #[tokio::test]
+async fn a_gap_in_the_record_is_no_doubt_about_the_work() {
+    let f = Fixture::new().await;
+    let (_, run_id) = ends_saying(&f, "Fixed.", "Fixed.").await;
+    let mut done = run(&f, run_id);
+    let unknowns = |run: &mut Run, notes: &[&str]| {
+        run.outcome.as_mut().unwrap().unknowns = notes.iter().map(|n| (*n).into()).collect();
+    };
+    use ports::checks::{GAP_LONG_RESULT, GAP_NO_RESULT, GAP_RECEIPT_FULL};
+    unknowns(
+        &mut done,
+        &[GAP_NO_RESULT, GAP_LONG_RESULT, GAP_RECEIPT_FULL],
+    );
+    assert!(crate::reported::doubts(&done).is_empty());
+    unknowns(&mut done, &[GAP_NO_RESULT, "Whether the deploy took"]);
+    assert_eq!(
+        crate::reported::doubts(&done),
+        ["something it did couldn’t be confirmed"]
+    );
+    f.close().await;
+}
+
+#[tokio::test]
 async fn only_checks_that_failed_after_the_last_change_are_doubts() {
     let f = Fixture::new().await;
     let (_, run_id) = ends_saying(&f, "Fixed.", "Fixed.").await;
@@ -430,7 +561,7 @@ async fn only_checks_that_failed_after_the_last_change_are_doubts() {
         ["1 check failed and wasn’t run again"]
     );
     assert_eq!(
-        crate::reported::ended(&fixed).as_deref(),
+        ended(&fixed).as_deref(),
         Some("Finished, needs a look: 1 check failed and wasn’t run again.")
     );
     f.close().await;
@@ -629,6 +760,54 @@ fn a_suggestion_no_task_can_be_is_refused_with_its_reason() {
         let report = read(&format!(r#"{{"status": "done", "new_work": [{work}]}}"#)).unwrap();
         assert_eq!(report.new_work[0].refused.as_deref(), reason, "{work}");
     }
+}
+
+#[test]
+fn long_instructions_arrive_whole_and_ones_past_the_limit_cannot_start_cut() {
+    let last = "Last of all, delete the old table.";
+    let whole = format!(
+        "{}\n{last}",
+        "Move the export to the new table.\n".repeat(400)
+    );
+    assert!((10_000..crate::reported::MAX_BRIEF).contains(&whole.chars().count()));
+    let said = |brief: &str| {
+        let block =
+            serde_json::json!({"status": "done", "new_work": [{"title": "Move", "brief": brief}]});
+        read(&block.to_string()).unwrap().new_work.remove(0)
+    };
+    let kept = said(&whole);
+    assert_eq!(kept.brief, whole);
+    assert_eq!(kept.refused, None);
+
+    // Exactly the limit is whole. One more can't be, and says so.
+    let most = "é".repeat(crate::reported::MAX_BRIEF);
+    assert_eq!(
+        (said(&most).brief, said(&most).refused),
+        (most.clone(), None)
+    );
+    let refused = said(&format!("{most}é")).refused.unwrap();
+    assert!(
+        refused.contains("20,001") && refused.contains("20,000"),
+        "{refused}"
+    );
+}
+
+#[test]
+fn suggestions_past_the_most_a_turn_keeps_are_named() {
+    let list: Vec<_> = (1..=10)
+        .map(|n| serde_json::json!({"title": format!("Part {n}"), "brief": "Do it."}))
+        .collect();
+    let block =
+        serde_json::json!({"status": "done", "remaining": ["Look at the logs"], "new_work": list});
+    let report = read(&block.to_string()).unwrap();
+    assert_eq!(report.new_work.len(), 8);
+    assert_eq!(
+        report.remaining,
+        [
+            "Look at the logs",
+            "Suggest the tasks that didn’t fit, since a turn holds 8: Part 9, Part 10."
+        ]
+    );
 }
 
 #[test]
@@ -875,5 +1054,105 @@ async fn a_turns_report_checks_each_suggestions_project_when_it_is_kept() {
         Some("It names a project this computer doesn’t have: example-vewer.")
     );
     assert_eq!((changes(2), &work[2].refused), (None, &None));
+    f.close().await;
+}
+#[test]
+fn suggested_answers_stay_with_their_question_and_bad_choices_lose_only_the_choices() {
+    let report = read(&serde_json::json!({
+        "status":"needs_you", "questions": [
+            "First?", null, {"ask":" ", "options":["A", "B"]},
+            {"ask":" Keep it? ", "options":["  Keep it", "Keep it ", false, "Remove it", "  "], "pick":" Remove it "},
+            {"ask":"Which one?", "options":["One", "Two", "Three", "Four", "Five"], "pick":"Five"},
+            {"ask":"Anything else?", "options":["Same", "Same"], "pick":"Same"},
+            {"ask":"Where?", "options":true},
+            {"ask":"How long?", "options":["é".repeat(300), "Short\n answer"], "pick":"Short answer"}
+        ], "actions": ["First?", "Sign in"]
+    }).to_string()).unwrap();
+    assert_eq!(
+        report.questions,
+        [
+            "First?",
+            "Keep it?",
+            "Which one?",
+            "Anything else?",
+            "Where?",
+            "How long?",
+            "Sign in"
+        ]
+    );
+    let choices = report.question_options;
+    assert_eq!(choices.len(), report.questions.len());
+    for i in [0, 3, 4, 6] {
+        assert!(choices[i].options.is_empty());
+        assert!(choices[i].pick.is_none());
+    }
+    assert_eq!(choices[1].options, ["Keep it", "Remove it"]);
+    assert_eq!(choices[1].pick, Some(1));
+    assert_eq!(choices[2].options, ["One", "Two", "Three", "Four"]);
+    assert_eq!(choices[2].pick, None);
+    assert_eq!(choices[5].options[0].chars().count(), 241);
+    assert_eq!(choices[5].options[1], "Short answer");
+    assert_eq!(choices[5].pick, Some(1));
+    let plain =
+        read(r#"{"status":"needs_you","questions":["One?",{"ask":"Two?","options":["A"]}]}"#)
+            .unwrap();
+    assert_eq!(plain.questions, ["One?", "Two?"]);
+    assert!(plain.question_options.is_empty());
+}
+
+#[test]
+fn options_mask_decoded_words_and_a_pick_must_match_more_than_its_prefix() {
+    let report = crate::reported::read(
+        r#"{"status":"needs_you","questions":[{"ask":"Show?","options":["Use h\u0069dden", "No"],"pick":"No"}]}"#,
+        &|text| text.replace("hidden", "[removed]"),
+    ).unwrap();
+    assert_eq!(report.question_options[0].options, ["Use [removed]", "No"]);
+    let report = crate::reported::read(
+        r#"{"status":"done","new_work":[{"title":"Use h\u0069dden","brief":"Say h\u0069dden."},"Just h\u0069dden"]}"#,
+        &|text| text.replace("hidden", "[removed]"),
+    )
+    .unwrap();
+    let words = |w: &protocol::model::NewWork| (w.title.clone(), w.brief.clone());
+    assert_eq!(
+        report.new_work.iter().map(words).collect::<Vec<_>>(),
+        [
+            ("Use [removed]".to_owned(), "Say [removed].".to_owned()),
+            ("Just [removed]".to_owned(), "Just [removed]".to_owned())
+        ]
+    );
+    let prefix = "a".repeat(250);
+    let report = read(&serde_json::json!({
+        "status":"needs_you", "questions":[{"ask":"Which?", "options":[format!("{prefix} one"),"Other"], "pick":format!("{prefix} two")}]
+    }).to_string()).unwrap();
+    assert_eq!(report.question_options[0].pick, None);
+}
+
+#[tokio::test]
+async fn a_simple_completion_notice_has_at_most_two_plain_sentences() {
+    let f = Fixture::new().await;
+    let said = "**Done.** The [export](https://example.test) works. I checked twice.\n```ophio-outcome\n{\"status\":\"done\"}\n```";
+    let (_, id) = ends_saying(&f, said, said).await;
+    assert_eq!(
+        completed_body(&f, id).as_deref(),
+        Some("Done. The export works.")
+    );
+    let mut done = run(&f, id);
+    assert_eq!(ended(&done), completed_body(&f, id));
+    done.outcome.as_mut().unwrap().summary = Some("é".repeat(170));
+    assert_eq!(ended(&done).unwrap().chars().count(), 160);
+    done.outcome.as_mut().unwrap().summary = None;
+    assert_eq!(ended(&done), None);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_notice_masks_words_reassembled_from_markdown() {
+    let f = Fixture::with(|b| b.accounts(Arc::new(super::accounts_tests::FakeAccounts::default())))
+        .await;
+    let said = "I checked gh&#112;_synthetic0123456789 today.";
+    let (_, id) = ends_saying(&f, said, said).await;
+    let body = completed_body(&f, id).unwrap();
+    assert!(!body.contains("synthetic0123456789"));
+    assert!(body.contains(ports::accounts::MASK));
     f.close().await;
 }

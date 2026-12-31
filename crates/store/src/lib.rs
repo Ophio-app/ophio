@@ -1,21 +1,26 @@
 // SPDX-License-Identifier: Apache-2.0
 //! SQLite journal and typed projection documents, committed together.
 //!
-//! Callers publish `Commit::events` only after `write` returns. A failed closure
-//! rolls back both the projection and the journal. Sequence allocation uses
-//! AUTOINCREMENT so retention cannot recycle a previously published cursor.
+//! Callers publish `Commit::events` only after `write` or `write_soon`
+//! returns. A failed closure rolls back both the projection and the journal.
+//! Sequence allocation uses AUTOINCREMENT so retention cannot recycle a
+//! previously published cursor.
 mod approvals;
 pub mod checks;
 mod diagnostics;
+mod flush;
 mod held_back;
 mod history;
 mod instance_lock;
 mod native_sessions;
 pub mod outside_metadata;
+mod records;
 pub mod reports;
 mod secret_answers;
 pub use diagnostics::{io_error_summary, json_error_summary};
+pub use flush::{Checkpointer, Pending, Unflushed};
 pub use instance_lock::InstanceLock;
+pub use records::{RecordChange, RecordId};
 
 use protocol::{
     CommandEnvelope, CommandReceipt, Event, EventEnvelope, ProjectId, QueueItemId,
@@ -27,7 +32,7 @@ use protocol::{
 };
 use rusqlite::{Connection, OptionalExtension, Transaction, params};
 use serde::{Serialize, de::DeserializeOwned};
-use std::{cell::RefCell, path::Path, time::Duration};
+use std::{cell::RefCell, path::Path, sync::Arc, time::Duration};
 
 // Decoded projection rows and bytes on this thread, for cost regressions.
 #[cfg(feature = "testing")]
@@ -89,14 +94,22 @@ impl Default for Retention {
 }
 #[derive(Debug)]
 pub struct Store {
+    /// Flushes commits in SQLite's place (see `share_flushes`). Dropped before
+    /// the connection, which removes the log as it closes.
+    flusher: Option<Arc<flush::Flusher>>,
     connection: Connection,
     retention: Retention,
+    /// A commit in the log could not be flushed. Nothing more is written
+    /// until everything in the log is known to be kept.
+    unsettled: bool,
 }
 #[derive(Debug)]
 pub struct Commit<T> {
     pub value: T,
     pub events: Vec<EventEnvelope>,
     pub head: u64,
+    /// Every task and run this commit stored or told subscribers about.
+    pub records: Vec<RecordChange>,
     kinds: Vec<String>,
 }
 impl<T> Commit<T> {
@@ -207,9 +220,57 @@ impl Store {
         connection.pragma_update(None, "synchronous", "FULL")?;
         connection.pragma_update(None, "foreign_keys", "ON")?;
         Ok(Self {
+            flusher: None,
             connection,
             retention,
+            unsettled: false,
         })
+    }
+    /// Flush commits outside SQLite, so that a caller of `write_soon` can let
+    /// others use the store while the disk works (see `flush`). Whoever asks
+    /// also keeps a `Checkpointer` running.
+    pub fn share_flushes(&mut self) -> Result<()> {
+        if self.flusher.is_none() && !self.unsettled {
+            self.flusher = flush::Flusher::take_over(&self.connection)?;
+        }
+        Ok(())
+    }
+    /// After a refused flush: keep every commit by copying the log into the
+    /// database and flushing that. `Ok` means all of them are on disk.
+    pub fn settle(&mut self) -> Result<()> {
+        self.unsettled = true;
+        let _flusher = self.flusher.take();
+        #[cfg(any(test, feature = "testing"))]
+        if let Some(flusher) = _flusher
+            && flusher
+                .hooks
+                .refuse_copy
+                .load(std::sync::atomic::Ordering::SeqCst)
+        {
+            return Err(std::io::Error::other("the disk refused").into());
+        }
+        flush::Flusher::hand_back(&self.connection)?;
+        flush::copy_all(&self.connection)?;
+        self.unsettled = false;
+        Ok(())
+    }
+    /// Keep what an earlier `settle` could not, if anything.
+    pub fn settle_earlier(&mut self) -> Result<()> {
+        if self.unsettled {
+            self.settle()
+        } else {
+            Ok(())
+        }
+    }
+    /// Everything written so far, by anyone. What was read is only promised
+    /// to survive a power cut once this has been waited for, as for
+    /// `write_soon`.
+    pub fn kept_so_far(&mut self) -> Result<Pending> {
+        self.settle_earlier()?;
+        Ok(self
+            .flusher
+            .as_ref()
+            .map_or_else(Pending::done, flush::Flusher::so_far))
     }
     pub fn read<T>(&mut self, f: impl FnOnce(&Read<'_>) -> Result<T>) -> Result<T> {
         let tx = self.connection.transaction()?;
@@ -217,11 +278,28 @@ impl Store {
         tx.commit()?;
         Ok(value)
     }
+    /// Commit `f`, and return once it is on disk.
     pub fn write<T>(
         &mut self,
         now: Timestamp,
         f: impl FnOnce(&mut Write<'_>) -> Result<T>,
     ) -> Result<Commit<T>> {
+        let (commit, pending) = self.write_soon(now, f)?;
+        if pending.wait().is_err() {
+            self.settle()?;
+        }
+        Ok(commit)
+    }
+    /// Commit `f`. Everyone using the store sees it now; the write is only
+    /// promised to survive a power cut once `Pending::wait` has returned,
+    /// which is best called with the store released. If that fails, `settle`
+    /// says whether the write was kept.
+    pub fn write_soon<T>(
+        &mut self,
+        now: Timestamp,
+        f: impl FnOnce(&mut Write<'_>) -> Result<T>,
+    ) -> Result<(Commit<T>, Pending)> {
+        self.settle_earlier()?;
         let tx = self
             .connection
             .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
@@ -230,10 +308,12 @@ impl Store {
             now,
             events: Vec::new(),
             kinds: RefCell::default(),
+            touched: RefCell::default(),
         };
         let value = f(&mut writer)?;
         let events = std::mem::take(&mut writer.events);
         let kinds = writer.kinds.take();
+        let records = records::changes(&writer.read(), writer.touched.take())?;
         let head = writer.read().head()?;
         // Delete a prefix only: wall-clock rollback must never make a hole.
         let age_cut: i64 = tx.prepare_cached(AGE_CUT)?.query_row(
@@ -245,12 +325,20 @@ impl Store {
         tx.prepare_cached("DELETE FROM journal WHERE seq <= ?1")?
             .execute([cut as i64])?;
         tx.commit()?;
-        Ok(Commit {
-            value,
-            events,
-            head,
-            kinds,
-        })
+        let pending = self
+            .flusher
+            .as_ref()
+            .map_or_else(Pending::done, flush::Flusher::committed);
+        Ok((
+            Commit {
+                value,
+                events,
+                head,
+                records,
+                kinds,
+            },
+            pending,
+        ))
     }
 }
 
@@ -269,6 +357,9 @@ const TASK_ATTENTION: &str = "SELECT json FROM documents INDEXED BY attention_ta
 /// sequence order and a page reads only its own rows.
 const TIMELINE_PAGE: &str =
     "SELECT json FROM documents WHERE kind=?1 AND id < ?2 ORDER BY id DESC LIMIT ?3";
+/// As `TIMELINE_PAGE`, but the JSON of only what was said and shown. SQLite
+/// picks those out, which is far cheaper than decoding every step.
+const TIMELINE_MESSAGES: &str = "SELECT id, CASE WHEN json_extract(json,'$.item.kind') IN ('user_message','agent_message','delivery','shown','run_ended') THEN json END FROM documents WHERE kind=?1 AND id < ?2 ORDER BY id DESC LIMIT ?3";
 fn timeline_kind(task_id: protocol::TaskId) -> String {
     format!("timeline:{task_id}")
 }
@@ -292,6 +383,17 @@ impl Read<'_> {
             .prepare_cached("SELECT json FROM documents WHERE kind=?1 AND id=?2")?
             .query_row(params![kind, id.to_string()], |r| r.get(0))
             .optional()?)
+    }
+    /// Whether the stored document is exactly `json`, without copying it out.
+    fn holds(&self, kind: &str, id: &str, json: &str) -> Result<bool> {
+        Ok(self
+            .connection
+            .prepare_cached("SELECT json FROM documents WHERE kind=?1 AND id=?2")?
+            .query_row(params![kind, id], |r| {
+                Ok(r.get_ref(0)?.as_str().is_ok_and(|stored| stored == json))
+            })
+            .optional()?
+            .unwrap_or(false))
     }
     pub fn require<T: DeserializeOwned>(&self, kind: &str, id: impl ToString) -> Result<T> {
         self.get(kind, id)?.ok_or_else(|| {
@@ -410,22 +512,81 @@ impl Read<'_> {
         before_seq: Option<u64>,
         limit: usize,
     ) -> Result<(Vec<TimelineItem>, bool)> {
+        self.timeline_while(task_id, before_seq, limit, |_| true)
+    }
+    /// As `timeline`, but test items newest first and stop at the first item
+    /// that won't fit. It remains available on the next page. In particular,
+    /// don't read the rest of a large page just to discard it on the phone's
+    /// byte limit.
+    /// `fits` may shorten the item it keeps.
+    pub fn timeline_while(
+        &self,
+        task_id: protocol::TaskId,
+        before_seq: Option<u64>,
+        limit: usize,
+        mut fits: impl FnMut(&mut TimelineItem) -> bool,
+    ) -> Result<(Vec<TimelineItem>, bool)> {
         let mut statement = self.connection.prepare_cached(TIMELINE_PAGE)?;
-        let mut items = statement
-            .query_map(
-                params![
-                    timeline_kind(task_id),
-                    timeline_key(before_seq.unwrap_or(protocol::MAX_SAFE_INTEGER + 1)),
-                    limit.saturating_add(1).min(i64::MAX as usize) as i64
-                ],
-                |r| r.get::<_, String>(0),
-            )?
-            .map(|s| decode(&s?))
-            .collect::<Result<Vec<TimelineItem>>>()?;
-        let has_more = items.len() > limit;
-        items.truncate(limit);
+        let mut rows = statement.query(params![
+            timeline_kind(task_id),
+            timeline_key(before_seq.unwrap_or(protocol::MAX_SAFE_INTEGER + 1)),
+            limit.saturating_add(1).min(i64::MAX as usize) as i64
+        ])?;
+        let mut items = Vec::new();
+        let mut has_more = false;
+        while let Some(row) = rows.next()? {
+            if items.len() == limit {
+                has_more = true;
+                break;
+            }
+            let mut item = decode(&row.get::<_, String>(0)?)?;
+            if !fits(&mut item) {
+                has_more = true;
+                break;
+            }
+            items.push(item);
+        }
         items.reverse();
         Ok((items, has_more))
+    }
+    /// Up to `limit` of what was said and shown in a task before
+    /// `before_seq`, oldest first, looking through at most `scan` of its
+    /// items, and the sequence to go on before if there may be more. `fits`
+    /// is as for `timeline_while`.
+    pub fn timeline_messages(
+        &self,
+        task_id: protocol::TaskId,
+        before_seq: Option<u64>,
+        limit: usize,
+        scan: usize,
+        mut fits: impl FnMut(&mut TimelineItem) -> bool,
+    ) -> Result<(Vec<TimelineItem>, Option<u64>)> {
+        let mut statement = self.connection.prepare_cached(TIMELINE_MESSAGES)?;
+        let mut rows = statement.query(params![
+            timeline_kind(task_id),
+            timeline_key(before_seq.unwrap_or(protocol::MAX_SAFE_INTEGER + 1)),
+            scan.saturating_add(1).min(i64::MAX as usize) as i64
+        ])?;
+        let mut items = Vec::new();
+        let (mut scanned, mut last, mut next) = (0, None, None);
+        while let Some(row) = rows.next()? {
+            if items.len() == limit || scanned == scan {
+                next = last;
+                break;
+            }
+            if let Some(json) = row.get::<_, Option<String>>(1)? {
+                let mut item = decode(&json)?;
+                if !fits(&mut item) {
+                    next = last;
+                    break;
+                }
+                items.push(item);
+            }
+            scanned += 1;
+            last = row.get::<_, String>(0)?.parse::<u64>().ok();
+        }
+        items.reverse();
+        Ok((items, next))
     }
     pub fn command(&self, id: protocol::CommandId) -> Result<Option<StoredCommand>> {
         if self.command_quarantined(id)? {
@@ -519,6 +680,8 @@ pub struct Write<'a> {
     events: Vec<EventEnvelope>,
     /// Kinds of the documents put or deleted so far, for `Commit::changed`.
     kinds: RefCell<Vec<String>>,
+    /// Tasks and runs put or emitted so far, in order, for `Commit::records`.
+    touched: RefCell<Vec<records::Touch>>,
 }
 impl Write<'_> {
     pub fn read(&self) -> Read<'_> {
@@ -531,19 +694,44 @@ impl Write<'_> {
         &self.events
     }
     pub fn put<T: Serialize>(&self, kind: &str, id: impl ToString, value: &T) -> Result<()> {
-        let mut json = safe_json(value)?;
-        if kind == "attention" {
-            json = held_back::attention(json)?;
+        self.store(kind, id.to_string(), stored_json(kind, value)?)
+    }
+    /// `put`, unless what is stored is already exactly this. Says whether it
+    /// wrote.
+    pub fn put_changed<T: Serialize>(
+        &self,
+        kind: &str,
+        id: impl ToString,
+        value: &T,
+    ) -> Result<bool> {
+        let (id, json) = (id.to_string(), stored_json(kind, value)?);
+        if self.read().holds(kind, &id, &json)? {
+            return Ok(false);
         }
-        self.tx.prepare_cached("INSERT INTO documents(kind,id,json) VALUES(?1,?2,?3) ON CONFLICT(kind,id) DO UPDATE SET json=excluded.json")?.execute(params![kind, id.to_string(), json])?;
+        self.store(kind, id, json)?;
+        Ok(true)
+    }
+    fn store(&self, kind: &str, id: String, json: String) -> Result<()> {
+        self.tx.prepare_cached("INSERT INTO documents(kind,id,json) VALUES(?1,?2,?3) ON CONFLICT(kind,id) DO UPDATE SET json=excluded.json")?.execute(params![kind, id, json])?;
         self.changed(kind);
+        if let Some(record) = RecordId::of(kind, &id) {
+            self.touched
+                .borrow_mut()
+                .push(records::Touch::Stored(record, json));
+        }
         Ok(())
     }
     pub fn delete(&self, kind: &str, id: impl ToString) -> Result<()> {
+        let id = id.to_string();
         self.tx
             .prepare_cached("DELETE FROM documents WHERE kind=?1 AND id=?2")?
-            .execute(params![kind, id.to_string()])?;
+            .execute(params![kind, id])?;
         self.changed(kind);
+        if let Some(record) = RecordId::of(kind, &id) {
+            self.touched
+                .borrow_mut()
+                .push(records::Touch::Deleted(record));
+        }
         Ok(())
     }
     /// Runs `f` as one step of this write. When it fails, everything it put,
@@ -552,6 +740,7 @@ impl Write<'_> {
     pub fn attempt<T>(&mut self, f: impl FnOnce(&mut Self) -> Result<T>) -> Result<T> {
         self.tx.execute_batch("SAVEPOINT attempt")?;
         let (events, kinds) = (self.events.len(), self.kinds.borrow().len());
+        let touched = self.touched.borrow().len();
         match f(self) {
             Ok(value) => {
                 self.tx.execute_batch("RELEASE attempt")?;
@@ -562,6 +751,7 @@ impl Write<'_> {
                     .execute_batch("ROLLBACK TO attempt; RELEASE attempt")?;
                 self.events.truncate(events);
                 self.kinds.borrow_mut().truncate(kinds);
+                self.touched.borrow_mut().truncate(touched);
                 Err(e)
             }
         }
@@ -648,9 +838,23 @@ impl Write<'_> {
         if let Event::TimelineAppended { task_id, item } = &envelope.event {
             self.put(&timeline_kind(*task_id), timeline_key(seq), item)?;
         }
+        if let Some(record) = RecordId::told_by(&envelope.event) {
+            self.touched
+                .get_mut()
+                .push(records::Touch::Told(record, seq, json));
+        }
         self.events.push(envelope);
         Ok(seq)
     }
+}
+
+/// `value` as a document of `kind` is stored.
+fn stored_json<T: Serialize>(kind: &str, value: &T) -> Result<String> {
+    let json = safe_json(value)?;
+    if kind == "attention" {
+        return held_back::attention(json);
+    }
+    Ok(json)
 }
 
 /// Compact JSON of `value`, refusing every number `protocol::integer::validate`
@@ -1017,6 +1221,97 @@ mod tests {
         std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
     }
     #[test]
+    fn messages_are_read_past_the_steps_between_them() {
+        use protocol::model::{ActivityStatus, TimelineBody};
+        let path = path();
+        let mut db = Store::open(&path, Retention::default()).unwrap();
+        let task = protocol::TaskId::new();
+        let said = |text: String| TimelineBody::AgentMessage {
+            text,
+            partial: false,
+            message_key: None,
+            text_offset: None,
+        };
+        let step = || TimelineBody::Activity {
+            tool: "Bash".into(),
+            summary: "Ran a command".into(),
+            status: ActivityStatus::Succeeded,
+            detail: None,
+            detail_bytes: None,
+            key: None,
+            not_run: None,
+            call: None,
+        };
+        db.write(Timestamp(0), |tx| {
+            for i in 0..60 {
+                let item = if i % 10 == 0 {
+                    said(format!("message {i}"))
+                } else {
+                    step()
+                };
+                tx.emit(Event::TimelineAppended {
+                    task_id: task,
+                    item: TimelineItem {
+                        seq: 0,
+                        at: Timestamp(0),
+                        run_id: None,
+                        item,
+                    },
+                })?;
+            }
+            Ok(())
+        })
+        .unwrap();
+        db.read(|r| {
+            let mut expected: Vec<TimelineItem> = r.list(&format!("timeline:{task}"))?;
+            expected.retain(|i| matches!(i.item, TimelineBody::AgentMessage { .. }));
+            assert_eq!(expected.len(), 6);
+            // Every page size and reach finds the same six, once each and in
+            // order, and always gets closer to the start.
+            for limit in [1, 2, 6, 100] {
+                for scan in [1, 7, 10, 60, 1000] {
+                    let mut all = Vec::new();
+                    let mut before = None;
+                    loop {
+                        let (mut page, next) =
+                            r.timeline_messages(task, before, limit, scan, |_| true)?;
+                        assert!(page.len() <= limit.min(scan));
+                        page.append(&mut all);
+                        all = page;
+                        match next {
+                            None => break,
+                            Some(n) => assert!(before.is_none_or(|b| n < b), "{n}"),
+                        }
+                        before = next;
+                    }
+                    assert_eq!(all, expected, "limit {limit}, scan {scan}");
+                }
+            }
+            // One that doesn't fit is the next page's.
+            let mut room = 2;
+            let (page, next) = r.timeline_messages(task, None, 100, 1000, |_| {
+                room -= 1;
+                room >= 0
+            })?;
+            assert_eq!(page, expected[4..]);
+            let (page, _) = r.timeline_messages(task, next, 1, 1000, |_| true)?;
+            assert_eq!(page, expected[3..4]);
+            Ok(())
+        })
+        .unwrap();
+        let plan: String = db
+            .connection
+            .query_row(
+                &format!("EXPLAIN QUERY PLAN {TIMELINE_MESSAGES}"),
+                params!["", "", 1],
+                |r| r.get(3),
+            )
+            .unwrap();
+        assert!(plan.contains("(kind=? AND id<?)"), "{plan}");
+        drop(db);
+        std::fs::remove_dir_all(path.parent().unwrap()).unwrap();
+    }
+    #[test]
     fn timeline_pages_match_the_whole_history_and_read_one_page() {
         let path = path();
         let mut db = Store::open(&path, Retention::default()).unwrap();
@@ -1058,7 +1353,12 @@ mod tests {
                     if has_more {
                         expected.drain(..expected.len() - limit);
                     }
-                    assert_eq!(r.timeline(task, before, limit)?, (expected, has_more));
+                    let mut budget = 0..limit;
+                    let bounded =
+                        r.timeline_while(task, before, 1000, |_| budget.next().is_some())?;
+                    let page = r.timeline(task, before, limit)?;
+                    assert_eq!(bounded, page);
+                    assert_eq!(page, (expected, has_more));
                 }
             }
             Ok(())

@@ -86,6 +86,7 @@ export function useVoiceSession(sessionId: string | undefined, active: boolean) 
     setSpeechPhase("idle");
   }, []);
   useEffect(() => () => closeSpeech(), [active, usable, sessionId, closeSpeech]);
+  useEffect(() => active && usable ? session.holdOpen() : undefined, [active, usable, session]);
   const leaseGeneration = value?.lease.generation;
   const renewalWindow = value?.lease.renewal_window_ms;
   useEffect(() => {

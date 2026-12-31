@@ -68,14 +68,15 @@ export function ScanClankerhub({ before }: { before?: () => void }) {
 
 /** Where a waiting handoff is, in a few words. */
 export function status(h: Handoff, computer: string): string {
-  const until = `works until ${clockTime(expiry(h))}`;
+  // Without a readable expiry, all that's known is when the phone lets it go.
+  const until = `${h.expiresAt === null ? "kept" : "works"} until ${clockTime(expiry(h))}`;
   if (h.unsettled) return `Asking ${computer} whether it started`;
   if (!h.view) return `Not opened yet · ${until}`;
   switch (stageOf(h.view)) {
     case "review": return `Waiting for you · ${until}`;
     case "progress": return "Getting the source";
     case "ready": return "Ready · nothing has run yet";
-    case "canceled": return "Canceled";
+    case "canceled": return h.view.interruption_pending ? "Canceling…" : "Canceled";
     case "reconcile": return "Checking what finished";
     case "blocked": return blockerFor(h.view.code, { computer, folder: null, started: h.started || h.unsettled !== null }).heading;
   }

@@ -20,3 +20,21 @@ export function useFromChat(task: Task): { chatId: string; title: string | null;
 
 /** "From chat “Upload progress”", or "From a chat" once it is gone. */
 export const fromChatLine = (title: string | null): string => (title ? `From chat “${title}”` : "From a chat");
+
+// All suggestion cards see the same task snapshot. Index it once instead of
+// scanning every project for each card and step on every streamed word.
+const origins = new WeakMap<Record<string, Task>, Map<string, Task[]>>();
+export function fromTurn(tasks: Record<string, Task>, run: string): Task[] {
+  let byRun = origins.get(tasks);
+  if (!byRun) {
+    byRun = new Map<string, Task[]>();
+    for (const task of Object.values(tasks)) {
+      if (!task.origin) continue;
+      const group = byRun.get(task.origin.run) ?? [];
+      group.push(task);
+      byRun.set(task.origin.run, group);
+    }
+    origins.set(tasks, byRun);
+  }
+  return byRun.get(run) ?? [];
+}

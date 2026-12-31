@@ -61,7 +61,8 @@ it("does the work here with the chat's revision after its access changed, so the
   await open(reads);
   const was = chat().revision;
   const command = vi.spyOn(app.session, "command");
-  fireEvent.click(picker().getByRole("button", { name: /Do it here instead/ }));
+  // It lets this chat change the project from then on, so the row says so before the tap.
+  fireEvent.click(picker().getByRole("button", { name: /^Allow changes and do it here\s*This chat’s agent does it, and can change tidewater-api from then on/ }));
   await tick(3000);
   const sent = command.mock.calls.map((c) => [c[0].command, c[1]?.expectedRevision]);
   expect(sent.map((s) => s[0])).toEqual(["set_conversation_access", "resume_task"]);
@@ -77,7 +78,7 @@ it("sets the chat back when nothing started here after widening it, and says so"
   vi.spyOn(app.session, "command").mockImplementation((body, opts) => body.command === "resume_task"
     ? Promise.reject(Object.assign(new Error("The agent can’t take a message now."), { code: "unavailable" }))
     : real(body, opts));
-  fireEvent.click(picker().getByRole("button", { name: /Do it here instead/ }));
+  fireEvent.click(picker().getByRole("button", { name: /Allow changes and do it here/ }));
   await tick(4000);
   expect(chat().access?.write).toEqual([]);
   expect(screen.getByText(/Nothing started here, and the chat can no longer change tidewater-api/)).toBeTruthy();
@@ -89,23 +90,23 @@ it("offers Do it here on an earlier turn's card once a later turn has ended", as
   host().emit({ type: "run_upserted", run: later });
   host().emit({ type: "task_upserted", task: { ...chat(), current_run: later.run_id } });
   await open(reads);
-  expect(picker().getByRole("button", { name: /Do it here instead/ })).toBeTruthy();
+  expect(picker().getByRole("button", { name: /Allow changes and do it here/ })).toBeTruthy();
 });
 
 it("doesn't offer Do it here for work in another project, or a question the chat can't reach", async () => {
   await open(reads, { title: "Tidy the beds", brief: "Tidy the planting beds list.", mode: "work",
     needs: { read: [], changes: "garden-planner", internet: false, local_network: false, whole_computer: false, desktop: false } });
-  expect(picker().queryByRole("button", { name: /Do it here instead/ })).toBeNull();
+  expect(picker().queryByRole("button", { name: /[Dd]o it here/ })).toBeNull();
   cleanup();
   await open(reads, { title: "Look up the limits", brief: "Find the upload size limits in the provider's docs.", mode: "ask",
     needs: { read: [], changes: null, internet: true, local_network: false, whole_computer: false, desktop: false } });
-  expect(picker().queryByRole("button", { name: /Do it here instead/ })).toBeNull();
+  expect(picker().queryByRole("button", { name: /[Dd]o it here/ })).toBeNull();
 });
 
 it("opens More options in Review with what the card said the question may reach, and starts it with that", async () => {
   await open(reads, { title: "Look up the limits", brief: "Find the upload size limits in the provider's docs.", mode: "ask",
     needs: { read: [], changes: null, internet: true, local_network: false, whole_computer: false, desktop: false } });
-  expect(screen.getByText(/this project only, uses the internet/)).toBeTruthy();
+  expect(screen.getByText(/Reads only this project and changes nothing\. Can use the internet\./)).toBeTruthy();
   fireEvent.click(picker().getByRole("button", { name: /More options/ }));
   await tick();
   expect(app.ui.draft(ids.pTide, null)?.access).toMatchObject({ read: [ids.pTide], write: [], internet: true });
@@ -148,5 +149,17 @@ it("never offers Do it here or Start all on a scheduled run's suggestions in a c
   expect(screen.getByRole("button", { name: /^Start/ })).toBeTruthy();
   expect(screen.queryByRole("button", { name: /Do it here/ })).toBeNull();
   expect(screen.queryByRole("button", { name: /Start all/ })).toBeNull();
-  expect(picker().queryByRole("button", { name: /Do it here instead/ })).toBeNull();
+  expect(picker().queryByRole("button", { name: /[Dd]o it here/ })).toBeNull();
+});
+
+it("shows what the task will be told to do before anything starts", async () => {
+  await open(null, { title: "Look up the limits", brief: "Find the upload size limits in the provider's docs.", mode: "ask" });
+  const more = screen.getByRole("button", { name: "What it will do: Look up the limits" });
+  const brief = document.getElementById(more.getAttribute("aria-controls")!)!;
+  expect(more.getAttribute("aria-expanded")).toBe("false");
+  expect(brief.hidden).toBe(true);
+  fireEvent.click(more);
+  expect(more.getAttribute("aria-expanded")).toBe("true");
+  expect(brief.hidden).toBe(false);
+  expect(brief.textContent).toBe("Find the upload size limits in the provider's docs.");
 });

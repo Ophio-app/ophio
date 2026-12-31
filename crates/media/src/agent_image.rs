@@ -63,6 +63,33 @@ pub fn for_agent(bytes: &[u8], media_type: &str) -> Result<Option<AgentImage>, A
     }
 }
 
+/// Check a small phone-supplied JPEG before passing its exact bytes to an
+/// agent. A valid header alone is not enough; bound the decode by the claimed
+/// size, and require the decoder to consume exactly one image.
+pub fn valid_still(bytes: &[u8], width: u32, height: u32) -> bool {
+    if !(1..=1920).contains(&width) || !(1..=1920).contains(&height) {
+        return false;
+    }
+    let mut input = Cursor::new(bytes);
+    let mut decoder = jpeg_decoder::Decoder::new(&mut input);
+    if decoder.read_info().is_err()
+        || !decoder.info().is_some_and(|info| {
+            u32::from(info.width) == width
+                && u32::from(info.height) == height
+                && matches!(
+                    info.pixel_format,
+                    jpeg_decoder::PixelFormat::RGB24 | jpeg_decoder::PixelFormat::L8
+                )
+        })
+    {
+        return false;
+    }
+    decoder.set_max_decoding_buffer_size(1920 * 1920 * 3);
+    decoder.decode().is_ok()
+        && input.position() == bytes.len() as u64
+        && bytes.ends_with(&[0xff, 0xd9])
+}
+
 fn jpeg(bytes: &[u8]) -> Result<Option<AgentImage>, AgentImageError> {
     let mut decoder = jpeg_decoder::Decoder::new(Cursor::new(bytes));
     decoder.read_info().map_err(failed)?;
@@ -525,6 +552,18 @@ mod tests {
         let at = ((y * width + x) * 3) as usize;
         let p = &pixels[at..at + 3];
         p[0] > 150 && p[2] < 100
+    }
+
+    #[test]
+    fn live_stills_need_an_exact_complete_bounded_jpeg() {
+        let mut bytes = jpeg_of(40, 30, 1, None);
+        assert!(valid_still(&bytes, 40, 30));
+        assert!(!valid_still(&bytes, 30, 40));
+        assert!(!valid_still(&bytes[..bytes.len() - 2], 40, 30));
+        bytes.extend_from_slice(&[0xff, 0xd9]);
+        assert!(!valid_still(&bytes, 40, 30));
+        assert!(!valid_still(&png_of(40, 30, 1), 40, 30));
+        assert!(!valid_still(&jpeg_of(1921, 3, 1, None), 1921, 3));
     }
 
     #[test]

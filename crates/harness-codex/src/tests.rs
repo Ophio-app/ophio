@@ -4,9 +4,11 @@ use super::*;
 mod boundary;
 mod computer;
 mod containment;
+mod feedback;
 mod fork;
 mod helpers;
 mod launch;
+mod media;
 mod sandbox;
 mod steer;
 use protocol::{
@@ -41,8 +43,10 @@ fn fixture() -> (tempfile::TempDir, CodexAdapter, RunSpec) {
         task_id: TaskId::new(),
         cwd: dir.path().to_owned(),
         prompt: PromptInput {
+            feedback: None,
             text: "start".into(),
             images: vec![],
+            media: vec![],
         },
         model: Some("requested-model".into()),
         effort: Some("high".into()),
@@ -70,6 +74,7 @@ fn fixture() -> (tempfile::TempDir, CodexAdapter, RunSpec) {
             github: false,
             checks: false,
             check_names: vec![],
+            added: None,
             checklist_answers: false,
             read_only: false,
             chat: false,
@@ -149,8 +154,8 @@ async fn replay_approvals_exact_bytes_steering_resume_and_usage() {
     assert_eq!(
         steps,
         [
-            ("commandExecution".to_owned(), "Command".to_owned()),
-            ("fileChange".to_owned(), "File change".to_owned()),
+            ("commandExecution".to_owned(), "Run a command".to_owned()),
+            ("fileChange".to_owned(), "Edit agent.sh".to_owned()),
         ]
     );
     // The approval names the file its change was announced for.
@@ -195,8 +200,10 @@ async fn replay_approvals_exact_bytes_steering_resume_and_usage() {
             .send_message(
                 MessageRef(protocol::CommandId::new()),
                 PromptInput {
+                    feedback: None,
                     text: "finish".into(),
-                    images: vec![]
+                    images: vec![],
+                    media: vec![],
                 },
                 MessageDelivery::Steer
             )
@@ -258,8 +265,10 @@ async fn interrupt_and_send_waits_for_interrupt_completion() {
             .send_message(
                 MessageRef(protocol::CommandId::new()),
                 PromptInput {
+                    feedback: None,
                     text: "later".into(),
-                    images: vec![]
+                    images: vec![],
+                    media: vec![],
                 },
                 MessageDelivery::InterruptAndSend
             )
@@ -310,8 +319,10 @@ async fn interrupt_and_send_confirms_its_reference_before_the_older_queued_turn(
                 .send_message(
                     message_ref,
                     PromptInput {
+                        feedback: None,
                         text: text.into(),
-                        images: vec![]
+                        images: vec![],
+                        media: vec![],
                     },
                     delivery
                 )
@@ -385,8 +396,10 @@ async fn cancelled_steer_waiter_still_emits_its_correlated_native_confirmation()
             .send_message(
                 a,
                 PromptInput {
+                    feedback: None,
                     text: "later".into(),
-                    images: vec![]
+                    images: vec![],
+                    media: vec![],
                 },
                 MessageDelivery::NextTurn
             )
@@ -400,8 +413,10 @@ async fn cancelled_steer_waiter_still_emits_its_correlated_native_confirmation()
             .send_message(
                 b,
                 PromptInput {
+                    feedback: None,
                     text: "steer".into(),
                     images: vec![],
+                    media: vec![],
                 },
                 MessageDelivery::Steer,
             )
@@ -476,11 +491,13 @@ async fn images_are_encoded_without_mutable_path_race() {
     std::fs::write(dir.path().join("image.png"), [1, 2, 3]).unwrap();
     let input = prepare(
         &PromptInput {
+            feedback: None,
             text: "look".into(),
             images: vec![ImageInput {
                 path: "image.png".into(),
                 media_type: "image/png".into(),
             }],
+            media: vec![],
         },
         &spec.cwd,
     )
@@ -671,8 +688,10 @@ async fn a_read_only_task_still_asks_its_questions() {
         .send_message(
             MessageRef(protocol::CommandId::new()),
             PromptInput {
+                feedback: None,
                 text: "finish".into(),
                 images: vec![],
+                media: vec![],
             },
             MessageDelivery::Steer,
         )
@@ -764,8 +783,10 @@ async fn modes_keep_read_only_sandbox_and_user_approvals_on_start_resume_and_fol
                 .send_message(
                     MessageRef(protocol::CommandId::new()),
                     PromptInput {
+                        feedback: None,
                         text: "later".into(),
                         images: vec![],
+                        media: vec![],
                     },
                     MessageDelivery::InterruptAndSend,
                 )
@@ -1005,8 +1026,10 @@ async fn missing_native_instruction_field_frames_every_input_including_resume_an
                 .send_message(
                     MessageRef(protocol::CommandId::new()),
                     PromptInput {
+                        feedback: None,
                         text: "follow-up".into(),
                         images: vec![],
+                        media: vec![],
                     },
                     MessageDelivery::Steer,
                 )
@@ -1188,8 +1211,10 @@ async fn withdraw_held_message_but_never_recall_a_native_write() {
         run.control.send_message(
             reference,
             PromptInput {
+                feedback: None,
                 text: text.into(),
                 images: vec![],
+                media: vec![],
             },
             delivery,
         )
@@ -1246,8 +1271,10 @@ async fn held_follow_ups(run: &RunStarted) -> Vec<MessageRef> {
                 .send_message(
                     message_ref,
                     PromptInput {
+                        feedback: None,
                         text: text.into(),
-                        images: vec![]
+                        images: vec![],
+                        media: vec![],
                     },
                     MessageDelivery::NextTurn
                 )
@@ -1290,8 +1317,10 @@ async fn stop_withdraws_every_held_follow_up() {
             .send_message(
                 MessageRef(protocol::CommandId::new()),
                 PromptInput {
+                    feedback: None,
                     text: "sent after stop".into(),
-                    images: vec![]
+                    images: vec![],
+                    media: vec![],
                 },
                 MessageDelivery::NextTurn
             )
@@ -1329,8 +1358,10 @@ async fn images_too_large_for_one_message_are_refused_without_ending_the_run() {
         .send_message(
             message_ref,
             PromptInput {
+                feedback: None,
                 text: "look at these".into(),
                 images,
+                media: vec![],
             },
             MessageDelivery::Steer,
         )
@@ -1430,6 +1461,44 @@ async fn an_error_during_a_turn_is_reported_in_plain_words() {
         ]
     );
     run.control.shutdown().await.unwrap();
+}
+
+#[tokio::test]
+async fn native_plan_updates_are_bounded_snapshots_of_the_current_thread_and_turn() {
+    use protocol::model::ProgressState::{Done, Pending, Working};
+
+    let (_dir, adapter, mut spec) = fixture();
+    spec.prompt.text = "progress".into();
+    let mut run = adapter.start_run(spec).await.unwrap();
+    let mut plans = Vec::new();
+    loop {
+        match event(&mut run.events).await {
+            HarnessEvent::PlanUpdated { steps } => plans.push(steps),
+            HarnessEvent::Exited { exit, .. } => {
+                assert_eq!(exit, RunExit::Completed);
+                break;
+            }
+            HarnessEvent::Warning { text } => panic!("unexpected warning: {text}"),
+            _ => {}
+        }
+    }
+    let [first, revised, dropped] = plans.as_slice() else {
+        panic!("expected only the three valid updates: {plans:?}");
+    };
+    assert!(dropped.is_empty());
+    assert_eq!(first.len(), 20);
+    assert_eq!(
+        (first[0].text.as_str(), first[0].state),
+        ("Read the file", Done)
+    );
+    assert_eq!(
+        (first[1].text.as_str(), first[1].state),
+        ("Fix the typo", Working)
+    );
+    assert_eq!(first[2].state, Pending);
+    assert_eq!(first[2].text, "é".repeat(160));
+    assert_eq!(first[19].text, "16");
+    assert_eq!(revised, &first[..1]);
 }
 
 #[tokio::test]
@@ -2031,7 +2100,7 @@ fn disabled_skills_use_one_toml_override_and_filter_claude() {
         name: "other".into(),
         harness: Some(HarnessKind::ClaudeCode),
     });
-    let args = arguments(&spec, None, false, None, &[]).unwrap();
+    let args = arguments(&spec, None, false, None, &[], false).unwrap();
     assert!(args.windows(2).any(|pair| pair[0] == "-c"
         && pair[1]
             == format!(
@@ -2058,7 +2127,7 @@ fn disabled_project_docs_restore_kept_chain_and_override_fallback() {
     std::fs::write(nested.join("AGENTS.md"), "nested instructions").unwrap();
     spec.cwd = nested.clone();
     spec.disabled.files.push(root.join("AGENTS.md"));
-    let args = arguments(&spec, None, false, None, &[]).unwrap();
+    let args = arguments(&spec, None, false, None, &[], false).unwrap();
     assert!(
         args.windows(2)
             .any(|pair| pair == ["-c", "project_doc_max_bytes=0"])
@@ -2086,13 +2155,13 @@ fn disabled_project_docs_restore_kept_chain_and_override_fallback() {
             .contains("nested instructions")
     );
     assert!(
-        arguments(&spec, None, false, None, &[])
+        arguments(&spec, None, false, None, &[], false)
             .unwrap()
             .contains(&"project_doc_max_bytes=0".into())
     );
     spec.disabled.files = vec![nested.join("below/AGENTS.md")];
     assert!(
-        !arguments(&spec, None, false, None, &[])
+        !arguments(&spec, None, false, None, &[], false)
             .unwrap()
             .contains(&"project_doc_max_bytes=0".into())
     );
@@ -2110,7 +2179,7 @@ fn a_read_only_turn_answering_on_the_checklist_gets_the_disabled_block() {
         name: "hidden".into(),
         harness: None,
     });
-    let args = arguments(&spec, Some("computer"), false, None, &[]).unwrap();
+    let args = arguments(&spec, Some("computer"), false, None, &[], false).unwrap();
     assert!(args.iter().any(|value| value
         == &format!(
             "skills.config=[{{path={},enabled=false}}]",
@@ -2223,6 +2292,41 @@ fn project_checks_tools_follow_bridge_and_mode_permissions() {
     }
     spec.bridge = None;
     assert!(bridge_server(&spec).unwrap().is_none());
+}
+
+/// The companion's own tool is allowed and explained together, or not at all.
+#[test]
+fn an_added_tool_is_allowed_and_explained_only_in_a_run_that_takes_it() {
+    let (_dir, _adapter, mut spec) = fixture();
+    let told = |spec: &RunSpec| task_instructions(spec).unwrap().unwrap_or_default();
+    let listed = |spec: &RunSpec| bridge_server(spec).unwrap().unwrap().1;
+    assert!(!listed(&spec).contains("fixture_tool"));
+    spec.bridge.as_mut().unwrap().added = Some(ports::harness::AddedGuide {
+        name: "fixture_tool".into(),
+        instruction: "Call it when it helps.".into(),
+    });
+    for (mode, read_only, special, takes) in [
+        (TaskMode::Work, false, "ordinary", true),
+        (TaskMode::Ask, true, "ordinary", true),
+        (TaskMode::Work, false, "computer", false),
+        (TaskMode::Ask, true, "checklist", false),
+    ] {
+        spec.mode = mode;
+        let bridge = spec.bridge.as_mut().unwrap();
+        bridge.read_only = read_only;
+        bridge.computer_use = special == "computer";
+        bridge.checklist_answers = special == "checklist";
+        assert_eq!(
+            listed(&spec).contains("\"fixture_tool\""),
+            takes,
+            "{mode:?} {special}"
+        );
+        assert_eq!(
+            told(&spec).contains("Call it when it helps."),
+            takes,
+            "{mode:?} {special}"
+        );
+    }
 }
 
 #[test]

@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { showFull } from "../../dev/sim/showFull";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, useHost, type App } from "../../app/context";
@@ -15,7 +16,7 @@ import NextUp from "./NextUp";
 import Receipt from "./Receipt";
 import Work from "./Work";
 import { TaskRow } from "./shared";
-import { queueItemState } from "./useQueue";
+import { queueItemState, queueState } from "./useQueue";
 
 let app: App;
 beforeEach(async () => {
@@ -32,7 +33,7 @@ const tick = async (ms = 250) => { await act(async () => { await vi.advanceTimer
 function view(child: React.ReactNode, route: Route) {
   return render(<AppProvider app={app}><RouteProvider value={{ tab: "work", depth: app.ui.get().stacks.work.indexOf(route), active: true, route }}>{child}</RouteProvider></AppProvider>);
 }
-const states = () => [...document.querySelectorAll(".work-queue li")].map(li => [li.querySelector("h2")?.textContent, li.querySelector(".work-queue-state")?.textContent, li.querySelector(".btn--primary")?.textContent]);
+const states = () => [...document.querySelectorAll(".work-queue li")].map(li => [li.querySelector("h2")?.textContent, li.querySelector(".work-queue-state")?.textContent, li.querySelector(".work-queue-actions .btn")?.textContent]);
 
 it("calls only the front item ready and says how many tasks are ahead of the rest", () => {
   const base = simQueue(Date.now()).items[0]!;
@@ -45,30 +46,49 @@ it("calls only the front item ready and says how many tasks are ahead of the res
   expect(queueItemState(byItself, 1)).toBe("After 1 earlier task");
   expect(queueItemState(askFirst, 3)).toBe("After 3 earlier tasks");
   expect(queueItemState(byItself, 2)).toBe("After 2 earlier tasks");
-  for (const index of [0, 2]) expect(queueItemState(item("ask_before_start", { state: "blocked", reason: "Waiting for an earlier task" }), index)).toBe("Blocked — Waiting for an earlier task");
+  // What the computer calls a prerequisite is said as what happens next.
+  const held = (reason: string) => item("ask_before_start", { state: "blocked", reason });
+  for (const index of [0, 2]) expect(queueItemState(held("Waiting for a prerequisite"), index)).toBe("Starts after the task it waits for");
+  expect(queueItemState(held("Waiting for a prerequisite"), 0, null, "Tidy up")).toBe("Starts after “Tidy up”");
+  expect(queueItemState(held("A prerequisite did not succeed"), 0, null, "Tidy up")).toBe("Can’t start: “Tidy up” didn’t succeed");
+  expect(queueItemState(held("A prerequisite requires reconciliation"), 0, null, "Tidy up")).toBe("Can’t start yet: check how “Tidy up” ended");
+  expect(queueItemState(held("A prerequisite was removed"), 0)).toBe("Can’t start: the task it waited for was removed");
+  expect(queueItemState(held("Something newer"), 0)).toBe("Something newer");
+  // Only one that something went wrong for reads as blocked on Tasks.
+  const queue = simQueue(Date.now());
+  expect(queueState({ ...queue, paused: false }, [held("Waiting for a prerequisite")])).toBe("Waiting");
+  expect(queueState({ ...queue, paused: false }, [held("A prerequisite did not succeed")])).toBe("Blocked");
 });
 
 it("Next up offers Review and start only on the item that can start next", async () => {
   const host = window.__sim!.host;
   // No writer holds the project, so only the queue decides what starts.
   host.queue = { ...host.queue, writer: null };
+  host.projects = host.projects.map(p => ({ ...p, active_writer: null }));
+  for (const project of host.projects) host.emit({ type: "project_upserted", project });
   host.emit({ type: "queue_changed", queue: host.queue });
   app.ui.selectTask(ids.pTide, null);
   view(<NextUp route={{ screen: "next_up" }} />, { screen: "next_up" });
   await tick(600);
+  // One that only waits its turn isn't blocked, and names what it waits for once.
+  expect(document.querySelector('[data-status="blocked"]')).toBeNull();
+  expect(screen.getAllByText(/Starts after “Polish empty states”/)).toHaveLength(1);
+  expect(screen.queryByText(/^After: Polish/)).toBeNull();
   // The front starts by itself; two ask-first items wait behind it.
   expect(states()).toEqual([
     ["Polish empty states", "Waiting", "Review and start"],
-    ["Document the new empty states", "Blocked — Waiting for an earlier task", "Review"],
+    ["Document the new empty states", "Waiting Starts after “Polish empty states”", "Review"],
     ["Review keyboard navigation", "After 2 earlier tasks", "Review"],
     ["Update README install steps for the new CLI", "After 3 earlier tasks", "Review"],
   ]);
+  // Only what starts something now is lit.
+  expect([...document.querySelectorAll(".work-queue .btn--primary")].map((b) => b.textContent)).toEqual(["Review and start"]);
   void app.session.command({ command: "queue_move", item_id: workIds.qReady, position: 1 }, { label: "Move", expectedRevision: host.queue.revision });
   await tick(600);
   expect(states()).toEqual([
     ["Review keyboard navigation", "Ready — needs your go-ahead", "Review and start"],
     ["Polish empty states", "After 1 earlier task", "Review"],
-    ["Document the new empty states", "Blocked — Waiting for an earlier task", "Review"],
+    ["Document the new empty states", "Waiting Starts after “Polish empty states”", "Review"],
     ["Update README install steps for the new CLI", "After 3 earlier tasks", "Review"],
   ]);
 });
@@ -115,8 +135,11 @@ it("the Stop receipt counts the held messages Stop withdrew and lists them as yo
   app.ui.push(route, "work");
   view(<Receipt route={route} />, route);
   await tick(900);
-  const outcomes = within(screen.getByRole("list", { name: "Stop outcomes" })).getAllByRole("listitem").map(li => li.textContent);
-  expect(outcomes).toContain("Held messages withdrawn · 2 · Confirmed");
+  const outcomes = within(screen.getByRole("list", { name: "Stop outcomes" }));
+  const withdrawn = outcomes.getByText("Held messages withdrawn · 2").closest("li")!;
+  expect(withdrawn.querySelector('[data-status="done"] .visually-hidden')?.textContent).toBe("Confirmed");
+  expect(screen.getAllByText("Withdrawn by Stop · not sent")).toHaveLength(2);
+  showFull();
   expect(screen.getByRole("heading", { name: "Your messages in this run" })).toBeTruthy();
   expect(screen.queryByText("Annotated requests")).toBeNull();
   expect(screen.getAllByText("Withdrawn by Stop · not sent")).toHaveLength(2);
@@ -128,9 +151,9 @@ function row(scope: ParentNode, title: string) {
   if (!found) throw new Error(`No row for ${title}`);
   const work = found.querySelector(".work-row-state");
   return {
-    state: work ? work.textContent?.split(" · ")[0] : [...found.querySelectorAll(".pill")].map(p => p.textContent).join(" · "),
+    state: work ? work.querySelector(".status-mark")?.getAttribute("title") : [...found.querySelectorAll(".pill")].map(p => p.textContent).join(" · "),
     line: (work ? found.querySelector(".work-row-line") : found.querySelector(".row__subtitle"))?.textContent,
-    asks: !!found.querySelector(".row__icon [class*=message-circle-question]"),
+    asks: !!work?.querySelector('[data-status="attention"]'),
   };
 }
 function DashRow() {
@@ -157,7 +180,7 @@ it("a task waiting on the person says Needs you and why, not Working, on Tasks, 
   const waiting = "Agent paused on Screen 1 (DP-1) · Resume agent", approval = "Approval needed";
 
   const work = view(<DashRow />, { screen: "work" });
-  expect(row(document, dash)).toEqual({ state: "Needs you", line: waiting, asks: true });
+  expect(row(document, dash)).toEqual({ state: "1 needs attention", line: waiting, asks: true });
   work.unmount();
 
   app.ui.selectTask(ids.pTide, ids.tDash);
@@ -177,7 +200,11 @@ it("a task waiting on the person says Needs you and why, not Working, on Tasks, 
   expect(needs).toContain(waiting);
   expect(needs).toContain(flaky);
   expect(needs).toContain(approval);
-  expect(section("Running").textContent).toBe("Running2 tasks running here need you, so they’re under Needs you.Live agentsEvery agent working on this computer");
+  const running = section("Running").textContent!;
+  expect(running).not.toContain(dash);
+  expect(running).not.toContain(flaky);
+  // What checks back by itself goes on there, though nothing is working now.
+  expect(running).toContain("Watch the checkout checks");
 });
 
 it("moves tapped over a slow link show at once, keep the buttons usable, and reach the computer one after another", async () => {

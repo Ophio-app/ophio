@@ -165,10 +165,6 @@ samp {
   color: var(--ink-3);
 }
 
-.wrap-anywhere {
-  overflow-wrap: anywhere;
-}
-
 @media (prefers-reduced-motion: reduce) {
   *,
   *::before,

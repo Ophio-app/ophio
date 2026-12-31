@@ -9,14 +9,16 @@ import { AppProvider, type App } from "../../app/context";
 import { UiStore } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
+import { seeConversation } from "../../dev/sim/showFull";
 import { CommandError, HostSession } from "../../host/session";
 import { Toasts } from "../../design/Toast";
 import { RouteProvider } from "../../shell/Screen";
+import { resetPath } from "./pathState";
 import Talk from "./Talk";
 
 let app: App;
 beforeEach(async () => {
-  localStorage.clear(); vi.useFakeTimers();
+  localStorage.clear(); resetPath(); vi.useFakeTimers();
   window.history.replaceState(null, "", "/?cards=1");
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
@@ -44,8 +46,142 @@ const openChat = async (chat: string) => {
   render(<AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: 0, active: true, route: { screen: "talk" } }}>
     <Talk route={{ screen: "talk" }} /></RouteProvider><Toasts /></AppProvider>);
   await tick(600);
+  seeConversation();
 };
 const fromSet = () => Object.values(app.session.state.get().tasks).filter((t) => t.origin?.chat === ids.tSet);
+
+const loose = () => host().runs.find((r) => r.run_id === ids.rCards)!.outcome!.report!.new_work;
+const openLoose = async () => {
+  await openChat(ids.tCards);
+  return within(screen.getByRole("button", { name: /^3 suggested tasks/ }).closest<HTMLElement>(".work-cards")!);
+};
+
+it("offers a single ordered start on independent suggestions, without losing individual starts", async () => {
+  const card = await openLoose();
+  const command = vi.spyOn(app.session, "command");
+  expect(card.getByRole("button", { name: "Start all in order" })).toBeTruthy();
+  fireEvent.click(card.getByRole("button", { name: /^3 suggested tasks/ }));
+  expect(card.getAllByRole("listitem").map((row) => within(row).getByRole("heading").textContent)).toEqual(loose().map((w) => w.title));
+  expect(card.getAllByRole("button", { name: "Start" })).toHaveLength(3);
+  const start = card.getByRole("button", { name: "Start all in order" });
+  act(() => { fireEvent.click(start); fireEvent.click(start); });
+  await tick(3000);
+  const sent = command.mock.calls.map(([body]) => body).filter((b) => b.command === "create_task");
+  expect(sent.map((c) => c.origin?.after)).toEqual([undefined, 0, 1]);
+  expect(sent.map((c) => c.placement)).toEqual(Array(3).fill({ mode: "queue", position: null, authorization: "auto_start" }));
+  expect(sent.map((c) => c.mode)).toEqual(["ask", "work", "work"]);
+  expect(sent[2]?.github).toMatchObject({ type: "issue", number: 219 });
+  const { tasks, queues } = app.session.state.get();
+  const made = Object.values(tasks).filter((t) => t.origin?.chat === ids.tCards).sort((a, b) => a.origin!.index - b.origin!.index);
+  expect(made.map((t) => t.title)).toEqual(loose().map((w) => w.title));
+  const items = made.map((t) => queues[ids.pTide]!.items.find((i) => i.task_id === t.task_id)!);
+  expect(items.map((i) => i.depends_on)).toEqual([[], [items[0]!.item_id], [items[1]!.item_id]]);
+  expect(card.queryByRole("button", { name: /in order/ })).toBeNull();
+});
+
+it("orders only the tasks, using their original positions on either side of a separate Run all card", async () => {
+  loose().splice(1, 0, { title: "Fix every open issue", mode: "work", brief: "Fix open issues.", all_issues: true });
+  const card = await openLoose();
+  const command = vi.spyOn(app.session, "command");
+  fireEvent.click(card.getByRole("button", { name: "Start all in order" })); await tick(3000);
+  const sent = command.mock.calls.map(([body]) => body).filter((b) => b.command === "create_task");
+  expect(sent.map((c) => [c.origin!.index, c.origin!.after])).toEqual([[0, undefined], [2, 0], [3, 2]]);
+  expect(command.mock.calls.some(([b]) => b.command === "github" && b.action.action === "run_issues")).toBe(false);
+  expect(screen.getByRole("region", { name: "Fix every open issue" })).toBeTruthy();
+});
+
+it("reveals extra access before it offers a combined start", async () => {
+  loose()[0]!.needs!.local_network = true;
+  const card = await openLoose();
+  expect(card.queryByRole("button", { name: "Start all in order" })).toBeNull();
+  fireEvent.click(card.getByRole("button", { name: "Review order and access" }));
+  expect(card.getByText(/reaches your own network/)).toBeTruthy();
+  expect(card.getByRole("button", { name: "Start all in order" })).toBeTruthy();
+});
+
+it("does not offer to continue in order after two separate starts", async () => {
+  const card = await openLoose();
+  fireEvent.click(card.getByRole("button", { name: /^3 suggested tasks/ }));
+  fireEvent.click(card.getAllByRole("button", { name: "Start" })[0]!); await tick(1000);
+  expect(card.getByRole("button", { name: "Start the rest in order" })).toBeTruthy();
+  fireEvent.click(card.getAllByRole("button", { name: "Start" })[0]!); await tick(1000);
+  expect(card.queryByRole("button", { name: "Start the rest in order" })).toBeNull();
+  expect(card.getAllByRole("button", { name: "Start" })).toHaveLength(1);
+});
+
+it("retries just the unsent suffix, preserving the link to the first accepted task", async () => {
+  const card = await openLoose();
+  const send = app.session.command.bind(app.session);
+  let fail = true;
+  const command = vi.spyOn(app.session, "command").mockImplementation((body, opts) => {
+    if (fail && body.command === "create_task" && body.origin?.index === 1) {
+      fail = false;
+      return Promise.reject(new CommandError({ code: "conflict", message: "Try again." }, null));
+    }
+    return send(body, opts);
+  });
+  fireEvent.click(card.getByRole("button", { name: "Start all in order" })); await tick(1500);
+  fireEvent.click(card.getByRole("button", { name: "Start the rest in order" })); await tick(2000);
+  const sent = command.mock.calls.map(([body]) => body).filter((b) => b.command === "create_task");
+  expect(sent.map((c) => [c.origin!.index, c.origin!.after])).toEqual([[0, undefined], [1, 0], [1, 0], [2, 1]]);
+});
+
+it("starts suggestions in order into a paused Next up with their go-ahead, and says they start once it's resumed", async () => {
+  host().talk.put({ ...host().queue, paused: true, revision: 4 });
+  const card = await openLoose();
+  const command = vi.spyOn(app.session, "command");
+  // Before the tap it says what will happen, with the way out beside it.
+  const why = () => [...document.querySelectorAll(".work-cards__paused")].map((p) => p.textContent);
+  expect(why()).toEqual(["Next up is paused. What you start here waits until you resume it.Resume Next up"]);
+  expect(card.queryByRole("button", { name: "Queue all in order" })).toBeNull();
+  fireEvent.click(card.getByRole("button", { name: "Start all in order" })); await tick(2500);
+  const sent = command.mock.calls.map(([body]) => body).filter((b) => b.command === "create_task");
+  expect(sent.map((c) => c.placement)).toEqual(Array(3).fill({ mode: "queue", position: null, authorization: "auto_start" }));
+  // One Start is for these, not for everything else held there.
+  expect(host().queue.paused).toBe(true);
+  expect(why()).toEqual(["Next up is paused. These tasks start once you resume it.Resume Next up"]);
+  const mine = new Set(Object.values(app.session.state.get().tasks).filter((t) => t.origin?.chat === ids.tCards).map((t) => t.task_id));
+  expect(mine.size).toBe(3);
+
+  fireEvent.click(card.getByRole("button", { name: "Resume Next up" })); await tick(1500);
+  expect(host().queue.paused).toBe(false);
+  expect(why()).toEqual([]);
+  // Resuming asks for nothing again.
+  expect(host().queue.items.filter((i) => mine.has(i.task_id)).map((i) => i.authorization)).toEqual(Array(3).fill("auto_start"));
+});
+
+it("on an older computer, adds suggestions to a paused Next up to ask first, and says so", async () => {
+  act(() => app.session.state.set((s) => ({ ...s, capabilities: { ...s.capabilities!, features: s.capabilities!.features.filter((f) => f !== "chat_start_waits_v1") } })));
+  host().talk.put({ ...host().queue, paused: true, revision: 4 });
+  const card = await openLoose();
+  const command = vi.spyOn(app.session, "command");
+  expect(card.getByText(/Next up is paused/)).toBeTruthy();
+  expect(document.querySelector(".work-cards__paused")).toBeNull();
+  fireEvent.click(card.getByRole("button", { name: "Queue all in order" })); await tick(2500);
+  const sent = command.mock.calls.map(([body]) => body).filter((b) => b.command === "create_task");
+  expect(sent.map((c) => c.placement)).toEqual(Array(3).fill({ mode: "queue", position: null, authorization: "ask_before_start" }));
+  expect(host().queue.paused).toBe(true);
+});
+
+it("won't bulk-start through a required review or on a computer that can't enforce the order", async () => {
+  const second = loose()[1]!;
+  second.refused = "Needs a correction.";
+  const card = await openLoose();
+  expect(card.queryByRole("button", { name: "Start all in order" })).toBeNull();
+  act(() => {
+    delete second.refused;
+    const run = host().runs.find((r) => r.run_id === ids.rCards)!;
+    host().emit({ type: "run_upserted", run: { ...run } });
+    app.session.state.set((s) => ({ ...s, capabilities: { ...s.capabilities!, features: s.capabilities!.features.filter((f) => f !== "chat_start_in_order_v1") } }));
+  });
+  await tick();
+  expect(card.queryByRole("button", { name: "Start all in order" })).toBeNull();
+  fireEvent.click(card.getByRole("button", { name: /^3 suggested tasks/ }));
+  const command = vi.spyOn(app.session, "command");
+  fireEvent.click(card.getAllByRole("button", { name: "Start" })[1]!); await tick(1000);
+  const sent = command.mock.calls.map(([body]) => body).filter((b) => b.command === "create_task");
+  expect(sent.map((c) => c.origin)).toEqual([{ chat: ids.tCards, run: ids.rCards, index: 1 }]);
+});
 
 it("starts a set in its order from Start all, each waiting in Next up for the one before", async () => {
   await openChat(ids.tSet);
@@ -133,7 +269,7 @@ it("says once for a set what its steps share, and keeps each step to its title",
   fireEvent.click(within(set).getByRole("button", { name: /^4 tasks, in order/ }));
   await tick();
   const line = set.querySelector(".work-cards__line")!;
-  expect(line.textContent).toMatch(/^Change · .+ · each starts after the one before$/);
+  expect(line.textContent).toMatch(/^Makes the change on .+ Each starts after the one before\.$/);
   // The agent is said once, on the set's own chip; the steps say only their titles.
   expect(within(set).getAllByRole("button", { name: /^Agent for these tasks:/ })).toHaveLength(1);
   expect(within(set).queryByRole("button", { name: /^Agent for this task:/ })).toBeNull();
@@ -165,9 +301,9 @@ it("stops a set at a step that didn't succeed and lets the person start a later 
   // The step that failed shows as it stands; each after it has a Start of its own.
   const steps = within(set).getAllByRole("listitem");
   expect(within(steps[0]!).getByRole("button", { name: /Add the new settings store/ }).textContent).toContain("Failed");
-  // The set says why once, and what they share; each step is its title and its Start.
-  expect(set.querySelector(".work-cards__line")!.textContent).toMatch(/^Change · own branch and pull request · [^·]+$/);
-  expect(steps[1]!.textContent).toBe("Copy existing settings acrossStart");
+  // The set says why once, and what they share; each step is its title, what it will do and its Start.
+  expect(set.querySelector(".work-cards__line")!.textContent).toMatch(/^Makes the change on its own branch and opens a pull request\. [^.]+\.$/);
+  expect(steps[1]!.textContent).toBe("Copy existing settings acrossWhat it will do Start");
   expect(within(set).queryByRole("button", { name: /^Agent for this task:/ })).toBeNull();
   const act2 = vi.spyOn(app.session, "command");
   fireEvent.click(within(steps[2]!).getByRole("button", { name: "Start" }));

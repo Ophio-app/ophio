@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { showFull } from "./showFull";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../../app/context";
@@ -27,6 +28,7 @@ function receipt() {
 }
 it("an observed in-process helper end has no Needs you item", async () => {
   window.__sim!.host.children.endedHelper("in_process"); await tick(); receipt();
+  showFull();
   expect(app.session.state.get().tasks[workIds.receipt]!.attention_count).toBe(0);
   expect(screen.getByText(/Summarize the README · Ended with the agent process · Observed on the computer/)).toBeTruthy();
   expect(screen.queryByRole("button", { name: "Helpers checked" })).toBeNull();
@@ -53,10 +55,10 @@ it("offers to ask the task's agent about its unknown helpers, and follows the an
   const scroll = vi.fn();
   Element.prototype.scrollIntoView = scroll;
   receipt(); await tick();
-  expect(screen.getByText(/The run ended before the computer heard how this helper finished\./)).toBeTruthy();
+  expect(screen.getByText(/The work ended before the computer heard how this helper finished\./)).toBeTruthy();
   expect(screen.queryByText(/Check the helper details and output/)).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "See the helpers" }));
-  expect(scroll.mock.contexts.at(-1)).toBe(screen.getByRole("heading", { name: "Still running / unknown" }));
+  expect(scroll.mock.contexts.at(-1)).toBe(screen.getByRole("heading", { name: "May not be finished" }));
   fireEvent.click(screen.getByRole("button", { name: "Summarize what happened" })); await tick(600);
   expect(command.mock.calls.map(([c]) => c).find((c) => c.command === "resume_task")).toMatchObject({ task_id: workIds.receipt, read_only: true });
   const ui = app.ui.get();

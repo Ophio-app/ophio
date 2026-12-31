@@ -75,7 +75,7 @@ impl CompanionHub {
         agent: bool,
     ) -> Result<QueryData, ProtocolError> {
         let caller = self.authorize(caller, |g| domain::grants::query(g, &query))?;
-        match query {
+        let mut data = match query {
             query @ (Query::ChecksList { .. } | Query::ChecksHistory { .. } | Query::TaskChecks { .. } | Query::CheckJob { .. }) => self.checks_query(query),
             Query::ContributionDelivery { packet_json, handoff_url } => Ok(QueryData::ContributionDelivery { handoff_json: self.contribution_delivery(&caller, &packet_json, &handoff_url).await? }),
             Query::ContributionCapabilities => Ok(QueryData::ContributionCapabilities { capabilities: self.contribution_capabilities() }),
@@ -88,11 +88,27 @@ impl CompanionHub {
                 let mut snapshot = crate::history::always(r, g)?;
                 if matches!(current.principal, Principal::Channel { .. }) {
                     crate::history::fill_whole(r, g, &mut snapshot)?;
-                    snapshot.attention.retain(|item| !crate::report_inbox::is_inbox(item) && !item.schedule_digest);
+                    snapshot.attention.retain(|item| !crate::report_inbox::is_inbox(item) && !crate::github_billing::notice(item) && !item.schedule_digest);
                 } else {
                     crate::history::fill(r, g, &mut snapshot, reads_withheld == Some(true), account_items, schedule_digest && !agent, Self::sees_cleanup(&current, agent))?;
                 }
                 Ok(QueryData::Snapshot(Box::new(snapshot)))
+            }),
+            Query::Resume { boot_epoch, seq, account_items, schedule_digest } => self.read(|r| {
+                let current = Self::current_caller(r, &caller)?;
+                let g = &current.grants;
+                let mut snapshot = crate::history::always(r, g)?;
+                snapshot.library_roots.iter_mut().for_each(crate::history::limited);
+                crate::history::fill(r, g, &mut snapshot, true, account_items, schedule_digest && !agent, Self::sees_cleanup(&current, agent))?;
+                if agent || matches!(current.principal, Principal::Channel { .. }) {
+                    snapshot.attention.retain(|item| !crate::github_billing::notice(item));
+                }
+                // Another start's positions, and what an agent may see, aren't kept.
+                if agent || boot_epoch != self.inner.epoch {
+                    return Ok(QueryData::Resume(Box::new(crate::catch_up::whole(snapshot))));
+                }
+                let changes = self.inner.changes.lock().map_err(internal)?;
+                Ok(QueryData::Resume(Box::new(changes.resume(&current, seq, snapshot))))
             }),
             Query::TaskHistory { project_id, from, limit } => self.read(|r| {
                 let current = Self::current_caller(r, &caller)?;
@@ -107,25 +123,33 @@ impl CompanionHub {
                 crate::history::run(r, &caller.grants, run_id, Self::sees_cleanup(&current, agent))
             }),
             Query::Approval { approval_id } => self.read(|r| Ok(QueryData::Approval { approval: Box::new(r.require("approval", approval_id)?) })),
-            Query::CommandStatus { command_id } => self.read(|r| {
-                // Recheck grants under the same lock as the stored result. Like
-                // event replay, withhold the whole record, including its receipt.
-                let caller = Self::current_caller(r, &caller)?;
-                let c = r.command(command_id)?
-                    .filter(|c| c.principal == caller.principal || caller.grants.admin);
-                if c.as_ref().is_some_and(|c| !domain::grants::command(&caller.grants, &c.envelope.body)) {
-                    // An empty record means "never received" to recovery clients.
-                    // Denial must keep the original command id and unknown outcome.
-                    return Err(error(ErrorCode::PermissionDenied, "Access to this command's status is not permitted").into());
-                }
-                Ok(QueryData::CommandStatus {
-                    stage: c.as_ref().map(|c| c.stage),
-                    result: c.as_ref().and_then(|c| c.result.clone()).map(Box::new),
-                    error: c.as_ref().and_then(|c| c.error.clone()).map(Box::new),
-                    receipt: c.map(|c| c.receipt),
-                })
-            }),
-            Query::TaskTimeline { task_id,before_seq,limit } => self.read(|r| { let _: Task = r.require("task",task_id)?; let (items,has_more) = r.timeline(task_id,before_seq,limit.clamp(1,1000) as usize)?; Ok(timeline_page(items,has_more)) }),
+            Query::CommandStatus { command_id } => {
+                let answer = self.read(|r| {
+                    // Recheck grants under the same lock as the stored result. Like
+                    // event replay, withhold the whole record, including its receipt.
+                    let caller = Self::current_caller(r, &caller)?;
+                    let c = r.command(command_id)?
+                        .filter(|c| c.principal == caller.principal || caller.grants.admin);
+                    if c.as_ref().is_some_and(|c| !domain::grants::command(&caller.grants, &c.envelope.body)) {
+                        // An empty record means "never received" to recovery clients.
+                        // Denial must keep the original command id and unknown outcome.
+                        return Err(error(ErrorCode::PermissionDenied, "Access to this command's status is not permitted").into());
+                    }
+                    Ok(QueryData::CommandStatus {
+                        stage: c.as_ref().map(|c| c.stage),
+                        result: c.as_ref().and_then(|c| c.result.clone()).map(Box::new),
+                        error: c.as_ref().and_then(|c| c.error.clone()).map(Box::new),
+                        receipt: c.map(|c| c.receipt),
+                    })
+                })?;
+                // The phone gives up its own copy of what it sent for this.
+                self.all_kept()?;
+                Ok(answer)
+            }
+            Query::TaskTimeline { task_id, before_seq, limit } => self.read(|r| timeline_page(r, task_id, before_seq, limit, false)),
+            Query::TimelineBrief { task_id, before_seq, limit } => self.read(|r| timeline_page(r, task_id, before_seq, limit, true)),
+            Query::TimelineDetails { task_id, seqs } => self.read(|r| timeline_details(r, task_id, &seqs)),
+            Query::TimelineMessages { task_id, before_seq, limit } => self.read(|r| timeline_messages(r, task_id, before_seq, limit)),
             Query::ProjectStages { project_id, before_revision, limit } => self.read(|r| Ok(QueryData::ProjectStages { history: r.project_stages(project_id, before_revision, limit)? })),
             Query::OutsideConversations { project_id } => Ok(QueryData::OutsideConversations { view: self.outside_conversations(project_id).await? }),
             Query::OutsideConversation { harness, native_session, before } => Ok(QueryData::OutsideConversation { preview: Box::new(self.outside_preview(harness, &native_session, before).await?) }),
@@ -212,7 +236,21 @@ impl CompanionHub {
             Query::GithubItems { project_id, list, filter } => Ok(QueryData::GithubItems { items: self.github_items(project_id, list, filter.as_deref()).await? }),
             Query::GithubPr { project_id, number } => Ok(QueryData::GithubPr { pr: Box::new(self.github_pr(project_id, number).await?) }),
             Query::Artifact { artifact_id } => self.read(|r| { let artifact = crate::expiry::require_artifact(r, artifact_id)?; if !Self::sees_artifact(r, &caller, &artifact)? { return Err(error(ErrorCode::NotFound, "Record not found").into()); } Ok(QueryData::Artifact { artifact }) }),
+        }?;
+        if !crate::progress::visible(caller.principal, agent) {
+            let tasks = match &mut data {
+                QueryData::Snapshot(s) => &mut s.tasks,
+                QueryData::Resume(r) => &mut r.snapshot.tasks,
+                QueryData::TaskHistory { records, .. } | QueryData::Task { records } => {
+                    &mut records.tasks
+                }
+                _ => return Ok(data),
+            };
+            for task in tasks {
+                task.progress = None;
+            }
         }
+        Ok(data)
     }
     pub(crate) fn library(&self) -> Result<&Arc<dyn ports::LibraryFs>, ProtocolError> {
         self.inner
@@ -1341,6 +1379,92 @@ impl SpeechInput for SpeechWriter {
 /// agent output. It holds the newest items that fit this budget, always at
 /// least one, and reports the rest as more.
 const TIMELINE_PAGE_BYTES: usize = 768 * 1024;
+
+/// A task's newest items before `before_seq`; with `brief`, without the long
+/// output of its steps, which then doesn't count against the page either.
+fn timeline_page(
+    r: &store::Read<'_>,
+    task_id: TaskId,
+    before_seq: Option<u64>,
+    limit: u32,
+    brief: bool,
+) -> store::Result<QueryData> {
+    let _: Task = r.require("task", task_id)?;
+    let mut used = 0usize;
+    let limit = limit.clamp(1, 1000) as usize;
+    let (items, has_more) = r.timeline_while(task_id, before_seq, limit, |item| {
+        if brief {
+            fast_load::shorten(item);
+        }
+        let first = used == 0;
+        used = used
+            .saturating_add(crate::history::size(item))
+            .saturating_add(1);
+        first || used <= TIMELINE_PAGE_BYTES
+    })?;
+    Ok(if brief {
+        QueryData::TimelineBrief { items, has_more }
+    } else {
+        QueryData::TaskTimeline { items, has_more }
+    })
+}
+
+/// How many of a task's items one answer looks through for messages. The
+/// phone asks again from there; anything else waiting on the database gets
+/// its turn in between.
+const MESSAGES_SCAN: usize = 1000;
+
+/// What was said and shown in a task, newest before `before_seq`.
+fn timeline_messages(
+    r: &store::Read<'_>,
+    task_id: TaskId,
+    before_seq: Option<u64>,
+    limit: u32,
+) -> store::Result<QueryData> {
+    let _: Task = r.require("task", task_id)?;
+    let mut used = 0usize;
+    let limit = limit.clamp(1, 1000) as usize;
+    let (items, next) = r.timeline_messages(task_id, before_seq, limit, MESSAGES_SCAN, |item| {
+        let first = used == 0;
+        used = used
+            .saturating_add(crate::history::size(item))
+            .saturating_add(1);
+        first || used <= TIMELINE_PAGE_BYTES
+    })?;
+    Ok(QueryData::TimelineMessages { items, next })
+}
+
+/// The steps of a task named by `seqs`, whole, as many as fit one frame.
+fn timeline_details(
+    r: &store::Read<'_>,
+    task_id: TaskId,
+    seqs: &[u64],
+) -> store::Result<QueryData> {
+    if seqs.len() > fast_load::MAX_DETAILS {
+        return Err(error(
+            ErrorCode::LimitExceeded,
+            "Too many steps were asked for at once",
+        )
+        .into());
+    }
+    let _: Task = r.require("task", task_id)?;
+    let mut items = Vec::new();
+    let mut used = 0usize;
+    for &seq in seqs {
+        let (found, _) = r.timeline(task_id, Some(seq.saturating_add(1)), 1)?;
+        let Some(item) = found.into_iter().find(|item| item.seq == seq) else {
+            continue;
+        };
+        used = used
+            .saturating_add(crate::history::size(&item))
+            .saturating_add(1);
+        if !items.is_empty() && used > TIMELINE_PAGE_BYTES {
+            return Ok(QueryData::TimelineDetails { items, more: true });
+        }
+        items.push(item);
+    }
+    Ok(QueryData::TimelineDetails { items, more: false })
+}
 /// The file a save conflict carries, whole in its encoding, that one control
 /// frame can carry once wrapped in the save's progress event.
 const CONFLICT_BYTES: usize = 768 * 1024;
@@ -1357,19 +1481,6 @@ fn conflict_fitted(outcome: protocol::library::SaveOutcome) -> protocol::library
         }
         outcome => outcome,
     }
-}
-fn timeline_page(mut items: Vec<TimelineItem>, has_more: bool) -> QueryData {
-    let (mut kept, mut size) = (0, 0usize);
-    for item in items.iter().rev() {
-        size = size.saturating_add(serde_json::to_vec(item).map_or(usize::MAX, |v| v.len() + 1));
-        if kept > 0 && size > TIMELINE_PAGE_BYTES {
-            break;
-        }
-        kept += 1;
-    }
-    let has_more = has_more || items.len() > kept;
-    items.drain(..items.len() - kept);
-    QueryData::TaskTimeline { items, has_more }
 }
 pub(crate) fn library_error(e: ports::LibraryError) -> ProtocolError {
     if matches!(e, ports::LibraryError::UnsupportedVolume) {

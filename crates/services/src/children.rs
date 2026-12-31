@@ -298,7 +298,7 @@ impl CompanionHub {
         {
             return Err(error(
                 ErrorCode::Conflict,
-                "There are no unchecked helper unknowns in this ended run",
+                "Nothing is left to confirm about this run's helpers",
             )
             .into());
         }
@@ -317,6 +317,8 @@ impl CompanionHub {
         task.revision += 1;
         task.updated_at = now;
         task.attention_count = crate::runs::blocking_attention_count(&tx.read(), task.task_id)?;
+        // What waits in Next up for these to end keeps its go-ahead.
+        crate::runs::carry_permits(tx, &task, task.revision - 1)?;
         tx.put("task", task.task_id, &task)?;
         tx.emit(Event::TaskUpserted { task })?;
         tx.put("run", run_id, &run)?;
@@ -352,6 +354,9 @@ impl CompanionHub {
         }))?;
         task.revision += 1;
         task.updated_at = self.inner.clock.now();
+        // The person may stop this so that the message they already sent,
+        // which waits for it in Next up, can go. That go-ahead still stands.
+        crate::runs::carry_permits(tx, &task, task.revision - 1)?;
         tx.put("task", task.task_id, &task)?;
         tx.emit(Event::TaskUpserted { task })?;
         Ok(())

@@ -134,6 +134,7 @@ fn add_model(info: &mut HarnessInfo, model: &str) {
         update: None,
     });
     info.models.push(ModelOption {
+        input_modalities: Vec::new(),
         id: model.into(),
         label: "Fixture model".into(),
         suggested_for_computer_use: false,
@@ -633,6 +634,17 @@ struct AntigravityAccount {
     changed: tokio::sync::watch::Sender<u64>,
 }
 
+pub(in crate::tests) fn antigravity_account(
+    state: protocol::accounts::AccountState,
+    method: Option<protocol::accounts::AccountSignInMethod>,
+) -> Arc<dyn ports::accounts::Accounts> {
+    Arc::new(AntigravityAccount {
+        state,
+        method,
+        changed: tokio::sync::watch::channel(0).0,
+    })
+}
+
 #[async_trait::async_trait]
 impl ports::accounts::Accounts for AntigravityAccount {
     async fn view(&self) -> protocol::accounts::AccountsView {
@@ -723,11 +735,7 @@ async fn antigravity_helpers_follow_the_accounts_screen() {
             fake: FakeHarness::of_kind(HarnessKind::Antigravity),
             starts_a_helper: false,
         });
-        let accounts = Arc::new(AntigravityAccount {
-            state: state.clone(),
-            method,
-            changed: tokio::sync::watch::channel(0).0,
-        });
+        let accounts = antigravity_account(state.clone(), method);
         let (f, _, run_id) =
             unrestricted_cross_tool_parent_on(helper.clone(), HelperCopy::Google, Some(accounts))
                 .await;

@@ -515,9 +515,9 @@ async fn a_finders_fixes_get_their_day_once_from_its_end() {
     let tasks = || r.f.hub.read(|x| x.list::<Task>("task")).unwrap().len();
     let before = tasks();
 
-    // Acted on again more than a day later, as a restart that stopped
+    // Acted on again more than a week later, as a restart that stopped
     // before forgetting the finder's end would, it isn't given another.
-    r.f.clock.advance(Duration::from_secs(25 * 3600));
+    r.f.clock.advance(Duration::from_secs(8 * 24 * 3600));
     let replay = |queued: &[u64]| {
         (r.f.hub.write(|tx| {
             tx.put(
@@ -545,8 +545,8 @@ async fn a_finders_fixes_get_their_day_once_from_its_end() {
     let permit: QueuePermit = (r.f.hub.read(|x| x.require("queue_permit", again.item_id))).unwrap();
     assert_eq!(permit.expires_at, Some(end));
 
-    // Stopped before its permit was written, it gets none once its day is
-    // over.
+    // Stopped before its permit was written, it gets none once its week
+    // is over.
     (r.f.hub.write(|tx| {
         let mut q: QueueView = tx.read().require("queue", r.project_id)?;
         for i in &mut q.items {
@@ -612,6 +612,7 @@ async fn asked_first_a_finders_fixes_wait_and_a_reply_without_its_block_files_no
     );
     r.gh.answer("POST /repos/octo/app/labels", json!({}));
     r.mine(31, "Saving loses data");
+    super::schedules_tests::set_next_up(&r.f, r.project_id, true).await;
     let (finder, run) = r.start(find(), "Find bugs").await;
     let said = "```ophio-findings json\n[{\"title\": \"Saving loses data\", \"severity\": \"high\"}, {\"title\": \"Undo is slow\", \"severity\": \"low\"}]\n```";
     r.ends(finder, run, Some(said)).await;

@@ -86,10 +86,10 @@ it("shows Android's refusal as it words it", async () => {
   await waitFor(() => expect(screen.getByText("The app arrived damaged. Try again.")).toBeTruthy());
 });
 
-it("says when the app is up to date or the computer offers nothing", async () => {
+it("says when no offer can update this app, without calling it up to date, or the computer offers nothing", async () => {
   check.mockResolvedValue({ offer: null, version: "0.2.0", allowed: true, asks: false });
   const { unmount } = render(<AppUpdate />);
-  await waitFor(() => expect(screen.getByText("This app is up to date with Desk.")).toBeTruthy());
+  await waitFor(() => expect(screen.getByText("Desk has no newer version this app can install.")).toBeTruthy());
   expect(screen.queryByRole("button")).toBeNull();
   unmount();
   state = { ...state, capabilities: capabilities() };
@@ -157,7 +157,8 @@ it("says plainly when it still isn't allowed, and opens the setting again", asyn
     "Øphio still isn’t allowed to install apps, so the update hasn’t started. Tap Update now to open Android’s setting again and turn on Allow from this source.",
   )).toBeTruthy());
   // The warning may sit below the fold on a phone: the button under it comes into view.
-  expect(scrolled).toHaveBeenCalledWith({ block: "nearest" });
+  // It scrolls just after the words are drawn, so this waits for it.
+  await waitFor(() => expect(scrolled).toHaveBeenCalledWith({ block: "nearest" }));
   expect(scrolled.mock.contexts.at(-1)).toBe(button());
   delete (HTMLElement.prototype as Partial<HTMLElement>).scrollIntoView;
   expect(download).not.toHaveBeenCalled();

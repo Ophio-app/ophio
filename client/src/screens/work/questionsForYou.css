@@ -1,0 +1,81 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+/* Questions chats and tasks ended with, under Needs you. */
+.asks,
+.asks > ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.asks > ul > * + * { border-top: 1px solid var(--line); }
+/* Brought back into view, it clears the segments pinned above the list. */
+.asks__item { scroll-margin-top: calc(var(--target) + var(--s4)); }
+.asks__head {
+  display: flex;
+  align-items: flex-start;
+  gap: var(--s3);
+  width: 100%;
+  min-height: var(--target);
+  padding: var(--s3) var(--s4);
+  text-align: start;
+}
+.asks__words {
+  display: grid;
+  flex: 1;
+  gap: var(--s1);
+  min-width: 0;
+  overflow-wrap: anywhere;
+}
+/* Which chat or task asks, and when: what the question is read against. */
+.asks__from {
+  display: flex;
+  gap: var(--s2);
+  align-items: baseline;
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+}
+.asks__from .status-mark { flex: none; }
+.asks__line {
+  display: -webkit-box;
+  overflow: hidden;
+  font-weight: 600;
+  line-height: var(--leading-tight);
+  -webkit-box-orient: vertical;
+  -webkit-line-clamp: 3;
+}
+.asks__more,
+.asks__note {
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+}
+.asks__chevron {
+  flex: none;
+  width: 1.25rem;
+  height: 1.25rem;
+  color: var(--ink-3);
+}
+.is-open > .asks__head .asks__chevron { transform: rotate(180deg); }
+.is-open > .asks__head { padding-bottom: var(--s2); }
+.asks__body {
+  display: grid;
+  gap: var(--s3);
+  padding: 0 var(--s4) var(--s2);
+}
+.asks__foot {
+  display: flex;
+  flex-wrap: wrap;
+  gap: var(--s2);
+  /* The quiet buttons' words line up with the question. */
+  margin-inline-start: calc(-1 * var(--s3));
+}
+.asks--older > summary {
+  min-height: var(--target);
+  padding: var(--s3) var(--s4);
+  color: var(--ink-2);
+  cursor: pointer;
+}
+.asks--older > ul { border-top: 1px solid var(--line); }
+.asks--older > .asks__foot {
+  margin: 0;
+  padding: var(--s2) var(--s2);
+  border-top: 1px solid var(--line);
+}

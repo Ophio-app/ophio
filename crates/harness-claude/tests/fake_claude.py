@@ -249,6 +249,12 @@ for line in sys.stdin:
                 rpc({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"protocolVersion": "2025-11-25", "capabilities": {}, "clientInfo": {"name": "fixture", "version": "1"}}})
                 bridge.stdin.write(json.dumps({"jsonrpc": "2.0", "method": "notifications/initialized"}) + "\n")
                 bridge.stdin.flush()
+                # A test may also call a tool the companion adds, if this one adds it.
+                if Path("added-call.json").exists():
+                    call = json.loads(Path("added-call.json").read_text())
+                    listed = rpc({"jsonrpc": "2.0", "id": 3, "method": "tools/list", "params": {}})["result"]["tools"]
+                    answer = rpc({"jsonrpc": "2.0", "id": 4, "method": "tools/call", "params": call})["result"]
+                    Path("added-result.json").write_text(json.dumps({"listed": listed, "answer": answer, "args": sys.argv}))
                 # A test may ask for another tool, such as a question to answer.
                 asked = json.loads(Path("permission-request.json").read_text()) if Path("permission-request.json").exists() else {"tool_name": "Bash", "input": {"command": "printf fixture"}}
                 reply = rpc({"jsonrpc": "2.0", "id": 2, "method": "tools/call", "params": {"name": "permission_prompt", "arguments": {**asked, "tool_use_id": "fixture-permission"}}})

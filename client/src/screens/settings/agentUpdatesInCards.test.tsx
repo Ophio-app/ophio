@@ -67,6 +67,7 @@ it("gives each agent's update line in its own card, below the version it already
   expect(within(codex).queryByRole("button", { name: /^Update .* now$/ })).toBeNull();
   const antigravity = card("Antigravity");
   expect(antigravity.textContent?.match(/1\.5\.13/g)).toHaveLength(1);
+  expect(within(antigravity).getByTitle("Signed in").dataset.status).toBe("signedIn");
   expect(within(antigravity).getByText(/Antigravity Starter Quota/)).toBeTruthy();
   expect(within(antigravity).getByRole("button", { name: "Update Antigravity now" })).toBeTruthy();
   // An agent the app can't use has no update line.
@@ -80,7 +81,8 @@ it("updates an agent from its own card and says so there", async () => {
   await advance(1000);
   const claude = card("Claude Code");
   expect(within(claude).getByText("Update requested. Your update setting stays the same.")).toBeTruthy();
-  expect(within(claude).getByText("Updates: up to date")).toBeTruthy();
+  const updates = within(claude).getByText("Updates:");
+  expect(updates.querySelector('[data-status="done"]')?.textContent).toBe("up to date");
   expect(claude.textContent?.match(/2\.4\.2/g)).toHaveLength(1);
   expect(screen.getByRole("article", { name: "Agent updates" }).textContent).not.toMatch(/Update requested/);
 });

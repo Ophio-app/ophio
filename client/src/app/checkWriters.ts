@@ -9,11 +9,17 @@ import { CHECKS_FEATURE } from "./checksFeature";
 export function useCheckWriters(session: HostSession) {
   const enabled = useStore(session.state, s => !!s.capabilities?.features.includes(CHECKS_FEATURE) && !!s.grants?.tasks);
   const online = useStore(session.link, s => s.state === "online");
-  const revision = useStore(session.state, s => s.journalHead);
-  const writers = useStore(session.state, s => [...new Set([
-    ...Object.values(s.projects).map(p => p.active_writer),
-    ...Object.values(s.queues).map(q => q.writer),
-  ].filter((id): id is string => !!id && !s.runs[id] && !Object.values(s.tasks).some(t => t.checking?.job_id === id)))].sort().join(","));
+  const writers = useStore(session.state, s => {
+    if (!enabled || !online) return "";
+    const unknown = new Set<string>();
+    for (const p of Object.values(s.projects)) if (p.active_writer && !s.runs[p.active_writer]) unknown.add(p.active_writer);
+    for (const q of Object.values(s.queues)) if (q.writer && !s.runs[q.writer]) unknown.add(q.writer);
+    if (!unknown.size) return "";
+    for (const t of Object.values(s.tasks)) if (t.checking) unknown.delete(t.checking.job_id);
+    return [...unknown].sort().join(",");
+  });
+  // The journal only drives retries while there's a holder to identify.
+  const revision = useStore(session.state, s => writers ? s.journalHead : 0);
   useEffect(() => {
     if (!enabled || !online || !writers) return;
     let cancelled = false;

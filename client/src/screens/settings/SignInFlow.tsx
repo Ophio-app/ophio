@@ -41,7 +41,7 @@ type Pending = { kind: "starting" | "checking" | "cancelled"; since: AccountsVie
 
 /** One account's sign-in on this phone: what it shows now and what can be done. */
 export function useSignInFlow(accountId: string) {
-  const { platform, ui } = useApp();
+  const { platform, ui, session } = useApp();
   const online = useLink().state === "online";
   const accounts = useAccounts();
   const target = useHost((s) => s.targets[0]?.target_id ?? null);
@@ -67,6 +67,7 @@ export function useSignInFlow(accountId: string) {
   }, [pending, view]);
 
   const send = async (kind: Pending["kind"], action: AccountAction, label: string, confirm?: string): Promise<boolean> => {
+    const allowPark = session.holdOpen();
     setPending({ kind, since: null, settled: false });
     try {
       if (confirm) await confirmHere(platform, confirm);
@@ -77,7 +78,7 @@ export function useSignInFlow(accountId: string) {
       setPending(null);
       toast(e instanceof Error ? e.message : String(e), { tone: "stop" });
       return false;
-    }
+    } finally { allowPark(); }
   };
 
   const s = view?.sign_in ?? null;
@@ -100,6 +101,9 @@ export function useSignInFlow(accountId: string) {
   } else if (s && !finished(s.stage)) phase = { phase: "other", service: s.service };
   else phase = { phase: "idle" };
 
+  const running = !!pending || (!!mine && !finished(mine.stage));
+  useEffect(() => running ? session.holdOpen() : undefined, [running, session]);
+
   // A code never sent is dropped once the step that asked for it has gone.
   const asking = phase.phase === "on_phone" || phase.phase === "checking";
   useEffect(() => { if (!asking) setCode(""); }, [asking]);
@@ -118,6 +122,7 @@ export function useSignInFlow(accountId: string) {
   const cancel = () => send("cancelled", { action: "cancel_sign_in" }, "Cancelling the sign-in");
   /** Today's way: the computer's own browser, watched over Desktop control. */
   const onComputer = async () => {
+    const allowPark = session.holdOpen();
     setBusy(true);
     try {
       await confirmHere(platform, `Sign in to ${name}`);
@@ -132,7 +137,7 @@ export function useSignInFlow(accountId: string) {
     } catch (e) {
       toast(e instanceof Error ? e.message : String(e), { tone: "stop" });
       return false;
-    } finally { setBusy(false); }
+    } finally { setBusy(false); allowPark(); }
   };
   const openPage = (link: string) => {
     void platform.openExternal(link).catch(() => toast("The sign-in page couldn’t be opened. Try again.", { tone: "stop" }));

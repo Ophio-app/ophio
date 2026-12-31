@@ -51,6 +51,15 @@ const at = (el: HTMLVideoElement, seconds: number, paused: boolean, readyState =
   Object.defineProperty(el, "readyState", { configurable: true, value: readyState });
 };
 
+it("never offers a temporary player download or asks the person to talk over an unplayable video", async () => {
+  const view = render(<Harness />);
+  const el = await player();
+  expect(el.getAttribute("controlslist")).toBe("nodownload");
+  act(() => { el.dispatchEvent(new Event("error")); });
+  expect(view.getByText(/can’t play this video/)).toBeTruthy();
+  expect(view.queryByText(/Talk while|Download/)).toBeNull();
+});
+
 it("keeps how the video played, from its first play until the person leaves it", async () => {
   const { unmount, rerender } = render(<Harness />);
   // A typed comment over the video needs no mark.

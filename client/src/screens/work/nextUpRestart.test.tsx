@@ -31,7 +31,7 @@ it("a queue change lost to a computer restart does not lock Next up for good", a
   app.ui.selectTask(ids.pTide, null);
   render(<AppProvider app={app}><RouteProvider value={{ tab: "work", depth: 1, active: true, route: { screen: "next_up" } }}><NextUp route={{ screen: "next_up" }} /></RouteProvider></AppProvider>);
   await tick(600);
-  const pause = () => screen.getByRole<HTMLButtonElement>("button", { name: "Pause queue" });
+  const pause = () => screen.getByRole<HTMLButtonElement>("button", { name: "Pause Next up" });
   expect(pause().disabled).toBe(false);
 
   // The computer's service goes down while the request is on its way.

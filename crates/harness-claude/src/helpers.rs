@@ -71,6 +71,7 @@ pub(super) fn managed(spec: &RunSpec) -> Result<bool, HarnessError> {
         || spec.scratch.is_some()
         || spec.attached.is_some()
         || !spec.prompt.images.is_empty()
+        || spec.prompt.feedback.is_some()
         || !spec.env.0.is_empty()
         || spec.questions
         || spec.web

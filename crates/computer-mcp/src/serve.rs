@@ -150,6 +150,7 @@ where
                 checks: binding.checks,
                 helper_exposure: binding.helper_exposure,
                 proposal_exposure: binding.proposal_exposure,
+                added: handler.added().filter(|_| binding.takes_added()),
             },
         )
         .await?;
@@ -219,7 +220,8 @@ fn refusal(binding: &BridgeBinding, request: &BridgeRequest) -> Option<&'static 
         BridgeRequest::Github { .. } if binding.github && !binding.computer_use => None,
         BridgeRequest::Github { .. } => Some("this task is not linked to GitHub"),
         BridgeRequest::Person {
-            action: ports::bridge::PersonCall::Goal { .. },
+            action:
+                ports::bridge::PersonCall::Goal { .. } | ports::bridge::PersonCall::GoalJudged { .. },
         } if !binding
             .proposal_exposure
             .allows_goal(binding.computer_use, binding.checklist_answers) =>
@@ -281,6 +283,8 @@ fn refusal(binding: &BridgeBinding, request: &BridgeRequest) -> Option<&'static 
         BridgeRequest::RequestHuman { .. } if binding.browser || binding.computer_use => None,
         // Any run may ask the person for more; Plan and Ask runs may do only that.
         BridgeRequest::RequestAccess { .. } => None,
+        BridgeRequest::Added { .. } if binding.takes_added() => None,
+        BridgeRequest::Added { .. } => Some("this tool is not available for this run"),
         _ if binding.computer_use => None,
         _ => Some("computer use is not enabled for this run"),
     }
@@ -399,6 +403,12 @@ mod tests {
                 note: "Done".into(),
             },
         };
+        let judged = BridgeRequest::Person {
+            action: ports::bridge::PersonCall::GoalJudged {
+                round: Some(1),
+                judges: vec![],
+            },
+        };
         let propose = BridgeRequest::Work {
             action: WorkCall::Propose {
                 tasks: vec![],
@@ -415,13 +425,16 @@ mod tests {
         ] {
             binding.proposal_exposure = exposure;
             assert!(refusal(&binding, &report).is_some(), "{exposure:?}");
+            assert!(refusal(&binding, &judged).is_some(), "{exposure:?}");
         }
         binding.proposal_exposure = ProposalExposure::Goal;
         assert!(refusal(&binding, &report).is_none());
+        assert!(refusal(&binding, &judged).is_none());
         assert!(refusal(&binding, &propose).is_some());
         // Not the computer specialist's, nor a checklist answer's.
         binding.computer_use = true;
         assert!(refusal(&binding, &report).is_some());
+        assert!(refusal(&binding, &judged).is_some());
         binding.computer_use = false;
         binding.checklist_answers = true;
         assert!(refusal(&binding, &report).is_some());

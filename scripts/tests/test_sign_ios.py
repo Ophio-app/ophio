@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import argparse
+import base64
 import contextlib
 import hashlib
 import io
@@ -16,6 +17,7 @@ import sys
 import tempfile
 import unittest
 from unittest import mock
+import zipfile
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 import sign_ios
@@ -201,7 +203,15 @@ class IosArchiveTests(unittest.TestCase):
             "ApplicationPath": "Applications/Ophio.app", "CFBundleIdentifier": "app.ophio",
             "CFBundleShortVersionString": RELEASE_VERSION, "CFBundleVersion": "2",
         }})
-        (self.app / "Ophio").write_bytes(b"fixture executable")
+        self.dist = self.root / "dist"
+        (self.dist / "assets").mkdir(parents=True)
+        self.enterContext(mock.patch.object(sign_ios, "WEB_DIST", self.dist))
+        entry = "/assets/standard-entry-abcd0123.js"
+        (self.dist / "index.html").write_text(f'<script src="{entry}"></script>', encoding="utf-8")
+        script = b"example()"
+        (self.dist / entry[1:]).write_bytes(script)
+        code = entry.encode() + b"'sha256-" + base64.b64encode(hashlib.sha256(script).digest()) + b"'"
+        (self.app / "Ophio").write_bytes(code)
         shutil.copyfile(sign_ios.NATIVE / "PrivacyInfo.xcprivacy", self.app / "PrivacyInfo.xcprivacy")
         (self.app / "Assets.car").write_bytes(b"fixture asset catalog")
         (self.app / "_CodeSignature").mkdir()
@@ -223,6 +233,28 @@ class IosArchiveTests(unittest.TestCase):
                 "identifier": "app.ophio", "version": RELEASE_VERSION, "build": "2", "encryption": "non-exempt",
             })
         run.assert_not_called()
+
+    def test_stale_or_mixed_archive_is_refused_before_xcode(self):
+        binary = self.app / "Ophio"
+        original = binary.read_bytes()
+        for data in (original + b"trouble_log_v1", original.replace(b"standard", b"personal"),
+                     original.replace(b"abcd0123", b"zzzz4040"), original.split(b"'sha256-")[0]):
+            with self.subTest(data=data), mock.patch.object(sign_ios, "tool") as tool, \
+                    mock.patch.object(sign_ios.sys, "platform", "darwin"), \
+                    mock.patch.dict(os.environ, self.environment, clear=True):
+                binary.write_bytes(data)
+                with self.assertRaises(sign_ios.ReleaseError):
+                    sign_ios.export_archive(self.archive, self.output, prepared=self.prepared, upload=True, confirmed=True)
+                tool.assert_not_called()
+                self.assertFalse(self.output.exists())
+
+    def test_personal_archive_cannot_be_exported_or_uploaded(self):
+        with mock.patch.dict(os.environ, {"OPHIO_PERSONAL_SIGNING": "1"}, clear=True), \
+                mock.patch.object(sign_ios, "tool") as tool:
+            for upload in (False, True):
+                with self.assertRaisesRegex(sign_ios.ReleaseError, "personal app"):
+                    sign_ios.export_archive(self.archive, self.output, prepared=self.prepared, upload=upload, confirmed=upload)
+            tool.assert_not_called()
 
     def test_rejects_wrong_metadata_and_simulator_archive(self):
         for key, value in {
@@ -280,7 +312,8 @@ class IosArchiveTests(unittest.TestCase):
                 self.assertEqual(xcode_output, self.output / "xcode")
                 self.assertEqual(self.output.stat().st_mode & 0o777, 0o700)
                 xcode_output.mkdir()
-                (xcode_output / "Ophio.ipa").write_bytes(b"fixture IPA")
+                with zipfile.ZipFile(xcode_output / "Ophio.ipa", "w") as ipa:
+                    ipa.write(self.app / "Ophio", "Payload/Ophio.app/Ophio")
 
     def test_export_cannot_upload_and_needs_no_api_key(self):
         with mock.patch.object(sign_ios.sys, "platform", "darwin"), \
@@ -289,7 +322,7 @@ class IosArchiveTests(unittest.TestCase):
             record = sign_ios.export_archive(self.archive, self.output, prepared=self.prepared, upload=False, confirmed=False)
         self.assertFalse(record["uploaded"])
         self.assertEqual(self.options["destination"], "export")
-        self.assertEqual(record["packages"]["Ophio.ipa"], hashlib.sha256(b"fixture IPA").hexdigest())
+        self.assertEqual(record["packages"]["Ophio.ipa"], hashlib.sha256((self.output / "xcode/Ophio.ipa").read_bytes()).hexdigest())
         command = tool.call_args_list[-1].args[0]
         self.assertNotIn("-allowProvisioningUpdates", command)
         self.assertNotIn("-authenticationKeyPath", command)

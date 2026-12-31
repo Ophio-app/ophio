@@ -6,6 +6,7 @@ mod delegation;
 mod helpers;
 mod io;
 mod model;
+mod other_models;
 mod private;
 mod results;
 mod stream;
@@ -81,6 +82,21 @@ pub async fn version(program: &Path) -> Option<std::process::Output> {
     io::inspect(program, &["--version"]).await
 }
 
+/// What this version of Claude Code can do, by its own help.
+async fn help(
+    binary: &std::path::Path,
+    cwd: Option<&std::path::Path>,
+) -> Option<std::process::Output> {
+    static HELP: ports::program_facts::ProgramFact<std::process::Output> =
+        ports::program_facts::ProgramFact::new();
+    HELP.get(binary, async {
+        io::inspect_in(binary, &["--help"], cwd)
+            .await
+            .filter(|output| output.status.success())
+    })
+    .await
+}
+
 /// Time allowed for EOF-driven native cleanup after a turn boundary.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(3);
 /// A native interrupt must reach a result within this interval.
@@ -91,6 +107,12 @@ const STOP_TIMEOUT: Duration = Duration::from_secs(5);
 /// ended. A minute leaves room for a slow start and still ends a run whose
 /// agent has gone quiet, with the message's delivery left unknown.
 const CARRY_WAIT: Duration = Duration::from_secs(60);
+
+/// How long Claude Code may take to begin the turn it owes to background work
+/// that finished. It begins within 0.3 seconds, and `CARRY_WAIT` has the
+/// slowest start seen of any turn, 8.3 seconds on a busy computer. Its input
+/// stays open meanwhile, so work that turn leaves running is kept too.
+const OWN_TURN_WAIT: Duration = Duration::from_secs(10);
 
 /// Whether a frame comes from a new turn of the main conversation: its start,
 /// or anything it says. Helpers and background work report beside it.
@@ -111,7 +133,8 @@ enum AfterTurn {
     Wrote,
     /// The agent's input was closed; the process is let go.
     Closed,
-    /// Background work goes on, or the run is already ending.
+    /// Background work goes on or is still to be answered, or the run is
+    /// already ending.
     Nothing,
 }
 
@@ -209,7 +232,7 @@ impl HarnessAdapter for ClaudeAdapter {
         // probe. Do not start model discovery for a known signed-out account.
         let (account, help, listed) = if let Some(path) = &binary {
             let account = account(path, None).await;
-            let help = io::inspect(path, &["--help"]).await;
+            let help = help(path, None).await;
             let listed = if !matches!(account, AccountReadiness::SignedOut { .. }) {
                 catalog::listed(path).await
             } else {
@@ -280,6 +303,17 @@ impl HarnessAdapter for ClaudeAdapter {
             },
         }
     }
+    async fn start_live_run(&self, spec: RunSpec) -> Result<RunStarted, HarnessError> {
+        spec.require_live_route()?;
+        // Exact mode disables native fallback and verifies the applied model
+        // before writing any part of the initial prompt.
+        if model::exact(spec.model.as_deref()).is_none() {
+            return Err(HarnessError::Unsupported(
+                "Live needs an exact Claude model.".into(),
+            ));
+        }
+        self.start_run(spec).await
+    }
     async fn start_run(&self, spec: RunSpec) -> Result<RunStarted, HarnessError> {
         let fork_from = spec.fork_source()?;
         let binary = self
@@ -308,7 +342,7 @@ impl HarnessAdapter for ClaudeAdapter {
             );
         let help =
             if disable_helpers || computer || spec.mode != TaskMode::Work || check_launch_policy {
-                io::inspect_in(&binary, &["--help"], check_cwd).await
+                help(&binary, check_cwd).await
             } else {
                 None
             };
@@ -381,7 +415,11 @@ impl HarnessAdapter for ClaudeAdapter {
                 ));
             }
         }
-        let mut launch = Launch::build(&spec)?;
+        let unusable = (self.settings.as_deref())
+            .and_then(Path::parent)
+            .map(|home| other_models::unusable(&spec, home))
+            .unwrap_or_default();
+        let mut launch = Launch::build_without(&spec, &unusable)?;
         let mut first = spec.prompt.clone();
         if let Some(skill) = invoked_skill(&spec) {
             first.text = format!("/{} {}", skill, first.text);
@@ -658,7 +696,14 @@ impl Launch {
         }
     }
 
+    #[cfg(all(test, not(windows)))]
     fn build(spec: &RunSpec) -> Result<Self, HarnessError> {
+        Self::build_without(spec, &[])
+    }
+
+    /// `unusable` names subagents of the person's that the run can't start,
+    /// so it isn't offered them (see [`other_models`]).
+    fn build_without(spec: &RunSpec, unusable: &[String]) -> Result<Self, HarnessError> {
         let managed = helpers::managed(spec)?;
         let disable_helpers = helpers::disable_requested(spec)?;
         let fork_from = spec.fork_source()?;
@@ -982,6 +1027,10 @@ impl Launch {
         if disabled != json!({}) {
             merge_settings(&mut args, disabled)?;
         }
+        if !unusable.is_empty() {
+            let deny: Vec<_> = unusable.iter().map(|n| format!("Agent({n})")).collect();
+            merge_settings(&mut args, json!({"permissions":{"deny":deny}}))?;
+        }
         let mut instructions = String::new();
         if let Some(mission) = &spec.mission {
             let mut text = format!("Mission: {}", mission.goal);
@@ -1009,6 +1058,7 @@ impl Launch {
             plan_switch.then_some(ports::harness::PLAN_SWITCH),
             scratch.as_deref(),
             checks.as_deref(),
+            ports::harness::added_instruction(spec),
         ]
         .into_iter()
         .flatten()
@@ -1248,15 +1298,16 @@ fn bridge_config(bridge: &ports::ToolBridge) -> Result<tempfile::NamedTempFile, 
 
 /// Approve only the bridge tools appropriate to this task. An explicit
 /// helper setting replaces the old, less restricted cross-agent entry point.
-fn bridge_permissions(
+fn bridge_permissions<'a>(
     args: &mut Vec<String>,
-    bridge: &ports::ToolBridge,
-    mut tools: Vec<&str>,
+    bridge: &'a ports::ToolBridge,
+    mut tools: Vec<&'a str>,
     can_delegate: bool,
 ) {
     use ports::bridge::{ASK_TOOL, DELEGATE_HELPER_TOOL, HelperExposure};
     let name = |tool| format!("mcp__{}__{tool}", bridge.server_name);
     bridge.scope_proposal_tool(&mut tools);
+    tools.extend(bridge.added_tool());
     if !matches!(bridge.helper_exposure, HelperExposure::Native) {
         tools.retain(|&tool| tool != ASK_TOOL);
         // An allowlist entry is a permission grant, not a visibility filter.
@@ -1298,7 +1349,15 @@ async fn prompt(
     id: &str,
 ) -> Result<Value, HarnessError> {
     let mut content = vec![json!({"type":"text","text":input.text})];
-    for image in &input.images {
+    // More than 20 images triggers stricter dimension limits for the entire conversation.
+    for part in input.attachments(20)? {
+        let image = match part {
+            PromptPart::Image(image) => image,
+            PromptPart::Text(text) => {
+                content.push(json!({"type":"text", "text":text}));
+                continue;
+            }
+        };
         if !matches!(
             image.media_type.as_str(),
             "image/png" | "image/jpeg" | "image/gif" | "image/webp"
@@ -1335,11 +1394,19 @@ async fn prompt(
 }
 
 type Reply<T> = oneshot::Sender<Result<T, HarnessError>>;
+/// How a message joins the run.
+#[derive(Clone, Copy)]
+enum Joins {
+    /// While a turn is under way, or to be the next one.
+    Turn(MessageDelivery),
+    /// After the parent turn ended, while background work keeps the process.
+    Resumed,
+}
 enum Normal {
     Send(
         MessageRef,
         Value,
-        MessageDelivery,
+        Joins,
         Option<ComputerTurn>,
         Reply<DeliveryState>,
     ),
@@ -1368,16 +1435,25 @@ impl Control {
         &self,
         message_ref: MessageRef,
         input: PromptInput,
-        delivery: MessageDelivery,
+        joins: Joins,
         expected: Option<ComputerTurn>,
     ) -> Result<DeliveryState, HarnessError> {
         // Resolve and validate image data outside the urgent-control actor.
         self.admission.check()?;
         let prepared = prompt(&input, &self.cwd, "pending").await?;
+        self.deliver(message_ref, prepared, joins, expected).await
+    }
+    async fn deliver(
+        &self,
+        message_ref: MessageRef,
+        prepared: Value,
+        joins: Joins,
+        expected: Option<ComputerTurn>,
+    ) -> Result<DeliveryState, HarnessError> {
         self.admission.check()?;
         let (tx, rx) = oneshot::channel();
         self.normal
-            .send(Normal::Send(message_ref, prepared, delivery, expected, tx))
+            .send(Normal::Send(message_ref, prepared, joins, expected, tx))
             .await
             .map_err(|_| HarnessError::NotActive)?;
         rx.await.map_err(|_| {
@@ -1430,8 +1506,13 @@ impl RunControl for Control {
         if self.computer_turn() != Some(expected) {
             return Err(HarnessError::NotActive);
         }
-        self.send(message_ref, input, MessageDelivery::Steer, Some(expected))
-            .await
+        self.send(
+            message_ref,
+            input,
+            Joins::Turn(MessageDelivery::Steer),
+            Some(expected),
+        )
+        .await
     }
     async fn send_message(
         &self,
@@ -1439,8 +1520,32 @@ impl RunControl for Control {
         input: PromptInput,
         delivery: MessageDelivery,
     ) -> Result<DeliveryState, HarnessError> {
-        let expected = self.computer_turn();
-        self.send(message_ref, input, delivery, expected).await
+        let expected = if self.restricted {
+            self.computer_turn()
+        } else {
+            None
+        };
+        self.send(message_ref, input, Joins::Turn(delivery), expected)
+            .await
+    }
+    fn can_resume_turn(&self) -> bool {
+        // The computer specialist's turns each have their own exact limits.
+        !self.restricted
+    }
+    async fn resume_turn(
+        &self,
+        message_ref: MessageRef,
+        input: PromptInput,
+    ) -> Result<DeliveryState, HarnessError> {
+        if !self.can_resume_turn() {
+            return Err(HarnessError::NotActive);
+        }
+        // Nothing has been written while the message is still being prepared.
+        let prepared = prompt(&input, &self.cwd, "pending")
+            .await
+            .map_err(|error| HarnessError::Unsupported(error.to_string()))?;
+        self.deliver(message_ref, prepared, Joins::Resumed, None)
+            .await
     }
     async fn cancel_message(&self, message_ref: MessageRef) -> Result<(), HarnessError> {
         let (tx, rx) = oneshot::channel();
@@ -1646,12 +1751,19 @@ impl Actor {
         self.turn_exit = carried_exit.take();
         Ok(())
     }
+    /// Whether Claude Code is about to start a turn by itself, to answer
+    /// background work that finished. After Stop none is waited for.
+    fn owes_turn(&self) -> bool {
+        self.background.owes_answer() && self.admission.check().is_ok()
+    }
     /// After a finished turn: the next held follow-up, else waiting on
-    /// background work, else closing the agent's input.
+    /// background work or the turn that answers it, else closing the agent's
+    /// input. An `empty` turn said nothing: only its successor's end counts.
     async fn after_turn(
         &mut self,
         shutting: bool,
         exited: bool,
+        empty: bool,
     ) -> Result<AfterTurn, HarnessError> {
         // After Stop closes admission, a held message is withdrawn, never written.
         if self.admission.check().is_err() {
@@ -1667,11 +1779,14 @@ impl Actor {
             self.interrupted = false;
             return Ok(AfterTurn::Wrote);
         }
-        if !self.background.live().is_empty() {
+        let live = !self.background.live().is_empty();
+        if live || (!exited && self.owes_turn()) {
             self.parent_ended = true;
-            self.emit(HarnessEvent::ParentEnded {
-                exit: self.turn_exit.clone().ok_or(HarnessError::NotActive)?,
-            })?;
+            if live || !empty {
+                self.emit(HarnessEvent::ParentEnded {
+                    exit: self.turn_exit.clone().ok_or(HarnessError::NotActive)?,
+                })?;
+            }
             return Ok(AfterTurn::Nothing);
         }
         self.stdin.take();
@@ -1764,21 +1879,53 @@ impl Actor {
         tokio::pin!(carry_deadline);
         // After the parent turn ended, Claude Code answers background work
         // that finishes in a turn it starts by itself. That turn runs to its
-        // result, whether or not background work is left, and even if the
-        // agent's input was closed because the work had run out; only Stop,
-        // shutdown or the process ending cuts it short.
+        // result, whether or not background work is left; only Stop, shutdown
+        // or the process ending cuts it short. It then ends like the parent
+        // turn: background work it left is waited for in the same way.
         let mut own_turn = false;
+        // The last background work finished, and its turn has not begun. The
+        // input stays open for that turn, for at most OWN_TURN_WAIT.
+        let mut awaiting_turn = false;
+        let own_turn_deadline = tokio::time::sleep(Duration::from_secs(86400));
+        tokio::pin!(own_turn_deadline);
         // The input was closed because nothing was left to do, not by Stop
         // or shutdown: a turn Claude Code starts by itself still runs.
         let mut let_go = false;
+        // The message that reopened the run after its parent turn ended, until
+        // the turn that has it ends, and whether Claude Code has read it. Once
+        // read, the turn under way answers it, also one Claude Code began for
+        // background work.
+        let mut resumed: Option<String> = None;
+        let mut resumed_read = false;
         loop {
             if eof && status.is_some() {
                 break;
             }
             // Closing admission and rejecting its buffered requests is atomic with
             // the boundary decision: no late message can be acknowledged then lost.
-            if shutting || self.parent_ended || status.is_some() || eof {
+            if shutting || status.is_some() || eof {
                 Self::close_messages(&mut normal).await;
+            }
+            let idle =
+                self.parent_ended && !own_turn && !shutting && self.background.live().is_empty();
+            if idle && status.is_none() && !eof && self.owes_turn() {
+                if !awaiting_turn {
+                    awaiting_turn = true;
+                    own_turn_deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + OWN_TURN_WAIT);
+                }
+            } else {
+                awaiting_turn = false;
+                if idle {
+                    // Nothing is left to do or to answer: the agent is let go.
+                    shutting = true;
+                    let_go = true;
+                    self.stdin.take();
+                    deadline
+                        .as_mut()
+                        .reset(tokio::time::Instant::now() + SHUTDOWN_GRACE);
+                }
             }
             tokio::select! {
                 biased;
@@ -1804,11 +1951,15 @@ impl Actor {
                     // The turn for the carried message never showed: it is not
                     // claimed as read, and the finished turn ends as usual.
                     self.end_carry(&mut carry_waiting, &mut carried, &mut carried_exit, &mut late)?;
-                    match self.after_turn(false, false).await? {
+                    match self.after_turn(false, false, false).await? {
                         AfterTurn::Wrote => stopping = false,
                         AfterTurn::Closed => { shutting = true; let_go = true; deadline.as_mut().reset(tokio::time::Instant::now() + SHUTDOWN_GRACE); },
                         AfterTurn::Nothing => {},
                     }
+                },
+                _ = &mut own_turn_deadline, if awaiting_turn => {
+                    // The turn never showed: the run is let go without it.
+                    self.background.forget_unanswered();
                 },
                 // A turn Claude Code started by itself after its input closed
                 // can still be stopped.
@@ -1854,6 +2005,8 @@ impl Actor {
                             self.interrupted = true;
                             stop_deadline.as_mut().reset(tokio::time::Instant::now() + STOP_TIMEOUT);
                         }
+                        // Nothing that finished is answered after Stop.
+                        self.background.forget_unanswered();
                         if self.parent_ended && !own_turn {
                             let _ = reply.send(Ok(()));
                             stopping = false;
@@ -1962,23 +2115,22 @@ impl Actor {
                             // Resumed, Claude Code first reports background work the last
                             // process lost, in a turn of its own. That turn's result is not
                             // the reply to the message still in flight.
-                            let notice = self.busy && value["type"] == "result" && value["origin"]["kind"] == "task-notification";
+                            let notice = self.busy && !own_turn && !resumed_read && value["type"] == "result" && value["origin"]["kind"] == "task-notification";
                             let completed = !notice && value["type"] == "result" && value["parent_tool_use_id"].as_str().is_none_or(str::is_empty);
                             // Busy also includes startup and the gap before Claude
                             // reads a follow-up. Publish the observed main turn before
                             // emitting its start, delivery or completion events.
-                            if self.computer {
-                                if completed {
-                                    self.computer_turn.send_replace(None);
-                                } else if starts_turn(&value) && self.computer_turn.borrow().is_none() {
-                                    self.computer_turn.send_replace(Some(ComputerTurn::fresh()));
-                                }
+                            if completed {
+                                self.computer_turn.send_replace(None);
+                            } else if (self.computer || self.exact_model.is_some()) && starts_turn(&value) && self.computer_turn.borrow().is_none() {
+                                self.computer_turn.send_replace(Some(ComputerTurn::fresh()));
                             }
                             // The uuid is this adapter's own, fresh for each message, so it
                             // alone identifies the echo, whatever shape its content takes.
                             if value["type"] == "user"
                                 && let Some(message_ref) = value["uuid"].as_str().and_then(|id| self.sent_messages.remove(id).or_else(|| late.remove(id))) {
                                 computer_steers.remove(&message_ref);
+                                resumed_read |= value["uuid"].as_str() == resumed.as_deref();
                                 self.emit(HarnessEvent::MessageDelivery { message_ref, state:DeliveryState::NativeDelivered })?;
                                 carried.retain(|id| self.sent_messages.contains_key(id));
                             }
@@ -1995,11 +2147,14 @@ impl Actor {
                                     // Its own turn, answering background work that
                                     // finished: it ends with its own result.
                                     own_turn = true;
+                                    self.background.answer_one();
                                     self.interrupted = false;
                                     self.turn_exit = None;
                                     self.emit(HarnessEvent::LateTurnStarted)?;
                                 }
                             }
+                            // Its own turn too, taken before the reply still in flight.
+                            if notice { self.background.answer_one(); }
                             let background_events = self.background.observe(&value)?;
                             self.background.publish();
                             for event in background_events { self.emit(event)?; }
@@ -2008,12 +2163,6 @@ impl Actor {
                             }
                             self.state.interrupted = self.interrupted;
                             if !notice { for event in self.state.parse(&value) { self.emit(event)?; } }
-                            if self.parent_ended && self.background.live().is_empty() && !shutting && !own_turn {
-                                shutting = true;
-                                let_go = true;
-                                self.stdin.take();
-                                deadline.as_mut().reset(tokio::time::Instant::now() + SHUTDOWN_GRACE);
-                            }
                             if completed {
                                 for event in self.state.end_turn_helpers(self.interrupted) { self.emit(event)?; }
                                 let stopped = stopping || self.admission.check().is_err();
@@ -2022,7 +2171,11 @@ impl Actor {
                                 self.turn_exit = Some(stream::result_exit(&value, self.interrupted));
                                 carry_waiting = false;
                                 carried_exit = None;
-                                if std::mem::take(&mut own_turn) && shutting {
+                                let was_own = std::mem::take(&mut own_turn);
+                                let answered = std::mem::take(&mut resumed_read);
+                                let empty = was_own && !answered && value["num_turns"] == 0;
+                                resumed = resumed.filter(|id| self.sent_messages.contains_key(id));
+                                if was_own && shutting {
                                     // Its input is already closed: the process is let go now.
                                     deadline.as_mut().reset(tokio::time::Instant::now() + SHUTDOWN_GRACE);
                                 }
@@ -2045,7 +2198,7 @@ impl Actor {
                                     // Ending now, there is no turn left to read them in.
                                     if !carried.is_empty() { self.give_up_unread(&mut late)?; }
                                     carried.clear();
-                                    match self.after_turn(shutting, status.is_some()).await? {
+                                    match self.after_turn(shutting, status.is_some(), empty).await? {
                                         AfterTurn::Wrote => stopping = false,
                                         AfterTurn::Closed => { shutting = true; let_go = true; deadline.as_mut().reset(tokio::time::Instant::now() + SHUTDOWN_GRACE); },
                                         AfterTurn::Nothing => {},
@@ -2071,9 +2224,32 @@ impl Actor {
                         }
                     }
                 },
-                Some(Normal::Send(message_ref, input, delivery, expected, reply)) = normal.recv(), if initial.is_none() && self.fork.as_ref().is_none_or(stream::ForkSession::confirmed) && !shutting && !self.parent_ended && status.is_none() => {
+                Some(Normal::Send(message_ref, input, joins, expected, reply)) = normal.recv(), if initial.is_none() && self.fork.as_ref().is_none_or(stream::ForkSession::confirmed) && !shutting && status.is_none() => {
                     if let Err(error) = self.admission.check() { let _ = reply.send(Err(error)); continue; }
-                    let correction = self.computer && delivery == MessageDelivery::Steer;
+                    let delivery = match joins {
+                        Joins::Turn(delivery) if !self.parent_ended => delivery,
+                        Joins::Resumed if self.parent_ended && self.stdin.is_some() && self.sent_messages.len() < 128 => {
+                            let mut value = input;
+                            let message_id = uuid::Uuid::new_v4().to_string();
+                            value["uuid"] = json!(message_id.clone());
+                            self.sent_messages.insert(message_id.clone(), message_ref);
+                            resumed = Some(message_id);
+                            resumed_read = false;
+                            // A turn Claude Code is in by itself goes on, and either
+                            // reads the message or is followed by the turn that does.
+                            self.parent_ended = false;
+                            self.busy = true;
+                            self.interrupted = false;
+                            self.turn_exit = None;
+                            self.emit(HarnessEvent::TurnResumed { message_ref })?;
+                            self.write_message(message_ref, &value).await?;
+                            let _ = reply.send(Ok(DeliveryState::HostAccepted));
+                            continue;
+                        }
+                        // Nothing is written: the caller keeps the message.
+                        _ => { let _ = reply.send(Err(HarnessError::NotActive)); continue; }
+                    };
+                    let correction = (self.computer || expected.is_some()) && delivery == MessageDelivery::Steer;
                     if correction && (!self.busy || self.interrupted || expected.is_none() || expected != *self.computer_turn.borrow()) {
                         let _ = reply.send(Err(HarnessError::NotActive));
                         continue;

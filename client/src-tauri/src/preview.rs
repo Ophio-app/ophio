@@ -29,20 +29,28 @@ use std::{
 use tokio::{
     io::{AsyncReadExt, AsyncWriteExt, DuplexStream},
     net::TcpListener,
+    sync::watch,
     task::JoinSet,
 };
 use tokio_util::sync::CancellationToken;
 
-type Body = UnsyncBoxBody<Bytes, Box<dyn std::error::Error + Send + Sync>>;
+mod follow;
+pub use follow::{Live, Source};
+
+type Failure = Box<dyn std::error::Error + Send + Sync>;
+type Body = UnsyncBoxBody<Bytes, Failure>;
 /// Connections a preview holds open at once, WebSocket relays included.
 const LIMIT: usize = 16;
 /// A WebSocket relay, handed from the request that upgraded a connection to
 /// the task that owns the connection.
 type Relay = std::pin::Pin<Box<dyn std::future::Future<Output = ()> + Send>>;
 
+/// Set before a stream ends for any reason but the page's server closing it.
+type Cut = Arc<AtomicBool>;
+
 #[async_trait]
 pub trait Connector: Send + Sync {
-    async fn open(&self) -> Result<(DuplexStream, String)>;
+    async fn open(&self) -> Result<(DuplexStream, String, Cut)>;
 }
 pub struct Remote {
     pub record: Record,
@@ -53,7 +61,7 @@ pub struct Remote {
 }
 #[async_trait]
 impl Connector for Remote {
-    async fn open(&self) -> Result<(DuplexStream, String)> {
+    async fn open(&self) -> Result<(DuplexStream, String, Cut)> {
         let (mut ws, _, _) = tokio::select! {
             biased;
             _ = self.stop.cancelled() => return Err(Error::Closed),
@@ -93,6 +101,8 @@ impl Connector for Remote {
         loopback_socket(&address)?;
         let (client, relay) = tokio::io::duplex(MAX_PREVIEW_CHUNK);
         let stop = self.stop.clone();
+        let cut = Cut::default();
+        let ended = cut.clone();
         tokio::spawn(async move {
             use tokio_tungstenite::tungstenite::Message;
             let (mut to_host, mut from_host) = ws.split();
@@ -102,7 +112,7 @@ impl Connector for Remote {
                 loop {
                     let count = reader.read(&mut buffer).await.map_err(|_| Error::Closed)?;
                     if count == 0 {
-                        return Ok::<_, Error>(());
+                        return Ok::<_, Error>(false);
                     }
                     tokio::time::timeout(
                         network::WRITE_TIMEOUT,
@@ -120,15 +130,30 @@ impl Connector for Remote {
                             writer.write_all(&bytes).await.map_err(|_| Error::Closed)?
                         }
                         Message::Ping(_) | Message::Pong(_) => {}
+                        Message::Text(text) => return Ok(server_closed(&text)),
                         _ => break,
                     }
                 }
-                Ok::<_, Error>(())
+                Ok::<_, Error>(false)
             };
-            tokio::select! { biased; _ = stop.cancelled() => {}, _ = up => {}, _ = down => {} }
+            let whole = tokio::select! { biased; _ = stop.cancelled() => Ok(false), sent = up => sent, came = down => came };
+            // Before the stream's end can be read, which is when it is asked about.
+            ended.store(!whole.unwrap_or(false), Ordering::SeqCst);
         });
-        Ok((client, address))
+        Ok((client, address, cut))
     }
+}
+
+/// The computer says how each stream ended; only this one leaves nothing out.
+fn server_closed(frame: &str) -> bool {
+    matches!(
+        serde_json::from_str(frame),
+        Ok(PreviewServerFrame::Closed {
+            error: None,
+            // An older computer gives no reason.
+            reason: None | Some(PreviewCloseReason::ServerClosed),
+        })
+    )
 }
 
 /// The host can only report a loopback socket, never inject a Host header.
@@ -351,18 +376,28 @@ fn response(status: StatusCode, text: &'static str) -> Response<Body> {
     );
     response
 }
-#[derive(Clone, Debug, Serialize)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
 #[serde(tag = "state", rename_all = "snake_case")]
 pub enum PreviewState {
-    Open { connected_address: String },
-    Closed { reason: String },
+    Open {
+        connected_address: String,
+    },
+    /// Still open. The phone has lost the computer and is finding it again.
+    Reconnecting,
+    /// Still open. The computer answers, and the page's own server doesn't.
+    ServerStopped,
+    Closed {
+        reason: String,
+    },
 }
 pub trait Events: Send + Sync {
-    fn emit(&self, state: PreviewState);
+    fn emit(&self, id: &str, state: PreviewState);
     fn dismiss(&self, _id: &str) {}
 }
 struct Entry {
     url: String,
+    activity: Arc<Mutex<Instant>>,
+    clock: Arc<dyn ports::Clock>,
     stop: CancellationToken,
 }
 #[derive(Default)]
@@ -393,6 +428,15 @@ impl Previews {
         entry.url.push_str(&path[1..]);
         Ok(())
     }
+    /// Native input or an active recording in this specific preview. The
+    /// background deadline, control link and authorization probes still apply.
+    pub fn interacted(&self, id: &str) {
+        if let Ok(entries) = self.entries.lock()
+            && let Some(entry) = entries.get(id)
+        {
+            touch(&entry.activity, entry.clock.as_ref());
+        }
+    }
     pub fn close(&self, id: &str) {
         if let Ok(mut entries) = self.entries.lock()
             && let Some(entry) = entries.remove(id)
@@ -403,8 +447,7 @@ impl Previews {
     async fn open(
         self: &Arc<Self>,
         kind: GateKind,
-        connector: Arc<dyn Connector>,
-        control: CancellationToken,
+        source: Arc<dyn Source>,
         foreground: Arc<AtomicBool>,
         clock: Arc<dyn ports::Clock>,
         events: Arc<dyn Events>,
@@ -414,13 +457,15 @@ impl Previews {
             listener.v4.local_addr().map_err(|_| Error::Closed)?.port(),
             kind,
         )?);
-        let (probe, address) = connector.open().await?;
+        let first = source.live().await?;
+        let (probe, address, _) = first.connector.open().await?;
         drop(probe);
-        if control.is_cancelled() {
+        if first.control.is_cancelled() {
             return Err(Error::Closed);
         }
         let id = protocol::CommandId::new().to_string();
         let stop = CancellationToken::new();
+        let activity = Arc::new(Mutex::new(clock.monotonic()));
         {
             let mut entries = self.entries.lock().map_err(|_| Error::Closed)?;
             entries.retain(|_, e| !e.stop.is_cancelled());
@@ -431,27 +476,32 @@ impl Previews {
                 id.clone(),
                 Entry {
                     url: gate.url(),
+                    activity: activity.clone(),
+                    clock: clock.clone(),
                     stop: stop.clone(),
                 },
             );
         }
-        events.emit(PreviewState::Open {
-            connected_address: address,
-        });
+        events.emit(
+            &id,
+            PreviewState::Open {
+                connected_address: address.clone(),
+            },
+        );
+        let (live, streams) = watch::channel(Some(first));
+        let following = follow::follow(id.clone(), source, live, address, events.clone());
         let manager = Arc::downgrade(self);
         let key = id.clone();
         tokio::spawn(async move {
             let mut tasks = JoinSet::new();
-            let activity = Arc::new(Mutex::new(clock.monotonic()));
             let mut background_at: Option<Instant> = None;
             let mut tick = tokio::time::interval(Duration::from_secs(1));
-            let mut check = tokio::time::interval(Duration::from_secs(5));
-            check.tick().await;
+            tokio::pin!(following);
             let reason = loop {
                 tokio::select! {
                     biased;
-                    _ = control.cancelled() => break "lost_connection".to_owned(),
                     _ = stop.cancelled() => break "closed".to_owned(),
+                    reason = &mut following => break reason,
                     _ = tick.tick() => {
                         let now = clock.monotonic();
                         if foreground.load(Ordering::SeqCst) { background_at = None; }
@@ -459,19 +509,15 @@ impl Previews {
                         let expired = |at| now.saturating_duration_since(at) >= Duration::from_millis(PREVIEW_IDLE_TIMEOUT_MS.into());
                         if background_at.is_some_and(expired) || activity.lock().map_or(true, |at| expired(*at)) { break "idle_timeout".to_owned(); }
                     }
-                    _ = check.tick() => {
-                        let result = tokio::select! { biased; _ = control.cancelled() => break "lost_connection".to_owned(), _ = stop.cancelled() => break "closed".to_owned(), r = connector.open() => r };
-                        if let Err(error) = result { break error.to_string(); }
-                    }
                     Some(_) = tasks.join_next(), if !tasks.is_empty() => {},
                     accepted = listener.accept() => {
                         let Ok((tcp, _)) = accepted else { break "lost_connection".to_owned() };
                         if tasks.len() >= LIMIT { drop(tcp); continue; }
-                        let gate = gate.clone(); let connector = connector.clone(); let activity = activity.clone(); let clock = clock.clone(); let stop = stop.clone();
+                        let gate = gate.clone(); let streams = streams.clone(); let activity = activity.clone(); let clock = clock.clone(); let stop = stop.clone();
                         tasks.spawn(async move {
                             let upgraded: Arc<Mutex<Option<Relay>>> = Arc::default();
                             let relay = upgraded.clone();
-                            let service = service_fn(move |request| serve(request, gate.clone(), connector.clone(), activity.clone(), clock.clone(), stop.clone(), relay.clone()));
+                            let service = service_fn(move |request| serve(request, gate.clone(), streams.clone(), activity.clone(), clock.clone(), stop.clone(), relay.clone()));
                             let mut http = hyper::server::conn::http1::Builder::new();
                             http.keep_alive(true).max_buf_size(32 * 1024).timer(hyper_util::rt::TokioTimer::new()).header_read_timeout(Duration::from_secs(10));
                             let _ = http.serve_connection(TokioIo::new(tcp), service).with_upgrades().await;
@@ -490,7 +536,7 @@ impl Previews {
                 manager.close(&key);
             }
             events.dismiss(&key);
-            events.emit(PreviewState::Closed { reason });
+            events.emit(&key, PreviewState::Closed { reason });
         });
         Ok(id)
     }
@@ -498,7 +544,7 @@ impl Previews {
 async fn serve(
     mut request: Request<Incoming>,
     gate: Arc<Gate>,
-    connector: Arc<dyn Connector>,
+    streams: watch::Receiver<Option<Live>>,
     activity: Arc<Mutex<Instant>>,
     clock: Arc<dyn ports::Clock>,
     stop: CancellationToken,
@@ -557,8 +603,7 @@ async fn serve(
         return Ok(response(StatusCode::FORBIDDEN, "Preview access refused"));
     }
     let opaque_cors = opaque && one_header(request.headers(), header::ORIGIN, "null");
-    touch(&activity, clock.as_ref());
-    let (stream, address) = match connector.open().await {
+    let (stream, address, cut) = match follow::open_stream(streams).await {
         Ok(remote) => remote,
         Err(_) => {
             return Ok(response(
@@ -567,6 +612,8 @@ async fn serve(
             ));
         }
     };
+    // A page that keeps asking while the computer is out of reach isn't in use.
+    touch(&activity, clock.as_ref());
     let local_upgrade = upgrade.then(|| hyper::upgrade::on(&mut request));
     if opaque {
         request.headers_mut().remove(header::COOKIE);
@@ -698,15 +745,50 @@ async fn serve(
         header::CONTENT_SECURITY_POLICY,
         header::HeaderValue::from_static(ancestors),
     );
+    // With no size and no chunks, only the connection closing says an answer is whole, and a
+    // lost connection closes too. So this phone sends it on in chunks, whose end it can hold back.
+    let open_ended = hyper::body::Body::size_hint(answer.body())
+        .exact()
+        .is_none()
+        && !answer.headers().contains_key(header::TRANSFER_ENCODING);
+    if open_ended {
+        *answer.version_mut() = hyper::Version::HTTP_11;
+    }
     Ok(answer.map(|body| {
-        Active {
+        let body = Active {
             body,
             activity,
             clock,
         }
-        .map_err(|error| Box::new(error) as Box<dyn std::error::Error + Send + Sync>)
-        .boxed_unsync()
+        .map_err(|error| Box::new(error) as Failure);
+        if open_ended {
+            Whole { body, cut }.boxed_unsync()
+        } else {
+            body.boxed_unsync()
+        }
     }))
+}
+/// A body that ends in an error, not quietly, when its stream was cut short.
+struct Whole<B> {
+    body: B,
+    cut: Cut,
+}
+impl<B: hyper::body::Body<Data = Bytes, Error = Failure> + Unpin> hyper::body::Body for Whole<B> {
+    type Data = Bytes;
+    type Error = Failure;
+    fn poll_frame(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<Option<std::result::Result<hyper::body::Frame<Bytes>, Failure>>> {
+        match std::pin::Pin::new(&mut self.body).poll_frame(cx) {
+            std::task::Poll::Ready(None) if self.cut.load(Ordering::SeqCst) => {
+                std::task::Poll::Ready(Some(Err(
+                    io::Error::from(io::ErrorKind::UnexpectedEof).into()
+                )))
+            }
+            frame => frame,
+        }
+    }
 }
 /// Marks the preview in use. Bytes moving either way count, so a long
 /// streamed response or upload keeps it open.
@@ -785,16 +867,83 @@ mod tests {
     }
 }
 
-struct ChannelEvents(
-    tauri::ipc::Channel<PreviewState>,
-    crate::device::AndroidDevice,
-);
+/// The preview's computer, as the app is connected to it now.
+struct Linked {
+    links: Arc<crate::links::Links>,
+    vault: Arc<dyn KeyVault>,
+    profile: String,
+    preview: PreviewId,
+}
+#[async_trait]
+impl Source for Linked {
+    async fn live(&self) -> Result<Live> {
+        let (record, owner, stop) = self.links.preview_owner(&self.profile).await?;
+        Ok(Live {
+            connector: Arc::new(Remote {
+                record,
+                vault: self.vault.clone(),
+                owner,
+                preview: self.preview,
+                stop: stop.clone(),
+            }),
+            control: stop,
+        })
+    }
+    async fn kept(&self) -> bool {
+        self.links.control_kept(&self.profile).await
+    }
+}
+
+/// Tells the app's screen, and the phone's own window over the page.
+struct ChannelEvents {
+    channel: tauri::ipc::Channel<PreviewState>,
+    device: crate::device::AndroidDevice,
+    /// The preview and its state, for the window. Only the latest matters.
+    window: watch::Sender<(String, &'static str)>,
+}
+impl ChannelEvents {
+    fn new(
+        channel: tauri::ipc::Channel<PreviewState>,
+        device: crate::device::AndroidDevice,
+    ) -> Self {
+        let (window, mut latest) = watch::channel((String::new(), "open"));
+        let shown = device.clone();
+        tokio::spawn(async move {
+            while latest.changed().await.is_ok() {
+                let (id, state) = latest.borrow_and_update().clone();
+                let _ = shown
+                    .call::<()>("previewLink", serde_json::json!({"id":id,"state":state}))
+                    .await;
+            }
+        });
+        Self {
+            channel,
+            device,
+            window,
+        }
+    }
+}
 impl Events for ChannelEvents {
-    fn emit(&self, state: PreviewState) {
-        let _ = self.0.send(state);
+    fn emit(&self, id: &str, state: PreviewState) {
+        let window = match &state {
+            PreviewState::Open { .. } => Some("open"),
+            PreviewState::Reconnecting => Some("reconnecting"),
+            PreviewState::ServerStopped => Some("server_stopped"),
+            // The window itself goes.
+            PreviewState::Closed { .. } => None,
+        };
+        if let Some(state) = window {
+            self.window.send_if_modified(|shown| {
+                // A window opens with nothing to say.
+                let news = shown.1 != state;
+                *shown = (id.to_owned(), state);
+                news
+            });
+        }
+        let _ = self.channel.send(state);
     }
     fn dismiss(&self, id: &str) {
-        let device = self.1.clone();
+        let device = self.device.clone();
         let id = id.to_owned();
         tokio::spawn(async move {
             let _ = device
@@ -811,13 +960,11 @@ pub async fn preview_open(
     path: String,
     events: tauri::ipc::Channel<PreviewState>,
 ) -> Result<String> {
-    let (record, owner, stop) = core.links.preview_owner(&profile_id).await?;
-    let connector = Arc::new(Remote {
-        record,
+    let source = Arc::new(Linked {
+        links: core.links.clone(),
         vault: Arc::new(core.device.clone()),
-        owner,
+        profile: profile_id,
         preview: preview_id,
-        stop: stop.clone(),
     });
     let id = core
         .previews
@@ -827,11 +974,10 @@ pub async fn preview_open(
             } else {
                 GateKind::CookieOnly
             },
-            connector,
-            stop,
+            source,
             core.links.foreground.clone(),
             Arc::new(ports::SystemClock),
-            Arc::new(ChannelEvents(events, core.device.clone())),
+            Arc::new(ChannelEvents::new(events, core.device.clone())),
         )
         .await?;
     if let Err(error) = core.previews.initial_path(&id, &path) {
@@ -862,10 +1008,13 @@ pub async fn preview_show(
     // beside it; the preview hands back the answers as it closes.
     questions: Option<Vec<serde_json::Value>>,
     answers: Option<Vec<serde_json::Value>>,
+    feedback: Option<bool>,
+    record_again: Option<bool>,
 ) -> Result<serde_json::Value> {
     let url = core.previews.url(&id)?;
     let questions = questions.unwrap_or_default();
     let answers = answers.unwrap_or_default();
+    let feedback = cfg!(target_os = "android") && feedback == Some(true);
     if questions.len() > 6 || answers.len() != questions.len() {
         return Err(Error::Closed);
     }
@@ -882,6 +1031,8 @@ pub async fn preview_show(
                 "taskId": task_id.unwrap_or_default(),
                 "questions": questions,
                 "answers": answers,
+                "feedback": feedback,
+                "recordAgain": feedback && record_again == Some(true),
             }),
         )
         .await;

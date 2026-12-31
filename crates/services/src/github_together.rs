@@ -54,6 +54,9 @@ pub(crate) struct Together {
     /// Kept before waiting for the active pass, so Stop also survives a restart.
     #[serde(default)]
     pub stop_requested: bool,
+    /// The picked requests whose own or combined check couldn't start.
+    #[serde(default)]
+    pub billing_wait: Vec<u64>,
     /// A merge authorized for dispatch whose outcome has not been saved yet.
     #[serde(default)]
     pub dispatched: Option<u64>,
@@ -287,6 +290,7 @@ impl CompanionHub {
             heads,
             batch: None,
             stop_requested: false,
+            billing_wait: Vec::new(),
             dispatched: None,
             approved,
         };
@@ -494,9 +498,23 @@ impl CompanionHub {
             }
         }
         if kept.is_empty() {
+            t.billing_wait.clear();
             self.save_together(project_id, t)?;
             return Ok(Step::Again);
         }
+        let blocked: Vec<u64> = kept
+            .iter()
+            .filter_map(|(n, view)| view.summary.billing_blocked.then_some(*n))
+            .collect();
+        if !blocked.is_empty() {
+            if blocked != t.billing_wait {
+                t.billing_wait = blocked;
+                t.groups.insert(0, kept.iter().map(|(n, _)| *n).collect());
+                self.save_together(project_id, t)?;
+            }
+            return Ok(Step::Wait);
+        }
+        t.billing_wait.clear();
         let base = head_of(gh, &path, &t.default_branch).await?;
         let now = self.inner.clock.now();
         let runs_checks = (self.read(|r| r.get::<GithubRepo>(REPO, project_id))?)
@@ -637,6 +655,21 @@ impl CompanionHub {
             return Ok(Step::Wait);
         }
         match verdict(&view) {
+            Verdict::Billing => {
+                if t.billing_wait != batch.prs {
+                    t.billing_wait = batch.prs;
+                    self.save_together(project_id, t)?;
+                }
+                return Ok(Step::Wait);
+            }
+            Verdict::Waiting if !t.billing_wait.is_empty() => {
+                t.billing_wait.clear();
+                if let Some(b) = t.batch.as_mut() {
+                    b.at = self.inner.clock.now();
+                }
+                self.save_together(project_id, t)?;
+                return Ok(Step::Wait);
+            }
             Verdict::Waiting => {
                 if self.inner.clock.now().0 - batch.at.0 < STALL_MS {
                     return Ok(Step::Wait);
@@ -650,6 +683,7 @@ impl CompanionHub {
                 self.close_check(gh, project_id, t).await?;
             }
             Verdict::Red(failed) => {
+                t.billing_wait.clear();
                 if let [one] = batch.prs.as_slice() {
                     let why = format!(
                         "Tested with `{}` on Øphio's merge check #{number}, this failed: {}.",
@@ -668,6 +702,7 @@ impl CompanionHub {
                 self.close_check(gh, project_id, t).await?;
             }
             Verdict::Green => {
+                t.billing_wait.clear();
                 if let Some(batch) = t.batch.as_mut() {
                     batch.green = true;
                 }
@@ -734,6 +769,14 @@ impl CompanionHub {
             self.refuse_report_automation(&t.owner, &t.name, &repository)
                 .await?;
             let mut left = gone(&view, &head, &t.default_branch);
+            if left.is_none() && view.summary.billing_blocked {
+                if t.billing_wait != [number] {
+                    t.billing_wait = vec![number];
+                    self.save_together(project_id, t)?;
+                }
+                return Ok(Step::Wait);
+            }
+            t.billing_wait.clear();
             if left.is_none() {
                 left = self.newly_sensitive(project_id, t, number, &head).await?;
             }

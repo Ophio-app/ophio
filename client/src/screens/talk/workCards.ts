@@ -28,11 +28,16 @@ export const HEARS_BACK_FEATURE = "chat_hears_back_v1";
 /** Ordered sets of suggestions, a card for Run all, and a project's go-ahead
  * for what its chats' agents propose. */
 export const SETS_FEATURE = "chat_work_sets_v1";
+/** The computer also accepts dependencies the person chooses for independent tasks. */
+export const START_IN_ORDER_FEATURE = "chat_start_in_order_v1";
 /** A card opened in Review and started there stays that card's task. */
 export const REVIEWED_FEATURE = "chat_work_reviewed_v1";
 /** The computer checks targets and read access by path as well as by name,
  * and can keep dependencies between different projects' Next up lists. */
 export const CROSS_PROJECT_FEATURE = "cross_project_work_cards_v1";
+/** A card started while Next up is paused keeps its go-ahead there: resuming
+ * Next up starts it. An older computer takes one only to ask first. */
+export const START_WAITS_FEATURE = "chat_start_waits_v1";
 
 /** What a suggestion is, from the work itself. */
 export type CardKind = WorkKind;
@@ -123,12 +128,12 @@ export function leastAccess(w: Suggestion, p: Places): ConversationAccess | null
   };
 }
 
-/** Short words for a permission setting, said on the card. */
+/** What a permission setting means for this task, said on the card. */
 const POLICY_WORDS: Record<LaunchPolicy, string> = {
-  standard: "asks before risky steps",
-  accept_edits: "edits without asking",
-  sandboxed: "sandboxed, no prompts",
-  bypass_permissions: "no permission prompts",
+  standard: "Asks before risky steps.",
+  accept_edits: "Edits files without asking.",
+  sandboxed: "Works in a sandbox, without asking.",
+  bypass_permissions: "Never stops to ask permission.",
 };
 
 interface Habits {
@@ -162,6 +167,8 @@ export interface CardInput {
   signInOn?: string | null;
   /** In an ordered set: it goes through Next up, after the one before it. */
   inSet?: boolean;
+  /** Original report index to wait for when the person chooses the order. */
+  after?: number;
   /** The title of the task before it in its set. */
   follows?: string | null;
   /** An earlier step is in a different project from this one. */
@@ -172,10 +179,12 @@ interface Shown {
   kind: CardKind;
   /** Where it runs, said first, when that isn't the chat's project: "In clankerhub". */
   place: string | null;
-  /** Where it runs if not the chat's project, the kind of task, its route, what it may reach and when it starts. */
+  /** What Start does, in plain sentences: what the task does and where, what it may reach, and when it starts if not at once. */
   line: string;
   /** The line without when it starts: what an ordered set says once when its tasks share it. */
   what: string;
+  /** When it starts, if that isn't as soon as Start is tapped. */
+  when: string | null;
   /** Anything past its own project, always written out. */
   beyond: string[];
   /** The agent, model and effort it starts with, as the chip says them. */
@@ -215,41 +224,42 @@ export function planCard(i: CardInput): CardPlan {
   if (n.local_network) beyond.push("reaches your own network");
   if (n.desktop) beyond.push("uses the desktop");
   if (mode === "work" && policy === "bypass_permissions" && i.habits && defaultLaunchPolicy(i.habits.agent.harness) !== "bypass_permissions")
-    beyond.push("no permission prompts");
+    beyond.push("never stops to ask permission");
 
-  const kindWords = kind === "find" ? "Find out" : kind === "plan" ? "Plan" : kind === "fix" ? `${mode === "plan" ? "Plan a fix for" : "Fix"} issue #${w.issue}` : kind === "desktop" ? "On the desktop" : "Change";
-  const route = kind === "find" ? "read-only"
-    : kind === "plan" || mode === "plan" ? "read-only, then you decide"
-    : kind === "desktop" ? "you choose the screen first"
-    : pr ? (kind === "fix" && i.reviewer ? "own branch and pull request, reviewed" : "own branch and pull request")
-    : "changes the project folder";
+  const where = place ? p.target!.name : "this project";
+  const there = place ? ` in ${where}` : "";
+  const does = kind === "find" ? `${p.read.length || n.whole_computer ? "Looks into it" : `Reads only ${where}`} and changes nothing.`
+    : kind === "desktop" ? "Works on the desktop. You choose the screen first."
+    : mode === "plan" ? `${kind === "fix" ? `Plans a fix for issue #${w.issue}${there}` : place ? `Plans it${there}` : "Writes a plan"} and changes nothing until you decide.`
+    : pr ? `${kind === "fix" ? `Fixes issue #${w.issue}` : "Makes the change"}${there} on its own branch and opens a pull request.${kind === "fix" && i.reviewer ? " The project’s reviewer checks it." : ""}`
+    : `Changes files in ${where}.`;
   const reach = kind === "find"
     // Your own network comes with the internet (leastAccess grants both), so
     // the card says the internet whenever either is asked for.
-    ? (p.read.length || n.whole_computer ? n.internet || n.local_network ? "uses the internet" : null
-      : n.internet || n.local_network ? "this project only, uses the internet" : "this project and the AI service only")
-    : kind === "desktop" ? null
-    : mode === "plan" ? (p.target && p.target.project_id !== i.chat.project_id ? null : "this project")
-    : policy ? POLICY_WORDS[policy] : "the agent’s own permission settings";
+    ? n.internet || n.local_network ? "Can use the internet." : "No internet access."
+    : kind === "desktop" || mode === "plan" ? null
+    : policy ? POLICY_WORDS[policy] : "Uses the agent’s own permission settings.";
   const queued = kind !== "desktop" && (!!i.inSet || (mode === "work" && i.writer !== null));
-  // Starting by itself from Next up would resume all of it, so while the
-  // person has it paused the task waits there for their own Start.
+  // While the person has Next up paused, Start doesn't resume all of it: the
+  // task waits there with its go-ahead, or on an older computer without it.
   const held = queued && i.paused === true;
+  const asksAgain = held && !i.features.includes(START_WAITS_FEATURE);
   const queueUnknown = queued && i.paused === undefined;
   const when = kind === "desktop" || queueUnknown ? null
-    : held ? "waits in Next up, which is paused, until you start it"
-    : i.follows ? `starts after “${i.follows}”`
-    : queued ? (i.writer?.title ? `starts after “${i.writer.title}”` : "waits in Next up, starts by itself") : "starts now";
-  const what = [place, kindWords, route, reach].filter(Boolean).join(" · ");
-  const line = [what, when].filter(Boolean).join(" · ");
+    : asksAgain ? "Waits in Next up, which is paused, until you start it."
+    : held && !i.follows ? "Starts once you resume Next up."
+    : i.follows ? `Starts after “${i.follows}”.`
+    : queued ? (i.writer?.title ? `Starts after “${i.writer.title}”.` : "Waits in Next up and starts by itself.") : null;
+  const what = [does, reach].filter(Boolean).join(" ");
+  const line = [what, when].filter(Boolean).join(" ");
   const chip = i.habits ? agentLabel(i.harnesses, i.habits.agent) : "Choose an agent";
 
   const refused = w.refused ?? (p.unknown.length ? `It names ${p.unknown.length === 1 ? "a project" : "projects"} this computer doesn’t have: ${list(p.unknown)}.` : null);
-  const named = [place, kindWords].filter(Boolean).join(" · ");
-  if (refused) return { kind, place, start: null, line: named, what: named, beyond, chip, queued: false, review: null, refused };
+  if (refused) return { kind, place, start: null, line: refused, what: "", when: null, beyond, chip, queued: false, review: null, refused };
 
-  const review = (why: string): CardPlan => ({ kind, place, start: null, line, what, beyond, chip, queued, review: why, refused: null });
+  const review = (why: string): CardPlan => ({ kind, place, start: null, line, what, when, beyond, chip, queued, review: why, refused: null });
   if (kind === "desktop") return review("Work on the desktop starts once you choose the screen.");
+  if (i.after != null && (!i.inSet || !i.features.includes(START_IN_ORDER_FEATURE))) return review("Update Øphio on this computer to start these tasks in order.");
   if (!i.features.includes(WORK_CARDS_FEATURE)) return review("This computer’s Øphio is older, so Start opens Review.");
   // An older computer checks names only and can't bind a one-tap start to a
   // different project. Review still lets the person confirm the actual task.
@@ -282,7 +292,7 @@ export function planCard(i: CardInput): CardPlan {
     title: w.title,
     agent: h.agent,
     mode,
-    placement: queued ? { mode: "queue", position: null, authorization: held ? "ask_before_start" : "auto_start" } : { mode: "start_now" },
+    placement: queued ? { mode: "queue", position: null, authorization: asksAgain ? "ask_before_start" : "auto_start" } : { mode: "start_now" },
     mission: null,
     bundle: null,
     branch: null,
@@ -293,8 +303,9 @@ export function planCard(i: CardInput): CardPlan {
     ...(access ? { access } : {}),
   });
   // The computer compares exactly these words with the suggestion it keeps.
-  const start = { ...base, prompt: w.brief, title: w.title, origin: { chat: i.chatId, run: i.runId, index: i.index } } as Command;
-  return { kind, place, start, line, what, beyond, chip, queued, review: null, refused: null };
+  const origin = { chat: i.chatId, run: i.runId, index: i.index, ...(i.after != null ? { after: i.after } : {}) };
+  const start = { ...base, prompt: w.brief, title: w.title, origin } as Command;
+  return { kind, place, start, line, what, when, beyond, chip, queued, review: null, refused: null };
 }
 
 /** A turn's suggestions as cards: those that stand alone, each ordered set

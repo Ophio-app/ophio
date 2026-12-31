@@ -54,7 +54,7 @@ export function SignInStrip({ send, canType }: { send: (action: InputAction) => 
       action={<div className="sign-in-strip__actions">
         {s.stage.stage === "code" && (
           <Button size="sm" variant="primary" disabled={!canType} onClick={() => { if (s.stage.stage === "code" && !send({ action: "text", text: s.stage.code })) toast("Not typed. Take over first.", { tone: "stop" }); }}>
-            Type it
+            Type code
           </Button>
         )}
         {!done && <Button size="sm" variant="quiet" disabled={!online || busy} onClick={() => void run({ action: "cancel_sign_in" }, "Cancelling the sign-in")}>Cancel</Button>}
@@ -63,7 +63,8 @@ export function SignInStrip({ send, canType }: { send: (action: InputAction) => 
         )}
         {done && <Button size="sm" variant={s.stage.stage === "done" ? "primary" : "quiet"} onClick={back}>Back to Accounts</Button>}
       </div>}>
-      {words.detail}
+      {/* The code goes into whatever is selected on the computer. */}
+      {s.stage.stage === "code" && canType ? `Select the code box on ${s.stage.url_host}, then tap Type code.` : words.detail}
       {s.stage.stage === "code" && <p className="sign-in-strip__code" aria-label={`Code ${s.stage.code.split("").join(" ")}`}>{s.stage.code}</p>}
       {s.stage.stage === "code" && !canType && <p className="fine">Take over to type it, or type it with the keyboard.</p>}
     </Notice>

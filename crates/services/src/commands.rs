@@ -51,6 +51,8 @@ struct Prepared {
     /// A correction must follow neither a replacement run nor a new native
     /// turn within this run while its command waits to be dispatched.
     computer_turn: Option<(RunId, ports::harness::ComputerTurn)>,
+    /// An exact Live pin belongs to this run, not the task's saved model.
+    live_model: Option<String>,
     /// A continuation stopped its own checks before admission. Only that
     /// unchanged task revision may bypass the revision that Stop advanced.
     checking_resume: Option<(RunId, u64)>,
@@ -264,6 +266,10 @@ impl CompanionHub {
             bundle: Some(bundle),
             ..
         }
+        | Command::LiveTurn {
+            bundle: Some(bundle),
+            ..
+        }
         | Command::SendMessage {
             bundle: Some(bundle),
             ..
@@ -304,6 +310,28 @@ impl CompanionHub {
         };
         // Transport backpressure can also record a rejection without
         // attempting admission. Leave that path and its dedupe unchanged.
+        if refusal.is_none()
+            && matches!(envelope.body, Command::LiveTurn { .. })
+            && (started_by != RunStarter::Person || !self.is_from_person(id))
+        {
+            return reject(error(
+                ErrorCode::PermissionDenied,
+                "Only a person using Ophio can send a Live question.",
+            ));
+        }
+        if refusal.is_none()
+            && matches!(envelope.body, Command::CreateProject { .. })
+            && (started_by != RunStarter::Person
+                || !matches!(
+                    caller.principal,
+                    Principal::Device { .. } | Principal::LocalOwner
+                ))
+        {
+            return reject(error(
+                ErrorCode::PermissionDenied,
+                "Only a person using Ophio can create a project folder.",
+            ));
+        }
         if refusal.is_none()
             && matches!(envelope.body, Command::ReplyToScheduledRun { .. })
             && (started_by != RunStarter::Person
@@ -365,7 +393,10 @@ impl CompanionHub {
             return self.record_rejection(
                 &caller,
                 envelope,
-                error(ErrorCode::Expired, "Command expired before admission"),
+                error(
+                    ErrorCode::Expired,
+                    "This took too long to reach the computer, so it wasn’t done. Try again",
+                ),
             );
         }
         let mut prepared = match self.prepare(&caller, &envelope, started_by).await {
@@ -450,6 +481,7 @@ impl CompanionHub {
         // is removed again.
         let one_off = prepared.one_off.clone();
         let mut kept = false;
+        let mut retired_video = None;
         let now = self.inner.clock.now();
         let result = self.write(|tx| {
             let caller = Self::current_caller(&tx.read(), &caller)?;
@@ -460,7 +492,11 @@ impl CompanionHub {
                 return Ok((dedupe(&tx.read(), existing, &caller, &envelope)?, false));
             }
             if deadline.is_some_and(|expires| now >= expires) {
-                return Err(error(ErrorCode::Expired, "Command expired before admission").into());
+                return Err(error(
+                    ErrorCode::Expired,
+                    "This took too long to reach the computer, so it wasn’t done. Try again",
+                )
+                .into());
             }
             if let Some(schedule) = scheduled {
                 crate::schedules::require_firing(
@@ -491,9 +527,20 @@ impl CompanionHub {
                         )
                         .into());
                     }
+                    crate::wake_retry::sent(tx, &task, f)?;
                 }
             }
             let (immediate, pending) = self.apply(tx, &caller, &envelope, prepared, started_by)?;
+            if matches!(envelope.body, Command::RetryFeedbackVideo { .. }) {
+                retired_video = tx.emitted().iter().find_map(|e| match &e.event {
+                    Event::TransferUpserted { transfer }
+                        if transfer.state == transfer::TransferState::Cancelled =>
+                    {
+                        Some(transfer.transfer_id)
+                    }
+                    _ => None,
+                });
+            }
             if let Some(admission) = &issue_run {
                 let Some(CommandResult::TaskCreated { task_id, .. }) = immediate.as_ref() else {
                     return Err(error(ErrorCode::Internal, "Run all did not create a task").into());
@@ -548,6 +595,10 @@ impl CompanionHub {
             }
             Ok((receipt, pending))
         });
+        let result = match result {
+            Err(e) if kept => self.admitted_after_all(id).await.ok_or(e),
+            result => result,
+        };
         if let Some(folder) = one_off
             && (result.is_err() || !kept)
         {
@@ -555,6 +606,9 @@ impl CompanionHub {
         }
         match result {
             Ok((receipt, pending)) => {
+                if let Some(id) = retired_video {
+                    self.remove_retired_stage(id).await;
+                }
                 if kept && matches!(envelope.body, Command::SubmitReport { .. }) {
                     self.clear_carried_crashes();
                 }
@@ -690,11 +744,31 @@ impl CompanionHub {
         caller: &Caller,
         envelope: &CommandEnvelope,
     ) -> Result<Option<CommandReceipt>, ProtocolError> {
-        self.read(|r| {
+        let found = self.read(|r| {
             r.command(envelope.command_id)?
                 .map(|c| dedupe(r, c, caller, envelope).map_err(store::Error::from))
                 .transpose()
-        })
+        })?;
+        // The first copy may still be waiting for the disk.
+        if found.is_some() {
+            self.all_kept()?;
+        }
+        Ok(found)
+    }
+    /// A command whose write failed at its last step, the disk. Everyone sees
+    /// it admitted, so it is, but it starts and its sender hears of it only
+    /// once it is kept. `None` says it was never recorded.
+    async fn admitted_after_all(&self, id: CommandId) -> Option<(CommandReceipt, bool)> {
+        let command = self.read(|r| r.command(id)).ok().flatten()?;
+        let mut shutdown = self.inner.shutdown.subscribe();
+        while self.all_kept().is_err() {
+            tokio::select! {
+                // The next start marks it for review.
+                _ = shutdown.wait_for(|stopping| *stopping) => return None,
+                () = tokio::time::sleep(std::time::Duration::from_secs(1)) => {}
+            }
+        }
+        Some((command.receipt, command.pending))
     }
     fn record_rejection(
         &self,
@@ -1016,6 +1090,11 @@ impl CompanionHub {
                     self.validate_bundle_for(caller, bundle.as_deref().expect("checked above"))?;
                 }
             }
+            Command::LiveTurn { .. } => {
+                result.computer_turn = crate::live_turn::Live::request(caller, envelope, None)?
+                    .prepare(self)
+                    .await?;
+            }
             Command::SendMessage {
                 task_id,
                 text,
@@ -1051,6 +1130,10 @@ impl CompanionHub {
                 }
                 if let Some(bundle) = bundle {
                     self.validate_bundle_for(caller, bundle)?;
+                    if bundle.feedback.is_some() {
+                        let choice = AgentChoice::selected(&task, *harness, model, effort);
+                        self.read(|r| crate::feedback::check_recipient(r, bundle, &choice))?;
+                    }
                 }
             }
             Command::QueueContinuation {
@@ -1084,7 +1167,9 @@ impl CompanionHub {
                     .iter()
                     .find(|info| info.kind == harness.unwrap_or(task.harness))
                     .ok_or_else(|| unsupported("Selected harness readiness"))?;
-                if *read_only {
+                // A question a restart cut off is settled with the write that
+                // asks it again, which checks the rest.
+                if *read_only && !self.read(|r| crate::cut_off::carryable_question(r, &task))? {
                     self.read(|r| {
                         read_only_turn(r, &task, mode.is_some() || carried_plan.is_some())
                     })?;
@@ -1114,6 +1199,10 @@ impl CompanionHub {
                 )?;
                 if let Some(bundle) = bundle {
                     self.validate_bundle_for(caller, bundle)?;
+                    if bundle.feedback.is_some() {
+                        let choice = AgentChoice::selected(&task, *harness, model, effort);
+                        self.read(|r| crate::feedback::check_recipient(r, bundle, &choice))?;
+                    }
                 }
             }
             Command::LibrarySave { .. }
@@ -1509,44 +1598,21 @@ impl CompanionHub {
             SetReportSettings { sending, ring } => {
                 self.set_report_settings(tx, *sending, *ring, expected)?
             }
+            CreateProject { name } => {
+                self.check_new_project(&tx.read(), name)?;
+                pending = true;
+            }
             AddProject { name, .. } => {
                 let path = prepared
                     .project_path
                     .ok_or_else(|| error(ErrorCode::Internal, "Missing canonical project path"))?;
-                if tx
-                    .read()
-                    .list::<Project>("project")?
-                    .iter()
-                    .any(|p| p.host_path == path)
-                {
-                    return Err(error(ErrorCode::Conflict, "Project is already registered").into());
-                }
-                let project_id = ProjectId::new();
-                let name = name.clone().unwrap_or_else(|| {
-                    path.file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned()
-                });
-                valid_label(&name)?;
-                let project = Project {
-                    project_id,
-                    name,
-                    host_path: path.to_string_lossy().into_owned(),
-                    default_harness: None,
-                    default_model: None,
-                    default_effort: None,
-                    chat_access: None,
-                    auto_start: None,
-                    active_writer: None,
-                    vcs: prepared.vcs,
-                    stage: None,
-                    created_at: now,
-                    one_off: false,
-                    home: false,
-                };
-                add_project(tx, project, now)?;
-                result = Some(CommandResult::ProjectAdded { project_id });
+                result = Some(register_project(
+                    tx,
+                    &path,
+                    name.clone(),
+                    prepared.vcs,
+                    now,
+                )?);
             }
             UpdateProjectDefaults {
                 project_id,
@@ -1781,7 +1847,11 @@ impl CompanionHub {
                         .ok_or_else(|| {
                             error(ErrorCode::InvalidRequest, crate::work_card_binding::DIFFERS)
                         })?;
-                    if scheduled && (suggestion.after.is_some() || suggestion.all_issues) {
+                    if scheduled
+                        && (suggestion.after.is_some()
+                            || origin.after.is_some()
+                            || suggestion.all_issues)
+                    {
                         return Err(error(
                             ErrorCode::InvalidRequest,
                             crate::work_card_binding::SCHEDULED_BATCH,
@@ -1844,13 +1914,16 @@ impl CompanionHub {
                             .into());
                         }
                     }
-                    // A card's go-ahead, including Review, never resumes a
+                    // The project's standing go-ahead adds nothing to a
                     // paused Next up. Check inside admission's transaction:
-                    // it may have paused while the phone stored or sent this.
+                    // it may have paused since Ophio decided to start this.
+                    // The person's own Start waits there, with its go-ahead
+                    // (`enqueue_after`).
                     if let TaskPlacement::Queue {
                         authorization: QueueAuthorization::AutoStart,
                         ..
                     } = placement
+                        && origin.auto
                         && tx
                             .read()
                             .get::<QueueView>("queue", project_id)?
@@ -1888,10 +1961,33 @@ impl CompanionHub {
                         )
                         .into());
                     }
-                    if let Some(after) = suggestion.after {
+                    // A tap can add a dependency to an independent suggestion,
+                    // never override a required step or change a standing grant.
+                    if let Some(after) = origin.after
+                        && (after >= origin.index
+                            || suggestion.after.is_some()
+                            || origin.auto
+                            || origin.reviewed
+                            || started_by != RunStarter::Person
+                            || !matches!(
+                                caller.principal,
+                                Principal::Device { .. } | Principal::LocalOwner
+                            )
+                            // Append only: inserting ahead of a prerequisite
+                            // could leave both waiting for each other.
+                            || !matches!(placement, TaskPlacement::Queue { position: None, .. }))
+                    {
+                        return Err(error(
+                            ErrorCode::InvalidRequest,
+                            crate::work_card_binding::DIFFERS,
+                        )
+                        .into());
+                    }
+                    if let Some(after) = suggestion.after.or(origin.after) {
                         let before = (run.outcome.as_ref())
                             .and_then(|o| o.report.as_ref())
                             .and_then(|r| r.new_work.get(after as usize))
+                            .filter(|w| !w.all_issues && w.schedule.is_none())
                             .ok_or_else(|| {
                                 error(ErrorCode::InvalidRequest, crate::work_card_binding::DIFFERS)
                             })?;
@@ -2076,8 +2172,9 @@ impl CompanionHub {
                     updated_at: now,
                     current_run: None,
                     target_id: *target_id,
-                    mission: mission.clone(),
+                    mission: mission.clone().map(Box::new),
                     attention_count: 0,
+                    progress: None,
                     status_line: None,
                     wake: None,
                     asked_by: None,
@@ -2144,6 +2241,7 @@ impl CompanionHub {
                 // Next up.
                 crate::github_watch::asked_to_check(tx, &task, None, now)?;
                 crate::github::tried_again(tx, &task, now)?;
+                crate::pr_notices::taken_up(tx, &task, now)?;
                 tx.put("prompt", task.task_id, &(prompt.clone(), bundle.clone()))?;
                 if let Some(outside) = &outside {
                     tx.put(crate::outside::PENDING, task.task_id, outside)?;
@@ -2251,6 +2349,12 @@ impl CompanionHub {
                     self.is_from_person(envelope.command_id),
                 )?;
                 self.track_start_message(tx, task.task_id, task.current_run, message_seq)?;
+                if queue_item_id.is_some() {
+                    // The task is saved only now, after Next up took it: if
+                    // it is next there and asks first, it asks from here.
+                    let queue: QueueView = tx.read().require("queue", task.project_id)?;
+                    crate::runs::sync_queue_attention(tx, &queue, now)?;
+                }
                 result = Some(CommandResult::TaskCreated {
                     task_id: task.task_id,
                     queue_item_id,
@@ -2310,6 +2414,13 @@ impl CompanionHub {
                     heavier = crate::history::size(title) > crate::history::size(&t.title);
                     t.title = title.clone();
                 } else {
+                    // Putting it away settles what a restart cut off, once
+                    // nothing of it is left running. Only the person does.
+                    if self.is_from_person(envelope.command_id)
+                        && crate::cut_off::carryable(&tx.read(), &t)?
+                    {
+                        self.put_cut_off_away(tx, &mut t, now)?;
+                    }
                     if t.current_run.is_some_and(|id| {
                         tx.read()
                             .get::<Run>("run", id)
@@ -2431,6 +2542,59 @@ impl CompanionHub {
                     tx.emit(Event::TaskUpserted { task: t })?;
                 }
             }
+            LiveTurn {
+                task_id,
+                text,
+                bundle,
+                ..
+            } => {
+                let live = crate::live_turn::Live::request(caller, envelope, None)?;
+                let task = live.check(self, &tx.read(), None)?;
+                let (run_id, message_seq) = if task.state == TaskState::Working {
+                    let (run, turn) = prepared
+                        .computer_turn
+                        .filter(|(run, _)| Some(*run) == task.current_run)
+                        .ok_or_else(|| {
+                            error(
+                                ErrorCode::Conflict,
+                                "The reply ended before the question arrived.",
+                            )
+                        })?;
+                    tx.put("message_run", envelope.command_id, &run)?;
+                    tx.put("message_turn", envelope.command_id, &turn)?;
+                    (run, self.admit_followup(tx, trigger, &task, text, None)?)
+                } else {
+                    // Reuse ordinary admission including access, writer, resume
+                    // and approval checks, never the held-message path.
+                    let resume = CommandEnvelope {
+                        body: ResumeTask {
+                            task_id: *task_id,
+                            text: Some(text.clone()),
+                            bundle: bundle.clone(),
+                            mode: None,
+                            harness: None,
+                            model: None,
+                            effort: None,
+                            carried_plan: None,
+                            observed_reply: None,
+                            read_only: false,
+                        },
+                        ..envelope.clone()
+                    };
+                    let prepared = Prepared {
+                        live_model: Some(live.model.to_owned()),
+                        ..prepared
+                    };
+                    self.apply(tx, caller, &resume, prepared, started_by)?;
+                    let run: RunId = tx.read().require("start_run", envelope.command_id)?;
+                    (run, tx.read().require("start_message", run)?)
+                };
+                result = Some(CommandResult::LiveTurn {
+                    run_id,
+                    message_seq,
+                });
+                pending = true;
+            }
             ResumeTask {
                 task_id,
                 text,
@@ -2485,15 +2649,35 @@ impl CompanionHub {
                     }
                     choice.apply(&mut t);
                 }
+                // What was cut off, once its agent and what it started have
+                // stopped, carries on with the person's next message: only
+                // that, never the cut-off prompt again. Ophio's own messages
+                // carry a chat on, never a task.
+                let mut carries_on = None;
+                let mut recovery_context = None;
+                if !t.conversation
+                    && self.is_from_person(envelope.command_id)
+                    && crate::cut_off::carryable(&tx.read(), &t)?
+                {
+                    // A question asked beside the task is asked again as one:
+                    // its agent never gets to change anything by being cut off.
+                    let side = crate::cut_off::carryable_question(&tx.read(), &t)?;
+                    let said = text.as_deref().is_some_and(|text| !text.trim().is_empty())
+                        || bundle.is_some();
+                    if mode.is_some() || carried_plan.is_some() || (*read_only && !side) || !said {
+                        return Err(error(
+                            ErrorCode::Conflict,
+                            "A restart cut this off. Continue it, or say how it ended, first.",
+                        )
+                        .into());
+                    }
+                    recovery_context = Some(crate::cut_off::context(&tx.read(), &t, None)?);
+                    carries_on = t.current_run;
+                    self.carry_on_cut_off(tx, &mut t, caller.principal, now)?;
+                }
                 if *read_only {
                     read_only_turn(&tx.read(), &t, mode.is_some() || carried_plan.is_some())?;
                 }
-                // A chat whose reply was cut off, once its agent and what it
-                // started have stopped, carries on with the person's next message:
-                // only that, never the cut-off prompt again. A task keeps
-                // its review.
-                let mut carries_on = false;
-                let mut recovery_context = None;
                 if observed_reply.is_some()
                     && !(t.conversation && t.state == TaskState::ReconciliationRequired)
                 {
@@ -2518,8 +2702,8 @@ impl CompanionHub {
                         &t,
                         observed_reply.as_ref(),
                     )?);
+                    carries_on = t.current_run;
                     self.carry_on_cut_off(tx, &mut t, caller.principal, now)?;
-                    carries_on = true;
                 }
                 if !matches!(
                     t.state,
@@ -2650,6 +2834,9 @@ impl CompanionHub {
                 if t.state == TaskState::Accepted {
                     self.check_pending_start(tx, &t, false)?;
                 }
+                // Record Live's concrete request on the new run at admission.
+                // Keep the person's default or moving name on the task.
+                let saved = prepared.live_model.map(|model| t.model.replace(model));
                 let run_id = self.new_run(
                     tx,
                     &mut t,
@@ -2658,6 +2845,9 @@ impl CompanionHub {
                     bundle.clone(),
                     *read_only,
                 )?;
+                if let Some(saved) = saved {
+                    t.model = saved;
+                }
                 if self.is_from_person(envelope.command_id) {
                     crate::proposals::person_turn(tx, run_id)?;
                 }
@@ -2685,7 +2875,8 @@ impl CompanionHub {
                         },
                     })?;
                 }
-                if carries_on {
+                if let Some(was) = carries_on {
+                    self.followers_wait_for(tx, was, crate::cut_off::Next::Run(run_id), now)?;
                     tx.put(crate::cut_off::CUT_OFF_TURN, run_id, &true)?;
                     if let Some(mut context) = recovery_context {
                         if !self.is_from_person(envelope.command_id) {
@@ -2750,6 +2941,8 @@ impl CompanionHub {
                 } else {
                     RunState::Failed
                 };
+                run.failure = (run.state == RunState::Failed)
+                    .then(|| "You marked this run as failed.".to_owned());
                 run.human_resolution = Some(HumanResolution {
                     resolution: *resolution,
                     at: now,
@@ -3229,7 +3422,7 @@ impl CompanionHub {
                 {
                     return Err(error(
                         ErrorCode::AlreadyResolved,
-                        "Approval decision already admitted",
+                        "This request has already been answered",
                     )
                     .into());
                 }
@@ -3241,7 +3434,7 @@ impl CompanionHub {
             }
             AcknowledgeAttention { attention_id } => {
                 let mut a: AttentionItem = tx.read().require("attention", attention_id)?;
-                if a.schedule_digest
+                if (a.schedule_digest || crate::github_billing::notice(&a))
                     && !matches!(
                         caller.principal,
                         Principal::Device { .. } | Principal::LocalOwner
@@ -3249,7 +3442,7 @@ impl CompanionHub {
                 {
                     return Err(error(
                         ErrorCode::PermissionDenied,
-                        "Only the person can clear the digest alert",
+                        "Only the person can clear this alert",
                     )
                     .into());
                 }
@@ -3304,7 +3497,7 @@ impl CompanionHub {
                 if !q.items[index].is_pending() {
                     return Err(error(
                         ErrorCode::Conflict,
-                        "An admitted queue item cannot be edited",
+                        "That task has already started, so it can’t be changed in Next up",
                     )
                     .into());
                 }
@@ -3514,7 +3707,7 @@ impl CompanionHub {
                     .then(|| "Next up is paused. Resume it to let tasks start.".into());
                 crate::runs::bump_queue_revision(tx, &mut q)?;
                 if q.paused {
-                    tx.emit(Event::InterventionRecorded { task_id: None, target_id: None, receipt: Box::new(InterventionReceipt { kind: InterventionKind::PauseQueue, requested_at: now, facts: vec![ReceiptFact { label: "Future queue admission paused".into(), status: FactStatus::Done, detail: None }, ReceiptFact { label: "Already admitted writer".into(), status: if q.writer.is_some() { FactStatus::StillActive } else { FactStatus::NotApplicable }, detail: q.writer.map(|id| id.to_string()) }], summary: "Future queue admission is paused; admitted work keeps its existing state".into() }) })?;
+                    tx.emit(Event::InterventionRecorded { task_id: None, target_id: None, receipt: Box::new(InterventionReceipt { kind: InterventionKind::PauseQueue, requested_at: now, facts: vec![ReceiptFact { label: "Next up paused".into(), status: FactStatus::Done, detail: None }, ReceiptFact { label: "Task already running".into(), status: if q.writer.is_some() { FactStatus::StillActive } else { FactStatus::NotApplicable }, detail: None }], summary: "Nothing waiting in Next up starts until you resume it. Pausing doesn’t stop a task that is already running.".into() }) })?;
                 }
                 pending = !q.paused;
                 tx.put("queue", project_id, &q)?;
@@ -3604,6 +3797,15 @@ impl CompanionHub {
                     tx.put("transfer_evidence", record.transfer_id, link)?;
                 }
                 result = Some(CommandResult::Transfer { transfer: record });
+            }
+            RetryFeedbackVideo {
+                video_transfer,
+                size,
+                sha256,
+            } => {
+                let transfer =
+                    self.retry_feedback_video(tx, caller, *video_transfer, *size, sha256)?;
+                result = Some(CommandResult::Transfer { transfer });
             }
             CreateUploadReviewed {
                 task_id,
@@ -3945,6 +4147,7 @@ impl CompanionHub {
             Command::CreateTask { .. }
                 | Command::ChecksAsk { .. }
                 | Command::ResumeTask { .. }
+                | Command::LiveTurn { .. }
                 | Command::ReplyToScheduledRun { .. }
                 | Command::QueueStart { .. }
         )
@@ -3964,9 +4167,17 @@ impl CompanionHub {
         }
         // Only the run this command admitted. Another device may have
         // started the task again since, and that run is not this failure's.
-        if outcome.is_err()
-            && let Some(run_id) = admitted
-        {
+        if let (Err(failure), Some(run_id)) = (&outcome, admitted) {
+            // A Live request can expire or lose permission before execute_effect
+            // even enters dispatch. A still-admitted run never reached the agent:
+            // fail its message and release the writer, not a manual review.
+            if let Command::LiveTurn { task_id, .. } = &envelope.body
+                && self
+                    .read(|r| r.require::<Run>("run", run_id))
+                    .is_ok_and(|run| run.state == RunState::Admitted)
+            {
+                let _ = self.refuse_start(*task_id, run_id, failure.code, failure.message.clone());
+            }
             let _ = self.finish_run(run_id, RunState::ReconciliationRequired, None);
             let _ = self.revoke_run(run_id).await;
         }
@@ -4012,10 +4223,11 @@ impl CompanionHub {
                 if stage == CommandStage::ReconciliationRequired
                     && matches!(
                         envelope.body,
-                        Command::SendMessage {
-                            delivery: MessageDelivery::Steer,
-                            ..
-                        }
+                        Command::LiveTurn { .. }
+                            | Command::SendMessage {
+                                delivery: MessageDelivery::Steer,
+                                ..
+                            }
                     )
                     && !work.pending
                     && matches!(work.stage, CommandStage::Observed | CommandStage::Failed)
@@ -4023,7 +4235,10 @@ impl CompanionHub {
                     return Ok(());
                 }
                 // Settle accepted words that never reached the adapter.
-                if matches!(envelope.body, Command::SendMessage { .. }) {
+                if matches!(
+                    envelope.body,
+                    Command::SendMessage { .. } | Command::LiveTurn { .. }
+                ) {
                     if failure.is_some() {
                         self.fail_chat_turn_command(tx, id)?;
                     }
@@ -4106,6 +4321,9 @@ impl CompanionHub {
             return Err(error(ErrorCode::Expired, "Command expired before dispatch"));
         }
         match &envelope.body {
+            CreateProject { name } => {
+                return self.create_project(caller, name, deadline).await.map(Some);
+            }
             Voice { operation } => {
                 return self
                     .voice_command(caller, operation, envelope.command_id)
@@ -4153,6 +4371,31 @@ impl CompanionHub {
                     }
                 } else {
                     self.advance_queues().await?;
+                }
+            }
+            LiveTurn { task_id, text, .. } => {
+                let live = crate::live_turn::Live::request(caller, envelope, deadline)?;
+                if let Some(run) =
+                    self.read(|r| r.get::<RunId>("message_run", envelope.command_id))?
+                {
+                    self.send_message_with_followup(
+                        caller,
+                        envelope.command_id,
+                        run,
+                        text,
+                        None,
+                        MessageDelivery::Steer,
+                        None,
+                        Some(live),
+                    )
+                    .await?;
+                } else {
+                    self.dispatch_with_live(
+                        *task_id,
+                        self.start_run(envelope.command_id)?,
+                        Some(live),
+                    )
+                    .await?;
                 }
             }
             ResumeTask { task_id, .. } => {
@@ -4647,7 +4890,82 @@ fn answers_fit(questions: &[ApprovalQuestion], answers: &[QuestionAnswer]) -> bo
                 && (question.multi_select || answer.choices.len() == 1)
         })
 }
-/// Register a project with its Next up, which starts paused.
+
+pub(crate) fn ensure_unregistered(r: &store::Read<'_>, path: &Path) -> store::Result<()> {
+    if r.list::<Project>("project")?
+        .iter()
+        .any(|p| Path::new(&p.host_path) == path)
+    {
+        return Err(error(ErrorCode::Conflict, "Project is already registered").into());
+    }
+    Ok(())
+}
+
+/// Existing folders and newly created ones become the same kind of project.
+pub(crate) fn register_project(
+    tx: &mut store::Write<'_>,
+    path: &Path,
+    name: Option<String>,
+    vcs: Option<VcsInfo>,
+    now: protocol::time::Timestamp,
+) -> store::Result<CommandResult> {
+    ensure_unregistered(&tx.read(), path)?;
+    let project_id = ProjectId::new();
+    let name = name.unwrap_or_else(|| {
+        path.file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned()
+    });
+    valid_label(&name)?;
+    let project = Project {
+        project_id,
+        name,
+        host_path: path.to_string_lossy().into_owned(),
+        default_harness: None,
+        default_model: None,
+        default_effort: None,
+        chat_access: None,
+        auto_start: None,
+        active_writer: None,
+        vcs,
+        stage: None,
+        created_at: now,
+        one_off: false,
+        home: false,
+    };
+    add_project(tx, project, now)?;
+    Ok(CommandResult::ProjectAdded { project_id })
+}
+
+/// What a new project's Next up used to be paused with, before anyone had
+/// paused it. Never written any more; see [`settle_next_up`].
+const NEVER_RESUMED: &str = "Next up starts paused. Resume it to let tasks start.";
+
+/// Next up runs until the person pauses it, or Ophio does after a Stop or a
+/// failure. It once started paused in every new project, which held work the
+/// person had just started, with nobody having paused anything. One still
+/// waiting on that is let run; a pause with any other reason stays.
+pub(crate) fn settle_next_up(
+    tx: &mut store::Write<'_>,
+    now: protocol::time::Timestamp,
+) -> store::Result<()> {
+    for mut queue in tx.read().list::<QueueView>("queue")? {
+        if !queue.paused || queue.pause_reason.as_deref() != Some(NEVER_RESUMED) {
+            continue;
+        }
+        queue.paused = false;
+        queue.pause_reason = None;
+        crate::runs::bump_queue_revision(tx, &mut queue)?;
+        tx.put("queue", queue.project_id, &queue)?;
+        crate::runs::sync_queue_attention(tx, &queue, now)?;
+        tx.emit(Event::QueueChanged { queue })?;
+    }
+    Ok(())
+}
+
+/// Register a project with its Next up, empty and ready to run: adding a
+/// project starts nothing, and what is put there later starts as asked.
 fn add_project(
     tx: &mut store::Write<'_>,
     project: Project,
@@ -4660,8 +4978,8 @@ fn add_project(
     let queue = QueueView {
         project_id,
         revision: 1,
-        paused: true,
-        pause_reason: Some("Next up starts paused. Resume it to let tasks start.".into()),
+        paused: false,
+        pause_reason: None,
         writer: None,
         items: Vec::new(),
     };

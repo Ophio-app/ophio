@@ -4,6 +4,7 @@ use protocol::annotation::*;
 
 fn bundle(artifact: &ArtifactMeta, mark_id: MarkId) -> Box<AnnotationBundle> {
     Box::new(AnnotationBundle {
+        feedback: None,
         bundle_id: AnnotationBundleId::new(),
         revision: 1,
         sources: vec![AnnotationSource {

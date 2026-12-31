@@ -129,6 +129,7 @@ class MacArchiveTests(unittest.TestCase):
             "not signed": {"ophio": macho(signed=False) + self.public},
             "Apple silicon": {"ophio": macho(cpu=b"\x07\x00\x00\x01") + self.public},
             "signing setting": {"ophio": macho() + self.personal},
+            "Personal build content": {"ophio": macho() + self.public + b"trouble_batch"},
         }
         for message, programs in cases.items():
             with self.subTest(message):
@@ -192,6 +193,17 @@ class MacSigningTests(unittest.TestCase):
             self.assertEqual(record, written)
             commands = [args for (args,), _ in called.call_args_list if "--sign" in args]
             return record, commands
+
+    def test_leaked_personal_code_is_refused_before_signing(self):
+        with tempfile.TemporaryDirectory() as directory, mock.patch.dict(os.environ, {
+            "CARGO_TARGET_DIR": directory, "OPHIO_PUBLIC_RELEASE": "1", "OPHIO_PERSONAL_SIGNING": "0",
+        }), mock.patch.object(sign_macos, "tool") as tool:
+            built = Path(directory) / "aarch64-apple-darwin/release"
+            built.mkdir(parents=True)
+            (built / "ophio").write_bytes(macho() + b"trouble_batch")
+            with self.assertRaisesRegex(release_common.ReleaseError, "Personal build content"):
+                sign_macos.sign()
+            tool.assert_not_called()
 
     def test_ad_hoc_signing_turns_on_the_hardened_runtime(self):
         record, commands = self.signing([], "not set", public="1", identity="")

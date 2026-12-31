@@ -759,6 +759,11 @@ impl CompanionHub {
     }
 }
 
+/// Whether `task` is working out how to start a review's app.
+pub(crate) fn sets_up(r: &store::Read<'_>, task: TaskId) -> store::Result<bool> {
+    Ok(r.get::<Setup>(SETUP, task)?.is_some())
+}
+
 /// When `task` worked out how to start a review's app, keeps what it said
 /// for that review and hands back the review's run to start now. Whatever
 /// it said is the review's, not the person's, to act on.

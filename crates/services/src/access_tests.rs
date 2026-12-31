@@ -6,7 +6,7 @@ use std::sync::Mutex;
 
 #[cfg(target_os = "linux")]
 #[path = "access_helper_revocation_tests.rs"]
-mod helper_revocation;
+pub(super) mod helper_revocation;
 
 #[derive(Debug, Default)]
 pub(crate) struct Backend {

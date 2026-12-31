@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { RecordVideo } from "../feedback/RecordVideo";
 import {
   File,
   Image as ImageIcon,
@@ -20,7 +21,7 @@ import { announce } from "../../design/Announcer";
 import { Button } from "../../design/Button";
 import { Empty, ListRow, Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
-import { PicturePreview } from "../../design/PictureViewer";
+import { PictureGroup, PicturePreview } from "../../design/PictureViewer";
 import { Sheet } from "../../design/Sheet";
 import { StateLine } from "../../design/StateLine";
 import { Screen } from "../../shell/Screen";
@@ -280,6 +281,7 @@ export default function Inbox(_: RouteProps<"inbox">) {
                 this device until you choose what to do with them.
               </Empty>
             ) : (
+              <PictureGroup order={inbox.items.map(item => item.id)}>
               <ul role="list" className="work-inbox-list">
                 {inbox.items.map((item) => {
                   const Icon =
@@ -303,7 +305,7 @@ export default function Inbox(_: RouteProps<"inbox">) {
                         <Age at={item.receivedAt} suffix=" ago" />
                       </p>
                       {item.kind === "image" && item.blobKey && (
-                        <InboxPicture blobKey={item.blobKey} name={item.name} />
+                        <InboxPicture id={item.id} blobKey={item.blobKey} name={item.name} projectId={item.projectId} />
                       )}
                       {item.text && <p className="work-inbox-text">{item.text}</p>}
                       <p className="work-muted">
@@ -349,6 +351,7 @@ export default function Inbox(_: RouteProps<"inbox">) {
                   );
                 })}
               </ul>
+              </PictureGroup>
             )}
           </div>
         </Section>
@@ -481,7 +484,7 @@ async function sameBytes(held: Blob | null, blob: Blob): Promise<boolean> {
     (await sha256Hex(held)) === (await sha256Hex(blob))
   );
 }
-function InboxPicture({ blobKey, name }: { blobKey: string; name: string }) {
+function InboxPicture({ id, blobKey, name, projectId }: { id: string; blobKey: string; name: string; projectId?: string | null }) {
   const [url, setUrl] = useState<string | null>(null);
   useEffect(() => {
     let alive = true;
@@ -502,7 +505,7 @@ function InboxPicture({ blobKey, name }: { blobKey: string; name: string }) {
     };
   }, [blobKey]);
   return url ? (
-    <PicturePreview src={url} alt={name} buttonClassName="work-inbox-picture-button" imageClassName="work-inbox-picture" />
+    <PicturePreview pictureKey={id} src={url} alt={name} action={<RecordVideo key={id} variant="icon" projectId={projectId} />} buttonClassName="work-inbox-picture-button" imageClassName="work-inbox-picture" />
   ) : (
     <p className="work-caption">Image preview unavailable</p>
   );

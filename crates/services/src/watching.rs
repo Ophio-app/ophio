@@ -99,7 +99,7 @@ impl CompanionHub {
         self.write(|tx| {
             // Recheck under the same lock as goal settlement and Stop. A
             // request that was in flight then cannot restore today's wake.
-            if crate::runs::stopped(&tx.read(), run_id)? {
+            if crate::runs::tools_closed(&tx.read(), run_id)? {
                 return Err(error(ErrorCode::Expired, "Run is no longer active").into());
             }
             let mut t: Task = tx.read().require("task", task.task_id)?;
@@ -188,7 +188,7 @@ pub(crate) fn stop_watching(
 
 /// What the person reads when `run_id`, `task`'s turn, has finished: that
 /// it is watching something, or still needs an answer it went on without.
-pub(crate) fn ended_body(
+pub(crate) fn waiting_body(
     r: &store::Read<'_>,
     task: &Task,
     run_id: RunId,
@@ -219,9 +219,7 @@ pub(crate) fn ended_body(
                 span(minutes.max(1) as u32)
             ))
         }
-        (None, 0) => r
-            .get::<Run>("run", run_id)?
-            .and_then(|run| crate::reported::ended(&run)),
+        (None, 0) => None,
         (None, 1) => Some("Finished what it could. It still needs your answer.".into()),
         (None, _) => Some("Finished what it could. It still needs your answers.".into()),
     })

@@ -47,4 +47,4 @@ merge?: MergeState,
 /**
  * A pull request's head commit, as Merge together names it back.
  */
-head?: string, };
+head?: string, billing_blocked?: boolean, };

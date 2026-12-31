@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-feedback-read"
+description = "Enables the feedback_read command without any pre-configured scope."
+commands.allow = ["feedback_read"]
+
+[[permission]]
+identifier = "deny-feedback-read"
+description = "Denies the feedback_read command without any pre-configured scope."
+commands.deny = ["feedback_read"]

@@ -10,8 +10,9 @@ use crate::{
 use axum::extract::ws::Message;
 use futures_util::StreamExt;
 use protocol::{
-    ClientFrame, Command, CommandEnvelope, CommandReceipt, ErrorCode, ProtocolError, QueryEnvelope,
-    QueryResult, ReceiptStatus, ServerFrame, time::Timestamp,
+    ClientFrame, Command, CommandEnvelope, CommandReceipt, ErrorCode, Event, EventEnvelope,
+    ProtocolError, Query, QueryEnvelope, QueryResult, ReceiptStatus, ServerFrame, fast_load,
+    time::Timestamp,
 };
 use services::api::{Backlog, Caller, Outbound};
 use std::{
@@ -39,9 +40,14 @@ impl Drop for AbortTask {
         self.0.abort();
     }
 }
+/// One frame of a subscription, encoded where it was read so that the writer
+/// only writes.
 struct EventFrame {
     generation: u64,
-    frame: ServerFrame,
+    /// Where the phone stands once it has this frame.
+    seq: Option<u64>,
+    /// `None` for an event larger than a frame.
+    message: Option<Message>,
 }
 type Failure = Option<(u64, ProtocolError)>;
 
@@ -49,16 +55,41 @@ type Failure = Option<(u64, ProtocolError)>;
 const BACKLOG_PAGE: usize = 256;
 /// How often a connected device's last-seen time is refreshed.
 pub(crate) const SEEN_EVERY: std::time::Duration = std::time::Duration::from_secs(60);
-/// One request executes at a time, with at most this many waiting behind it.
+/// Commands run one at a time, with at most this many waiting; as many queries
+/// may wait for one of the [`QUERIES`] that run together.
 // Leave room for the app's burst of history reads after reconnect.
 const REQUEST_QUEUE: usize = 128;
+/// Queries of one connection answered at the same time.
+const QUERIES: usize = 8;
+/// An answer of more bytes than this leaves after the smaller ones that are
+/// ready, so a page somebody tapped isn't held up by a list in the background.
+const LARGE_ANSWER: usize = 32 * 1024;
 
-enum Request {
-    Command(Arc<CommandEnvelope>, Timestamp),
-    Query(QueryEnvelope),
+struct QueuedCommand {
+    command: Arc<CommandEnvelope>,
+    received: Timestamp,
+}
+struct QueuedQuery {
+    query: QueryEnvelope,
+    /// What it waits for.
+    after: Before,
+}
+/// How much of a connection's earlier work there is, or how much is done.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+struct Before {
+    /// Queued commands: a phone reads what it wrote.
+    commands: u64,
+    /// Queries for the lists as a whole. What is asked after one is never
+    /// older than it, so a phone can show both without missing what was
+    /// written in between.
+    lists: u64,
+}
+/// Whether a query reads the lists a phone builds everything else on.
+fn reads_lists(query: &Query) -> bool {
+    matches!(query, Query::Snapshot { .. } | Query::Resume { .. })
 }
 
-// Bounded by the request queue plus its one active worker. Matching retries
+// Bounded by the command queue plus its one active worker. Matching retries
 // share the original response by command ID, with no extra slots or waiters.
 type PendingCommands = Mutex<HashMap<protocol::CommandId, Arc<CommandEnvelope>>>;
 
@@ -123,44 +154,81 @@ async fn reply(priority: &mpsc::Sender<Message>, response: ServerFrame) -> Resul
     priority.send(message).await.map_err(|_| Error::Closed)
 }
 
-async fn enqueue(
+fn queue_full() -> ProtocolError {
+    ProtocolError::new(
+        ErrorCode::LimitExceeded,
+        "The computer is busy, so this wasn't done. Try again in a moment.",
+    )
+}
+
+/// Queues a command, or refuses it when too many wait: reading interventions
+/// and heartbeats never stops for queue space. Says whether it was queued.
+async fn enqueue_command(
     deps: &ServerDeps,
     caller: &Caller,
-    requests: &mpsc::Sender<Request>,
+    requests: &mpsc::Sender<QueuedCommand>,
     commands: &PendingCommands,
     priority: &mpsc::Sender<Message>,
-    request: Request,
-) -> Result<()> {
-    let command = match &request {
-        Request::Command(command, _) => Some(command.clone()),
-        Request::Query(_) => None,
+    command: Arc<CommandEnvelope>,
+) -> Result<bool> {
+    let queued = QueuedCommand {
+        command: command.clone(),
+        received: deps.clock.now(),
     };
-    if let Err(error) = requests.try_send(request) {
-        // Never stop reading interventions or heartbeats to wait for queue space.
-        let error_response = ProtocolError::new(
-            ErrorCode::LimitExceeded,
-            "Control request queue is full; retry when pending requests finish",
-        );
-        let response = match error.into_inner() {
-            Request::Command(command, _) => ServerFrame::Receipt(
-                deps.hub
-                    .reject_command(caller, (*command).clone(), error_response)
-                    .await,
-            ),
-            Request::Query(query) => ServerFrame::QueryResult(QueryResult {
-                query_id: query.query_id,
-                result: Err(error_response),
-            }),
-        };
-        reply(priority, response).await?;
-    } else if let Some(command) = command {
-        commands
-            .lock()
-            .map_err(|_| invalid("pending commands unavailable"))?
-            .insert(command.command_id, command);
+    if requests.try_send(queued).is_err() {
+        let refused = (deps.hub)
+            .reject_command(caller, (*command).clone(), queue_full())
+            .await;
+        reply(priority, ServerFrame::Receipt(refused)).await?;
+        return Ok(false);
     }
-    Ok(())
+    commands
+        .lock()
+        .map_err(|_| invalid("pending commands unavailable"))?
+        .insert(command.command_id, command);
+    Ok(true)
 }
+
+/// Where a connection's query answers go, and how.
+#[derive(Clone)]
+struct Answers {
+    small: mpsc::Sender<Message>,
+    large: mpsc::Sender<Message>,
+    deflate: bool,
+}
+
+/// Answers one query once what it waits for is done.
+async fn answer(
+    deps: ServerDeps,
+    caller: Caller,
+    asked: QueuedQuery,
+    done: watch::Sender<Before>,
+    answers: Answers,
+    started: bool,
+) -> Result<()> {
+    done.subscribe()
+        .wait_for(|done| done.commands >= asked.after.commands && done.lists >= asked.after.lists)
+        .await
+        .map_err(|_| Error::Closed)?;
+    // Recheck at execution: this request may have waited behind I/O.
+    let caller = current_caller(&deps, &caller).await?;
+    let QueryEnvelope { query_id, query } = asked.query;
+    let lists = reads_lists(&query);
+    let result = routed_query(&*deps.hub, &caller, query, started).await;
+    if lists {
+        // Read, or refused: either way nothing has to wait for it any longer.
+        done.send_modify(|done| done.lists += 1);
+    }
+    let message = wire::query_result(QueryResult { query_id, result })?;
+    let message = wire::packed(message, answers.deflate).await;
+    let queue = if wire::len(&message) > LARGE_ANSWER {
+        &answers.large
+    } else {
+        &answers.small
+    };
+    queue.send(message).await.map_err(|_| Error::Closed)
+}
+
 /// A command over this connection. One asked from inside a run (Ophio's own
 /// command line, `started`) is refused when it would read or change what the
 /// person disabled in Ophio.
@@ -186,7 +254,7 @@ pub(crate) async fn routed_command(
 pub(crate) async fn routed_query(
     hub: &dyn services::Hub,
     caller: &Caller,
-    query: protocol::Query,
+    query: Query,
     started: bool,
 ) -> std::result::Result<protocol::QueryData, ProtocolError> {
     match started {
@@ -213,23 +281,36 @@ async fn person_only_refusal(
 }
 
 /// The event pump never waits for the socket or the command receiver. A full
-/// queue closes with a typed resubscription cursor rather than losing events.
+/// queue closes with a typed resubscription cursor rather than losing events,
+/// except for a phone that reads briefly: its pump waits, and what it falls
+/// behind on is caught up without the states in between.
 /// Replies wait their turn instead: a phone that asks many things at once while
-/// it reads slowly is answered in order, and one that stops reading meets the
-/// write timeout.
+/// it reads slowly has only [`QUERIES`] of them worked on, and one that stops
+/// reading meets the write timeout.
 pub(crate) async fn run(
     wire: &mut Wire,
     deps: &ServerDeps,
     caller: Caller,
     shutdown: &CancellationToken,
     origin: Origin,
+    deflate: bool,
 ) -> Result<()> {
     let local = origin.is_local();
     let started = origin.is_started();
     let person_only_guard = origin.needs_person_only_guard();
     let screen_guard = origin == Origin::Owner;
     let (priority, mut urgent) = mpsc::channel::<Message>(32);
-    let (requests, mut pending) = mpsc::channel::<Request>(REQUEST_QUEUE);
+    // One waits here while another is written; the rest wait unencoded or
+    // hold one of the few query slots.
+    let (large, mut large_answers) = mpsc::channel::<Message>(1);
+    let answers = Answers {
+        small: priority.clone(),
+        large,
+        deflate,
+    };
+    let (requests, mut pending) = mpsc::channel::<QueuedCommand>(REQUEST_QUEUE);
+    let (questions, mut asked) = mpsc::channel::<QueuedQuery>(REQUEST_QUEUE);
+    let (done, _) = watch::channel(Before::default());
     let commands = PendingCommands::default();
     let (events, mut event_rx) = mpsc::channel::<EventFrame>(deps.limits.event_queue);
     let (failure, mut failed) = watch::channel::<Failure>(None);
@@ -242,8 +323,12 @@ pub(crate) async fn run(
     let result = {
         let read = async {
             let mut last_seen = deps.clock.monotonic();
-            let mut marked_seen = last_seen;
-            let mut ticker = tokio::time::interval(deps.limits.revocation_poll);
+            // Marked once the connection's first requests are out of the way:
+            // it is a write, and they would wait for the disk with it.
+            let mut marked_seen = None;
+            let mut queued = Before::default();
+            let poll = deps.limits.revocation_poll;
+            let mut ticker = tokio::time::interval_at(tokio::time::Instant::now() + poll, poll);
             loop {
                 let message = tokio::select! {
                     biased;
@@ -255,9 +340,9 @@ pub(crate) async fn run(
                         if current.grants != caller.grants { return Err(ProtocolError::new(ErrorCode::PermissionDenied, "device grants changed; reconnect").into()); }
                         // A long-lived connection keeps its device's "last seen" current.
                         if let protocol::auth::Principal::Device { device_id } = &caller.principal
-                            && now.duration_since(marked_seen) >= SEEN_EVERY
+                            && marked_seen.is_none_or(|at| now.duration_since(at) >= SEEN_EVERY)
                         {
-                            marked_seen = now;
+                            marked_seen = Some(now);
                             deps.hub.device_seen(device_id).await;
                         }
                         continue;
@@ -363,6 +448,15 @@ pub(crate) async fn run(
                     continue;
                 }
                 let caller = current_caller(deps, &caller).await?;
+                #[cfg(ophio_personal_signing)]
+                if !local
+                    && let protocol::auth::Principal::Device { device_id } = caller.principal
+                    && let Some(log) = &deps.trouble
+                    && let Message::Text(text) = &message
+                    && log.receive(text, device_id, &*deps.clock, &priority)
+                {
+                    continue;
+                }
                 let frame: ClientFrame = wire::parse(message)?;
                 // Some commands are the person's alone; others only where
                 // they write, such as their templates folder.
@@ -407,28 +501,27 @@ pub(crate) async fn run(
                         ServerFrame::Receipt(deps.hub.submit(&caller, *command).await),
                     ),
                     ClientFrame::Command(command) => {
-                        enqueue(
-                            deps,
-                            &caller,
-                            &requests,
-                            &commands,
-                            &priority,
-                            Request::Command(Arc::from(command), deps.clock.now()),
-                        )
-                        .await?;
+                        let command = Arc::from(command);
+                        if enqueue_command(deps, &caller, &requests, &commands, &priority, command)
+                            .await?
+                        {
+                            queued.commands += 1;
+                        }
                         None
                     }
                     ClientFrame::Query(query) => {
-                        enqueue(
-                            deps,
-                            &caller,
-                            &requests,
-                            &commands,
-                            &priority,
-                            Request::Query(query),
-                        )
-                        .await?;
-                        None
+                        let query_id = query.query_id;
+                        let lists = reads_lists(&query.query);
+                        let after = queued;
+                        if questions.try_send(QueuedQuery { query, after }).is_ok() {
+                            queued.lists += u64::from(lists);
+                            None
+                        } else {
+                            Some(ServerFrame::QueryResult(QueryResult {
+                                query_id,
+                                result: Err(queue_full()),
+                            }))
+                        }
                     }
                     ClientFrame::Ping { nonce } => Some(ServerFrame::Pong { nonce }),
                     ClientFrame::Input(input) => {
@@ -458,8 +551,10 @@ pub(crate) async fn run(
                         let events = events.clone();
                         let failure = failure.clone();
                         subscription = Some(AbortTask(tokio::spawn(async move {
-                            if let Err(error) =
-                                event_pump(&deps, &caller, request, current, events, started).await
+                            if let Err(error) = event_pump(
+                                &deps, &caller, request, current, events, started, deflate,
+                            )
+                            .await
                             {
                                 failure.send_replace(Some((current, error.protocol())));
                             }
@@ -476,33 +571,42 @@ pub(crate) async fn run(
             }
         };
         let work = async {
-            while let Some(request) = pending.recv().await {
+            while let Some(QueuedCommand { command, received }) = pending.recv().await {
                 // Recheck at execution: this request may have waited behind I/O.
                 let caller = current_caller(deps, &caller).await?;
-                let response = match request {
-                    Request::Command(command, received) => {
-                        let receipt = routed_command(
-                            &*deps.hub,
-                            &caller,
-                            (*command).clone(),
-                            received,
-                            started,
-                        )
+                let receipt =
+                    routed_command(&*deps.hub, &caller, (*command).clone(), received, started)
                         .await;
-                        commands
-                            .lock()
-                            .map_err(|_| invalid("pending commands unavailable"))?
-                            .remove(&command.command_id);
-                        ServerFrame::Receipt(receipt)
-                    }
-                    Request::Query(query) => ServerFrame::QueryResult(QueryResult {
-                        query_id: query.query_id,
-                        result: routed_query(&*deps.hub, &caller, query.query, started).await,
-                    }),
-                };
-                reply(&priority, response).await?;
+                commands
+                    .lock()
+                    .map_err(|_| invalid("pending commands unavailable"))?
+                    .remove(&command.command_id);
+                reply(&priority, ServerFrame::Receipt(receipt)).await?;
+                done.send_modify(|done| done.commands += 1);
             }
             Ok(())
+        };
+        let answer = async {
+            // Dropped with the connection, which ends what is still running.
+            let mut running = tokio::task::JoinSet::new();
+            loop {
+                tokio::select! {
+                    Some(ended) = running.join_next() => {
+                        ended.map_err(|_| invalid("a query failed"))??;
+                    }
+                    query = asked.recv(), if running.len() < QUERIES => {
+                        let Some(query) = query else { return Ok(()) };
+                        running.spawn(answer(
+                            deps.clone(),
+                            caller.clone(),
+                            query,
+                            done.clone(),
+                            answers.clone(),
+                            started,
+                        ));
+                    }
+                }
+            }
         };
         let write = async {
             let mut closed_generation = None;
@@ -519,6 +623,7 @@ pub(crate) async fn run(
                             wire::send_json(writer, &ServerFrame::SubscriptionClosed { after_seq: sent_seq.load(Ordering::SeqCst), reason: error }, deps.limits.write).await?;
                         }
                     },
+                    message = large_answers.recv() => wire::send(writer, message.ok_or(Error::Closed)?, deps.limits.write).await?,
                     frame = event_rx.recv() => {
                         // Frames already queued go out in the same write, each
                         // still its own message, until something this loop takes
@@ -526,28 +631,24 @@ pub(crate) async fn run(
                         let mut next = frame.ok_or(Error::Closed)?;
                         let mut delivered = None;
                         loop {
-                            let EventFrame { generation: epoch, frame } = next;
+                            let EventFrame { generation: epoch, seq, message } = next;
                             if epoch == generation.load(Ordering::SeqCst) && closed_generation != Some(epoch) {
-                                let seq = match &frame { ServerFrame::Event(event) => Some(event.seq), ServerFrame::CaughtUp {head} => Some(*head), _ => None };
-                                let message = match &frame {
+                                let message = match message {
+                                    Some(message) => message,
                                     // A journal can hold an event recorded before its
                                     // text was bounded. It can never be sent, so the
                                     // phone reloads a snapshot past it rather than
                                     // reconnecting into it until retention drops it.
-                                    ServerFrame::Event(event) => match wire::fitted(&frame)? {
-                                        Some(message) => message,
-                                        None => {
-                                            closed_generation = Some(epoch);
-                                            let requested_from = delivered.filter(|(e, _)| *e == epoch).map_or_else(|| sent_seq.load(Ordering::SeqCst), |(_, seq)| seq);
-                                            wire::json(&ServerFrame::JournalGap { requested_from, oldest_retained: event.seq + 1 })?
-                                        }
-                                    },
-                                    frame => wire::json(frame)?,
+                                    None => {
+                                        closed_generation = Some(epoch);
+                                        let requested_from = delivered.filter(|(e, _)| *e == epoch).map_or_else(|| sent_seq.load(Ordering::SeqCst), |(_, seq)| seq);
+                                        wire::json(&ServerFrame::JournalGap { requested_from, oldest_retained: seq.unwrap_or(requested_from) + 1 })?
+                                    }
                                 };
                                 wire::feed(writer, message, deps.limits.write).await?;
                                 if let Some(seq) = seq && closed_generation != Some(epoch) { delivered = Some((epoch, seq)); }
                             }
-                            if shutdown.is_cancelled() || !urgent.is_empty() || failed.has_changed().unwrap_or(true) { break; }
+                            if shutdown.is_cancelled() || !urgent.is_empty() || !large_answers.is_empty() || failed.has_changed().unwrap_or(true) { break; }
                             let Ok(queued) = event_rx.try_recv() else { break };
                             next = queued;
                         }
@@ -559,7 +660,7 @@ pub(crate) async fn run(
         };
         // Keep request execution scoped to the connection. Disconnect, revocation,
         // shutdown or a failed writer drops both queued and unfinished requests.
-        tokio::select! { result = read => result, result = write => result, result = work => result }
+        tokio::select! { result = read => result, result = write => result, result = work => result, result = answer => result }
     };
     if let Some(task) = subscription.take() {
         task.stop().await;
@@ -595,6 +696,67 @@ fn event_feed(started: bool) -> EventFeed {
     }
 }
 
+/// Sends one subscription's frames to the connection's writer.
+struct Pump {
+    output: mpsc::Sender<EventFrame>,
+    generation: u64,
+    deflate: bool,
+    brief: bool,
+}
+impl Pump {
+    async fn event(&self, event: &EventEnvelope) -> Result<()> {
+        /// `ServerFrame::Event` around a borrowed event.
+        #[derive(serde::Serialize)]
+        #[serde(tag = "type", rename_all = "snake_case")]
+        enum Frame<'a> {
+            Event(&'a EventEnvelope),
+        }
+        let brief = match &event.event {
+            Event::TimelineAppended { .. } if self.brief => Some(shortened(event)),
+            _ => None,
+        };
+        let message = wire::fitted(&Frame::Event(brief.as_ref().unwrap_or(event)))?;
+        let message = match message {
+            Some(message) => Some(wire::packed(message, self.deflate).await),
+            None => None,
+        };
+        self.send(Some(event.seq), message).await
+    }
+    async fn frame(&self, frame: ServerFrame) -> Result<()> {
+        let seq = match &frame {
+            ServerFrame::CaughtUp { head } => Some(*head),
+            _ => None,
+        };
+        self.send(seq, Some(wire::json(&frame)?)).await
+    }
+    async fn send(&self, seq: Option<u64>, message: Option<Message>) -> Result<()> {
+        let frame = EventFrame {
+            generation: self.generation,
+            seq,
+            message,
+        };
+        if self.brief {
+            return self.output.send(frame).await.map_err(|_| Error::Closed);
+        }
+        self.output.try_send(frame).map_err(|_| {
+            ProtocolError::new(
+                ErrorCode::LimitExceeded,
+                "event consumer fell behind; resubscribe from the delivered cursor",
+            )
+            .into()
+        })
+    }
+}
+
+/// `event` with its step as `Query::TimelineBrief` carries it.
+fn shortened(event: &EventEnvelope) -> EventEnvelope {
+    let mut event = event.clone();
+    if let Event::TimelineAppended { item, .. } = &mut event.event {
+        fast_load::shorten(item);
+    }
+    event
+}
+
 async fn event_pump(
     deps: &ServerDeps,
     caller: &Caller,
@@ -602,27 +764,22 @@ async fn event_pump(
     generation: u64,
     output: mpsc::Sender<EventFrame>,
     started: bool,
+    deflate: bool,
 ) -> Result<()> {
     let mut after = request.after_seq;
     // Older apps can't open these notices and shouldn't count them either.
-    let sent = |event: &protocol::EventEnvelope| match &event.event {
-        protocol::Event::AttentionUpserted { item } if item.schedule_digest => {
+    let sent = |event: &EventEnvelope| match &event.event {
+        Event::AttentionUpserted { item } if item.schedule_digest => {
             request.schedule_digest && !started
         }
-        protocol::Event::AttentionUpserted { item } if item.account_id.is_some() => {
-            request.account_items
-        }
+        Event::AttentionUpserted { item } if item.account_id.is_some() => request.account_items,
         _ => true,
     };
-    let emit = |frame| {
-        output
-            .try_send(EventFrame { generation, frame })
-            .map_err(|_| {
-                Error::from(ProtocolError::new(
-                    ErrorCode::LimitExceeded,
-                    "event consumer fell behind; resubscribe from the delivered cursor",
-                ))
-            })
+    let pump = Pump {
+        output,
+        generation,
+        deflate,
+        brief: request.brief,
     };
     loop {
         // Attach to live events at the head, then replay the backlog up to it
@@ -634,17 +791,31 @@ async fn event_pump(
             EventFeed::Owner => deps.hub.subscribe(caller, None).await?,
         };
         if let Some(mut cursor) = after {
+            let head = subscription.head;
             let mut last = cursor;
+            // Fixed for the whole replay: a record's latest change by `head`
+            // is sent even if a later one is already on its way.
+            let superseded = if request.brief {
+                Some(deps.hub.superseded(cursor, head).await?)
+            } else {
+                None
+            };
             loop {
-                let (backlog, through) = match feed {
-                    EventFeed::Agent => {
+                let (backlog, through) = match (feed, &superseded) {
+                    (feed, Some(skip)) => {
+                        let agent = feed == EventFeed::Agent;
                         deps.hub
-                            .agent_backlog(caller, cursor, subscription.head, BACKLOG_PAGE)
+                            .backlog_without(caller, cursor, head, BACKLOG_PAGE, skip, agent)
                             .await?
                     }
-                    EventFeed::Owner => {
-                        deps.hub
-                            .backlog(caller, cursor, subscription.head, BACKLOG_PAGE)
+                    (EventFeed::Agent, None) => {
+                        (deps.hub)
+                            .agent_backlog(caller, cursor, head, BACKLOG_PAGE)
+                            .await?
+                    }
+                    (EventFeed::Owner, None) => {
+                        (deps.hub)
+                            .backlog(caller, cursor, head, BACKLOG_PAGE)
                             .await?
                     }
                 };
@@ -653,45 +824,49 @@ async fn event_pump(
                         requested_from,
                         oldest_retained,
                     } => {
-                        emit(ServerFrame::JournalGap {
-                            requested_from,
-                            oldest_retained,
-                        })?;
-                        return Ok(());
+                        return pump
+                            .frame(ServerFrame::JournalGap {
+                                requested_from,
+                                oldest_retained,
+                            })
+                            .await;
                     }
                     Backlog::Events(backlog) => {
                         for event in backlog {
-                            if event.seq > subscription.head || event.seq <= last {
+                            if event.seq > head || event.seq <= last {
                                 continue;
                             }
                             last = event.seq;
                             if sent(&event) {
-                                emit(ServerFrame::Event((*event).clone()))?;
+                                pump.event(&event).await?;
                             }
                             // Let command receipt work run even during a large replay.
                             tokio::task::yield_now().await;
                         }
                     }
                 }
-                if through >= subscription.head {
+                if through >= head {
                     break;
                 }
                 cursor = through;
             }
         }
         after = Some(subscription.head.max(after.unwrap_or(0)));
-        emit(ServerFrame::CaughtUp {
+        pump.frame(ServerFrame::CaughtUp {
             head: subscription.head,
-        })?;
+        })
+        .await?;
         loop {
             match subscription.live.recv().await {
                 Ok(Outbound::Event(event)) if event.seq > after.unwrap_or(0) => {
                     after = Some(event.seq);
                     if sent(&event) {
-                        emit(ServerFrame::Event((*event).clone()))?;
+                        pump.event(&event).await?;
                     }
                 }
-                Ok(Outbound::Live(event)) => emit(ServerFrame::Live((*event).clone()))?,
+                Ok(Outbound::Live(event)) => {
+                    pump.frame(ServerFrame::Live((*event).clone())).await?;
+                }
                 Ok(_) => {}
                 Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
                 Err(tokio::sync::broadcast::error::RecvError::Closed) => return Ok(()),

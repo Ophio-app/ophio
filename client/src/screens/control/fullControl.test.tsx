@@ -7,6 +7,7 @@ import { UiStore } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
 import * as captures from "../../dev/sim/annotate";
+import { clockTime } from "../../design/time";
 import { sha256Hex } from "../../host/transfer";
 import { CommandError, HostSession, OutcomeUnknownError } from "../../host/session";
 import { goalKey } from "./computerReview";
@@ -241,6 +242,18 @@ it.each(["unsupported host", "key", "Google"])('checks Antigravity folder suppor
   expect(commands).not.toHaveBeenCalled();
 });
 
+it("gives a still picture's day once it isn't today's", async () => {
+  // Taking it and reading the clock below fall in the same minute.
+  vi.setSystemTime(new Date().setSeconds(0, 0));
+  await reviewPicture();
+  const taken = Date.now();
+  expect(screen.getByText(`Still picture · ${clockTime(taken)}`)).toBeTruthy();
+  vi.setSystemTime(taken + 24 * 60 * 60 * 1000);
+  fireEvent.change(screen.getByLabelText("Question"), { target: { value: "Where is the calendar?" } });
+  expect(clockTime(taken)).not.toBe(clockTime(taken, taken));
+  expect(screen.getByText(`Still picture · ${clockTime(taken)}`)).toBeTruthy();
+});
+
 it.each(["missing", "no Ask support"])("doesn't silently switch or send when the selected agent has %s", async change => {
   const { commands, btn } = await reviewPicture();
   act(() => app.session.state.set(s => ({ ...s, harnesses: change === "missing" ? [] : s.harnesses.map(h => ({ ...h, modes: [] })) })));
@@ -268,7 +281,8 @@ it("on its side a display fills the screen and hides the system bars until it is
   expect(bars.getByRole("status").textContent).toMatch(/Watching/);
   expect(bars.getByRole("button", { name: "Take over" })).toBeTruthy();
   // Not controlling, so no pointer tools yet.
-  expect(bars.queryByRole("button", { name: "Right click" })).toBeNull();
+  expect(bars.queryByRole("button", { name: /^Right.click/ })).toBeNull();
+  expect(bars.queryByRole("button", { name: "Touchpad" })).toBeNull();
   fireEvent.click(bars.getByRole("button", { name: "Back" }));
   await flush();
   expect(full()).toBe(false);
@@ -285,11 +299,18 @@ it("taking control fills the screen upright too, with the pointer and Leave cont
   expect(bars.getByRole("button", { name: /Leave control/ })).toBeTruthy();
   expect(bars.getByRole("button", { name: "Keyboard" })).toBeTruthy();
   // Touch first: Right click is for the next click, and a finger drags.
-  const right = bars.getByRole("button", { name: "Right click" });
+  const right = bars.getByRole("button", { name: "Right-click with the next tap" });
+  expect(right.getAttribute("aria-pressed")).toBe("false");
   fireEvent.click(right);
   expect(right.getAttribute("aria-pressed")).toBe("true");
   expect(bars.queryByRole("button", { name: "Drag" })).toBeNull();
-  fireEvent.click(bars.getByRole("button", { name: "Pointer: touch. Switch" }));
+  // One name for the mode, lit while it is on.
+  const touchpad = bars.getByRole("button", { name: "Touchpad" });
+  expect(touchpad.getAttribute("aria-pressed")).toBe("false");
+  fireEvent.click(touchpad);
+  expect(bars.getByRole("button", { name: "Touchpad" }).getAttribute("aria-pressed")).toBe("true");
+  // Touchpad right-clicks at once: a plain button, with nothing left waiting.
+  expect(bars.getByRole("button", { name: "Right click" }).hasAttribute("aria-pressed")).toBe(false);
   const drag = bars.getByRole("button", { name: "Drag" });
   fireEvent.click(drag);
   expect(drag.getAttribute("aria-pressed")).toBe("true");

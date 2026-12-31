@@ -23,12 +23,16 @@ use ports::bridge::GOAL_TOOL;
 use protocol::{
     CommandId, ErrorCode, Event, ProtocolError, RunId, TaskId,
     model::{
-        AttentionItem, AttentionKind, ChatGoal, GoalState, Run, RunState, Task, TimelineBody,
-        TimelineItem,
+        AttentionItem, AttentionKind, ChatGoal, GoalRound, GoalState, JudgeVerdict,
+        MAX_GOAL_JUDGES, Run, RunState, Task, TimelineBody, TimelineItem,
     },
     time::Timestamp,
 };
 use serde::{Deserialize, Serialize};
+
+/// How a goal's agent gives a judge the thing itself. Agents it starts with
+/// its own program's tools get pictures at most, whatever their model takes.
+const JUDGES: &str = "A judge should judge the thing itself: when that is a recording, a video or a picture, ask a model that takes it, as ophio_agents says, with ask_agent and the file in files, not stills of it.";
 
 /// What each turn of a goal did toward it, by run.
 pub(crate) const TURN: &str = "goal_turn";
@@ -41,8 +45,9 @@ const ALERT: &str = "goal_alert";
 pub(crate) const IDLE_CHECKS: u32 = 2;
 /// Goal checks in all before Ophio stops asking, until the person writes.
 pub(crate) const MAX_CHECKS: u32 = 50;
-/// The goal said to an agent is cut to this many characters.
-const SAID_GOAL: usize = 4000;
+/// A goal check repeats the goal up to this many characters, and says so when
+/// it leaves some out: the agent judges its work by these words.
+const SAID_GOAL: usize = 20_000;
 
 /// What the chat shows where Ophio asked the agent whether the goal is done.
 pub(crate) const CHECK_NOTE: &str = "Goal check: Ophio asked the agent whether the goal is done.";
@@ -146,6 +151,8 @@ pub(crate) fn started(text: &str, now: Timestamp) -> ChatGoal {
         note: None,
         checks: 0,
         started_at: now,
+        ended_at: None,
+        judged: None,
     }
 }
 
@@ -207,13 +214,19 @@ pub(crate) fn questions_allowed(task: &Task, on: bool) -> bool {
 }
 
 fn said(goal: &ChatGoal) -> String {
-    goal.text.chars().take(SAID_GOAL).collect()
+    match goal.text.char_indices().nth(SAID_GOAL) {
+        Some((at, _)) => format!(
+            "{}…\n\n(Ophio left out the rest of the goal here. All of it is in the message that set the goal.)",
+            &goal.text[..at]
+        ),
+        None => goal.text.clone(),
+    }
 }
 
 /// What a goal check asks the agent.
 fn check_text(goal: &ChatGoal) -> String {
     format!(
-        "Ophio goal check: is the goal fully done? If it is, call the ophio_goal tool with status done and a short summary for the person. If not, carry on working on it now; the person isn't answering questions, so decide for yourself. Only if you truly can't make progress without the person, call it with status unable and say exactly what you need.\n\nThe goal: {}",
+        "Ophio goal check: is the goal fully done? If it is, call the ophio_goal tool with status done and a short summary for the person. If not, carry on working on it now, and whenever something has judged the work, call it with status judged and what each judge said; the person isn't answering questions, so decide for yourself. Only if you truly can't make progress without the person, call it with status unable and say exactly what you need.\n\nThe goal: {}",
         said(goal)
     )
 }
@@ -309,13 +322,58 @@ pub(crate) fn turn_prompt(
     if turn.check {
         return Ok(None);
     }
-    Ok(Some(match turn.first {
-        true => "Ophio: the person started this chat as a goal: their message below is the goal. Work on it on your own until it is done, making reasonable decisions yourself. In this chat the person isn't answering questions, and Ophio takes no suggested tasks, schedules or checklist items, so leave new_work out of your report. You can still ask for access you need with request_access; the person answers that as usual. Whenever your turn ends without the goal done, Ophio asks you whether it is and you carry on. When the goal is fully done, call the ophio_goal tool with status done and a short summary for the person. Only if you truly can't go on without the person, call it with status unable and say exactly what you need.".to_owned(),
-        false => format!(
-            "Ophio: this chat still works toward its goal, on your own. Take the message below into account and carry on. When the goal is fully done, call the ophio_goal tool with status done and a short summary; only if you truly can't go on without the person, with status unable.\n\nThe goal: {}",
-            said(goal)
-        ),
-    }))
+    if !turn.first {
+        return Ok(Some(carries_on(goal)));
+    }
+    Ok(Some(format!(
+        "Ophio: the person started this chat as a goal: their message below is the goal. Work on it on your own until it is done, making reasonable decisions yourself. In this chat the person isn't answering questions, and Ophio takes no suggested tasks, schedules or checklist items, so leave new_work out of your report. You can still ask for access you need with request_access; the person answers that as usual. Whenever your turn ends without the goal done, Ophio asks you whether it is and you carry on. Whenever another agent, or anything else that gives a score, has judged the work, call the ophio_goal tool with status judged and what each judge said, so the person can follow the scores; then carry on. {JUDGES} When the goal is fully done, call it with status done and a short summary for the person. Only if you truly can't go on without the person, call it with status unable and say exactly what you need."
+    )))
+}
+
+/// What a message during a goal starts with: the agent takes it into account
+/// and carries on.
+fn carries_on(goal: &ChatGoal) -> String {
+    format!(
+        "Ophio: this chat still works toward its goal, on your own. Take the message below into account and carry on. After each round of judging, call the ophio_goal tool with status judged and what each judge said. When the goal is fully done, call it with status done and a short summary; only if you truly can't go on without the person, with status unable.\n\nThe goal: {}",
+        said(goal)
+    )
+}
+
+/// What Ophio puts before a message that joins `task`'s agent while it still
+/// runs, if the chat works toward a goal or a message from the person sets
+/// it going again.
+pub(crate) fn message_prompt(task: &Task, from_person: bool) -> Option<String> {
+    (task.goal.as_deref())
+        .filter(|goal| {
+            task.conversation && (goal.active() || goal.state == GoalState::Unable && from_person)
+        })
+        .map(carries_on)
+}
+
+/// Run `run_id` works again on message `command_id`, after its turn ended
+/// while helpers still ran: a new turn of the goal, if it was one. A goal it
+/// already said is done stays said so, unless it says otherwise.
+pub(crate) fn turn_resumed(
+    tx: &mut store::Write<'_>,
+    task: &mut Task,
+    run_id: RunId,
+    command_id: CommandId,
+    from_person: bool,
+    now: Timestamp,
+) -> store::Result<()> {
+    let Some(before) = tx.read().get::<Turn>(TURN, run_id)? else {
+        return Ok(());
+    };
+    turn_started(tx, task, run_id, command_id, from_person, false, now)?;
+    let done = before.report.filter(|report| report.done);
+    if done.is_some()
+        && !before.settled
+        && let Some(mut turn) = tx.read().get::<Turn>(TURN, run_id)?
+    {
+        turn.report = done;
+        tx.put(TURN, run_id, &turn)?;
+    }
+    Ok(())
 }
 
 /// Run `run_id` of `task` did something with `tool`. A goal check's first
@@ -415,6 +473,7 @@ fn end(
         return Ok(false);
     };
     goal.state = GoalState::Stopped;
+    goal.ended_at = Some(now);
     goal.note = Some(note.into());
     clear_pending(tx, task, now)?;
     tx.emit(Event::TimelineAppended {
@@ -556,7 +615,7 @@ impl CompanionHub {
         done: bool,
         note: String,
     ) -> Result<String, ProtocolError> {
-        if self.run_stopped(run_id)? {
+        if self.run_tools_closed(run_id)? {
             return Err(crate::error(ErrorCode::Expired, "Run is no longer active"));
         }
         let note = note.trim().to_owned();
@@ -587,6 +646,84 @@ impl CompanionHub {
             false => "Noted. End your turn now: Ophio tells the person what you need, and their reply comes as your next message.",
         }
         .into())
+    }
+
+    /// What `ophio_goal` answers when run `run_id`'s agent passes on what the
+    /// goal's judges said. A new round replaces the one before; more of the
+    /// same numbered round adds to it, as judges answer minutes apart. One
+    /// that answers after a later round has begun changes nothing.
+    pub(crate) fn goal_judged(
+        &self,
+        run_id: RunId,
+        round: Option<u32>,
+        judges: Vec<JudgeVerdict>,
+    ) -> Result<String, ProtocolError> {
+        if self.run_tools_closed(run_id)? {
+            return Err(crate::error(ErrorCode::Expired, "Run is no longer active"));
+        }
+        if judges.is_empty() {
+            return Err(crate::error(
+                ErrorCode::InvalidRequest,
+                "Give each judge's verdict in judges.",
+            ));
+        }
+        let now = self.inner.clock.now();
+        let newer = self.write(|tx| {
+            let run: Run = tx.read().require("run", run_id)?;
+            let mut task: Task = tx.read().require("task", run.task_id)?;
+            if !is_turn(&tx.read(), run_id)? || !active(&task) || task.current_run != Some(run_id) {
+                return Err(crate::error(
+                    ErrorCode::Conflict,
+                    "This chat isn't working toward a goal now.",
+                )
+                .into());
+            }
+            let goal = task.goal.as_deref_mut().expect("active goal");
+            let shown = goal.judged.as_ref().and_then(|last| last.round);
+            if let (Some(this), Some(shown)) = (round, shown)
+                && this < shown
+            {
+                return Ok(Some((this, shown)));
+            }
+            let mut all = match goal.judged.take() {
+                Some(last) if round.is_some() && last.round == round => last.judges,
+                _ => Vec::new(),
+            };
+            // A judge heard from before has its new word in the old one's
+            // place. Two of the same name in one report are two judges.
+            let mut again = vec![false; all.len()];
+            for judge in judges {
+                let earlier = (all.iter().zip(&again))
+                    .position(|(known, again)| !again && known.name == judge.name);
+                match earlier {
+                    Some(i) => {
+                        all[i] = judge;
+                        again[i] = true;
+                    }
+                    None => all.push(judge),
+                }
+            }
+            if all.len() > MAX_GOAL_JUDGES {
+                return Err(crate::error(
+                    ErrorCode::LimitExceeded,
+                    format!("A round has at most {MAX_GOAL_JUDGES} judges."),
+                )
+                .into());
+            }
+            goal.judged = Some(GoalRound {
+                round,
+                judges: all,
+                at: now,
+            });
+            put_task(tx, task, now)?;
+            Ok(None)
+        })?;
+        if let Some((this, shown)) = newer {
+            return Ok(format!(
+                "Not shown: the person already sees round {shown}, which counts as newer than round {this}. If this is the latest round, report it again numbered above {shown}. Either way this doesn't end the goal, so carry on with it."
+            ));
+        }
+        Ok("Noted: the person sees this round's scores and feedback in the chat. This doesn't end the goal, so carry on with it.".into())
     }
 
     /// Acts on the end of run `run_id`, a turn of a goal, once it has truly
@@ -670,6 +807,7 @@ impl CompanionHub {
                         made_at: now,
                         kind: FollowupKind::Goal,
                         wake_from_goal: None,
+                        retried: false,
                     };
                     f.put(tx)?;
                     return Ok(true);
@@ -677,6 +815,7 @@ impl CompanionHub {
                 Next::Done(summary) => {
                     let goal = task.goal.as_deref_mut().expect("active goal");
                     goal.state = GoalState::Done;
+                    goal.ended_at = Some(now);
                     goal.note = Some(summary.clone());
                     clear_pending(tx, &mut task, now)?;
                     let mut item = crate::runs::end_attention(

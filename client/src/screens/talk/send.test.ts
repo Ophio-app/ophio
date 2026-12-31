@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { App } from "../../app/context";
-import { UiStore } from "../../app/ui";
+import { UiStore, type Draft } from "../../app/ui";
 import type { ControlLink, LinkEvent, Platform } from "../../host/link";
 import { HostSession } from "../../host/session";
 import { allGrants } from "../../dev/sim/host";
@@ -131,6 +131,24 @@ describe("sending from Chat", () => {
     const { app, link } = setup();
     app.ui.saveDraft("p", "t", { text: "Run the tests" });
     const out = send(app, request("Run the tests"), () => {});
+    link.answer("accepted");
+    await out;
+    expect(app.ui.draft("p", "t")).toBeNull();
+  });
+
+  it("leaves the message field and its choices alone when an answer tapped on a card arrives", async () => {
+    const { app, link } = setup();
+    const agent = { harness: "codex", model: null, effort: null } as unknown as NonNullable<Draft["agent"]>;
+    app.ui.saveDraft("p", "t", { text: "Yes. And one more thing", agent });
+    const out = send(app, { ...request("Yes."), card: true }, () => {});
+    link.answer("accepted");
+    expect((await out).ok).toBe(true);
+    expect(app.ui.draft("p", "t")).toMatchObject({ text: "Yes. And one more thing", agent, attempt: null });
+  });
+
+  it("leaves nothing of a card's answer behind when the message field was empty", async () => {
+    const { app, link } = setup();
+    const out = send(app, { ...request("Yes."), card: true }, () => {});
     link.answer("accepted");
     await out;
     expect(app.ui.draft("p", "t")).toBeNull();

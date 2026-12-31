@@ -6,6 +6,7 @@ import { UiStore } from "../../app/ui";
 import { HostSession } from "../../host/session";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
+import { showFull } from "../../dev/sim/showFull";
 import { RouteProvider } from "../../shell/Screen";
 import { stopStore } from "../control/stops";
 import Talk from "./Talk";
@@ -54,6 +55,7 @@ async function choose(name: string, running = false) {
   fireEvent.click(sheet.getByRole("button", { name: "Use from the next message" }));
   await tick();
 }
+const model = () => document.querySelector<HTMLElement>(".chat-head__model")!;
 async function say(words: string, ms = 4000) {
   fireEvent.change(composer(), { target: { value: words } });
   fireEvent.click(screen.getByRole("button", { name: "Send" }));
@@ -67,18 +69,20 @@ it("switches and returns in the same chat with durable handover lines and truthf
   const project = { ...app.session.state.get().projects[ids.pTide]! };
   await choose("Codex");
   expect(task().harness).toBe("claude_code");
-  expect(screen.getByRole("button", { name: /^Agent for your next message: Codex/ }).textContent).toContain("Next · Codex");
+  expect(screen.getByRole("button", { name: /^Agent for your next message: Codex/ }).textContent).not.toContain("Next");
   const command = vi.spyOn(app.session, "command");
   await say("Check that comparison with Codex.");
   expect(command).toHaveBeenCalledWith(expect.objectContaining({ command: "resume_task", task_id: id, harness: "codex" }), expect.anything());
   expect(task()).toMatchObject({ task_id: id, harness: "codex", conversation: true });
+  expect(document.querySelector(".talk-agent__speaker")?.textContent).toMatch(/^Claude Code/);
+  showFull();
   expect(screen.getByText("Codex takes over with the recent conversation, not the other agent’s own memory.")).toBeTruthy();
   expect(document.querySelectorAll(".talk-agent__speaker")[0]?.textContent).toMatch(/^Claude Code/);
   expect([...document.querySelectorAll(".talk-agent__speaker")].at(-1)?.textContent).toMatch(/^Codex/);
   await choose("Claude Code");
   await say("Now carry on with the first agent.");
   expect(task()).toMatchObject({ task_id: id, harness: "claude_code" });
-  expect(screen.getByRole("button", { name: /^Agent for your next message:/ }).textContent).not.toContain("Next ·");
+  expect(screen.getByRole("button", { name: /^Agent for your next message:/ }).textContent).not.toContain("Next");
   expect(screen.getByText("Claude Code returns with the recent conversation, not the other agent’s own memory.")).toBeTruthy();
   expect(readEffortMemory(app.profile.profileId)).toEqual(memory);
   expect(app.session.state.get().projects[ids.pTide]?.default_harness).toBe(project.default_harness);
@@ -144,6 +148,7 @@ it("shows a durable handover even when earlier runs are not loaded, and never in
     runs: { [runId]: s.runs[runId]! },
     timelines: { ...s.timelines, [id]: { ...s.timelines[id]!, items: s.timelines[id]!.items.filter(i => i.run_id === runId), hasMore: true } },
   })));
+  showFull();
   expect(screen.getByText("Codex takes over with the recent conversation, not the other agent’s own memory.")).toBeTruthy();
   act(() => app.session.state.set(s => ({ ...s, runs: { [runId]: { ...s.runs[runId]!, chat_handover: undefined } } })));
   expect(screen.queryByText(/takes over with the recent conversation/)).toBeNull();
@@ -154,7 +159,8 @@ it("keeps the running reply's name and queues a different agent instead of steer
   await say("Take another look.", 400);
   const current = task().current_run;
   await choose("Codex", true);
-  expect(screen.getByText(/^Replying · Claude Code/)).toBeTruthy();
+  expect(model().textContent).toMatch(/^Next: /);
+  expect(model().getAttribute("aria-label")).toMatch(/^Agent for your next message: Codex.*\. Replying now: Claude Code/);
   const command = vi.spyOn(app.session, "command");
   fireEvent.change(composer(), { target: { value: "Have Codex compare it next." } });
   expect(screen.getByRole("button", { name: /How to send: After this turn/ })).toBeTruthy();
@@ -234,6 +240,8 @@ it("labels earlier and live replies only when a second agent actually replies in
   expect(document.querySelectorAll(".talk-agent__speaker")).toHaveLength(0);
   act(() => app.session.state.set(s => ({ ...s, liveText: { ...s.liveText, pending: { ...s.liveText.pending!, text: "Another agent is replying" } } })));
   expect(document.querySelector(".talk-agent:not(.talk-agent--live) .talk-agent__speaker")?.textContent).toMatch(/^Claude Code/);
+  expect(screen.queryByText("Another agent is replying")).toBeNull();
+  showFull();
   const liveReply = screen.getByText("Another agent is replying").closest(".talk-agent--live");
   expect(liveReply?.querySelector(".talk-agent__speaker")?.textContent).toMatch(/^Codex/);
   expect(screen.queryByText("Elsewhere")).toBeNull();
@@ -262,9 +270,10 @@ it("keeps old companions model-only and sends no agent override", async () => {
 it("names the replying agent apart only when the next message changes it", async () => {
   await begin();
   await say("Take another look.", 400);
-  // The same agent for the next message: the chip alone says who is replying.
-  expect(screen.queryByText(/^Replying · /)).toBeNull();
-  expect(screen.getByRole("button", { name: /^Agent for your next message: Claude Code/ })).toBeTruthy();
+  // The same agent for the next message: its name alone says who is replying.
+  expect(model().textContent).not.toContain("Next");
+  expect(model().getAttribute("aria-label")).not.toContain("Replying now");
   await choose("Codex", true);
-  expect(screen.getByText(/^Replying · Claude Code/)).toBeTruthy();
+  expect(model().textContent).toMatch(/^Next: /);
+  expect(model().getAttribute("aria-label")).toMatch(/^Agent for your next message: Codex.*\. Replying now: Claude Code/);
 });

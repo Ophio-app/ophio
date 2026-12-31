@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
-// End to end in Talk: a message whose answer was lost, "Send again" tapped
-// while the computer is unreachable, then the computer comes back. The
-// computer must end up with the message once, never twice.
+// End to end in Talk: a message whose answer was lost while the computer went
+// out of reach, then the computer comes back. The computer must end up with
+// the message once, never twice.
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../../app/context";
@@ -30,7 +30,7 @@ const tick = async (ms = 180) => { await act(async () => { await vi.advanceTimer
 
 const said = "Zoom the chart to the last 15 minutes.";
 
-it("Send again while offline, then back online, never delivers the message twice", async () => {
+it("a message that did arrive is never delivered twice once the computer is back", async () => {
   const host = window.__sim!.host;
   const received = vi.spyOn(host, "command");
   const acted = () => new Set(received.mock.calls
@@ -50,11 +50,9 @@ it("Send again while offline, then back online, never delivers the message twice
   await act(async () => window.__sim!.offline());
   await tick(600);
   expect(acted()).toBe(1);
-  expect(screen.getByText("It may have arrived")).toBeTruthy();
-
-  // Still offline, the person taps Send again on the notice.
-  fireEvent.click(screen.getByRole("button", { name: "Send again" }));
-  await tick(600);
+  expect(screen.getByText("Waiting for studio")).toBeTruthy();
+  // Nothing to tap that could not work until the computer is back.
+  expect(screen.queryByRole("button", { name: "Send again" })).toBeNull();
 
   // The computer comes back. Whatever the notice now offers, following it
   // must not make the computer act on the message a second time.

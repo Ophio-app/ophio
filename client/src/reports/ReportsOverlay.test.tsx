@@ -26,16 +26,16 @@ it("opens from an error notice with its code and captures before the sheet opens
   expect(screen.getByRole("dialog", { name: "Report a problem" })).toBeTruthy();
   expect(reportRequest.get()?.context.error?.code).toBe("unavailable"); expect(capture).toHaveBeenCalledOnce();
 });
-it("Not now clears these crashes for good, including after a remount", async () => {
+it("Dismiss clears these crashes for good, including after a remount", async () => {
   crashes.capture(new Error("Fixture"));
   const { unmount } = render(<ReportsOverlay />); await advance();
-  expect(screen.getByText("Send what happened?")).toBeTruthy();
+  expect(screen.getByText("You can look over a report before anything is sent.")).toBeTruthy();
   // A script error left Ophio running.
   expect(screen.getByRole("dialog", { name: "Ophio ran into a problem" })).toBeTruthy();
-  fireEvent.click(screen.getByRole("button", { name: "Not now" }));
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
   expect(crashes.pending()).toEqual([]); unmount();
   render(<ReportsOverlay />); await advance();
-  expect(screen.queryByText("Send what happened?")).toBeNull();
+  expect(screen.queryByRole("button", { name: "Review report" })).toBeNull();
 });
 it("says Ophio closed only when it stopped", async () => {
   render(<ReportsOverlay computerCrashes={[{ at: Date.now(), side: "computer", kind: "panic", code: "panic:runtime.rs:1", build: "test", frames: [] }]} />); await advance();
@@ -62,10 +62,10 @@ it("says when the computer stopped, and keeps the phone's own stop as it was", (
 it("keeps crashes in the draft through cancelling and sending", async () => {
   crashes.capture(new Error("Fixture"));
   render(<ReportsOverlay />); await advance();
-  fireEvent.click(screen.getByRole("button", { name: "Send" })); await advance(100);
+  fireEvent.click(screen.getByRole("button", { name: "Review report" })); await advance(100);
   expect(crashes.pending()).toHaveLength(1);
   fireEvent.click(screen.getByRole("button", { name: "Send" })); await advance();
-  expect(screen.getByText(/Got it, report/)).toBeTruthy(); expect(crashes.pending()).toEqual([]);
+  expect(screen.getByText(/is saved on this phone/)).toBeTruthy(); expect(crashes.pending()).toEqual([]);
   expect(reports.get().queued.at(-1)?.bundle.crashes).toHaveLength(1);
 });
 it("offers one screenshot chip and keeps offering after it fades by itself", async () => {

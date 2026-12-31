@@ -5,7 +5,7 @@
 // this screen says both: what trusting the rules means, and that Øphio can't
 // yet confirm the handoff with Clankerhub on its own. The person checks the
 // listing themselves; that check is what the computer is given, it counts
-// for five minutes, and the screen never pretends Øphio made it.
+// for four minutes, and the screen never pretends Øphio made it.
 
 import { useEffect, useId, useState } from "react";
 import { useApp, useLink } from "../../app/context";
@@ -17,14 +17,14 @@ import { Screen } from "../../shell/Screen";
 import type { RouteProps } from "../types";
 import { repositoryLabel, roleLabel, shortRevision } from "./codes";
 import { FLOW } from "./Contribution";
-import { CHECK_LIFETIME_S, useContribution } from "./useContribution";
+import { useContribution } from "./useContribution";
 import { PolicyReader } from "./PolicyReader";
 import { SaveWarning } from "./SaveWarning";
 import "./contribute.css";
 
 /** A check older than this is asked for again before it's sent, leaving the
  * computer time to receive it while it still counts. */
-const CHECK_FRESH_MS = 4 * 60_000;
+const CHECK_MINUTES = 4;
 
 export default function ContributionRules({ route }: RouteProps<"contribution_rules">) {
   const c = useContribution(route.handoffId, { follow: false });
@@ -49,7 +49,7 @@ export default function ContributionRules({ route }: RouteProps<"contribution_ru
   const canPreview = c.reach.state === "ready" && c.reach.capabilities.capabilities.includes("policy-preview");
   const confirm = async () => {
     if (checkedAt === null) return;
-    if (Date.now() - checkedAt > CHECK_FRESH_MS) { setCheckedAt(null); setStale(true); return; }
+    if (Date.now() - checkedAt > CHECK_MINUTES * 60_000) { setCheckedAt(null); setStale(true); return; }
     if (await c.prepare(checkedAt)) ui.finish(["contribution_rules"]);
   };
   const reason = !online ? `Can’t reach ${profile.name}.` : checkedAt === null ? "Check the listing on Clankerhub first." : null;
@@ -101,12 +101,12 @@ export default function ContributionRules({ route }: RouteProps<"contribution_ru
             <div className="contribute-facts__row"><dt>Revision</dt><dd><span className="mono contribute-facts__full">{ctx.commit}</span></dd></div>
             <div className="contribute-facts__row"><dt>Handoff fingerprint</dt><dd><span className="mono contribute-facts__full">{grouped(c.view!.handoff_sha256)}</span></dd></div>
           </dl>
-          {stale && <Notice tone="warn">Your check is more than 4 minutes old. Check the listing again, then confirm.</Notice>}
+          {stale && <Notice tone="warn">Your check is more than {CHECK_MINUTES} minutes old. Check the listing again, then confirm.</Notice>}
           <label className="contribute-check">
             <input type="checkbox" checked={checkedAt !== null} onChange={(e) => { setStale(false); setCheckedAt(e.target.checked ? Date.now() : null); }} />
             <span>I checked the game’s Clankerhub page just now, and all of it matches</span>
           </label>
-          <p className="fine">Your check counts for {CHECK_LIFETIME_S / 60} minutes. If the download needs it again later, {APP} asks again.</p>
+          <p className="fine">Your check counts for {CHECK_MINUTES} minutes. If the download needs it again later, {APP} asks again.</p>
         </Section>
         {c.refused && <Notice tone="stop" title="Not started">{c.refused === "permission" ? `This device can’t add projects on ${profile.name}.` : `${profile.name} refused it. Reference: ${c.refused}.`}</Notice>}
         {c.sendError && <Notice tone="warn" title={c.sendError === "offline" ? "Not sent" : "No answer yet"}>

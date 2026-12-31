@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { Check, CircleHelp, Clock, OctagonX, Play, Minus } from "lucide-react";
+import { StatusMark, type StatusKind } from "../../design/StatusMark";
 import { useApp, useHost, shallowEqual } from "../../app/context";
 import { useNow } from "../../design/time";
 import { Age } from "../../design/Age";
@@ -85,13 +85,13 @@ export function CommandFeedback({
   );
 }
 
-const statuses: Record<FactStatus, { icon: typeof Check; label: string }> = {
-  done: { icon: Check, label: "Confirmed" },
-  pending: { icon: Clock, label: "Pending" },
-  unknown: { icon: CircleHelp, label: "Unknown" },
-  still_active: { icon: Play, label: "Still active" },
-  failed: { icon: OctagonX, label: "Failed" },
-  not_applicable: { icon: Minus, label: "Not applicable" },
+const statuses: Record<FactStatus, { kind: StatusKind; label: string }> = {
+  done: { kind: "done", label: "Confirmed" },
+  pending: { kind: "waiting", label: "Pending" },
+  unknown: { kind: "unknown", label: "Unknown" },
+  still_active: { kind: "warning", label: "Still active" },
+  failed: { kind: "failed", label: "Failed" },
+  not_applicable: { kind: "skipped", label: "Not applicable" },
 };
 export function InterventionDetails({
   targetId,
@@ -148,20 +148,20 @@ export function InterventionDetails({
           <p>{r.receipt.summary}</p>
           <ul>
             {(held[r.seq] ? [...r.receipt.facts, heldWithdrawnFact(held[r.seq]!)] : r.receipt.facts).map((f, i) => {
-              const s = statuses[f.status],
-                Icon = s.icon;
+              const s = statuses[f.status];
+              const explain = f.status !== "done" && f.status !== "not_applicable";
               return (
                 <li
                   key={i}
                   className={`control-fact control-fact--${f.status}`}
                 >
-                  <Icon size={18} aria-hidden />
+                  <StatusMark kind={s.kind} label={s.label} />
                   <div>
                     <strong>{f.label}</strong>
-                    <p>
-                      {s.label}
-                      {f.detail ? ` · ${f.detail}` : ""}
-                    </p>
+                    {(explain || f.detail) && <p>
+                      {explain && <span aria-hidden>{s.label}</span>}
+                      {explain && f.detail && " · "}{f.detail}
+                    </p>}
                   </div>
                 </li>
               );

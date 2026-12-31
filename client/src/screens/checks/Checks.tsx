@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { useEffect, useState } from "react";
-import { Check as CheckIcon, CircleAlert, ListChecks, Plus } from "lucide-react";
+import { ListChecks, Plus } from "lucide-react";
 import { useApp, useHost, useLink } from "../../app/context";
 import { useCheckActions, useChecks } from "../../app/checks";
 import { CHECKS_FEATURE, CHECKS_UPDATE } from "../../app/checksFeature";
@@ -11,6 +11,7 @@ import { TextArea, TextField } from "../../design/Field";
 import { Empty, ListRow } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
+import { StatusMark } from "../../design/StatusMark";
 import { toast } from "../../design/Toast";
 import { commandResult } from "../../host/commandResult";
 import type { Check } from "../../protocol/generated/Check";
@@ -45,8 +46,10 @@ export function Checks({ projectId }: { projectId: string | null }) {
       <SuggestedChecksCard projectId={p.project_id} drafts={p.drafts} onChanged={() => void c.reload()} />
       {!p.checks.length && !p.drafts.length ? <EmptyChecks projectId={p.project_id} online={c.online} /> : <>
         <div className="group">{p.checks.map((v) => <div key={v.check.check_id}>
-          <ListRow icon={!v.check.enabled ? ListChecks : v.last_result?.outcome.kind === "failed" ? CircleAlert : CheckIcon}
-            title={v.check.name} subtitle={<><span className="checks-row__about">{v.check.about.split(/(?<=[.!?])\s/)[0]}</span><span className="checks-row__state">{!v.check.enabled ? "Off" : v.last_result ? <>{checkOutcome(v.last_result)}{v.last_task_title && <> after “{v.last_task_title}”</>}{v.last_finished_at && <> · <Age at={v.last_finished_at} suffix=" ago" /></>}</> : "Not run yet"}</span></>}
+          <ListRow title={v.check.name} subtitle={<>
+            <span className="checks-row__about">{v.check.about.split(/(?<=[.!?])\s/)[0]}</span>
+            <span className="checks-row__state"><LastCheck view={v} /></span>
+          </>}
             onClick={() => setOpened({ projectId: p.project_id, checkId: v.check.check_id })} chevron />
           {!!v.inputs_changed.length && <ChangedInputs projectId={p.project_id} baseVersion={p.approved.version} view={v} />}
         </div>)}</div>
@@ -56,6 +59,22 @@ export function Checks({ projectId }: { projectId: string | null }) {
     {!projectId && c.withoutChecks > 0 && <p className="fine">{c.withoutChecks} {c.withoutChecks === 1 ? "project has" : "projects have"} no checks yet.</p>}
     {selected && project && <CheckSheet project={project} view={selected} onClose={() => setOpened(null)} />}
   </div>;
+}
+
+/** Don't let a check that never ran look like a pass or a failure. */
+function LastCheck({ view }: { view: CheckView }) {
+  if (!view.check.enabled) return <StatusMark kind="inactive" label="Off" />;
+  const result = view.last_result;
+  if (!result) return "Not run yet";
+  const kind = result.outcome.kind;
+  const label = checkOutcome(result);
+  return <>
+    {kind === "passed" ? <StatusMark kind="done" label={label} />
+      : kind === "failed" ? <StatusMark kind="failed" label={label} />
+      : kind === "off" ? <StatusMark kind="inactive" label={label} /> : label}
+    {view.last_task_title && <> after “{view.last_task_title}”</>}
+    {view.last_finished_at && <> · <Age at={view.last_finished_at} suffix=" ago" /></>}
+  </>;
 }
 
 function EmptyChecks({ projectId, online }: { projectId: string; online: boolean }) {
@@ -125,6 +144,8 @@ function CheckSheet({ project, view, onClose }: { project: ProjectChecksView; vi
     if (project.unfinished_job) setJob(project.unfinished_job);
   }, [project.unfinished_job]);
   const running = !!job && ["pending", "running", "cancelling"].includes(job.state);
+  // One after a task is that task's whole set of checks, and stops as one.
+  const taskJob = job?.purpose.kind === "after_run" && !!job.task_id;
   useEffect(() => {
     if (!online || !running || !job) return;
     let cancelled = false;
@@ -148,6 +169,7 @@ function CheckSheet({ project, view, onClose }: { project: ProjectChecksView; vi
   const result = resultJob?.results.find((r) => r.check_id === view.check.check_id) ?? view.last_result;
   const change = async (enabled: boolean) => { setBusy(true); await actions.save(project.project_id, project.approved.version, { kind: "set_enabled", check_id: view.check.check_id, enabled }); setBusy(false); };
   return <><Sheet open onClose={onClose} title={view.check.name} subtitle={project.project_name} size="tall" className="checks-sheet">
+    {!canWrite && <p className="fine">This phone can read checks but is not allowed to change them.</p>}
     <section><h3>What it checks</h3><p>{view.check.about}</p></section>
     <section><h3>When it runs</h3><Facts facts={view.facts} network={view.check.network} /></section>
     <section><h3>Last result</h3>{result ? <>
@@ -161,16 +183,16 @@ function CheckSheet({ project, view, onClose }: { project: ProjectChecksView; vi
       <Button type="submit" variant="primary" pending={sending} disabled={!writable || !request.trim()}>Send</Button>
     </form></section>
     <section><Button disabled={!writable || running || starting} pending={starting} onClick={async () => { setStarting(true); const next = await actions.run(project.project_id, view.check.check_id); if (next) setJob(next); setStarting(false); }}>Run it now</Button>
-      {running && <div className="checks-run" role="status"><p>{job?.state === "cancelling" ? "Stopping check…" : "Checking the project as it is now…"}</p><Button variant="stop-outline" disabled={job?.state === "cancelling" || !online} onClick={async () => {
+      {running && <div className="checks-run" role="status"><p>{job?.state === "cancelling" ? (taskJob ? "Stopping that task’s checks…" : "Stopping check…") : taskJob ? "Checking what a task just did…" : "Checking the project as it is now…"}</p><Button variant="stop-outline" disabled={job?.state === "cancelling" || !online} onClick={async () => {
         if (!job) return; const previous = job; setJob({ ...job, state: "cancelling" });
-        try { const r = await commandResult(session, await session.command(job.purpose.kind === "after_run" && job.task_id ? { command: "stop_task", task_id: job.task_id } : { command: "checks_stop_job", job_id: job.id }, { label: "Stop check" })); if (r?.kind === "check_job") setJob(r.job); }
+        try { const r = await commandResult(session, await session.command(job.purpose.kind === "after_run" && job.task_id ? { command: "stop_task", task_id: job.task_id } : { command: "checks_stop_job", job_id: job.id }, { label: taskJob ? "Stop a task’s checks" : "Stop check" })); if (r?.kind === "check_job") setJob(r.job); }
         catch (e) { setJob(previous); actions.fail(e); }
-      }}>Stop check</Button></div>}
+      }}>{taskJob ? "Stop all of that task’s checks" : "Stop check"}</Button></div>}
       {job?.state === "uncertain" && <Notice tone="warn" report={false} action={job.purpose.kind === "after_run" && job.task_id
         ? <Button variant="quiet" onClick={() => ui.openTask(project.project_id, job.task_id!)}>Open task</Button>
         : <Button variant="quiet" disabled={!writable || recordingStopped} onClick={() => setConfirmingStopped(true)}>It has stopped</Button>}>Ophio couldn’t confirm that the check stopped. It may still be running.{job.message && <details className="checks-details"><summary>Details</summary><p>{job.message}</p></details>}</Notice>}
     </section>
-    <div className="checks-actions"><Button disabled={!writable} onClick={() => void change(!view.check.enabled)}>{view.check.enabled ? "Turn off" : "Turn on"}</Button>
+    <div className="checks-actions"><StatusMark kind={view.check.enabled ? "active" : "inactive"} label={view.check.enabled ? "This check is on" : "This check is off"} /><Button disabled={!writable} onClick={() => void change(!view.check.enabled)}>{view.check.enabled ? "Turn off" : "Turn on"}</Button>
       <Button variant="quiet" disabled={!writable} onClick={async () => {
         const before = project.approved;
         const version = before.version;

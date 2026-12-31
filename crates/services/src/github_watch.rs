@@ -14,6 +14,7 @@ use crate::github::{
     recorded_open, repo_key, same_repo, span, text, through_merge_allowed, warning_answered,
 };
 use crate::github_tools::not_green;
+use crate::pr_notices::hold_by_check;
 use ports::github::{Github, Method};
 use protocol::github::*;
 use protocol::review::ReviewRole;
@@ -199,6 +200,10 @@ pub(crate) struct Watch {
     pub polled_at: Timestamp,
     /// When the head last changed, or a round was handed over.
     pub progress_at: Timestamp,
+    /// The independent check-before-merging deadline can only move for a
+    /// billing wait, not for unrelated pushes or ordinary progress.
+    #[serde(default)]
+    pub billing_pause: Option<Timestamp>,
     /// A check was still running when last read.
     pub pending: bool,
     /// The head its branch was last brought up to date from, so it is
@@ -254,6 +259,7 @@ impl Watch {
             conflict: None,
             polled_at: Timestamp(0),
             progress_at: now,
+            billing_pause: None,
             pending: false,
             updated: None,
         }
@@ -399,6 +405,7 @@ pub(crate) fn asked_to_check(
     let Some(repo) = check.github.as_deref().and_then(|g| g.repo.as_deref()) else {
         return Ok(());
     };
+    crate::pr_notices::checked_anew(tx, check, now)?;
     // It holds the pull request even before a task speaks for it: one
     // linked meanwhile waits for it too, and isn't the one it lets through.
     let tasks = project_tasks(&tx.read(), check.project_id)?;
@@ -450,6 +457,7 @@ pub(crate) fn hold(
     // picked up again decides.
     let task: Task = tx.read().require("task", task_id)?;
     not_deciding(tx, &task, number)?;
+    crate::pr_notices::held_anew(tx, &task, number, now)?;
     raise_headline(
         tx,
         task_id,
@@ -459,6 +467,59 @@ pub(crate) fn hold(
         Some(why),
         now,
     )
+}
+
+/// A computer predating billing detection may have asked for a fix that
+/// couldn't exist. Withdraw only its exact check-only explanation on the
+/// same head, never an arbitrary hold, review decision or person’s request.
+fn clear_billing_cap(
+    tx: &mut store::Write<'_>,
+    task: &Task,
+    view: &GithubPrView,
+    now: Timestamp,
+) -> store::Result<()> {
+    let pr = &view.summary;
+    if pr.failed != 0
+        || pr.conflict
+        || pr.unresolved != 0
+        || view
+            .checks
+            .iter()
+            .any(|c| c.state == CheckState::Pending && !c.billing_blocked)
+    {
+        return Ok(());
+    }
+    let number = pr.number;
+    let mut old = view.clone();
+    old.summary.billing_blocked = false;
+    for c in old.checks.iter_mut().filter(|c| c.billing_blocked) {
+        c.billing_blocked = false;
+        c.state = CheckState::Failed;
+    }
+    let Some(why) = not_green(&old, true) else {
+        return Ok(());
+    };
+    let expected = [
+        format!("Nothing has changed on it for six hours. {why}"),
+        format!("The agent has had {MAX_ROUNDS} rounds on it. {why}"),
+    ];
+    let task_id = task.task_id;
+    let (cleared, held_elsewhere) =
+        crate::github_stack::withdraw_old_billing_hold(tx, task, number, &expected, now)?;
+    if cleared {
+        if !held_elsewhere {
+            change_pr_link(tx, task_id, number, now, |g| {
+                if g.stage == Some(PrStage::Capped)
+                    && g.pr.as_ref() == Some(pr)
+                    && g.review.as_ref().is_none_or(|r| r.escalated.is_none())
+                {
+                    g.stage = Some(PrStage::Babysitting);
+                }
+            })?;
+        }
+        crate::runs::recount_attention(tx, task_id)?;
+    }
+    Ok(())
 }
 
 /// Changes one task's link, where `record_pr` changes every task on the
@@ -533,7 +594,7 @@ fn open_pr(task: &Task, stage: impl FnOnce(Option<PrStage>) -> bool) -> bool {
 /// That task speaks for the pull request: one held for the person holds
 /// it, read only to see it merged or closed, and an older task on it isn't
 /// watched around that.
-fn watched<'a>(tasks: &'a [Task], here: &str) -> BTreeMap<u64, &'a Task> {
+pub(crate) fn watched<'a>(tasks: &'a [Task], here: &str) -> BTreeMap<u64, &'a Task> {
     let mut newest: BTreeMap<u64, &Task> = BTreeMap::new();
     for task in tasks {
         let Some(github) = task.github.as_deref() else {
@@ -692,7 +753,7 @@ impl CompanionHub {
         self.deliver_handovers().await?;
         self.deliver_check_starts().await?;
         let projects: Vec<Project> = self.read(|r| r.list("project"))?;
-        for project in projects {
+        for project in &projects {
             let settings = self.github_settings(project.project_id)?;
             if settings.mode != GithubMode::Off
                 && let Err(e) = self
@@ -713,7 +774,7 @@ impl CompanionHub {
                 tracing::warn!(code = ?e.code, "telling how Run all went failed");
             }
         }
-        Ok(())
+        self.write(|tx| crate::github_billing::reconcile(tx, &projects, self.inner.clock.now()))
     }
 
     /// Reads a project's watched pull requests in one query, once any is
@@ -725,28 +786,36 @@ impl CompanionHub {
         settings: &GithubSettings,
     ) -> Result<(), ProtocolError> {
         let now = self.inner.clock.now();
-        let (tasks, mut watches, repo, settled) = self.read(|r| {
-            let tasks = project_tasks(r, project_id)?;
-            let mut watches = BTreeMap::new();
-            for task in &tasks {
-                if let Some(watch) = r.get::<Watch>(WATCH, task.task_id)? {
-                    watches.insert(task.task_id, watch);
+        let (tasks, mut watches, repo, settled, noticed, first_stack_read, path) =
+            self.read(|r| {
+                let project: Project = r.require("project", project_id)?;
+                let tasks = project_tasks(r, project_id)?;
+                let noticed = crate::pr_notices::reported_on(r, project_id)?;
+                let mut watches = BTreeMap::new();
+                for task in &tasks {
+                    if let Some(watch) = r.get::<Watch>(WATCH, task.task_id)? {
+                        watches.insert(task.task_id, watch);
+                    }
                 }
-            }
-            let settled = r.get::<Timestamp>(SETTLED, project_id)?;
-            Ok((
-                tasks,
-                watches,
-                r.get::<GithubRepo>(REPO, project_id)?,
-                settled,
-            ))
-        })?;
+                let settled = r.get::<Timestamp>(SETTLED, project_id)?;
+                Ok((
+                    tasks,
+                    watches,
+                    r.get::<GithubRepo>(REPO, project_id)?,
+                    settled,
+                    noticed,
+                    r.get::<Value>(crate::github_stack::STACK, project_id)?
+                        .is_none(),
+                    project.host_path,
+                ))
+            })?;
         let reread = settled.is_none_or(|at| now.0 - at.0 >= QUIET_MS)
-            && (tasks.iter()).any(|t| {
-                (t.github.as_deref())
-                    .and_then(|g| g.pr.as_ref())
-                    .is_some_and(|p| p.state == PrState::Open)
-            });
+            && (!noticed.is_empty()
+                || (tasks.iter()).any(|t| {
+                    (t.github.as_deref())
+                        .and_then(|g| g.pr.as_ref())
+                        .is_some_and(|p| p.state == PrState::Open)
+                }));
         if !reread && !tasks.iter().any(read_by_watcher) {
             return Ok(());
         }
@@ -760,7 +829,10 @@ impl CompanionHub {
         // task follows here, of an archived task or a check, would stay
         // open here for good.
         if reread {
+            // One only a check's notice is about, too.
+            let noticed = noticed.into_iter().filter(|(repo, _)| *repo == here);
             let lapsed: BTreeSet<u64> = (recorded_open(&tasks, &here).into_iter())
+                .chain(noticed.map(|(_, number)| number))
                 .filter(|n| !watched.contains_key(n))
                 .collect();
             if let Err(e) = self
@@ -781,9 +853,10 @@ impl CompanionHub {
             };
             now.0 - watch.polled_at.0 >= every
         });
-        if !due {
+        if watched.is_empty() || (!due && !first_stack_read) {
             return Ok(());
         }
+        let numbers: BTreeSet<_> = watched.keys().copied().collect();
         let fields: Vec<String> = (watched.keys())
             .map(|n| {
                 format!(
@@ -793,7 +866,7 @@ impl CompanionHub {
             })
             .collect();
         let query = format!(
-            "query($owner:String!,$name:String!){{viewer{{login}} repository(owner:$owner,name:$name){{{REPO_FIELDS} {}}}}}",
+            "query($owner:String!,$name:String!){{viewer{{login}} repository(owner:$owner,name:$name){{{REPO_FIELDS} viewerPermission isPrivate owner{{login}} {}}}}}",
             fields.join(" ")
         );
         let data = (gh
@@ -807,13 +880,43 @@ impl CompanionHub {
             for field in REPO_FIELDS.split(' ') {
                 alone[field] = repository[field].clone();
             }
-            let Some(view) = pr_view(&alone) else {
+            let Some(mut view) = pr_view(&alone) else {
                 continue;
             };
             let watch = watches
                 .remove(&task.task_id)
                 .unwrap_or_else(|| Watch::new(now));
             let pr = &alone["pullRequest"];
+            crate::github_evidence::classify(
+                gh,
+                (&owner, &name),
+                pr,
+                &mut view,
+                &self.inner.github_evidence,
+            )
+            .await;
+            let legacy = not_green(&view, true);
+            let jobs = crate::github_runner::classify(
+                gh,
+                (&owner, &name),
+                pr,
+                &mut view,
+                &self.inner.github_runner,
+            )
+            .await;
+            let retry = jobs.first().copied().filter(|_| {
+                !view.summary.billing_blocked
+                    && repository["isPrivate"] == true
+                    && matches!(
+                        repository["viewerPermission"].as_str(),
+                        Some("ADMIN" | "MAINTAIN" | "WRITE")
+                    )
+                    && !login.is_empty()
+                    && text(&repository["owner"]["login"]).eq_ignore_ascii_case(&login)
+                    && text(&pr["author"]["login"]).eq_ignore_ascii_case(&login)
+                    && pr["isCrossRepository"] == false
+                    && pr["state"] == "OPEN"
+            });
             let watching = Watching {
                 task_id: task.task_id,
                 on: (&owner, &name),
@@ -822,11 +925,23 @@ impl CompanionHub {
                 settings,
                 repo: repo.as_ref(),
             };
-            if let Err(e) = self.watch_pr(watching, view, watch).await {
+            if let Err(e) = self
+                .watch_pr(gh, watching, view, watch, (legacy, retry))
+                .await
+            {
                 tracing::warn!(code = ?e.code, "watching a pull request failed");
             }
         }
-        Ok(())
+        crate::github_stack::reconcile(
+            self,
+            gh,
+            project_id,
+            std::path::Path::new(&path),
+            &here,
+            repository,
+            &numbers,
+        )
+        .await
     }
 
     /// Reads pull requests `numbers` on `owner/name` and records each one
@@ -864,6 +979,10 @@ impl CompanionHub {
                     }
                     g.stage = Some(stage);
                 })?;
+                // A check of one no task makes has only its own notice.
+                let now = self.inner.clock.now();
+                let here = repo_key(owner, name);
+                self.write(|tx| crate::pr_notices::over(tx, project_id, &here, number, now))?;
             }
         }
         Ok(())
@@ -871,9 +990,11 @@ impl CompanionHub {
 
     async fn watch_pr(
         &self,
+        gh: &dyn Github,
         w: Watching<'_>,
         view: GithubPrView,
         mut watch: Watch,
+        (legacy, retry): (Option<String>, Option<crate::github_runner::UnacquiredJob>),
     ) -> Result<(), ProtocolError> {
         if self
             .refuse_report_automation(w.on.0, w.on.1, w.raw)
@@ -914,12 +1035,62 @@ impl CompanionHub {
         // Whether merging it needs the person's approval is worked out for
         // each new commit, held for the person or not, so they see why.
         let head = &view.summary.head;
-        (self.approval_for(project_id, w.on, number, head, &view.base_branch)).await?;
+        let approval = self
+            .approval_for(project_id, w.on, number, head, &view.base_branch)
+            .await?;
+        // A newly observed head can acquire its own hold. Read the current
+        // task only after checking that head, before asking GitHub to run it.
+        let retrying = if let Some(job) = retry.filter(|_| approval.need.is_none()) {
+            let current = self.read(|r| r.require("task", w.task_id))?;
+            self.retry_unassigned_job(gh, w.on, &current, &view, job)
+                .await?
+        } else {
+            false
+        };
+        let blocked_only = view.summary.billing_blocked
+            && !view.summary.conflict
+            && view.summary.failed == 0
+            && view.summary.runner_unavailable == 0
+            && view.summary.unresolved == 0;
+        // A real failure on a rerun of this same head must be new, even if
+        // an older watcher already handed the refused job to an agent.
+        for check in view
+            .checks
+            .iter()
+            .filter(|c| c.billing_blocked || c.runner_unavailable)
+        {
+            if !view
+                .checks
+                .iter()
+                .any(|c| c.state == CheckState::Failed && c.name == check.name)
+            {
+                watch.failed.remove(&check.name);
+            }
+        }
         // Held for the person, it is read only to see it merged or closed,
         // which ends the hold: what else changed is told once it's picked
         // up again.
         if held(&task) {
-            watch.pending = false;
+            if blocked_only
+                && github
+                    .pr
+                    .as_ref()
+                    .is_some_and(|old| old.head == view.summary.head)
+            {
+                self.write(|tx| clear_billing_cap(tx, &task, &view, now))?;
+            }
+            if view.summary.runner_unavailable > 0
+                && github
+                    .pr
+                    .as_ref()
+                    .is_some_and(|old| old.head == view.summary.head)
+                && let (Some(before), Some(after)) = (legacy, not_green(&view, true))
+            {
+                self.write(|tx| {
+                    crate::github_stack::correct_reason(tx, &task, number, &before, &after)
+                })?;
+            }
+            watch.pending = retrying;
             watch.polled_at = now;
             return self.write(|tx| tx.put(WATCH, w.task_id, &watch));
         }
@@ -929,7 +1100,18 @@ impl CompanionHub {
             watch.conflict = None;
             watch.progress_at = now;
         }
-        watch.pending = view.summary.pending > 0;
+        // A genuine failure alongside the refusal keeps its usual timer.
+        let was_blocked = github.pr.as_ref().is_some_and(|old| {
+            old.billing_blocked && old.failed == 0 && !old.conflict && old.unresolved == 0
+        });
+        if was_blocked || blocked_only {
+            watch.progress_at = now;
+            watch.billing_pause = Some(now);
+        }
+        watch.pending = retrying
+            || view.checks.iter().any(|c| {
+                c.state == CheckState::Pending && !c.billing_blocked && !c.runner_unavailable
+            });
         let here = repo_key(w.on.0, w.on.1);
         let (task, review, merge_check, handing, speaks) = self.read(|r| {
             let task: Task = r.require("task", w.task_id)?;
@@ -978,7 +1160,14 @@ impl CompanionHub {
             self.update_branch(&w, &view, &mut watch).await?;
         } else if idle && github.stage == Some(PrStage::Babysitting) {
             match blocking {
-                Some(why) if stalled => {
+                Some(why)
+                    if view.summary.runner_unavailable > 0
+                        && !watch.pending
+                        && !view.summary.billing_blocked =>
+                {
+                    self.cap(w.task_id, number, why)?;
+                }
+                Some(why) if stalled && !retrying => {
                     let why = format!("Nothing has changed on it for six hours. {why}");
                     self.cap(w.task_id, number, why)?;
                 }
@@ -988,13 +1177,14 @@ impl CompanionHub {
         } else if idle && github.stage == Some(PrStage::Checking) {
             // A check has its six hours from when it was asked for.
             let asked = self.read(|r| deciding(r, &task, number))?;
-            let since = asked.map_or(watch.progress_at, |d| d.at);
+            let since = asked.map_or(watch.progress_at, |d| {
+                watch.billing_pause.map_or(d.at, |pause| pause.max(d.at))
+            });
             if now.0 - since.0 >= STALL_MS {
-                let why = "The check before merging hasn't finished in six hours, so it won't merge by itself.".to_owned();
+                let why = crate::pr_notices::SIX_HOURS.to_owned();
                 // Nor can an earlier one let it through: it is checked
                 // again once picked up.
-                let unchecked = crate::review_loop::unchecked;
-                self.write(|tx| hold(tx, w.task_id, number, why, now, unchecked))?;
+                self.write(|tx| hold_by_check(tx, w.task_id, number, why, now))?;
             }
         } else if idle && github.stage == Some(PrStage::Merging) {
             // Waiting to merge, it leaves the line once it isn't green, and
@@ -1026,6 +1216,69 @@ impl CompanionHub {
         }
         watch.polled_at = self.inner.clock.now();
         self.write(|tx| tx.put(WATCH, w.task_id, &watch))
+    }
+
+    async fn retry_unassigned_job(
+        &self,
+        gh: &dyn Github,
+        on: (&str, &str),
+        task: &Task,
+        view: &GithubPrView,
+        job: crate::github_runner::UnacquiredJob,
+    ) -> Result<bool, ProtocolError> {
+        const RETRIED: &str = "github_runner_retried";
+        let head = &view.summary.head;
+        let number = view.summary.number;
+        let here = repo_key(on.0, on.1);
+        // At most one targeted retry per repository and commit, across tasks,
+        // PRs, restarts, HTTP failures and repeated run attempts.
+        let key = format!("{here}:{head}");
+        if self.read(|r| r.get::<u64>(RETRIED, &key))?.is_some()
+            || !watchable(task)
+            || task.state != TaskState::Completed
+            || task.mode != TaskMode::Work
+            || self.github_tools_held(task)?
+            || task.github.as_deref().is_none_or(|g| {
+                g.from_stranger
+                    || g.approval.is_some()
+                    || g.pr
+                        .as_ref()
+                        .is_none_or(|p| p.number != number || p.head != *head)
+            })
+            || !crate::github_runner::still_current(gh, on, number, head, job).await
+        {
+            return Ok(false);
+        }
+        let claimed = self.write(|tx| {
+            let r = tx.read();
+            let current: Task = r.require("task", task.task_id)?;
+            let tasks = project_tasks(&r, task.project_id)?;
+            if current.revision != task.revision
+                || off(tx, task.project_id)?
+                || crate::asking::pending_callers(&r)?.contains(&task.task_id)
+                || crate::access::held(&current).is_some()
+                || r.get::<bool>(crate::github_access::UNTRUSTED, task.task_id)?
+                    .unwrap_or(false)
+                || speaking(&tasks, &here, number).is_none_or(|t| t.task_id != task.task_id)
+                || r.get::<u64>(RETRIED, &key)?.is_some()
+            {
+                return Ok(false);
+            }
+            tx.put(RETRIED, &key, &job.id)?;
+            Ok(true)
+        })?;
+        if !claimed {
+            return Ok(false);
+        }
+        let retry = tokio::time::timeout(
+            std::time::Duration::from_secs(5),
+            crate::github_runner::rerun_job(gh, on, job.id),
+        )
+        .await;
+        if !matches!(retry, Ok(Ok(()))) {
+            tracing::warn!("GitHub did not confirm the single hosted runner retry");
+        }
+        Ok(matches!(retry, Ok(Ok(()))))
     }
 
     /// Starts a round on what is new: the task's agent picks the pull
@@ -1669,13 +1922,13 @@ impl CompanionHub {
             return Ok(());
         }
         match failed {
-            Some(why) => self.cap(
-                task_id,
-                start.number,
-                format!(
+            Some(why) => {
+                let why = format!(
                     "The check before merging couldn't start, so it won't merge by itself: {why}"
-                ),
-            ),
+                );
+                let now = self.inner.clock.now();
+                self.write(|tx| hold_by_check(tx, task_id, start.number, why, now))
+            }
             None => Ok(()),
         }
     }

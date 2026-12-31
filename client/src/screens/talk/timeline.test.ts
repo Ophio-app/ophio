@@ -1,7 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 import { describe, expect, it } from "vitest";
-import type { TimelineItem } from "../../protocol/types";
+import type { Run, TimelineItem } from "../../protocol/types";
 import { keepUnchanged, rows, stepsSummary, type ActivityItem } from "./timeline";
 
 let seq = 0;
@@ -9,6 +9,24 @@ const at = (body: TimelineItem["item"]): TimelineItem => ({ seq: ++seq, at: 1000
 const step = (summary: string, status: "running" | "succeeded" | "failed" = "succeeded") => at({ kind: "activity", tool: "shell", summary, status, detail: null });
 
 describe("rows", () => {
+  it("looks up runs without re-reading the whole history for each turn", () => {
+    let reads = 0;
+    const runs = Array.from({ length: 200 }, (_, i) => ({
+      get run_id() { reads++; return `turn-${i}`; }, admitted_at: i, state: "completed", mode: "ask",
+    } as Run));
+    const items = runs.flatMap(({ run_id }) => [
+      at({ kind: "user_message", text: "Check", bundle: null, delivery: "native_delivered" }),
+      step("Read file"), at({ kind: "agent_message", text: "Done", partial: false }),
+      at({ kind: "run_ended", run_id, state: "completed" }),
+    ].map(item => ({ ...item, run_id })));
+    // Count actual property reads instead of timing a particular machine.
+    reads = 0;
+    const list = rows(items, runs, true);
+    expect(list.filter(row => row.kind === "steps" && row.ended)).toHaveLength(runs.length);
+    expect(list.filter(row => row.kind === "run_ended" && row.mode === "ask")).toHaveLength(runs.length);
+    expect(reads).toBeLessThan(runs.length * 12);
+  });
+
   it("folds consecutive steps and keeps words and run boundaries separate", () => {
     const out = rows([
       at({ kind: "user_message", text: "Fix it", bundle: null, delivery: "host_accepted" }),
@@ -172,4 +190,14 @@ it("keeps the earlier object for each row a rebuild leaves unchanged", () => {
   expect(changed[1]).not.toBe(before[1]);
   expect(changed[1]).toMatchObject({ kind: "steps", steps: [{ item: { status: "succeeded" } }] });
   expect(changed[2]).toBe(before[2]);
+});
+
+it("says what a run came to once when it went on to answer another message", () => {
+  const run = { run_id: "r1", admitted_at: 1, state: "completed", mode: "ask", children: [] } as unknown as Run;
+  const end = () => at({ kind: "run_ended", run_id: "r1", state: "completed" });
+  const items = [at({ kind: "agent_message", text: "Started", partial: false }), end(),
+    at({ kind: "user_message", text: "And now?", bundle: null, delivery: "native_delivered" })];
+  const ends = (list: TimelineItem[]) => rows(list, [run], true).flatMap((r) => r.kind === "run_ended" ? [!!r.resumed] : []);
+  expect(ends(items)).toEqual([false]);
+  expect(ends([...items, at({ kind: "agent_message", text: "Still going", partial: false }), end()])).toEqual([true, false]);
 });

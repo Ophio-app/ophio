@@ -1,8 +1,11 @@
 // SPDX-License-Identifier: Apache-2.0
+import { showFull } from "../../dev/sim/showFull";
 import { act, cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, useUi, type App } from "../../app/context";
 import { UiStore, type Route } from "../../app/ui";
+import { needsCount, needsYou, needsYouIn } from "./needsYou";
+import { billingNotice } from "../../dev/sim/github";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
 import { HostSession } from "../../host/session";
@@ -10,7 +13,7 @@ import { RouteProvider } from "../../shell/Screen";
 import { BottomNav } from "../../shell/BottomNav";
 import Attention, { attentionDestination } from "./AttentionScreen";
 import Receipt from "./Receipt";
-import NeedsYou from "./NeedsYou";
+import NeedsYou from "./NeedsYouScreen";
 import { forgetHandled } from "../../platform/handled";
 import { appLock } from "../../platform/lock";
 import { notificationFor, openNotification } from "../../platform/notifications";
@@ -273,16 +276,21 @@ it("a missing attention reference stays honest, including while offline", async 
   open({ screen: "attention", attentionId: "missing" }); await advance();
   expect(screen.getByText("This item is no longer available on the computer.")).toBeTruthy();
   act(() => window.__sim?.offline()); await advance();
+  expect(screen.queryByText(/Connect to the computer to check this item/)).toBeNull();
+  await advance(1500);
   expect(screen.getByText(/Connect to the computer to check this item/)).toBeTruthy();
 });
 
 it("an alert the phone already holds shows at once while the computer catches up", async () => {
   act(() => app.session.state.set((s) => ({ ...s, caughtUp: false })));
   open({ screen: "attention", attentionId: ids.atApproval }); await advance(0);
-  expect(screen.getByRole("button", { name: "Allow" })).toBeTruthy();
-  expect(screen.getByText("Checking this item’s current state with the computer…")).toBeTruthy();
+  const allow = screen.getByRole<HTMLButtonElement>("button", { name: "Allow" });
+  expect(allow.disabled).toBe(true);
+  expect(screen.queryByText("Checking this item’s current state with the computer…")).toBeNull();
   expect(screen.getByText("Checking this request is still current…")).toBeTruthy();
   expect(screen.queryByText(/Connect to the computer/)).toBeNull();
+  act(() => app.session.state.set((s) => ({ ...s, caughtUp: true })));
+  expect(allow.disabled).toBe(false);
 });
 
 it("a new reply notification opens its conversation and Back returns to the previous tab", async () => {
@@ -349,6 +357,8 @@ it.each([[false, true, "tasks"], [true, false, "transfers"], [false, false, "tas
   expect(screen.queryByRole("button", { name: "Reload evidence" })).toBeNull();
   expect(query.mock.calls.some(([q]) => q.kind === "task_artifacts")).toBe(false);
   expect(screen.getByText("Changed files")).toBeTruthy();
+  expect(screen.getByText(/headers to every \/v1\/orders response/)).toBeTruthy();
+  showFull();
   expect(screen.getByText("Result")).toBeTruthy();
 });
 
@@ -441,4 +451,65 @@ it("opening a finished task's receipt clears its result without the tap a person
   open({ screen: "receipt", taskId: ids.tHeaders }); await advance();
   expect(Object.values(app.session.commands.get()).map(c => c.body)).toContainEqual({ command: "acknowledge_attention", attention_id: ids.atReady });
   expect(haptic).not.toHaveBeenCalled();
+});
+
+const billing = billingNotice(123);
+
+async function raiseBilling() {
+  const host = window.__sim!.host;
+  host.attention.push({ ...billing });
+  host.emit({ type: "attention_upserted", item: billing });
+  await advance();
+}
+
+it("lists one GitHub billing notice, opens only the fixed billing page, and dismisses only that notice", async () => {
+  const external = vi.spyOn(app.platform, "openExternal").mockResolvedValue(undefined);
+  const count = (project: string | null) => needsCount(needsYouIn(app.session.state.get(), project));
+  const total = count(null), project = count(ids.pTide);
+  await raiseBilling();
+  expect(count(null)).toBe(total + 1);
+  expect(count(ids.pTide)).toBe(project);
+  open({ screen: "needs_you", projectId: ids.pTide }); await advance();
+  expect(screen.queryAllByText(billing.title)).toHaveLength(1);
+  expect(screen.getByText(billing.body!)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Open GitHub billing" })); await advance();
+  expect(external.mock.calls).toEqual([["https://github.com/settings/billing"]]);
+  expect(Object.keys(app.session.commands.get())).toHaveLength(0);
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+  expect(screen.queryByText(billing.title)).toBeNull();
+  expect(count(null)).toBe(total);
+  await advance();
+  expect(Object.values(app.session.commands.get()).map(c => c.body)).toEqual([{ command: "acknowledge_attention", attention_id: billing.attention_id }]);
+  expect(window.__sim!.host.attention.find(a => a.attention_id === billing.attention_id)?.resolved_at).toBeTruthy();
+});
+
+it("opens a GitHub billing notification without a missing task or an automatic external action", async () => {
+  const external = vi.spyOn(app.platform, "openExternal").mockResolvedValue(undefined);
+  await raiseBilling();
+  const state = app.session.state.get();
+  const note = notificationFor(billing, state, app.profile, "minimal", { type: "pr_needs_you", tier: "silent" });
+  expect(note).toMatchObject({ title: billing.title, category: "needs_you", silent: true, route: { kind: "attention", attentionId: billing.attention_id } });
+  expect(notificationFor({ ...billing, resolved_at: 456 }, state, app.profile, "minimal")).toBeNull();
+  expect(notificationFor({ ...billing, alert: undefined }, state, app.profile, "minimal")).toBeNull();
+  expect(attentionDestination({ ...billing, task_id: ids.tHeaders }, state, Date.now()).kind).toBe("talk");
+  expect(openNotification(note!.route as Parameters<typeof openNotification>[0], app.profile.profileId, app.ui)).toBe(true);
+  render(<AppProvider app={app}><Front /></AppProvider>); await advance();
+  expect(screen.queryByText(/task this alert refers to/)).toBeNull();
+  expect(screen.getByText(billing.body!)).toBeTruthy();
+  expect(screen.getByRole("button", { name: "Open GitHub billing" })).toBeTruthy();
+  expect(external).not.toHaveBeenCalled();
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss" })); await advance();
+  expect(app.ui.route().screen).not.toBe("attention");
+});
+
+it("restores the GitHub billing notice when dismissal is refused and lets the person retry", async () => {
+  await raiseBilling();
+  open({ screen: "needs_you", projectId: ids.pTide }); await advance();
+  vi.spyOn(app.session, "command").mockRejectedValueOnce(new Error("Connection interrupted"));
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss" }));
+  expect(screen.queryByText(billing.title)).toBeNull();
+  await advance();
+  expect(screen.getByText(billing.title)).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss" })); await advance();
+  expect(needsYou(app.session.state.get()).billing).toHaveLength(0);
 });

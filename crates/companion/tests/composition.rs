@@ -326,6 +326,8 @@ impl Rig {
         let mut deps = ServerDeps::new(runtime.hub.clone(), identity.clone()).unwrap();
         deps.clock = options.clock.clone();
         deps.owner = Some(runtime.clone());
+        #[cfg(ophio_personal_signing)]
+        deps.enable_trouble_log(&paths.data);
         let server = Server::bind(deps.clone(), &["127.0.0.1:0".parse().unwrap()])
             .await
             .unwrap();
@@ -427,6 +429,20 @@ impl Rig {
         self.device = Some(response.device_id);
     }
     async fn client(&self, kind: ConnectionKind) -> Client {
+        self.signed_in(kind).await.0
+    }
+    async fn signed_in(&self, kind: ConnectionKind) -> (Client, Authenticated) {
+        let mut client = self.connect(kind).await;
+        let device = self.device.unwrap();
+        let challenge = client.challenge(device).await;
+        let proof = client.proof(&challenge, &self.key, device);
+        client.send(&ClientFrame::Authenticate(proof)).await;
+        let ServerFrame::Authenticated(auth) = client.receive().await else {
+            panic!("expected authentication")
+        };
+        (client, auth)
+    }
+    async fn connect(&self, kind: ConnectionKind) -> Client {
         let tls = self.tls().await;
         let exporter = tls
             .get_ref()
@@ -446,21 +462,12 @@ impl Rig {
             tokio_tungstenite::client_async(format!("wss://localhost/v1/{channel}"), tls)
                 .await
                 .unwrap();
-        let mut client = Client {
+        Client {
             socket,
             exporter,
             kind,
             nonce: [3; 32],
-        };
-        let device = self.device.unwrap();
-        let challenge = client.challenge(device).await;
-        let proof = client.proof(&challenge, &self.key, device);
-        client.send(&ClientFrame::Authenticate(proof)).await;
-        assert!(matches!(
-            client.receive::<ServerFrame>().await,
-            ServerFrame::Authenticated(_)
-        ));
-        client
+        }
     }
     async fn owner(&self, request: OwnerRequest) -> Config {
         let mut owner = OwnerClient::connect(&self.paths.socket()).await.unwrap();
@@ -523,6 +530,7 @@ impl Phone {
                 after_seq: None,
                 account_items: false,
                 schedule_digest: false,
+                brief: false,
             }))
             .await;
         Self {
@@ -2259,6 +2267,9 @@ async fn binary_run_status_live_config_and_offline_config_use_isolated_directori
     assert!(String::from_utf8_lossy(&offline.stdout).contains("\"applied_live\": false"));
     assert_eq!(Config::load(&config_path).unwrap().retention_days, 21);
 }
+
+#[path = "composition/trouble.rs"]
+mod trouble_tests;
 
 #[path = "composition/frontdoors.rs"]
 mod frontdoor_tests;

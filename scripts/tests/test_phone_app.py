@@ -101,7 +101,7 @@ class PhoneAppTests(unittest.TestCase):
             self.named(self.app)
 
     def test_only_a_personal_build_carries_the_development_signed_app(self):
-        self.app.write_bytes(signed_app(b"personal development"))
+        self.app.write_bytes(signed_app(b"personal development", personal=True))
         with self.assertRaisesRegex(ReleaseError, "set OPHIO_PERSONAL_SIGNING=1"):
             self.named(self.app)
         with mock.patch.dict(os.environ, {"OPHIO_PERSONAL_SIGNING": "1"}):
@@ -109,6 +109,13 @@ class PhoneAppTests(unittest.TestCase):
             self.app.write_bytes(signed_app(b"release"))
             with self.assertRaisesRegex(ReleaseError, "not Øphio's release key"):
                 self.named(self.app)
+
+    def test_matching_signer_is_not_enough_if_the_phone_app_is_from_another_build(self):
+        for setting, certificate in (("0", b"release"), ("1", b"personal development")):
+            with self.subTest(setting=setting), mock.patch.dict(os.environ, {"OPHIO_PERSONAL_SIGNING": setting}):
+                self.app.write_bytes(signed_app(certificate, personal=setting == "0"))
+                with self.assertRaisesRegex(ReleaseError, "[Pp]ersonal build content|mixed web build"):
+                    self.named(self.app)
 
     def test_host_build_checks_the_phone_app_before_running_cargo(self):
         for artifact in ("linux", "windows"):
@@ -127,7 +134,7 @@ class PhoneAppTests(unittest.TestCase):
                         with self.assertRaisesRegex(SystemExit, message):
                             runpy.run_path(str(release_common.__file__.replace("release_common.py", "build-host.py")))
                         run.assert_not_called()
-        self.app.write_bytes(signed_app(b"personal development"))
+        self.app.write_bytes(signed_app(b"personal development", personal=True))
         with mock.patch.dict(os.environ, {
             "OPHIO_PERSONAL_SIGNING": "1", "OPHIO_PUBLIC_RELEASE": "0",
             "OPHIO_PHONE_APK": str(self.app),

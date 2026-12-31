@@ -73,18 +73,30 @@ it("starts as a touchscreen: a tap clicks where it lands and a double tap double
   expect(sent()).toHaveLength(3);
 });
 
-it("right-clicks the next click only after Right click is chosen", () => {
+it("right-clicks the next tap only after that is chosen, and says how to take it back", () => {
   show();
-  const right = screen.getByRole("button", { name: "Right click" });
+  const right = screen.getByRole("button", { name: "Right-click next tap" });
   fireEvent.click(right);
-  expect(right.getAttribute("aria-pressed")).toBe("true");
+  expect(right.textContent).toBe("Cancel right click");
   expect(screen.getByText("Touch · next click right")).toBeTruthy();
   tap(100, 45);
   expect(sent()).toEqual([{ action: "click", button: "right", at: { x: 0.25, y: 0.2 }, count: 1 }]);
-  expect(right.getAttribute("aria-pressed")).toBe("false");
+  expect(right.textContent).toBe("Right-click next tap");
+  // Cancelled before a tap, the next one is an ordinary click.
+  fireEvent.click(right);
+  fireEvent.click(right);
   clock += 1000;
   tap(100, 45);
   expect(sent()[1]).toEqual({ action: "click", button: "left", at: { x: 0.25, y: 0.2 }, count: 1 });
+});
+
+it("names the view lock for what a tap does", () => {
+  show();
+  fireEvent.click(screen.getByRole("button", { name: "Unlock view" }));
+  tap(100, 45);
+  expect(sent()).toEqual([]);
+  fireEvent.click(screen.getByRole("button", { name: "Lock view" }));
+  expect(screen.getByRole("button", { name: "Unlock view" })).toBeTruthy();
 });
 
 it("drags with the button held from where the finger landed to where it lifts", () => {
@@ -159,7 +171,10 @@ it("keeps Touchpad as a choice this device remembers", () => {
   show();
   fireEvent.click(screen.getByRole("radio", { name: "Touchpad" }));
   expect(document.querySelector(".picture-caption")?.textContent).toMatch(/^Touchpad/);
-  expect(screen.getByRole("button", { name: "Remote drag" })).toBeTruthy();
+  fireEvent.click(screen.getByRole("button", { name: "Start drag mode" }));
+  fireEvent.click(screen.getByRole("button", { name: "End drag mode" }));
+  // Here Right click acts at once, so it is named for that.
+  expect(screen.getByRole("button", { name: "Right click" })).toBeTruthy();
   expect(localStorage.getItem("control.pointer-mode")).toBe("touchpad");
   // A slide moves the pointer by the finger's travel; a tap clicks.
   touch("Down", 100, 45);

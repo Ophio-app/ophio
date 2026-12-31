@@ -9,6 +9,7 @@ import { HostSession } from "../../host/session";
 import type { Command } from "../../protocol/types";
 import { Shell } from "../../shell/Shell";
 import { Handoffs, chooseFolder, handoffs, resetHandoffs } from "./handoffs";
+import { status } from "./Waiting";
 
 let app: App;
 let sent: Command[];
@@ -240,7 +241,7 @@ it("gets the source on the person's own check, follows it to a paused project, a
   expect(project).toBeTruthy();
   expect(screen.getByRole("heading", { name: "fixture-browser is ready" })).toBeTruthy();
   expect(screen.getByText("Nothing has run yet")).toBeTruthy();
-  expect(screen.getByText("Queue paused")).toBeTruthy();
+  expect(screen.getByText("Next up paused")).toBeTruthy();
   expect(screen.getByText(/can’t bring in this task’s details yet. Opening it didn’t claim it/)).toBeTruthy();
   expect(sent.some((c) => c.command === "create_task" || c.command === "queue_resume")).toBe(false);
 
@@ -251,6 +252,36 @@ it("gets the source on the person's own check, follows it to a paused project, a
   expect(app.ui.draft(project.project_id, null)?.mode).toBe("plan");
   expect(sent.some((c) => c.command === "create_task")).toBe(false);
   expect(handoffs().get()).toHaveLength(0);
+});
+
+it("says how long the person's check counts for, and asks again after exactly that", async () => {
+  await start();
+  await open();
+  await reviewRules();
+  const check = () => screen.getByRole<HTMLInputElement>("checkbox", { name: /I checked the game’s Clankerhub page just now/ });
+  expect(screen.getByText(/^Your check counts for 4 minutes\./)).toBeTruthy();
+  fireEvent.click(check());
+  vi.setSystemTime(Date.now() + 4 * 60_000 + 1000);
+  fireEvent.click(button("Trust rules and get source")); await tick();
+  expect(screen.getByText("Your check is more than 4 minutes old. Check the listing again, then confirm.")).toBeTruthy();
+  expect(prepared()).toHaveLength(0);
+  // Just inside it, it counts.
+  fireEvent.click(check());
+  vi.setSystemTime(Date.now() + 4 * 60_000 - 5000);
+  fireEvent.click(button("Trust rules and get source")); await tick();
+  expect(prepared()).toHaveLength(1);
+});
+
+it("says a handoff works until a time only when it can read that time", async () => {
+  await start();
+  const id = await open();
+  expect(screen.getByText(/^Works until /)).toBeTruthy();
+  expect(status(handoffs().find(id)!, "studio")).toMatch(/works until/);
+  act(() => { handoffs().update(id, { expiresAt: null }); });
+  // Only this phone's own clean-up time is left, a day after it arrived, so it names the day.
+  expect(screen.queryByText(/^Works until /)).toBeNull();
+  expect(screen.getByText(/^Øphio keeps it until (?!\d)/)).toBeTruthy();
+  expect(status(handoffs().find(id)!, "studio")).toMatch(/kept until (?!\d)/);
 });
 
 it("still shows the project once the person's check has lapsed", async () => {
@@ -280,9 +311,15 @@ it("cancels a download, says what stays on the computer, and never says nothing 
   await trustAndGet();
   fireEvent.click(button("Cancel")); await tick(100);
   expect(screen.getByText("Waiting for studio to confirm it stopped")).toBeTruthy();
+  // Until studio confirms, nothing says it stopped, here or in the waiting list.
+  expect(screen.getByRole("heading", { name: "Canceling…" })).toBeTruthy();
+  expect(screen.getByText("It may still be downloading. Anything it gets stays in its own folder on studio.")).toBeTruthy();
+  expect(screen.queryByText(/stopped getting the source/)).toBeNull();
+  expect(status(handoffs().get()[0]!, "studio")).toBe("Canceling…");
   expect((button("Done") as HTMLButtonElement).disabled).toBe(true);
   await tick(1000); await tick(1600);
   expect(screen.getByRole("heading", { name: "Canceled" })).toBeTruthy();
+  expect(status(handoffs().get()[0]!, "studio")).toBe("Canceled");
   expect(screen.getByText(/Anything it got so far stays in its own folder on studio. Nothing was added or run/)).toBeTruthy();
   expect(screen.queryByText(/Nothing was downloaded/)).toBeNull();
   fireEvent.click(button("Done")); await tick();
@@ -578,18 +615,18 @@ it.each([0, 100])("shows Next up as it is when reopening a project whose queue i
   await trustAndGet();
   await tick(2600); await tick(1600); await tick(1600);
   const project = sim().host.projects.find((p) => p.name === "fixture-browser")!;
-  expect(screen.getByText("Queue paused")).toBeTruthy();
+  expect(screen.getByText("Next up paused")).toBeTruthy();
   // Resumed elsewhere while Ready is showing.
   act(() => sim().host.talk.put({ ...sim().host.talk.queue(project.project_id), paused: false, revision: 9 }));
   await tick();
-  expect(screen.getByText("Queue running")).toBeTruthy();
+  expect(screen.getByText("Next up running")).toBeTruthy();
   fireEvent.click(button("Done")); await tick();
   // Opening the game again keeps the running queue, and says so.
   await open();
   await trustAndGet();
   await tick(1600); await tick(1600);
   expect(screen.getByRole("heading", { name: "Back in fixture-browser" })).toBeTruthy();
-  expect(screen.getByText("Queue running")).toBeTruthy();
+  expect(screen.getByText("Next up running")).toBeTruthy();
   expect(screen.getByText("Next up is running in this project")).toBeTruthy();
-  expect(screen.queryByText("Queue paused")).toBeNull();
+  expect(screen.queryByText("Next up paused")).toBeNull();
 }, 20_000);

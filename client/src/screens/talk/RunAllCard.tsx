@@ -8,16 +8,17 @@
 // Issues tab, where Run all's own settings are.
 
 import { ListChecks, Play } from "lucide-react";
-import { useState } from "react";
+import { useEffect, useState } from "react";
 import { useApp, useHost, useLink } from "../../app/context";
 import { useGithubAct, useGithubProject } from "../../app/github";
 import { GITHUB_RUN_FEATURE } from "../../app/githubFeature";
 import { Button } from "../../design/Button";
-import { Pill } from "../../design/Chip";
+import { StatusMark } from "../../design/StatusMark";
 import { toast } from "../../design/Toast";
 import type { Project, Run, Task, TaskOrigin } from "../../protocol/types";
 import { asAgent } from "../github/common";
 import { agentLabel } from "./intent";
+import { markSettled, markStarting, suggestionKey } from "./pathState";
 import type { Suggestion } from "./workCards";
 
 export function RunAllCard({ chat, run, project, index }: { chat: Task; run: Run; project: Project; index: number }) {
@@ -56,16 +57,23 @@ export function RunAllCard({ chat, run, project, index }: { chat: Task; run: Run
     ? `Fixed by ${agentLabel(harnesses, asAgent(fixWith))}${reviewWith ? `, reviewed by ${agentLabel(harnesses, asAgent(reviewWith))}` : ""}. One summary at the end, here and as one notification.`
     : "Fixes every open issue the agent can take, one after another, with one summary at the end.";
 
+  // Summary mode moves on once it's under way, at the tap.
+  const key = suggestionKey(run.run_id, index);
+  useEffect(() => { if (mine) markSettled(key); }, [mine, key]);
+
   const start = async () => {
     if (phase !== "idle") return;
+    markStarting([key], true);
     platform.haptic?.("tap");
     setPhase("starting");
     try {
       await act({ action: "run_issues", project_id: pid, step: "start", origin }, "Running all the issues");
       setPhase("started");
+      markSettled(key);
       github.reload();
     } catch (e) {
       setPhase("idle");
+      markStarting([key], false);
       toast(e instanceof Error ? e.message : String(e), { tone: "stop" });
     }
   };
@@ -81,9 +89,10 @@ export function RunAllCard({ chat, run, project, index }: { chat: Task; run: Run
           <p className="work-card-item__line">{who}</p>
           {shown === "idle" && why && <p className="work-card-item__why">{why}</p>}
         </div>
-        {shown === "starting" && <Pill tone="accent">Starting</Pill>}
-        {(shown === "started" || shown === "going") && <Button size="sm" variant="secondary" icon={ListChecks} onClick={openIssues}>Running. Open Issues</Button>}
-        {shown === "ended" && <Button size="sm" variant="secondary" icon={ListChecks} onClick={openIssues}>Done. Open Issues</Button>}
+        {shown === "starting" && <StatusMark kind="starting" label="Starting" />}
+        {(shown === "started" || shown === "going" || shown === "ended") && <Button size="sm" variant="secondary" onClick={openIssues}>
+          {!online && "Last reported "}<StatusMark kind={shown === "ended" ? "done" : "working"} label={shown === "ended" ? "Done." : "Running."} muted={!online} /> Open Issues
+        </Button>}
         {shown === "idle" && (why
           ? <Button size="sm" variant="secondary" icon={ListChecks} onClick={openIssues}>Open Issues</Button>
           : <Button size="sm" variant="primary" icon={Play} disabled={view === undefined} onClick={() => void start()}>Run all</Button>)}

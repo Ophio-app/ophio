@@ -161,7 +161,7 @@
   background: var(--ink-3);
   align-self: center;
 }
-.notif-computers__row--ok .notif-computers__dot { background: var(--ok); }
+.notif-computers__row > .status-mark { align-self: center; }
 .notif-computers__row--warn .notif-computers__dot { background: var(--warn); }
 .notif-computers__name {
   font-weight: 600;

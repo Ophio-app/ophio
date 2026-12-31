@@ -16,6 +16,7 @@ import Conflict from "./Conflict";
 import File from "./File";
 import Folder from "./Folder";
 import { MovedDrafts } from "./MovedDrafts";
+import RecentlyDeleted from "./RecentlyDeleted";
 import { RecoveryList } from "./RecoveryList";
 import { Diff } from "./shared";
 import { saveDraft } from "./save";
@@ -210,6 +211,43 @@ it("retains a foreign revision received before our successful save receipt", asy
   expect(screen.getAllByText("Changed on the computer since you opened it").length).toBeGreaterThan(0);
 });
 
+it("lets me type a rename immediately, but only sends it against the checked file", async () => {
+  render(<Folder route={{ screen: "folder", rootId: route.rootId, path: "docs" }} />, { wrapper });
+  await advance(1000);
+  const command = vi.spyOn(app.session, "command");
+  const form = vi.spyOn(libraryStore(app.profile.profileId), "form");
+  fireEvent.click(screen.getByRole("button", { name: "Actions for windows.md" }));
+  fireEvent.click(screen.getByRole("button", { name: "Rename…" }));
+  const dialog = within(screen.getByRole("dialog", { name: "Rename file" }));
+  const field = dialog.getByRole("textbox", { name: "File name" }) as HTMLInputElement;
+  expect(field.value).toBe("windows.md");
+  fireEvent.change(field, { target: { value: "guide.md" } });
+  expect(form).not.toHaveBeenCalled();
+  const checking = dialog.getByRole("button", { name: "Checking file…" });
+  expect(checking.hasAttribute("disabled")).toBe(true);
+  fireEvent.click(checking);
+  expect(command).not.toHaveBeenCalled();
+  await advance(500);
+  expect(field.value).toBe("guide.md");
+  fireEvent.click(dialog.getByRole("button", { name: "Rename file" }));
+  expect(command.mock.calls[0]![0]).toMatchObject({ command: "library_rename", from: route.path, to: "docs/guide.md", base_revision: expect.any(String) });
+  await advance(1000);
+  expect(host().files[route.rootId]?.["docs/guide.md"]).toBeDefined();
+});
+
+it("a late file check cannot replace the next sheet or send a change", async () => {
+  render(<Folder route={{ screen: "folder", rootId: route.rootId, path: "docs" }} />, { wrapper });
+  await advance(1000);
+  const command = vi.spyOn(app.session, "command");
+  fireEvent.click(screen.getByRole("button", { name: "Actions for windows.md" }));
+  fireEvent.click(screen.getByRole("button", { name: "Move…" }));
+  fireEvent.click(within(screen.getByRole("dialog", { name: "Move file" })).getByRole("button", { name: "Close" }));
+  fireEvent.click(screen.getByRole("button", { name: "New file" }));
+  await advance(1000);
+  expect(screen.getByRole("dialog", { name: "New file" })).toBeTruthy();
+  expect(command).not.toHaveBeenCalled();
+});
+
 it("moves the device draft only after the file move is confirmed", async () => {
   const store = libraryStore(app.profile.profileId);
   const response = await host().query({ kind: "library_read", root_id: route.rootId, path: route.path });
@@ -247,6 +285,35 @@ it("a deleted file can be taken back from the toast that says it went", async ()
   await advance(1000);
   expect(host().files[route.rootId]?.[route.path]).toBeDefined();
   expect(screen.getByText("Restored windows.md")).toBeTruthy();
+});
+
+it("says why a deleted file can't be restored, or its copy not named that", async () => {
+  await host().query({ kind: "library_read", root_id: route.rootId, path: route.path });
+  render(<><Folder route={{ screen: "folder", rootId: route.rootId, path: "docs" }} /></>, { wrapper });
+  await advance(1000);
+  fireEvent.click(screen.getByRole("button", { name: "Actions for windows.md" }));
+  fireEvent.click(screen.getByRole("button", { name: /^Delete/ }));
+  await advance(500);
+  fireEvent.click(within(screen.getByRole("dialog", { name: "Delete file?" })).getByRole("button", { name: "Delete windows.md" }));
+  await advance(1000);
+  cleanup();
+  render(<RecentlyDeleted route={{ screen: "recently_deleted" }} />, { wrapper });
+  await advance(1000);
+  fireEvent.click(screen.getByRole("button", { name: /windows\.md/ }));
+  await advance();
+  const copy = screen.getByRole<HTMLButtonElement>("button", { name: "Restore as copy" });
+  const name = screen.getByLabelText("Restore as copy name");
+  fireEvent.change(name, { target: { value: "windows.md" } });
+  expect(copy.disabled).toBe(true);
+  expect(screen.getByText("That’s the original name. Choose another for the copy.")).toBeTruthy();
+  fireEvent.change(name, { target: { value: "windows-2.md" } });
+  expect(copy.disabled).toBe(false);
+  expect(screen.queryByText(/original name/)).toBeNull();
+  act(() => app.session.state.set(s => ({ ...s, libraryRoots: s.libraryRoots.map(r => ({ ...r, writable: false })) })));
+  expect(copy.disabled).toBe(true);
+  expect(screen.getByText(`${app.profile.name} doesn’t allow changes in this file’s folder.`)).toBeTruthy();
+  act(() => app.session.state.set(s => ({ ...s, grants: { ...s.grants!, library_write: false } })));
+  expect(screen.getByText("This device isn’t allowed to change Library files.")).toBeTruthy();
 });
 
 it("offers Open and explicit Discard when a destination already has a draft", async () => {

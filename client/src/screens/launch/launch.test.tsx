@@ -13,7 +13,7 @@ import { ProjectSheet as Projects } from "../../shell/ProjectSheet";
 import type { CatalogEntry } from "../../protocol/types";
 import Review from "../talk/Review";
 import Talk from "../talk/Talk";
-import { TaskAgentChip, TaskAgentSheet } from "../talk/TaskAgent";
+import { TaskAgentSheet } from "../talk/TaskAgent";
 import ProjectSheet from "../work/ProjectSheet";
 import Library from "../library/Library";
 
@@ -323,10 +323,9 @@ it("chooses what a new task starts from in Chat", async () => {
   expect(screen.getByRole("button", { name: /^Scratch pad/ })).toBeTruthy();
 });
 
-it("shows what a task started from beside its agent", () => {
+it("shows what a task started from with its agent", () => {
   const agent = { label: "Claude Code · Opus", status: "", flags: "Ask for approval", risk: null, launch: { harness: "claude_code" as const, policy: "standard" as const, mode: "work" as const }, branch: null, started: "Skill: imagegen" };
-  render(<AppProvider app={app}><TaskAgentChip agent={agent} onClick={() => {}} /><TaskAgentSheet open onClose={() => {}} agent={agent} /></AppProvider>);
-  expect(document.querySelector(".composer__agent")?.textContent).toBe("Agent: Claude Code · Opus · Skill: imagegen");
+  render(<AppProvider app={app}><TaskAgentSheet open onClose={() => {}} agent={agent} /></AppProvider>);
   expect(screen.getByText("Started from")).toBeTruthy();
   expect(screen.getByText(/A task keeps its agent, permission setting and branch, and what it started from\./)).toBeTruthy();
 });

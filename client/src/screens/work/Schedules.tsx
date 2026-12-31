@@ -5,6 +5,7 @@ import { useApp, useHost, useUi } from "../../app/context";
 import { useScheduleDigestSupported } from "../../app/scheduleDigest";
 import { SCHEDULE_OUTCOME, SCHEDULE_UPDATE, scheduleTime, useSchedule, useSchedules } from "../../app/schedules";
 import { useScheduleTemplates, type ShownTemplate } from "../../app/scheduleTemplates";
+import { StatusBadge, StatusMark } from "../../design/StatusMark";
 import { Button, IconButton } from "../../design/Button";
 import { Empty, ListRow, Section } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
@@ -81,10 +82,10 @@ export function Schedules(_: RouteProps<"schedules">) {
     {supported && allowed && online && !canChange && <Notice>This phone needs Approvals permission to change schedules.</Notice>}
     {supported && allowed && !view && online && !error && <p className="work-muted" role="status">Reading schedules…</p>}
     {view && (view.schedules.length ? <div className="group" aria-label="Schedules">
-      {view.schedules.map((schedule) => <ListRow key={schedule.schedule_id} icon={schedule.paused ? Pause : CalendarClock}
+      {view.schedules.map((schedule) => <ListRow key={schedule.schedule_id} icon={schedule.paused ? undefined : CalendarClock}
         title={schedule.name} ariaLabel={schedule.name} subtitle={<>
           <span>{schedule.when}</span>
-          <span className="schedule-row__line">{nextWords(schedule, view)}{schedule.last_run && <> · Last run: {SCHEDULE_OUTCOME[schedule.last_run.outcome]}</>}</span>
+          <span className="schedule-row__line">{schedule.paused ? <StatusMark kind="paused" label="Paused" /> : nextWords(schedule, view)}{schedule.last_run && <> · Last run: <StatusBadge label={SCHEDULE_OUTCOME[schedule.last_run.outcome]} /></>}</span>
         </>} chevron onClick={() => ui.push({ screen: "schedule_detail", scheduleId: schedule.schedule_id })} />)}
     </div> : <>
       <Empty icon={CalendarClock} title="No scheduled tasks yet"
@@ -152,7 +153,7 @@ export function ScheduleDetails({ route }: RouteProps<"schedule_detail">) {
     actions={schedule && canChange && <IconButton icon={Pencil} label="Edit schedule" disabled={disabled}
       onClick={() => ui.push({ screen: "schedule_editor", scheduleId: route.scheduleId })} />}>
     <LoadNotice {...data} error={warning} reload={error ? reload : data.reload} />
-    {!schedule ? (pending === "delete" && sending ? <p className="work-muted" role="status">Schedule removed from the list.</p>
+    {!schedule ? (pending === "delete" && sending ? <p className="work-muted" role="status">Deleting schedule…</p>
       : detail === null ? <Empty icon={CalendarClock} title="This schedule has been removed" />
       : data.supported && data.online && data.allowed && !warning && <p className="work-muted" role="status">Reading schedule…</p>) : <div className="work-stack schedule-detail">
       <div className="schedule-heading">

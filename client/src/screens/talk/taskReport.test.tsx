@@ -283,6 +283,12 @@ it("keeps the result visible without calling an active review done", async () =>
   const update = (github: Task["github"]) => act(() => app.session.state.set(s => ({ ...s,
     tasks: { ...s.tasks, picture: { ...task, github } },
   })));
+  const paused = { ...task.github!.pr!, pending: 1, passed: 2, billing_blocked: true };
+  update({ ...task.github!, pr: paused });
+  expect(within(row).getByText("Checks not running")).toBeTruthy();
+  expect(within(row).queryByText("Still being checked")).toBeNull();
+  update({ ...task.github!, pr: { ...paused, failed: 1 } });
+  expect(within(row).getByText("Checks not running · 1 failed")).toBeTruthy();
   update({ ...task.github!, stage: "ready" });
   expect(within(row).getByText("Approval needed to merge")).toBeTruthy();
   // A separate, read-only review can be done even though the change is not.

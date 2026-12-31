@@ -10,6 +10,7 @@ import android.graphics.Bitmap
 import android.graphics.Rect
 import android.os.Bundle
 import android.os.SystemClock
+import android.provider.Settings
 import android.security.NetworkSecurityPolicy
 import android.view.InputDevice
 import android.view.KeyEvent
@@ -60,19 +61,23 @@ internal object PreviewChecks {
 p{margin:0;padding:60px 24px;font:18px sans-serif}</style>
 <div id="tl"></div><div id="br"></div><p>Preview check</p>"""
 
-    private fun previewHost(): String {
+    fun previewHost(): String {
         val label = (UUID.randomUUID().toString() + UUID.randomUUID()).replace("-", "").take(48)
         return "preview-$label.localhost"
     }
 
     fun run(instrumentation: Instrumentation, name: String): String {
         if (name == "sandbox") return sandboxedFrame(instrumentation)
+        if (name == "downloads") return PreviewDownloadChecks.run(instrumentation)
         if (name in listOf("motion", "motion-diagnostic", "orientation")) return motion(instrumentation, name)
         val server = ServerSocket(0, 8, InetAddress.getByName("127.0.0.1"))
         val serving = thread { serve(server) }
         try {
-            return if (name == "questions") asked(instrumentation, server.localPort)
-            else once(instrumentation, server.localPort, name)
+            return when (name) {
+                "questions" -> asked(instrumentation, server.localPort)
+                "connection" -> connection(instrumentation, server.localPort)
+                else -> once(instrumentation, server.localPort, name)
+            }
         } finally {
             server.close()
             serving.join(2_000)
@@ -86,7 +91,7 @@ p{margin:0;padding:60px 24px;font:18px sans-serif}</style>
             i.startActivitySync(
                 Intent(i.targetContext, PreviewHost::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
-        val browser = PreviewBrowser { host }
+        val browser = PreviewBrowser(Downloads(host)) { host }
         val answer = AtomicReference<String?>(null)
         val args =
             JSONObject()
@@ -137,6 +142,135 @@ p{margin:0;padding:60px 24px;font:18px sans-serif}</style>
     }
 
     /**
+     * A page stays while the phone finds the computer again, one that failed to load loads
+     * then by itself, and a stray Back or Close in the middle of play doesn't end it.
+     */
+    private fun connection(i: Instrumentation, port: Int): String {
+        val a = i.uiAutomation
+        val out = i.targetContext.getExternalFilesDir(null)!!
+        val host =
+            i.startActivitySync(
+                Intent(i.targetContext, PreviewHost::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            )
+        val browser = PreviewBrowser(Downloads(host)) { host }
+        val answer = AtomicReference<String?>(null)
+        fun open(path: String) {
+            answer.set(null)
+            val args =
+                JSONObject()
+                    .put("url", "http://${previewHost()}:$port$path")
+                    .put("id", "check-connection")
+                    .put("profileId", "check")
+                    .put("previewId", "check")
+                    .toString()
+            browser.show(Invoke(1, "previewShow", 1, 2, { _, data -> answer.set(data) }, args, ObjectMapper()))
+            until("page shown") { find(a, "Private preview") != null }
+            Thread.sleep(700)
+        }
+        fun shot(name: String) =
+            a.takeScreenshot().copy(Bitmap.Config.ARGB_8888, false)
+                .also { save(it, File(out, "preview-connection-$name.png")) }
+        fun play() = shotSize(a).let { (w, h) -> tapAt(a, w / 2f, h / 2f, "the page") }
+        fun back() = i.sendKeyDownUpSync(KeyEvent.KEYCODE_BACK)
+        fun x() = Rect().also { find(a, "Close preview")!!.getBoundsInScreen(it) }
+        fun closed(what: String) = until(what) { answer.get() != null && find(a, "Close preview") == null }
+        fun stays(what: String) {
+            Thread.sleep(600)
+            check(answer.get() == null && find(a, "Close preview") != null) { "$what closed the preview" }
+        }
+        try {
+            open("/")
+            play()
+            back()
+            stays("Back in the middle of play")
+            shot("back")
+            back()
+            closed("the second Back closes")
+
+            // The same with the finger, where the phone goes back by a swipe from the edge.
+            if (Settings.Secure.getInt(i.targetContext.contentResolver, "navigation_mode", 0) == 2) {
+                val (w, h) = shotSize(a)
+                fun swipe() = drag(a, 1f, h / 2f, w / 2f, h / 2f)
+                open("/")
+                play()
+                swipe()
+                stays("A swipe back in the middle of play")
+                shot("swipe")
+                swipe()
+                closed("the second swipe back closes")
+                open("/")
+                swipe()
+                closed("a swipe back closes a page nobody is playing with")
+            }
+
+            open("/")
+            var at = x()
+            play()
+            tapAt(a, at.exactCenterX(), at.exactCenterY(), "Close")
+            stays("Close in the middle of play")
+            shot("close")
+            tapAt(a, at.exactCenterX(), at.exactCenterY(), "Close")
+            closed("the second Close closes")
+
+            open("/")
+            play()
+            Thread.sleep(1_700)
+            back()
+            closed("Back closes once play has paused")
+
+            open("/")
+            play()
+            Thread.sleep(800)
+            at = x()
+            tapAt(a, at.exactCenterX(), at.exactCenterY(), "Close")
+            closed("Close closes once play has paused")
+
+            open("/")
+            browser.link("check-other", "server_stopped")
+            browser.link("check-connection", "reconnecting")
+            Thread.sleep(500)
+            check(find(a, "Private preview") != null) { "a short break was announced" }
+            browser.link("check-connection", "open")
+            Thread.sleep(1_600)
+            check(find(a, "Private preview") != null) { "a break already over was announced" }
+            browser.link("check-connection", "reconnecting")
+            until("reconnecting said") { find(a, "Reconnecting…") != null }
+            check(box(shot("reconnecting"), 0x00, 0x00, 0xee) != null) { "the page went while reconnecting" }
+            browser.link("check-connection", "server_stopped")
+            until("server stopped said") { find(a, "Server stopped") != null }
+            Thread.sleep(300)
+            check(box(shot("stopped"), 0x00, 0x00, 0xee) != null) { "the page went with its server" }
+            browser.link("check-connection", "open")
+            until("connected again") { find(a, "Private preview") != null }
+            browser.close("check-connection")
+            closed("the app closes it")
+
+            open("/later")
+            until("said the page failed") { find(a, "The computer could not open this preview.") != null }
+            browser.link("check-connection", "reconnecting")
+            until("said it will load") { find(a, "This page loads when it’s back.") != null }
+            shot("unloaded")
+            browser.link("check-connection", "server_stopped")
+            until("said how to start it") { find(a, "tap Open to start it again") != null }
+            shot("unloaded-stopped")
+            later = true
+            browser.link("check-connection", "open")
+            until("loaded by itself") { box(a.takeScreenshot().copy(Bitmap.Config.ARGB_8888, false), 0x00, 0x00, 0xee) != null }
+            until("nothing left to say") { find(a, "tap Open to start it again") == null }
+            return "a page stays through a lost connection and a stopped server, loads by itself after one, " +
+                "and a stray Back or Close in the middle of play asks again"
+        } finally {
+            browser.close()
+            host.finish()
+        }
+    }
+
+    private fun shotSize(a: UiAutomation) = a.takeScreenshot().let { it.width to it.height }
+
+    /** Whether the page that isn't there at first is there now. */
+    @Volatile private var later = false
+
+    /**
      * The agent's questions sit under the page: an option chosen, the person's
      * own words for the next, and Submit closes the preview with both answers.
      */
@@ -147,7 +281,7 @@ p{margin:0;padding:60px 24px;font:18px sans-serif}</style>
             i.startActivitySync(
                 Intent(i.targetContext, PreviewHost::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
             )
-        val browser = PreviewBrowser { host }
+        val browser = PreviewBrowser(Downloads(host)) { host }
         val answer = AtomicReference<String?>(null)
         val questions =
             JSONArray()
@@ -265,7 +399,7 @@ p{margin:0;padding:60px 24px;font:18px sans-serif}</style>
         val host = i.startActivitySync(
             Intent(i.targetContext, PreviewHost::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         )
-        val browser = PreviewBrowser { host }
+        val browser = PreviewBrowser(Downloads(host)) { host }
         val requests = ConcurrentHashMap<String, Map<String, String>>()
         val report = AtomicReference<JSONObject?>()
         val answer = AtomicReference<String?>()
@@ -424,7 +558,7 @@ frame.src = '/frame/view';
         val host = i.startActivitySync(
             Intent(i.targetContext, PreviewHost::class.java).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
         )
-        val browser = PreviewBrowser { host }
+        val browser = PreviewBrowser(Downloads(host)) { host }
         val answer = AtomicReference<String?>()
         ServerSocket(0, 8, InetAddress.getByName("127.0.0.1")).use { server ->
             val serving = thread(name = "motion-preview-fixture") { serveMotion(server, fixture) }
@@ -663,7 +797,7 @@ frame.src = '/frame/view';
         return "real page tap locked portrait in fullscreen while receiving motion; unlock, exit, Back, navigation and close restored rotation"
     }
 
-    private fun tap(a: UiAutomation, label: String) {
+    fun tap(a: UiAutomation, label: String) {
         val bounds = Rect()
         until("touch target $label") {
             val node = find(a, label)
@@ -676,7 +810,7 @@ frame.src = '/frame/view';
         tapAt(a, bounds.exactCenterX(), bounds.exactCenterY(), label)
     }
 
-    private fun tapAt(a: UiAutomation, x: Float, y: Float, label: String) {
+    fun tapAt(a: UiAutomation, x: Float, y: Float, label: String) {
         val down = SystemClock.uptimeMillis()
         for (action in listOf(MotionEvent.ACTION_DOWN, MotionEvent.ACTION_UP)) {
             val event = MotionEvent.obtain(down, SystemClock.uptimeMillis(), action, x, y, 0)
@@ -713,9 +847,12 @@ frame.src = '/frame/view';
             val socket = runCatching { server.accept() }.getOrNull() ?: return
             socket.use {
                 val path = it.getInputStream().bufferedReader().readLine()?.split(' ')?.getOrNull(1)
-                val body = (if (path == "/") PAGE else "").toByteArray()
+                val there = path == "/" || path == "/later" && later
+                // The words the phone's relay sends.
+                val body = (if (there) PAGE else if (path == "/later") "The computer could not open this preview" else "").toByteArray()
+                val status = if (there) "200 OK" else if (path == "/later") "502 Bad Gateway" else "404 Not Found"
                 val head =
-                    "HTTP/1.1 ${if (path == "/") "200 OK" else "404 Not Found"}\r\n" +
+                    "HTTP/1.1 $status\r\n" +
                         "Content-Type: text/html; charset=utf-8\r\nContent-Length: ${body.size}\r\nConnection: close\r\n\r\n"
                 it.getOutputStream().apply {
                     write(head.toByteArray())
@@ -726,7 +863,7 @@ frame.src = '/frame/view';
         }
     }
 
-    private fun find(a: UiAutomation, text: String): AccessibilityNodeInfo? =
+    fun find(a: UiAutomation, text: String): AccessibilityNodeInfo? =
         a.rootInActiveWindow?.findAccessibilityNodeInfosByText(text)?.firstOrNull()
 
     private fun editable(node: AccessibilityNodeInfo?): List<AccessibilityNodeInfo> =
@@ -750,11 +887,11 @@ frame.src = '/frame/view';
         touch(MotionEvent.ACTION_UP, x1, y1, down + 13 * 16L)
     }
 
-    private fun click(node: AccessibilityNodeInfo) {
+    fun click(node: AccessibilityNodeInfo) {
         check(node.performAction(AccessibilityNodeInfo.ACTION_CLICK)) { "not clicked: ${node.contentDescription ?: node.text}" }
     }
 
-    private fun until(what: String, done: () -> Boolean) {
+    fun until(what: String, done: () -> Boolean) {
         val end = System.currentTimeMillis() + 15_000
         while (!done()) {
             check(System.currentTimeMillis() < end) { "Timed out: $what" }
@@ -778,7 +915,7 @@ frame.src = '/frame/view';
         return found?.apply { right += 1; bottom += 1 }
     }
 
-    private fun save(bitmap: Bitmap, file: File) {
+    fun save(bitmap: Bitmap, file: File) {
         file.outputStream().use { check(bitmap.compress(Bitmap.CompressFormat.PNG, 100, it)) }
     }
 }

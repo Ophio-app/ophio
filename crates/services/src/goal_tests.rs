@@ -10,9 +10,13 @@ use super::*;
 use crate::followups::{FOLLOWUP, Followup};
 use crate::goal::{CHECK_NOTE, MAX_CHECKS, NO_CHECKLIST, NO_PROPOSALS, NO_QUESTIONS, TURN, Turn};
 use ports::Clock;
-use ports::bridge::{BridgeHandler, BridgeRequest, BridgeResponse, PersonCall, WorkCall};
+use ports::bridge::{
+    BridgeBinding, BridgeHandler, BridgeRequest, BridgeResponse, PersonCall, WorkCall,
+};
 use protocol::access::ConversationAccess;
-use protocol::model::{ChatGoal, ChildLifetime, ChildState, GoalState};
+use protocol::model::{
+    ChatGoal, ChildLifetime, ChildState, GoalState, JudgeScore, JudgeVerdict, MAX_GOAL_JUDGES,
+};
 
 const GOAL: &str = "Make every test in the project pass";
 
@@ -337,6 +341,33 @@ async fn a_goal_starts_a_chat_whose_first_turn_hears_how_goals_work() {
 }
 
 #[tokio::test]
+async fn a_goal_check_says_a_long_goal_whole_and_owns_up_to_cutting_a_huge_one() {
+    for (parts, whole) in [(300, true), (900, false)] {
+        let (f, project) = fixture().await;
+        let words = format!(
+            "{}Last, publish the notes.",
+            "Port one page and check it. ".repeat(parts)
+        );
+        let owner = Caller::local_owner();
+        let receipt = f.hub.submit(&owner, goal_command(project, &words)).await;
+        let Some(CommandResult::TaskCreated { task_id, .. }) = receipt.result else {
+            panic!("{receipt:?}")
+        };
+        let first = dispatched(&f, task_id).await;
+        works(&f, first.run_id).await;
+        exits(&f, first.run_id, ports::RunExit::Completed, None).await;
+        let check = next_turn(&f, task_id, first.run_id).await.prompt.text;
+        assert_eq!(check.contains(&words), whole);
+        assert_eq!(check.contains("Last, publish the notes."), whole);
+        assert_eq!(
+            check.contains("Ophio left out the rest of the goal"),
+            !whole
+        );
+        f.close().await;
+    }
+}
+
+#[tokio::test]
 async fn a_turn_ended_without_word_is_followed_by_a_goal_check_shown_as_ophios() {
     let (f, project) = fixture().await;
     let (id, first) = start(&f, project).await;
@@ -532,6 +563,7 @@ async fn stop_ends_a_goal_during_a_turn_and_while_on_hold() {
         goal(&f, id).state == GoalState::Stopped
     })
     .await;
+    assert!(goal(&f, id).ended_at.is_some());
     exits(&f, first.run_id, ports::RunExit::Interrupted, None).await;
     stays_on(&f, id, first.run_id).await;
     assert!(check(&f, id).is_none());
@@ -1743,6 +1775,305 @@ async fn a_goal_turn_started_by_a_wake_does_not_wait_for_that_same_wake() {
     f.hub.pass_on_followups().await.unwrap();
     f.hub.pass_on_followups().await.unwrap();
     let checked = next_turn(&f, id, woken.run_id).await;
+    assert!(checked.prompt.text.starts_with("Ophio goal check:"));
+    f.close().await;
+}
+
+fn judge(name: &str, score: Option<&str>, satisfied: bool, feedback: &str) -> JudgeVerdict {
+    JudgeVerdict {
+        name: name.into(),
+        score: score.map(Into::into),
+        satisfied,
+        feedback: feedback.into(),
+        scores: vec![],
+    }
+}
+
+/// The agent passes on what its judges said.
+async fn judged(
+    f: &Fixture,
+    turn: &BridgeBinding,
+    round: Option<u32>,
+    judges: Vec<JudgeVerdict>,
+) -> BridgeResponse {
+    let action = PersonCall::GoalJudged { round, judges };
+    f.hub.handle(turn, BridgeRequest::Person { action }).await
+}
+
+async fn says_done(f: &Fixture, turn: &BridgeBinding) {
+    let action = PersonCall::Goal {
+        done: true,
+        note: "The judges are satisfied.".into(),
+    };
+    let answer = f.hub.handle(turn, BridgeRequest::Person { action }).await;
+    assert!(
+        matches!(answer, BridgeResponse::PersonResult { .. }),
+        "{answer:?}"
+    );
+}
+
+fn noted(answer: &BridgeResponse) {
+    let BridgeResponse::PersonResult { text } = answer else {
+        panic!("{answer:?}")
+    };
+    assert!(text.contains("doesn't end the goal"), "{text}");
+}
+
+fn refused(answer: &BridgeResponse, why: &str) {
+    let (BridgeResponse::Error { message: said } | BridgeResponse::Refused { reason: said }) =
+        answer
+    else {
+        panic!("{answer:?}")
+    };
+    assert!(said.contains(why), "{said}");
+}
+
+#[tokio::test]
+async fn a_goal_keeps_its_latest_round_of_judging_and_carries_on() {
+    let (f, project) = fixture().await;
+    let (id, first) = start(&f, project).await;
+    works(&f, first.run_id).await;
+    let turn = bound(&f, &first).await;
+    assert_eq!(goal(&f, id).judged, None);
+
+    // Judges answer minutes apart: the same round gathers them, and one
+    // that answers again has only its latest word.
+    let mut look = judge("Look", Some("7 of 10"), false, "The menu hides the score.");
+    look.scores = vec![JudgeScore {
+        name: "Colour".into(),
+        score: "6".into(),
+    }];
+    noted(&judged(&f, &turn, Some(1), vec![look.clone()]).await);
+    let sound = judge("Sound", None, false, "The whistle clips.");
+    noted(&judged(&f, &turn, Some(1), vec![sound]).await);
+    let sound = judge("Sound", Some("8.5"), true, "The whistle is clean now.");
+    noted(&judged(&f, &turn, Some(1), vec![sound.clone()]).await);
+    let now = goal(&f, id);
+    let round = now.judged.clone().unwrap();
+    assert_eq!(round.round, Some(1));
+    assert_eq!(round.judges, [look.clone(), sound.clone()]);
+    assert_eq!(now.state, GoalState::Working);
+    assert_eq!(now.ended_at, None);
+
+    // A report isn't the agent's word that the goal is done: the turn after
+    // it is asked, and still has the round.
+    exits(&f, first.run_id, ports::RunExit::Completed, None).await;
+    f.hub.pass_on_followups().await.unwrap();
+    let second = next_turn(&f, id, first.run_id).await;
+    assert_eq!(goal(&f, id).state, GoalState::Checking);
+    assert_eq!(goal(&f, id).judged, Some(round));
+
+    // The next round replaces it, the same judge's old word with it.
+    works(&f, second.run_id).await;
+    let turn = bound(&f, &second).await;
+    let happy = judge("Look", Some("9 of 10"), true, "Clear at a glance.");
+    noted(&judged(&f, &turn, Some(2), vec![happy.clone()]).await);
+    let round = goal(&f, id).judged.unwrap();
+    assert_eq!(
+        (round.round, &round.judges[..]),
+        (Some(2), &[happy.clone()][..])
+    );
+
+    // Rounds nobody numbered can't be told apart, so each stands alone.
+    noted(&judged(&f, &turn, None, vec![happy.clone()]).await);
+    noted(&judged(&f, &turn, None, vec![sound.clone()]).await);
+    let round = goal(&f, id).judged.unwrap();
+    assert_eq!(
+        (round.round, &round.judges[..]),
+        (None, &[sound.clone()][..])
+    );
+
+    // Done keeps the last round, and says when it was done.
+    says_done(&f, &turn).await;
+    exits(&f, second.run_id, ports::RunExit::Completed, None).await;
+    let done = goal(&f, id);
+    assert_eq!(done.state, GoalState::Done);
+    assert_eq!(done.judged.unwrap().judges, [sound]);
+    assert!(done.ended_at.is_some_and(|at| at >= done.started_at));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn a_late_verdict_from_an_earlier_round_leaves_the_newer_one_shown() {
+    let (f, project) = fixture().await;
+    let (id, first) = start(&f, project).await;
+    works(&f, first.run_id).await;
+    let turn = bound(&f, &first).await;
+    let look = judge("Look", Some("9 of 10"), true, "Clear at a glance.");
+    noted(&judged(&f, &turn, Some(2), vec![look.clone()]).await);
+    let shown = goal(&f, id).judged;
+    let late = judge("Sound", Some("4 of 10"), false, "The whistle clips.");
+    let answer = judged(&f, &turn, Some(1), vec![late.clone()]).await;
+    let BridgeResponse::PersonResult { text } = &answer else {
+        panic!("{answer:?}")
+    };
+    assert!(text.starts_with("Not shown"), "{text}");
+    assert!(text.contains("numbered above 2"), "{text}");
+    assert_eq!(goal(&f, id).judged, shown);
+    // Told which rounds count as newer, it can put a miscounted one right.
+    noted(&judged(&f, &turn, Some(3), vec![late.clone()]).await);
+    assert_eq!(goal(&f, id).judged.unwrap().judges, [late]);
+    f.close().await;
+}
+
+#[tokio::test]
+async fn judges_of_the_same_name_in_one_report_are_all_kept() {
+    let (f, project) = fixture().await;
+    let (id, first) = start(&f, project).await;
+    works(&f, first.run_id).await;
+    let turn = bound(&f, &first).await;
+    let judges = |a: &str, b: &str| {
+        vec![
+            judge("Astra", Some(a), false, "On the look."),
+            judge("Astra", Some(b), false, "On the sound."),
+        ]
+    };
+    for round in [None, Some(1)] {
+        noted(&judged(&f, &turn, round, judges("5", "6")).await);
+        assert_eq!(goal(&f, id).judged.unwrap().judges, judges("5", "6"));
+    }
+    // Heard again in the same round, each takes its own earlier place.
+    noted(&judged(&f, &turn, Some(1), judges("7", "8")).await);
+    assert_eq!(goal(&f, id).judged.unwrap().judges, judges("7", "8"));
+    f.close().await;
+}
+
+#[tokio::test]
+async fn only_a_goal_under_way_takes_a_round_of_judging() {
+    let (f, project) = fixture().await;
+    let (id, first) = start(&f, project).await;
+    works(&f, first.run_id).await;
+    let turn = bound(&f, &first).await;
+    refused(
+        &judged(&f, &turn, Some(1), vec![]).await,
+        "Give each judge's verdict",
+    );
+    let many = |from: usize, count: usize| -> Vec<JudgeVerdict> {
+        (from..from + count)
+            .map(|n| judge(&format!("Judge {n}"), None, true, "Fine."))
+            .collect()
+    };
+    noted(&judged(&f, &turn, Some(1), many(0, MAX_GOAL_JUDGES)).await);
+    // One more in the same round is one too many, and changes nothing.
+    refused(
+        &judged(&f, &turn, Some(1), many(MAX_GOAL_JUDGES, 1)).await,
+        "at most 8 judges",
+    );
+    let kept = goal(&f, id).judged.unwrap();
+    assert_eq!(kept.judges.len(), MAX_GOAL_JUDGES);
+
+    // Once the goal has ended there is nothing left to judge.
+    says_done(&f, &turn).await;
+    exits(&f, first.run_id, ports::RunExit::Completed, None).await;
+    assert_eq!(goal(&f, id).state, GoalState::Done);
+    let late = f.hub.goal_judged(first.run_id, Some(2), many(0, 1));
+    assert_eq!(late.unwrap_err().code, ErrorCode::Expired);
+    assert_eq!(goal(&f, id).judged, Some(kept));
+    // Nor is the ordinary chat that follows it a goal.
+    let next = says(&f, id, "Thanks. What did you change?").await;
+    let turn = bound(&f, &next).await;
+    let answer = judged(&f, &turn, Some(2), many(0, 1)).await;
+    assert!(
+        matches!(
+            answer,
+            BridgeResponse::Error { .. } | BridgeResponse::Refused { .. }
+        ),
+        "{answer:?}"
+    );
+    f.close().await;
+}
+
+#[tokio::test]
+async fn what_judges_said_hides_the_runs_codes() {
+    use ports::accounts::MASK;
+    let f = Fixture::with(|b| {
+        b.sandboxes(Arc::new(Backend::default()))
+            .accounts(Arc::new(super::accounts_tests::FakeAccounts::default()))
+    })
+    .await;
+    let project = f.project().await;
+    takes_ask(&f);
+    let (id, first) = start(&f, project).await;
+    works(&f, first.run_id).await;
+    let turn = bound(&f, &first).await;
+    assert!(f.hub.add_run_code(first.run_id, "482913"));
+    let mut leaky = judge(
+        "Judge 482913",
+        Some("482913"),
+        false,
+        "It shows the code 482913.",
+    );
+    leaky.scores = vec![JudgeScore {
+        name: "Code 482913".into(),
+        score: "482913".into(),
+    }];
+    noted(&judged(&f, &turn, Some(1), vec![leaky]).await);
+    let round = goal(&f, id).judged.unwrap();
+    assert!(!format!("{round:?}").contains("482913"), "{round:?}");
+    assert_eq!(
+        round.judges[0].feedback,
+        format!("It shows the code {MASK}.")
+    );
+    f.close().await;
+}
+
+/// The person writes while helpers of a goal's turn still run: the same
+/// agent takes the words into account, and the goal is checked on only after
+/// that.
+#[tokio::test]
+async fn a_message_to_a_running_goal_joins_it_and_the_check_comes_after() {
+    let (f, project) = fixture().await;
+    let (id, first) = start(&f, project).await;
+    let run_id = first.run_id;
+    works(&f, run_id).await;
+    f.harness
+        .controls
+        .resumable
+        .store(true, std::sync::atomic::Ordering::SeqCst);
+    for event in [
+        ports::HarnessEvent::TurnStarted,
+        ports::HarnessEvent::Child {
+            lifetime: Some(ChildLifetime::InProcess),
+            native_ref: "tests".into(),
+            label: "Run the tests".into(),
+            state: ChildState::Active,
+        },
+        ports::HarnessEvent::ParentEnded {
+            exit: ports::RunExit::Completed,
+        },
+    ] {
+        emit(&f, run_id, event).await;
+    }
+    until("the parent's turn ended", || {
+        run(&f, run_id).state.is_terminal()
+    })
+    .await;
+    let message = CommandEnvelope::new(Command::SendMessage {
+        task_id: id,
+        text: "Leave the tests alone.".into(),
+        bundle: None,
+        delivery: MessageDelivery::NextTurn,
+        harness: None,
+        model: None,
+        effort: None,
+    });
+    let message_ref = ports::MessageRef(message.command_id);
+    let receipt = f.hub.submit(&Caller::local_owner(), message).await;
+    assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+    let texts = || f.harness.controls.texts.lock().unwrap().clone();
+    until("the agent was given it", || !texts().is_empty()).await;
+    let said = texts().remove(0);
+    assert!(said.starts_with("Ophio: this chat still works toward its goal"));
+    assert!(said.contains(GOAL) && said.ends_with("Leave the tests alone."));
+    emit(&f, run_id, ports::HarnessEvent::TurnResumed { message_ref }).await;
+    until("it works again", || {
+        run(&f, run_id).state == RunState::Working
+    })
+    .await;
+    assert!(goal(&f, id).active());
+    stays_on(&f, id, run_id).await;
+    exits(&f, run_id, ports::RunExit::Completed, None).await;
+    let checked = next_turn(&f, id, run_id).await;
     assert!(checked.prompt.text.starts_with("Ophio goal check:"));
     f.close().await;
 }

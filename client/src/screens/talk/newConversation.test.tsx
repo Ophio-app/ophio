@@ -5,6 +5,7 @@ import { AppProvider, type App } from "../../app/context";
 import { UiStore } from "../../app/ui";
 import { HostSession } from "../../host/session";
 import { createSimPlatform } from "../../dev/sim/platform";
+import { openMore } from "../../dev/sim/showFull";
 import { ids } from "../../dev/sim/scenario";
 import { SurfaceActive } from "../../design/surface";
 import { RouteProvider } from "../../shell/Screen";
@@ -39,10 +40,12 @@ beforeEach(async () => {
 afterEach(() => { cleanup(); stopStore(app.session).dispose(); app.session.stop(); window.__sim?.host.dispose(); vi.clearAllTimers(); vi.useRealTimers(); vi.restoreAllMocks(); vi.unstubAllGlobals(); });
 
 const conversation = () => window.__sim!.host.tasks.find((t) => t.conversation);
-/** A control in the access bar, opened from its summary line first. */
+/** A control of what the agent may reach: under the heading before the first
+ * message, opened from its line; after it, in the sheet its ⋯ opens. */
 function control(name: string): HTMLElement {
   const line = document.querySelector(".access__line");
   if (line?.getAttribute("aria-expanded") === "false") fireEvent.click(line);
+  if (!line && !document.querySelector("dialog[open] .access__bar")) fireEvent.click(openMore().getByRole("button", { name: /^Access/ }));
   return screen.getByRole("button", { name });
 }
 const created = () => Object.values(app.session.commands.get()).map((c) => c.body).find((b) => b.command === "create_task");
@@ -89,7 +92,7 @@ it("lets the agent change another project and, after a warning, the whole comput
   fireEvent.change(within(sheet).getByRole("searchbox", { name: "Search projects" }), { target: { value: "garden" } });
   expect(within(sheet).queryByRole("checkbox", { name: /Whole computer/ })).toBeNull();
   fireEvent.click(within(sheet).getByRole("checkbox", { name: /^garden-planner/ }));
-  fireEvent.click(within(sheet).getByRole("button", { name: "Done" })); await tick(100);
+  fireEvent.click(within(sheet).getByRole("button", { name: "Apply" })); await tick(100);
   expect(control("Change & run: garden-planner")).toBeTruthy();
   // What it may change, it may read.
   expect(control("Read: tidewater-api +1")).toBeTruthy();
@@ -100,7 +103,7 @@ it("lets the agent change another project and, after a warning, the whole comput
   fireEvent.click(within(sheet).getByRole("checkbox", { name: /Whole computer/ })); await tick(100);
   const warning = screen.getByRole("dialog", { name: "Let it change your whole computer?" });
   fireEvent.click(within(warning).getByRole("button", { name: "Let it change everything" })); await tick(100);
-  fireEvent.click(within(sheet).getByRole("button", { name: "Done" })); await tick(100);
+  fireEvent.click(within(sheet).getByRole("button", { name: "Apply" })); await tick(100);
   expect(control("Change & run: Whole computer")).toBeTruthy();
   expect(control("Read: Whole computer")).toBeTruthy();
   expect(document.querySelector(".talk-new__lede")?.textContent).toMatch(/^The agent can read and change anything on this computer, and run any command\./);
@@ -121,10 +124,10 @@ it("keeps unapplied choices while another screen is in front, unless what it may
   mounted.rerender(tree(true)); await tick(100);
   expect(sheet().getByRole<HTMLInputElement>("searchbox", { name: "Search projects" }).value).toBe("garden");
   expect(sheet().getByRole<HTMLInputElement>("checkbox", { name: /^garden-planner/ }).checked).toBe(true);
-  fireEvent.click(sheet().getByRole("button", { name: "Done" })); await tick(100);
+  fireEvent.click(sheet().getByRole("button", { name: "Apply" })); await tick(100);
   expect(control("Change & run: garden-planner")).toBeTruthy();
 
-  // Done would put back what was there before, so a sheet whose access moved on goes.
+  // Apply would put back what was there before, so a sheet whose access moved on goes.
   fireEvent.click(control("Change & run: garden-planner")); await tick(100);
   fireEvent.click(sheet().getByRole("checkbox", { name: /^garden-planner/ }));
   mounted.rerender(tree(false)); await tick(100);
@@ -198,7 +201,7 @@ it("spins the control it changed until the computer says the change is in force,
   fireEvent.click(control("Change & run: Nothing")); await tick(100);
   const sheet = screen.getByRole("dialog", { name: /What the agent may change and run/ });
   fireEvent.click(within(sheet).getByRole("checkbox", { name: /^garden-planner/ }));
-  fireEvent.click(within(sheet).getByRole("button", { name: "Done" })); await tick(500);
+  fireEvent.click(within(sheet).getByRole("button", { name: "Apply" })); await tick(500);
   const write = control("Change & run: garden-planner");
   expect(write.getAttribute("aria-busy")).toBe("true");
   expect(write.querySelector(".access__label .lucide-loader-circle")).toBeTruthy();

@@ -6,6 +6,7 @@ import { UiStore, type Route } from "../../app/ui";
 import { Toasts } from "../../design/Toast";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
+import { seeConversation } from "../../dev/sim/showFull";
 import { CommandError, HostSession } from "../../host/session";
 import { RouteProvider } from "../../shell/Screen";
 import { annotationStore, type SourceDraft } from "../../state/annotations";
@@ -15,6 +16,7 @@ import SafetyStrip from "../control/SafetyStrip";
 import { TaskRow } from "../work/shared";
 import { HandBack } from "./HandBack";
 import Review from "./Review";
+import { PATIENCE_MS } from "./send";
 import Talk from "./Talk";
 import { Transcript } from "./Transcript";
 
@@ -151,23 +153,27 @@ async function talkWithDraft() {
   await tick(900);
 }
 
-it("a send whose answer is lost resolves from the computer's record of it, never beside the message", async () => {
+it("a send whose answer is lost keeps its words until the computer says it has them", async () => {
   await talkWithDraft();
   window.__sim!.latency(1500);
   fireEvent.click(screen.getByRole("button", { name: "Send" }));
   await tick(200);
-  // The computer has recorded the message; its answer is still on the way.
+  // The computer has told the phone of the message, but not that it is kept.
   expect(inConversation()).toBe(true);
   await act(async () => window.__sim!.offline());
-  for (let i = 0; i < 20; i++) {
-    expect(screen.queryByText("It may have arrived")).toBeNull();
-    await tick(100);
-  }
+  await tick(600);
+  expect(app.ui.draft(ids.pTide, ids.tDash)).toMatchObject({ text: said, attempt: { phase: "unknown" } });
+  // Connected again, the phone asks by itself.
+  window.__sim!.latency(100);
+  await act(async () => window.__sim!.online());
+  for (let i = 0; i < 40 && app.ui.draft(ids.pTide, ids.tDash)?.attempt; i++) await tick(100);
   expect(app.ui.draft(ids.pTide, ids.tDash)?.attempt ?? null).toBeNull();
+  expect(screen.queryByText("It may have arrived")).toBeNull();
   expect(screen.getByRole<HTMLTextAreaElement>("textbox").value).toBe("");
+  expect(inConversation()).toBe(true);
 });
 
-it("while a send's fate is unknown, Send waits and Check and Send again remain", async () => {
+it("while a send's fate is unknown, Send waits, and a slow answer brings back Check and Send again", async () => {
   await talkWithDraft();
   // The request is lost on its way, then the link drops.
   vi.spyOn(window.__sim!.host, "command").mockImplementationOnce(() => new Promise(() => {}));
@@ -175,14 +181,18 @@ it("while a send's fate is unknown, Send waits and Check and Send again remain",
   await tick(200);
   await act(async () => window.__sim!.offline());
   await tick(600);
-  expect(screen.getByText("It may have arrived")).toBeTruthy();
+  expect(screen.getByText("Waiting for studio")).toBeTruthy();
   const box = screen.getByRole<HTMLTextAreaElement>("textbox");
   fireEvent.change(box, { target: { value: `${said} Also the legend.` } });
   // Reconnected, before the computer has answered whether it has the message.
-  window.__sim!.latency(1500);
+  window.__sim!.latency(6000);
   await act(async () => window.__sim!.online());
   while (app.session.link.get().state !== "online") await tick(100);
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "Send" }).disabled).toBe(true);
+  expect(screen.getByText("Checking with studio")).toBeTruthy();
+  expect(screen.queryByRole("button", { name: "Check" })).toBeNull();
+  await tick(PATIENCE_MS);
+  expect(screen.getByText("It may have arrived")).toBeTruthy();
   expect(screen.getByText("Check whether studio received your last message first, or choose Send again.")).toBeTruthy();
   fireEvent.keyDown(box, { key: "Enter", ctrlKey: true });
   await tick(100);
@@ -190,7 +200,7 @@ it("while a send's fate is unknown, Send waits and Check and Send again remain",
   expect(screen.getByRole<HTMLButtonElement>("button", { name: "Check" }).disabled).toBe(false);
   expect(screen.getByRole("button", { name: "Send again" })).toBeTruthy();
   // The computer never received it, and the edit is still there to send.
-  await tick(1500);
+  await tick(2500);
   // Nothing is in doubt and the computer is back, so the note no longer warns.
   expect(screen.getByText("Not sent yet")).toBeTruthy();
   expect(document.querySelector(".composer__notice .notice__body")?.textContent).toBe("studio never received it. studio is connected now.");
@@ -248,20 +258,25 @@ async function openPicture(taskId: string, chip?: string, words = "") {
   if (words) app.ui.saveDraft(ids.pTide, taskId, { text: words });
   render(<AppProvider app={app}><PictureRoutes /></AppProvider>);
   await tick(900);
+  seeConversation();
   // With text already written, the Attach action is in Message tools.
   if (words) {
     fireEvent.click(screen.getByRole("button", { name: "Message tools" }));
     fireEvent.click(within(screen.getByRole("dialog", { name: "Message tools" })).getByRole("button", { name: /^Attach/ }));
   }
-  const how = document.querySelector(".composer__chip");
   if (chip) {
-    if (!(how instanceof HTMLElement)) throw new Error("The composer has no send chip");
-    const says = () => how.textContent?.replace(/^How to send: /, "");
-    if (says() !== chip) {
-      fireEvent.click(how);
+    const tools = () => within(screen.getByRole("dialog", { name: "Message tools" }));
+    const how = () => {
+      fireEvent.click(screen.getByRole("button", { name: "Message tools" }));
+      return tools().getByRole("button", { name: /^How to send/ });
+    };
+    if (how().querySelector(".row__subtitle")?.textContent !== chip) {
+      fireEvent.click(tools().getByRole("button", { name: /^How to send/ }));
       fireEvent.click(within(screen.getByRole("dialog", { name: "How to send" })).getByText(chip));
+      how();
     }
-    expect(says()).toBe(chip);
+    expect(tools().getByRole("button", { name: /^How to send/ }).querySelector(".row__subtitle")?.textContent).toBe(chip);
+    fireEvent.click(tools().getByRole("button", { name: "Close" }));
   }
   if (!words) fireEvent.click(screen.getByRole("button", { name: "Attach" }));
   fireEvent.click(within(screen.getByRole("dialog", { name: "Attach" })).getByRole("button", { name: /^Mark up/ }));
@@ -397,7 +412,7 @@ it("keeps the picture and its new typed comment in Chat when the send is refused
   expect(store.get()[id]?.sentRevision).toBe(0);
 });
 
-it("a chip changed before marking up carries through to the Review", async () => {
+it("a way to send chosen before marking up carries through to the Review", async () => {
   // Another task's hold on the project would leave no chip to change.
   const host = window.__sim!.host;
   const project = { ...host.projects.find(p => p.project_id === ids.pTide)!, active_writer: null };

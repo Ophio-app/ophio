@@ -71,9 +71,11 @@ it("keeps each run divider's words in one piece beside its What happened link", 
   view(<Transcript task={app.session.state.get().tasks[ids.tHeaders]!} agent="Claude Code" />);
   await tick();
   const ended = screen.getByRole("button", { name: "What happened" }).parentElement!;
-  const words = ended.querySelector(":scope > span")!;
-  expect(words.childNodes).toHaveLength(1);
-  // A status, then when it ended; the date shows too once that was another day.
-  expect(words.textContent).toMatch(/^\S.* · .*\d:\d\d/);
-  for (const divider of document.querySelectorAll(".talk-divider > span")) expect(divider.childNodes).toHaveLength(1);
+  const words = ended.querySelector("[data-status='done'] .visually-hidden")!;
+  // A single announcement; the visible timestamp must not be read a second time.
+  expect(words.textContent).toMatch(/^Finished · .*\d:\d\d/);
+  expect(ended.querySelector(".talk-divider__stamp > [aria-hidden]")?.textContent).toBe(words.textContent!.slice("Finished · ".length));
+  for (const divider of document.querySelectorAll(".talk-divider__stamp")) {
+    expect(divider.querySelector(".visually-hidden")?.childNodes).toHaveLength(1);
+  }
 });

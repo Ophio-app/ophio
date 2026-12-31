@@ -1,7 +1,9 @@
 // SPDX-License-Identifier: Apache-2.0
 import { useCrampedLayout, useTightLayout } from "../../shell/keyboard";
+import { carryOnHold, carryOn as sendOn } from "../work/carryOn";
 import { SavedRetryDrafts } from "../work/RetryRequest";
 import { unstartedQueueItem } from "../work/queueStatus";
+import { StillRunning } from "../work/StillRunning";
 import { pendingQueueItems, queueItemState } from "../work/useQueue";
 //
 // Where the person writes to the agent. It offers only what the computer
@@ -38,14 +40,14 @@ import { TaskRecipient, useRetryRecipient, useTaskRecipient } from "./TaskRecipi
 import { AgentSheet } from "./AgentSheet";
 import { MODEL_ROUTE_HIDDEN, selectableModelRoute } from "./modelRoutes";
 import { kindOf, rememberUsual } from "../../app/launchMemory";
-import { TaskAgentChip, TaskAgentSheet, useTaskAgent } from "./TaskAgent";
-import { agentLabel, resolveAgent, composerMode, CHAT_CARRY_ON_FEATURE, CHAT_REPLY_HELD_FEATURE, defaultIntent, modeSupport, writerBlockLine, writerHold, writerQueueLine, HOLDER_TITLE, needsReview, sameIntent, sendLabel, type Intent, type IntentOption } from "./intent";
+import { TaskAgentSheet, useTaskAgent } from "./TaskAgent";
+import { agentLabel, resolveAgent, composerMode, CHAT_CARRY_ON_FEATURE, CHAT_REPLY_BESIDE_FEATURE, CHAT_REPLY_HELD_FEATURE, defaultIntent, modeSupport, writerBlockLine, writerHold, writerQueueLine, HOLDER_TITLE, needsReview, repliesBeside, sameIntent, sendLabel, type Intent, type IntentOption } from "./intent";
 import { CHAT_AGENT_SWITCH_FEATURE, CONVERSATIONS_FEATURE, CONVERSATIONS_UPDATE, NEW_CONVERSATION, conversationSummary, intoTask, nextChoice, startConversation, turnAgent } from "./conversation";
 import { CHAT_GOAL_FEATURE, NEW_GOAL, goalMayStop } from "./goal";
 import { INTO_TASK_TEXT, IntoTaskSheet } from "./IntoTask";
 import { SwitchToWorkChip } from "./SwitchToWorkChip";
 import { availabilityText } from "../../design/Notice";
-import { check, repeatable, resend, send, useAutoSettle, useSendBusy, type SendRequest } from "./send";
+import { check, repeatable, resend, saveNextMessage, send, useAutoSettle, useDoubt, useSendBusy, type Doubt, type SendRequest } from "./send";
 import { READ_ONLY_TURN_FEATURE, summarizable, summaryRequest } from "./summarize";
 
 import { continuationBlocker } from "../control/readiness";
@@ -59,8 +61,10 @@ import { LAUNCHERS_FEATURE, setDraftStart, startedLabel } from "../../app/launch
 import { QUEUE_MARKUP_FEATURE, QUEUE_MARKUP_UPDATE } from "../../app/queueMarkupFeature";
 import { StartFromSheet } from "../launch/StartFrom";
 import { accessHeld, newChatAccess, normalizedAccess } from "./access";
-import { rememberChatAccess } from "./AccessBar";
+import { AccessRow, rememberChatAccess } from "./AccessBar";
+import { accessBarShown } from "./MayDoLine";
 import { newAsk, useChatAsk } from "./chatRequests";
+import { LiveButton } from "../live/Live";
 import { toast } from "../../design/Toast";
 import { useOnScreen } from "../../shell/Screen";
 import { pictureNotSent, takeMarkupSend } from "./sendOnOpen";
@@ -104,6 +108,7 @@ function shortPlaceholder(i: Intent, agent: string, tight: boolean, separate = f
 
 /** The end of the bar that is not in use: out of sight, reach and speech. */
 const away = { inert: true, "aria-hidden": true } as const;
+const PENDING_TOOLS = "Attachments and message settings are available after sending.";
 const FILES_UPDATE = "Update Øphio on this computer to send files. Until then, remove them to send your message.";
 const GOAL_UPDATE = "Update Øphio on this computer to start a goal.";
 const NO_FEATURES: readonly string[] = [];
@@ -126,6 +131,9 @@ type ComposerProps = {
   /** For a new task: the agent it would start with (null when none can). */
   agent: AgentChoice | null;
 };
+
+/** What the chat's heading and ⋯ ask of the message box. */
+const CHAT_ASKS = ["model", "into_task"] as const;
 
 export function Composer({ scheduledSummary, ...props }: ComposerProps) {
   return scheduledSummary
@@ -154,6 +162,7 @@ function ScheduledReply({ projectId, taskId, runId }: { projectId: string; taskI
   const canRepeat = repeatable(attempt, app.session);
   const [checking, setChecking] = useState(false);
   useAutoSettle(projectId, draftId, attempt);
+  const doubt = useDoubt(projectId, draftId);
   const go = async () => {
     if (!online || !canSend || sending || !text.trim() || unknown) return;
     const out = await send(app, { projectId, draftTaskId: draftId, text, annotationId: null, label: "Send reply",
@@ -176,7 +185,7 @@ function ScheduledReply({ projectId, taskId, runId }: { projectId: string; taskI
     } catch (e) { announce(e instanceof Error ? e.message : "Couldn’t send the reply again.", "assertive"); }
   };
   return <div className="composer composer--scheduled" aria-label="Reply about this run">
-    {attempt && !sending && <AttemptNotice phase={attempt.phase} detail={attempt.detail} update={attempt.update} checking={checking}
+    {attempt && !sending && <AttemptNotice body={attempt.body} doubt={doubt} phase={attempt.phase} detail={attempt.detail} update={attempt.update} checking={checking}
       canCheck={online && attempt.commandId !== null} repeatable={canRepeat} retryBlocked={!canSend || !online}
       allowNewAttempt={false} onCheck={() => void recheck()} onRetry={() => void retry()}
       onDismiss={() => ui.saveDraft(projectId, draftId, { attempt: null })} />}
@@ -219,7 +228,12 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
   const field = useRef<HTMLTextAreaElement>(null);
   const readinessHint = useRef<HTMLDivElement>(null);
 
-  const writer = useHost((s) => writerHold(s.projects[projectId]?.active_writer, s), shallowEqual);
+  const writer = useHost((s) => writerHold(s.projects[projectId]?.active_writer, s, taskId), shallowEqual);
+  // Its own finished turn can hold the project, for something it left running.
+  const ownRun = useHost((s) => writer?.own ? s.projects[projectId]?.active_writer ?? null : null);
+  const sentItem = taskId ? pendingQueueItems(queue).find((i) => i.task_id === taskId) : undefined;
+  const sentLater = !!sentItem;
+  const [stillRunning, setStillRunning] = useState<{ runId: string; sent: boolean } | null>(null);
   const carryOn = useHost((s) => !!s.capabilities?.features.includes(CHAT_CARRY_ON_FEATURE));
   const switchAgent = useHost((s) => !!s.capabilities?.features.includes(CHAT_AGENT_SWITCH_FEATURE));
   const next = task?.conversation ? nextChoice(task, draft?.agent, switchAgent) : null;
@@ -227,7 +241,9 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
   const destination = changingAgent ? harnesses.find(h => h.kind === next.harness) ?? null : undefined;
   const runningHarness = run ? harnesses.find(h => h.kind === run.harness) ?? null : harness;
   const replyHeld = useHost((s) => !!s.capabilities?.features.includes(CHAT_REPLY_HELD_FEATURE));
-  const mode = useMemo(() => composerMode(task, run, runningHarness, writer, project.name, carryOn, destination, replyHeld), [task, run, runningHarness, writer, project.name, carryOn, destination, replyHeld]);
+  const replyBeside = useHost((s) => !!s.capabilities?.features.includes(CHAT_REPLY_BESIDE_FEATURE));
+  const beside = replyBeside ? repliesBeside(task, run, next) : null;
+  const mode = useMemo(() => composerMode(task, run, runningHarness, writer, project.name, carryOn, destination, replyHeld, beside), [task, run, runningHarness, writer, project.name, carryOn, destination, replyHeld, beside]);
   // A chat whose last reply was cut off: the next message carries on from it.
   const cutOff = mode.mode === "ended" && !!mode.cutOff;
   const options: IntentOption[] = (mode.mode === "running" || mode.mode === "ended" ? mode.options : []).map(o =>
@@ -237,6 +253,7 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
   const [chosen, setChosen] = useState<Intent | null>(null);
   const [picking, setPicking] = useState(false);
   const [toolsOpen, setToolsOpen] = useState(false);
+  const accessKept = useHost((s) => accessHeld(s.capabilities));
   const [attaching, setAttaching] = useState(false);
   const [choosingAgent, setChoosingAgent] = useState(false);
   const [showingAgent, setShowingAgent] = useState(false);
@@ -256,10 +273,7 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
   const mayUpload = useHost((s) => !!s.grants?.transfers);
   const chatFiles = filesTaken && talking && mayUpload;
   const [fileRefusal, setFileRefusal] = useState<string | null>(null);
-  const [localSending, setSending] = useState<{ detail: string | null } | null>(null);
-  const sharedSending = useSendBusy(projectId, taskId);
-  const sending = localSending ?? sharedSending;
-  const sendInFlight = useRef(false);
+  const sending = useSendBusy(projectId, taskId);
   const [checking, setChecking] = useState(false);
 
   useEffect(() => setChosen(null), [taskId]);
@@ -283,7 +297,9 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
   })();
   // A message that starts a new task, including writing on a read-only one,
   // isn't read by this task's agent, so the chip only shows for this task.
-  const taskAgent = useTaskAgent(intent.kind === "new_task" || intent.kind === "next_up" || talking ? null : task, run);
+  const taskAgent = useTaskAgent(talking ? null : task, run);
+  // A message that starts another task doesn't go to this one's agent.
+  const toTask = intent.kind !== "new_task" && intent.kind !== "next_up";
   const controlReason = useHost((s) => intent.kind === "continue" ? continuationBlocker(task, s.capabilities, s.targets, s.control, s.grants) : null);
   const unlockable = useUnlockable(intent.kind === "continue" ? task?.target_id : null);
   useEffect(() => {
@@ -294,10 +310,26 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
   // until helpers the last one started have ended.
   const replying = talking && (intent.kind === "continue" || (mode.mode === "ended" && intent.kind === "message"));
 
-  const text = draft?.text ?? "";
-  const planContext = JSON.stringify([taskId, intent, draft]);
-  const currentPlanContext = useRef({ key: planContext });
-  if (currentPlanContext.current.key !== planContext) currentPlanContext.current = { key: planContext };
+  // Keep the attempted text durable but free the field from the tap. Both
+  // panes see the same editable follow-up, even if the first pane closes.
+  const reply = sending?.reply;
+  // The attachment editor and delivery settings still target the submitted
+  // draft. Close them in both panes, including sheets open before Send.
+  useLayoutEffect(() => {
+    if (!reply) return;
+    setToolsOpen(false);
+    setAttaching(false);
+    setChoosingModel(false);
+    setPicking(false);
+    setCarrying(null);
+  }, [reply]);
+  const followUp = useUi(s => reply && s.savedDrafts[draftKey(projectId, taskId)]?.find(d => reply.followUp.has(d)));
+  const text = reply && !(draft && reply.followUp.has(draft)) ? followUp?.text ?? "" : draft?.text ?? "";
+  // Drafts are immutable. Comparing their identity avoids serializing the
+  // entire request (including prepared markup) on every keystroke.
+  const planContext = JSON.stringify([taskId, intent]);
+  const currentPlanContext = useRef({ key: planContext, draft });
+  if (currentPlanContext.current.key !== planContext || currentPlanContext.current.draft !== draft) currentPlanContext.current = { key: planContext, draft };
   const context = currentPlanContext.current;
   const mounted = useRef(false);
   useEffect(() => { mounted.current = true; return () => { mounted.current = false; }; }, []);
@@ -322,7 +354,7 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
   }, [planRequest, taskId, planSelection, carryPlan]);
   const files = draft?.files ?? [];
   const goalMissing = goal && !text.trim();
-  const hasContent = text.trim().length > 0 || annotation !== null || files.length > 0;
+  const hasContent = !!reply || text.trim().length > 0 || annotation !== null || files.length > 0;
   const attempt = draft?.attempt ?? null;
   const newDraft = useUi(s => s.drafts[draftKey(projectId, fresh ? initialChatDraft : null)]);
   const recipient = intent.kind === "new_task" ? resolveAgent(project, harnesses, newDraft?.agent ?? agent)?.harness : next?.harness ?? run?.harness ?? harness?.kind;
@@ -366,6 +398,8 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
           ? FILES_UPDATE
           : files.length && intent.kind === "continue_later"
           ? "Files can’t wait in Next up. Send them once the project is free, or remove them."
+          : sentLater && intent.kind === "continue_later"
+          ? "A message already waits in Next up. Add this to it, or send it once that one has gone."
           : option?.unavailable ?? controlReason;
   // The reasons above that an update clears lead to that update: these
   // until Øphio on the computer is updated, Ask until the agent is.
@@ -376,6 +410,9 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
   const blockedByWriter = (intent.kind === "continue" || intent.kind === "continue_later") && (task?.mode ?? "work") === "work" && !(cutOff && writer?.task?.task_id === taskId) && !!continueOption?.unavailable && writer?.task;
   // Held by the writer, a message can still wait in Next up for its turn.
   const waitsInNextUp = blockedByWriter && intent.kind === "continue_later";
+  // Only one can wait. With one there and nothing else written, the way on is
+  // to change that one, so there is no empty box to write a second in.
+  const alreadyWaits = waitsInNextUp ? sentItem : undefined;
   const canRepeat = repeatable(attempt, app.session);
   // A message for a run that has since ended. Repeating the same request is
   // still safe, but sending anew would start a new run, which is asked in Review.
@@ -384,7 +421,8 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
   // be there. The notice checks, or repeats that request under its id.
   const sendingAnother = sending !== null || attempt?.phase === "sending";
   const unresolved = attempt?.phase === "unknown";
-  const unresolvedReason = unresolved ? `Check whether ${profile.name} received your last message first, or choose ${canRepeat ? "Send again" : "Send anyway"}.` : null;
+  const doubt = useDoubt(projectId, taskId);
+  const unresolvedReason = !unresolved ? null : doubt.stage === "asking" ? "Checking whether your last message arrived." : `Check whether ${profile.name} received your last message first, or choose ${canRepeat ? "Send again" : "Send anyway"}.`;
   // Asking for a summary needs no writer, so it stays offered while another
   // task holds the project; it waits only for an earlier send to settle.
   const summary = readOnlyTurns && !!task && mode.mode === "ended" && !cutOff && summarizable(task, run, harness);
@@ -409,6 +447,8 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
     paused: !!queue?.paused, features, canStart: online && canWork, signInOn,
   });
   const typed = typing ? planFor(text, agent, draft?.review?.github !== null) : null;
+  // Send says nothing about starting, so the line above it does.
+  const typedLine = typed && (typed.when ? typed.line : `${typed.line} Starts now.`);
   // The person's usual agent for a change here, as a new task from Tasks gets.
   // Or the one picked in the sheet, which becomes the usual, as a card's pick does.
   const carryAgent = keepsChat ? carryPick ?? usualAgent(profile.profileId, project, "change", harnesses)?.agent ?? null : null;
@@ -423,7 +463,10 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
   const hasActiveGoal = goals && task && goalMayStop(app.session.state.base().tasks[task.task_id]?.goal ?? task.goal);
   const carryable = !!task?.conversation && mode.mode === "ended" && !cutOff && !hasActiveGoal;
   // Asked for from the chat's heading or its menu.
-  useChatAsk(task?.conversation ? task.task_id : !continueOutside && mode.mode === "new" && agent ? newAsk(projectId) : undefined, (ask) => {
+  useChatAsk(task ? task.task_id : !continueOutside && mode.mode === "new" && agent ? newAsk(projectId) : undefined, CHAT_ASKS, (ask) => {
+    // A task keeps its agent: this only says what it is.
+    if (ask === "model" && taskAgent) { setShowingAgent(true); return; }
+    if (reply) { toast(PENDING_TOOLS); return; }
     if (ask === "model") (task ? setChoosingModel : setChoosingAgent)(true);
     else if (carryable) setCarrying(text.trim() || INTO_TASK_TEXT);
     else toast("Once this reply ends, you can turn the chat into a task.");
@@ -440,7 +483,7 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
 
   useAutoSettle(projectId, taskId, attempt);
 
-  const setText = (v: string) => ui.saveDraft(projectId, taskId, { text: v });
+  const setText = (text: string) => reply ? saveNextMessage(ui, projectId, taskId, reply, text) : ui.saveDraft(projectId, taskId, { text });
 
   /** Carry what was typed on a task over to a new task in the same project. */
   const moveToNewTask = () => {
@@ -459,7 +502,7 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
     if (carry) store.update(carry, (d) => ({ ...d, taskId: null }));
     ui.saveDraft(projectId, taskId, { text: "", attempt: null, ...(carry ? { annotationId: null } : {}),
       ...(moved.length ? { files: own.filter((f) => !moved.includes(f)) } : {}) });
-    ui.selectTask(projectId, null);
+    ui.openTask(projectId, null);
   };
 
   // A way to send is chosen for one message, like its text; the next one
@@ -471,21 +514,19 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
 
   /** Sends once however fast the taps come; true when the computer took it. */
   const submit = async (req: SendRequest): Promise<boolean> => {
-    // Two taps can reach the same handler before React renders the busy state.
-    if (sendInFlight.current) return false;
-    sendInFlight.current = true;
-    setSending({ detail: null });
-    try {
-      const out = await send(app, req, (detail) => setSending({ detail }));
-      if (out.joined) return false;
-      if (out.ok) sent();
-      else if (continueOutside && out.attempt.phase === "rejected") toast(out.attempt.detail, { tone: "stop" });
-      else announce(out.attempt.detail, "assertive");
-      return out.ok;
-    } finally {
-      sendInFlight.current = false;
-      setSending(null);
-    }
+    // send() locks this draft across panes synchronously, even before the
+    // button repaints. A late reply must not pull a reader back down again.
+    const pending = send(app, req, () => {});
+    if (req.previewReply) onSent?.();
+    const out = await pending;
+    if (out.joined) return false;
+    if (out.ok) {
+      // A different message (or Chat) may already have its own delivery choice.
+      if (req.previewReply) setChosen(current => current === chosen ? null : current);
+      else sent();
+    } else if (continueOutside && out.attempt.phase === "rejected") toast(out.attempt.detail, { tone: "stop" });
+    else announce(out.attempt.detail, "assertive");
+    return out.ok;
   };
 
   const go = async (anyway = false) => {
@@ -500,7 +541,7 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
       if (goal && !host.capabilities?.features.includes(CHAT_GOAL_FEATURE)) return;
       const drafted = continueOutside ? undefined : app.ui.get().drafts[draftKey(projectId, taskId)]?.access;
       const access = accessHeld(host.capabilities) ? newChatAccess(host.projects[projectId], projectId, drafted, host.projects) : null;
-      const ok = await submit({ projectId, draftTaskId: taskId, text, annotationId: null, label, build: (bundle) => startConversation(projectId, words, chosenAgent, { access, bundle, outside: continueOutside, goal }) });
+      const ok = await submit({ projectId, draftTaskId: taskId, text, annotationId: null, label, previewReply: !continueOutside, build: (bundle) => startConversation(projectId, words, chosenAgent, { access, bundle, outside: continueOutside, goal }) });
       // What the person chose for this chat is where the project's next one
       // starts, once the computer has it. A remembered choice that named a
       // project the computer no longer lists is kept without it.
@@ -518,7 +559,7 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
       const start = direct;
       // Through the same single-flight send: a double tap starts one task.
       const prOn = !!githubRead.view && githubRead.view.settings.mode !== "off";
-      const ok = await submit({ projectId, draftTaskId: null, text, annotationId: null, label, build: () => start });
+      const ok = await submit({ projectId, draftTaskId: null, text, annotationId: null, label, previewReply: !typed!.queued, build: () => start });
       // As Review keeps it: whether Work here gets its own pull request.
       if (ok && start.command === "create_task" && prOn) rememberPr(profile.profileId, projectId, start.github?.type === "new_pr");
       return;
@@ -530,6 +571,13 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
     if (!task) return;
     const body = text.trim();
     const annotationId = annotation?.id ?? null;
+    // An already open editor changes the same drawing in place. It cannot
+    // safely double as the next message's markup if this one is refused.
+    if (task.conversation && annotationId && ui.retainedNavigationStores().some(view => view !== ui &&
+      Object.values(view.get().stacks).some(stack => stack.some(r => r.screen === "annotate" && r.annotationId === annotationId)))) {
+      toast("Close this drawing in the other pane before sending. Edits there would change this message too.");
+      return;
+    }
     const req: SendRequest =
       intent.kind === "continue"
         ? { projectId, draftTaskId: taskId, text, annotationId, label, expectedRevision: task.revision, ...(task.conversation ? { seen: task } : {}), build: (bundle) => ({ command: "resume_task", task_id: task.task_id, text: body, ...(bundle ? { bundle } : {}), ...(task.conversation ? turnAgent(task, harnesses, draft?.agent, switchAgent) : {}) }) }
@@ -550,7 +598,13 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
               ...(task.conversation && switchAgent && intent.kind === "message" && intent.delivery === "next_turn" ? turnAgent(task, harnesses, draft?.agent, true) : {}),
             }),
           };
-    await submit(req);
+    const ok = await submit({ ...req, previewReply: !!task.conversation && intent.kind !== "continue_later" });
+    // The choice leaves the composer with the message, so say now why this
+    // one waits when the others don't.
+    if (ok && beside === "changes") {
+      const what = changingAgent ? "agent" : next!.model !== run!.requested_model ? "model" : "effort";
+      toast(`A different ${what} needs a fresh start, so this waits for the helpers to finish.`);
+    }
   };
 
   const active = useOnScreen();
@@ -561,7 +615,7 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
     // Recheck the way the person agreed to send, not just whether it stops
     // this turn. Don't queue, continue, or pick a different delivery for them.
     const refusal = !online ? `Reconnect to ${profile.name}, then send the picture from here.`
-      : sendingAnother || sendInFlight.current ? "Wait for your last message to finish before sending the picture."
+      : sendingAnother ? "Wait for your last message to finish before sending the picture."
       : unresolvedReason ? unresolvedReason
       : review || !task || reviewIntent(intent) !== asked.intent
         ? "The way this message would be sent has changed. Choose how to send it before trying again."
@@ -648,19 +702,20 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
     if (attempt?.phase !== "unknown") dismiss();
     ui.push({ screen: "review", projectId, taskId, intent: "continue" });
   };
+  /** Sends an answer tapped above again, whatever the field now holds. */
+  const answerAgain = () => {
+    if (task && attempt) return sendOn(app, task, attempt.text, carryOnHold(app.session.state.get(), task) !== null);
+  };
   const again = async () => {
     if (!attempt || retryRecipient.blocked || sending) return;
-    setSending({ detail: null });
     let out;
     try {
       out = await resend(app, projectId, taskId, attempt, "Send again");
     } catch (e) {
       // Refused before anything left: the draft already says why.
-      setSending(null);
       announce((e as Error).message, "assertive");
       return;
     }
-    setSending(null);
     if (out.joined) return;
     if (out.ok) sent();
     else announce(out.attempt.detail, "assertive");
@@ -679,33 +734,35 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
 
   return (
     <div className={`composer${hasContent ? " is-typing" : ""}`} aria-label="Message">
-      <SavedRetryDrafts projectId={projectId} taskId={taskId} />
+      {!reply && <SavedRetryDrafts projectId={projectId} taskId={taskId} />}
       {/* Unless it can wait in Next up, nothing typed here could go anywhere, so only the block shows. */}
       {blockedByWriter && writer && <div className={`composer__blocker${waitsInNextUp ? " is-queued" : ""}`}>
-        <ComposerReason status text={waitsInNextUp ? writerQueueLine(writer) : writerBlockLine(writer)} />
+        <ComposerReason status text={waitsInNextUp ? writerQueueLine(writer, sentLater) : writerBlockLine(writer)} />
         <span className="composer__blocker-actions">
           {summary && !waitsInNextUp && <Button size="sm" variant="quiet" icon={ScrollText} pending={sending !== null} disabled={summaryBusy || unresolved} onClick={() => void askSummary()}>Summarize</Button>}
-          <Button size="sm" variant="secondary" aria-label={writer.unresolved ? "Check how the blocking task ended" : "Open the blocking task"} onClick={() => {
+          {alreadyWaits && <Button size="sm" variant="secondary" aria-label="Edit your waiting message" onClick={() => ui.push({ screen: "review", projectId, taskId, queueItemId: alreadyWaits.item_id })}>Edit</Button>}
+          {ownRun ? <Button size="sm" variant="secondary" aria-label="Show what is still running" onClick={() => setStillRunning({ runId: ownRun, sent: sentLater })}>Show</Button>
+          : <Button size="sm" variant="secondary" aria-label={writer.unresolved ? "Check how the blocking task ended" : "Open the blocking task"} onClick={() => {
             if (writer.unresolved) ui.push({ screen: "receipt", taskId: blockedByWriter.task_id });
             else ui.openTask(blockedByWriter.project_id, blockedByWriter.task_id);
-          }}>{writer.unresolved ? "Check" : "Open"}</Button>
+          }}>{writer.unresolved ? "Check" : "Open"}</Button>}
         </span>
       </div>}
-      {canRepeat && <TaskRecipient recipient={retryRecipient} retry />}
+      {canRepeat && !doubt.stage && <TaskRecipient recipient={retryRecipient} retry />}
       {attempt && !sending && (
-        <AttemptNotice body={attempt?.body}
+        <AttemptNotice body={attempt?.body} doubt={doubt}
           phase={attempt.phase}
           detail={attempt.detail}
           update={attempt.update}
           checking={checking}
           canCheck={online && attempt.commandId !== null}
           repeatable={canRepeat}
-          retryBlocked={canRepeat ? retryRecipient.blocked : attempt.readOnly ? !summary || summaryBusy : attempt.asTask ? false : recipientBlocked}
-          reviews={!canRepeat && !attempt.readOnly && !attempt.asTask && (review || overtaken)}
+          retryBlocked={canRepeat ? retryRecipient.blocked : attempt.readOnly ? !summary || summaryBusy : attempt.asTask ? false : attempt.card ? !online || !canWork || sendingAnother : recipientBlocked}
+          reviews={!canRepeat && !attempt.readOnly && !attempt.asTask && !attempt.card && (review || overtaken)}
           ended={overtaken}
-          asked={attempt.readOnly}
+          asked={attempt.readOnly || attempt.card}
           onCheck={() => void recheck()}
-          onRetry={() => void (canRepeat ? again() : attempt.readOnly ? askSummary(true) : attempt.asTask ? setCarrying(attempt.text) : overtaken ? reviewContinuation() : go(true))}
+          onRetry={() => void (canRepeat ? again() : attempt.readOnly ? askSummary(true) : attempt.asTask ? setCarrying(attempt.text) : attempt.card ? answerAgain() : overtaken ? reviewContinuation() : go(true))}
           onDismiss={dismiss}
         />
       )}
@@ -713,7 +770,7 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
         <div className={`composer__queue${queued && queue?.paused ? " is-paused" : ""}`}>
           <details>
             <summary>{queued ? queue?.paused ? "Next up is paused" : queueItemState(queued, Math.max(0, pendingQueueItems(queue).indexOf(queued))) : queue ? "Not queued" : "Queue unknown"}</summary>
-            <p>{ready ? "Nothing starts until you say so. Review its prompt and start it." : queued ? "This task is waiting in Next up. Review its start permission there." : queue ? "This task has no pending queue item. It won’t start from Next up." : "Connect to check whether this task is still in Next up."} Anything you write here becomes a separate task.</p>
+            <p>{ready ? "Nothing starts until you say so. Review its prompt and start it." : queued ? "This task is waiting in Next up. Next up shows whether it starts by itself or asks you first." : queue ? "This task has no pending queue item. It won’t start from Next up." : "Connect to check whether this task is still in Next up."} Anything you write here becomes a separate task.</p>
           </details>
           {queued && queue?.paused && <ComposerReason text={queue.pause_reason ?? "Automatic starts are paused."} />}
           {/* The task waits on the person: the way on is the button, not a link. */}
@@ -734,7 +791,7 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
         </ComposerNotice>
       )}
       {cutOff && task && (
-        <p className="composer__hint composer__cut-off">The last reply was cut off. Your next message carries on from there.</p>
+        <p className="composer__hint composer__cut-off">{task.conversation ? "The last reply was cut off. Your next message carries on from there." : "This task was cut off. Your message carries on from there."}</p>
       )}
       {mode.mode === "archived" && (
         <Notice tone="info" title="Archived">
@@ -742,11 +799,12 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
         </Notice>
       )}
 
-      {!online && <details className="composer__connection">
+      {/* A message waiting for the computer already says it isn't connected. */}
+      {!online && !(doubt.stage && !sending) && <details className="composer__connection">
         <summary>{link.state === "failed" ? "Access unavailable" : "Offline"}<span className="composer__connection-more"> · Details</span></summary>
         <p>{disabledReason ?? `${profile.name} isn’t connected. What you write stays on this device.`}</p>
       </details>}
-      {(!blockedByWriter || waitsInNextUp) && <>
+      {(!blockedByWriter || (waitsInNextUp && (!alreadyWaits || hasContent))) && <>
         {intent.kind !== "new_task" && intent.kind !== "next_up" && <TaskRecipient recipient={taskRecipient} onNewTask={unresolved || attempt?.phase === "sending" || sending ? undefined : () => {
           moveToNewTask();
           ui.push({ screen: "review", projectId, taskId: null, intent: "new_task" });
@@ -779,16 +837,16 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
               </button>
             </span>
           )}
-          {/* A chat's model is the chip under its title, and Turn into a task
-              is in its menu and Message tools: the box stays the message. */}
-          {task && !carryable && <SwitchToWorkChip task={task} />}
-          {options.length > (talking ? 1 : 0) && (
-            <Chip className={`composer__chip composer__how${label === "Stop and send" ? " composer__how--warn" : " composer__opt"}`} onClick={() => setPicking(true)} aria-haspopup="dialog">
+          {/* The model is under the title, and Turn into a task is in the
+              chat's menu and Message tools: the box stays the message. */}
+          {task && !task.conversation && <SwitchToWorkChip task={task} />}
+          {/* How to send matters once there is something to send. */}
+          {options.length > (talking ? 1 : 0) && (hasContent || label === "Stop and send") && (
+            <Chip className={`composer__chip composer__how${label === "Stop and send" ? " composer__how--warn" : " composer__opt"}`} disabled={!!reply} onClick={() => setPicking(true)} aria-haspopup="dialog">
               {intent.kind === "message" && <><span className="visually-hidden">How to send:</span>{" "}</>}{option?.label ?? "Send"}
               <ChevronDown className="composer__chip-chev" aria-hidden />
             </Chip>
           )}
-          {taskAgent && <TaskAgentChip agent={taskAgent} onClick={() => setShowingAgent(true)} />}
           {summary && !talking && (
             <Chip icon={ScrollText} className="composer__chip composer__opt composer__summary" disabled={summaryBusy || unresolved} onClick={() => void askSummary()}>
               Summarize
@@ -802,11 +860,11 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
           )}
           {annotation && (
             <span className="composer__attach">
-              <button type="button" className="composer__attach-open" onClick={() => attach()}>
+              <button type="button" className="composer__attach-open" disabled={!!reply} onClick={() => attach()}>
                 <Paperclip aria-hidden strokeWidth={2.1} />
                 {describe(summarize(annotation))}
               </button>
-              <button type="button" className="composer__attach-x" aria-label="Remove the markup" onClick={detach}>
+              <button type="button" className="composer__attach-x" aria-label="Remove the markup" disabled={!!reply} onClick={detach}>
                 <X aria-hidden strokeWidth={2.2} />
               </button>
             </span>
@@ -827,18 +885,17 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
         )}
         {direct && hasContent && (
           <button type="button" className="composer__launch" onClick={() => ui.push({ screen: "review", projectId, taskId: null, intent: "new_task" })}
-            aria-label={`${typed!.line}. Review or change the settings`}>
-            <span className="composer__launch-line">{typed!.line}</span>
+            aria-label={`${typedLine} Review or change the settings`}>
+            <span className="composer__launch-line">{typedLine}</span>
             <ChevronRight className="composer__launch-chev" aria-hidden strokeWidth={2.1} />
           </button>
         )}
         <div className="composer__row">
           {/* One bar, as in a chat app: the tools at its start, then the words,
-              and at its end Attach while the field is empty or Send
-              once there is something to send. The words keep the width
-              between, whatever the end shows. */}
+              and at its end Live and Attach while the field is empty, or Send
+              once there is something to send. */}
           <div className={`composer__bubble${hasContent ? " has-content" : ""}`}>
-            {!continueOutside && <IconButton icon={SlidersHorizontal} label="Message tools" className="composer__tools" aria-haspopup="dialog" onClick={() => setToolsOpen(true)} />}
+            {!continueOutside && <IconButton icon={SlidersHorizontal} label="Message tools" disabled={!!reply} className="composer__tools" aria-haspopup="dialog" onClick={() => setToolsOpen(true)} />}
             <ComposerField
               ref={field}
               label={goal ? "What should the agent get done?" : fresh ? `Ask ${agentName} anything about ${project.name}` : replying ? `Reply to ${agentName}` : placeholder(intent, agentName, project.name)}
@@ -847,7 +904,8 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
               onChange={setText}
               onKeyDown={onKey}
             />
-            {!continueOutside && (!fresh || chatFiles) && <IconButton icon={Paperclip} label="Attach" className="composer__pic" aria-haspopup="dialog" onClick={() => setAttaching(true)} {...(hasContent ? away : {})} />}
+            {task && !continueOutside && <LiveButton task={task} className="composer__live" {...(hasContent ? away : {})} />}
+            {!continueOutside && (!fresh || chatFiles) && <IconButton icon={Paperclip} label="Attach" disabled={!!reply} className="composer__pic" aria-haspopup="dialog" onClick={() => setAttaching(true)} {...(hasContent ? away : {})} />}
             {/* One icon for every way of sending; its name says which, and
                 Review only opens the review, so nothing goes unseen. */}
             <IconButton
@@ -864,9 +922,10 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
         </div>
         {controlReason && (unlockable ? <Unlock />
           : <Button onClick={() => ui.push({ screen: "control" }, "control")}>Open Control</Button>)}
-        {(sending || (online && (disabledReason || unresolvedReason))) && (
+        {/* The card above already says it is being checked. */}
+        {(sending || (online && (disabledReason || (unresolvedReason && !doubt.stage)))) && (
           <ComposerReason anchor={readinessHint} className="composer__hint" status text={sending
-            ? (sending.detail ?? `Sending to ${profile.name}`)
+            ? (sending.detail ?? (reply ? PENDING_TOOLS : `Sending to ${profile.name}`))
             : (disabledReason ?? unresolvedReason ?? `${profile.name} isn’t connected. What you write stays on this device.`)} />
         )}
         {!sending && online && reasonUpdate && <UpdateButton update={reasonUpdate} variant="secondary" />}
@@ -879,7 +938,8 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
           {mode.mode === "new" && agent && <ListRow icon={Bot} title="Agent, model and effort" subtitle={agentLabel(harnesses, agent)} chevron onClick={() => { setToolsOpen(false); setChoosingAgent(true); }} />}
           {next && <ListRow icon={Bot} title={switchAgent ? "Agent, model and effort" : "Model and effort"} subtitle={`${agentLabel(harnesses, next)} · From your next message`} chevron onClick={() => { setToolsOpen(false); setChoosingModel(true); }} />}
           {mode.mode === "new" && !fresh && launchers && canWork && <ListRow icon={Sparkles} title="Start from" subtitle={startedLabel(draft?.review?.start) ?? undefined} chevron onClick={() => { setToolsOpen(false); setChoosingStart(true); }} />}
-          {taskAgent && <ListRow icon={Bot} title="Agent, model and effort" subtitle={taskAgent.label} chevron onClick={() => { setToolsOpen(false); setShowingAgent(true); }} />}
+          {task && accessBarShown(task, accessKept) && <AccessRow task={task} onOpen={() => setToolsOpen(false)} />}
+          {taskAgent && toTask && <ListRow icon={Bot} title="Agent, model and effort" subtitle={taskAgent.label} chevron onClick={() => { setToolsOpen(false); setShowingAgent(true); }} />}
           {carryPlan && <ListRow icon={ListChecks} title="Carry out this plan" subtitle="Review a new run in Work mode" chevron onClick={() => carryPlan()} />}
           {summary && <ListRow icon={ScrollText} title={talking ? "Sum up so far" : "Summarize what happened"}
             subtitle={talking ? `Asks ${currentAgentName} for what was discussed and decided, and what’s still open.` : `Asks ${taskAgent?.label ?? agentName} in this task’s session. It can read but not change anything.`} chevron
@@ -889,9 +949,10 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
           {options.length > (talking ? 1 : 0) && <ListRow icon={SendHorizontal} title="How to send" subtitle={option?.label} chevron onClick={() => { setToolsOpen(false); setPicking(true); }} />}
         </div>
       </Sheet>
-      {(!fresh || chatFiles) && (
+      {!reply && (!fresh || chatFiles) && (
         <AttachSheet
           open={attaching}
+          recordingTarget={task ? { projectId, taskId: task.task_id } : undefined}
           onClose={() => setAttaching(false)}
           online={online}
           computer={profile.name}
@@ -972,6 +1033,9 @@ function TaskComposer({ project, task, run, harness, agent, onSent, conversation
           onPick={(a) => { setCarryPick(a); if (a) rememberUsual(profile.profileId, projectId, "change", a); }}
         />
       )}
+      {task && stillRunning && (
+        <StillRunning open onClose={() => setStillRunning(null)} task={task} runId={stillRunning.runId} sent={stillRunning.sent} agent={agentName} />
+      )}
       {mode.mode === "new" && !fresh && launchers && canWork && (
         <StartFromSheet
           open={choosingStart}
@@ -1005,6 +1069,7 @@ function FileChip({ file, locked, onRemove }: { file: FileDraft; locked: boolean
 
 export function AttemptNotice({
   body,
+  doubt,
   phase,
   detail,
   update,
@@ -1021,6 +1086,8 @@ export function AttemptNotice({
   allowNewAttempt = true,
 }: {
   body?: SendAttempt["body"];
+  /** What Ophio is doing about it by itself, once it is in doubt. */
+  doubt?: Doubt;
   phase: SendAttempt["phase"];
   detail: string;
   /** The update that would let it through, offered beside the refusal. */
@@ -1033,7 +1100,8 @@ export function AttemptNotice({
   reviews?: boolean;
   /** The message's run is over, so sending it now starts a new run. */
   ended?: boolean;
-  /** A question the app wrote, such as Summarize, rather than the person's text. */
+  /** Words that were never in the field: a question the app wrote, such as
+   * Summarize, or a tapped answer. */
   asked?: boolean;
   checking: boolean;
   canCheck: boolean;
@@ -1054,6 +1122,20 @@ export function AttemptNotice({
         </ComposerNotice>
       );
     case "unknown":
+      // Ophio finds out by itself, so there is nothing to decide here but
+      // whether the message should still go.
+      if (doubt?.stage) {
+        const said = !asked && (body?.command === "send_message" || body?.command === "resume_task" || (body?.command === "create_task" && body.conversation)) ? "message" : "request";
+        const waiting = doubt.stage === "waiting";
+        return (
+          <ComposerNotice report={false} tone="info" title={`${waiting ? "Waiting for" : "Checking with"} ${profile.name}`} className="composer__notice"
+            action={waiting && doubt.goes ? <Button size="sm" variant="quiet" onClick={doubt.hold}>Don’t send again</Button> : undefined}>
+            {waiting ? doubt.goes ? "Øphio will check when it’s back, and send your message if it didn’t arrive."
+              : `Your ${said} may have arrived. Øphio will check when it’s back.`
+              : doubt.goes ? "If your message didn’t arrive, it goes now." : `Finding out whether your ${said} arrived.`}
+          </ComposerNotice>
+        );
+      }
       return (
         <ComposerNotice report={report} reportDetails={{ command: body?.command, error: { code: `send_${phase}`, message: detail } }}
           tone="unknown"
@@ -1061,10 +1143,10 @@ export function AttemptNotice({
           className="composer__notice"
           action={
             <span className="composer__notice-actions">
-              <Button size="sm" variant="secondary" pending={checking} disabled={!canCheck} onClick={onCheck}>
+              {online && <Button size="sm" variant="secondary" pending={checking} disabled={!canCheck} onClick={onCheck}>
                 Check
-              </Button>
-              {(repeatable || allowNewAttempt) && <Button size="sm" variant="quiet" disabled={retryBlocked} onClick={onRetry}>
+              </Button>}
+              {online && (repeatable || allowNewAttempt) && <Button size="sm" variant="quiet" disabled={retryBlocked} onClick={onRetry}>
                 {repeatable ? "Send again" : reviews ? "Review and send anyway" : "Send anyway"}
               </Button>}
             </span>

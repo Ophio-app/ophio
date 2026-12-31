@@ -78,6 +78,19 @@ it("lists every connected computer's requests and running tasks, each naming its
   expect(where("Write up the Lisbon trip")).toBe("laptop · travel-journal");
 });
 
+it("shows one GitHub billing notice for three affected pull requests across All computers", async () => {
+  await start("?three-computers&github-billing=1");
+  render(wrap(<AllWork />));
+  const affected = Object.values(app.session.state.get().tasks).filter(t => t.github?.pr?.billing_blocked);
+  expect(affected).toHaveLength(3);
+  expect(affected.filter(t => t.github?.pr?.failed)).toHaveLength(1);
+  expect(screen.getByText("GitHub checks paused for octo · studio")).toBeTruthy();
+  expect(screen.getAllByRole("button", { name: "Open GitHub billing" })).toHaveLength(1);
+  fireEvent.click(screen.getByRole("button", { name: "Dismiss" })); await advance(900);
+  expect(sent()["sim-studio"]).toContainEqual({ command: "acknowledge_attention", attention_id: "github-billing" });
+  expect(screen.queryByText(/GitHub checks paused/)).toBeNull();
+});
+
 it("sends Allow on another computer's approval card to that computer", async () => {
   await start();
   render(wrap(<AllWork />));

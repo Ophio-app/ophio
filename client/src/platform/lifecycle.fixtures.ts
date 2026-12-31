@@ -12,12 +12,14 @@ export class FakeLink implements ControlLink {
   listeners = new Set<(e: LinkEvent) => void>();
   sent: Command[] = [];
   offline = false;
+  connects = 0;
   released = true;
   stopped = false;
   grants = { ...allGrants };
   snap = snapshot();
   emit(e: LinkEvent) { for (const receive of this.listeners) receive(e); }
   connect() {
+    this.connects++;
     if (this.offline) { this.emit({ type: "state", state: { state: "offline", since: 1, reason: "Offline", retryAt: null } }); return; }
     this.emit({ type: "authenticated", challenge: { selected: { major: 1, minor: 0 }, host_id: this.snap.host.host_id, boot_epoch: fx.ids.boot, server_nonce: "fixture" }, auth: { host_id: this.snap.host.host_id, device_id: profile.deviceId, grants: this.grants, capabilities: fx.capabilities(), companion_version: "test", journal_head: 0 } });
   }
@@ -27,7 +29,11 @@ export class FakeLink implements ControlLink {
     if (this.offline) return false;
     queueMicrotask(() => {
       if (frame.type === "query") {
-        const result = frame.query.kind === "snapshot" ? { kind: "snapshot" as const, ...this.snap } : { kind: "harnesses" as const, harnesses: [] };
+        const result = frame.query.kind === "snapshot" ? { kind: "snapshot" as const, ...this.snap }
+          : frame.query.kind === "resume" ? { kind: "resume" as const, snapshot: this.snap, same_tasks: [], same_runs: [] }
+          : frame.query.kind === "timeline_brief" ? { kind: "timeline_brief" as const, items: [], has_more: false }
+          : frame.query.kind === "timeline_messages" ? { kind: "timeline_messages" as const, items: [] }
+          : frame.query.kind === "checklists" ? { kind: "checklists" as const, checklists: [] } : { kind: "harnesses" as const, harnesses: [] };
         this.emit({ type: "frame", frame: { type: "query_result", query_id: frame.query_id, result: { Ok: result } } });
       } else if (frame.type === "subscribe") {
         this.emit({ type: "frame", frame: { type: "caught_up", head: 0 } });

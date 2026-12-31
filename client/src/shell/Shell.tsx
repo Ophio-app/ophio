@@ -6,8 +6,8 @@
 
 import { useContext, useEffect, useLayoutEffect, useRef, useState, type ReactNode } from "react";
 import { Store, useStore } from "../state/store";
-import { openAttention, tasksMovedAt } from "../state/projection";
-import { useApp, useHost, useUi, shallowEqual } from "../app/context";
+import { openAttention, tasksMovedAt, type HostState } from "../state/projection";
+import { useApp, useHost, useUi } from "../app/context";
 import { TABS, type Tab } from "../app/ui";
 import { talkShows } from "../app/taskOnScreen";
 import { usePane } from "./pane";
@@ -16,13 +16,14 @@ import { setNavBack, sync } from "../design/back";
 import { Toasts } from "../design/Toast";
 import { UrgentSlot } from "../design/urgent";
 import { SurfaceActive } from "../design/surface";
+import { WorkPulseLive } from "../design/StatusMark";
 import SafetyStrip from "../screens/control/SafetyStrip";
 import { RouteView } from "../screens/routes";
 import { ColdStartOffline } from "./ColdStartOffline";
 import { BottomNav } from "./BottomNav";
 import { RouteProvider } from "./Screen";
 import { holdFrame } from "./frame";
-import { ChatShown, Immersive, isFocused, RailOpen } from "./focus";
+import { ChatShown, Immersive, isFocused, RailOpen, type ShownChat } from "./focus";
 import { useKeyboardOpen } from "./keyboard";
 import { TaskAlerts } from "./AlertsOffer";
 import { AlertsSetup } from "./AlertsSetup";
@@ -37,6 +38,7 @@ export function Shell() {
   const pane = usePane();
   const urgent = useContext(UrgentSlot);
   const { ui, platform, session, computerServices } = useApp();
+  const online = useStore(session.link, s => s.state === "online");
   const storageError = useStore(ui.persistence, (s) => s);
   const storageRecovery = useStore(ui.recovery, (s) => s);
   const tab = useUi((s) => s.tab);
@@ -64,7 +66,7 @@ export function Shell() {
 
   const front = stacks[tab].at(-1);
   const [rail] = useState(() => new Store(false));
-  const [chatShown] = useState(() => new Store<{ taskId: string | null } | null>(null));
+  const [chatShown] = useState(() => new Store<ShownChat | null>(null));
   const chat = useStore(chatShown, (s) => s);
   const [fullStore] = useState(() => new Store(false));
   // A display shown full screen, or a picture being marked, hides the system
@@ -80,7 +82,7 @@ export function Shell() {
   const talking = onTalk && chat.taskId !== null;
   // A single-purpose destination is the whole screen until it is closed, and
   // so is an open conversation, as a chat is.
-  const focused = isFocused(front, stacks[tab].length - 1) || (talking && stacks[tab].length === 1) || full;
+  const focused = isFocused(front, stacks[tab].length - 1) || ((talking || (onTalk && !!chat.starting)) && stacks[tab].length === 1) || full;
   // Talk has its own Stop beside the task's title, so the rail doesn't repeat
   // it; the display that task uses stays in the rail with Pause input.
   // Control's root shows each display's input itself; the rail keeps the
@@ -102,6 +104,7 @@ export function Shell() {
       <RailOpen.Provider value={rail}>
       <ChatShown.Provider value={chatShown}>
       <Immersive.Provider value={fullStore}>
+      <WorkPulseLive.Provider value={online}>
       <div className={`app${focused ? " app--focused" : ""}${full ? " app--full" : ""}`}>
         {computerServices !== false && <><TaskAlerts /><AlertsSetup /><LoginUseNotices /></>}
         {storageError ? (
@@ -136,6 +139,7 @@ export function Shell() {
         {(!pane || (pane.active && pane.visible)) && <Toasts />}
         {full && <div className="split-floating"><SplitControl focused /></div>}
       </div>
+      </WorkPulseLive.Provider>
       </Immersive.Provider>
       </ChatShown.Provider>
       </RailOpen.Provider>
@@ -242,31 +246,30 @@ function Kept({
   );
 }
 
-/** Keep a real project selected: the remembered one, else Home, else the most recently active. */
+/** Called even for individual words of a streaming reply. Only search the
+ * history if the remembered project and Home are both missing. */
+export function defaultProject(s: HostState, selected: string | null): string | null {
+  if (!s.host || (selected && Object.hasOwn(s.projects, selected))) return null;
+  const projects = Object.values(s.projects);
+  const home = projects.find(p => p.home);
+  if (home || projects.length < 2) return (home ?? projects[0])?.project_id ?? null;
+  const moved = tasksMovedAt(s);
+  const latest = new Map<string, number>();
+  for (const task of Object.values(s.tasks)) {
+    const at = moved[task.task_id] ?? 0;
+    if (at > (latest.get(task.project_id) ?? 0)) latest.set(task.project_id, at);
+  }
+  // Ties follow the computer's project order, not task order.
+  return projects.reduce((best, p) => (latest.get(p.project_id) ?? 0) > (latest.get(best.project_id) ?? 0) ? p : best).project_id;
+}
+
 function useDefaultProject(): void {
   const { ui } = useApp();
   const projectId = useUi((s) => s.projectId);
-  const ids = useHost(
-    (s) => {
-      const moved = tasksMovedAt(s);
-      return Object.values(s.projects)
-        .map((p) => ({
-          id: p.project_id,
-          at: Math.max(0, ...Object.values(s.tasks).filter((t) => t.project_id === p.project_id).map((t) => moved[t.task_id] ?? 0)),
-        }))
-        .sort((a, b) => b.at - a.at)
-        .map((x) => x.id);
-    },
-    shallowEqual,
-  );
-  const home = useHost((s) => Object.values(s.projects).find((p) => p.home)?.project_id);
-  const loaded = useHost((s) => s.host !== null);
-
+  const fallback = useHost((s) => defaultProject(s, projectId));
   useEffect(() => {
-    if (!loaded || ids.length === 0) return;
-    if (projectId && ids.includes(projectId)) return;
-    ui.selectProject(home ?? ids[0]!);
-  }, [loaded, ids, home, projectId, ui]);
+    if (fallback && ui.get().projectId === projectId) ui.selectProject(fallback);
+  }, [fallback, projectId, ui]);
 }
 
 /** A first run opens on Tasks when something there already needs the person,

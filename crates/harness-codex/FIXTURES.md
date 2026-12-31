@@ -223,3 +223,19 @@ too, and the notice stopped, as a second scripted-endpoint resume on both
 versions showed. Any other deprecation notice reaches the task as "Codex
 notes: …". `thread/goal/cleared` and `thread/goal/updated` report Codex's
 thread goals, which nothing in the app follows, so they are read and not shown.
+
+## Recorded feedback
+
+With **0.179.0**, the generated `turn/start` and `turn/steer` schemas both
+accept `localAudio` with a file path. The adapter checks the installed turn
+schema and `model/list` before offering audio, then checks the model Codex
+actually opened before sending it. The phone supplies a 16 kHz mono PCM16 WAV.
+Codex includes its local path in the request alongside the encoded sound, so
+use the computer’s read-only attachment, not a path from the phone. The movie
+is not a native input.
+
+In one live test, the model transcribed a synthetic four-second sample
+correctly and identified both images at their labeled times. A local test
+endpoint received the encoded five-minute sample and 24 frames in order. That confirms local
+encoding, not a provider’s maximum duration. The offline fixtures cover
+initial and running turns, model mismatches, and the WAV length and format.

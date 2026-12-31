@@ -6,6 +6,9 @@
 //! [`HarnessEvent`]s. It never extracts credentials and never claims a
 //! capability the native interface does not provide.
 
+mod feedback;
+pub use feedback::{FeedbackInput, PromptPart};
+
 use std::path::PathBuf;
 
 use async_trait::async_trait;
@@ -71,7 +74,7 @@ macro_rules! asking {
 /// the chat once access is granted. Only a chat's turn is told it.
 macro_rules! proposing {
     () => {
-        "A change that deserves its own branch (a feature, a fix across several files, anything worth reviewing on its own) is work to propose with ophio_propose, not to do in this chat or to ask for access for, unless the person says to do it here. Write each task's brief for an agent that never saw this conversation, then say in one line that it is on a card for them to start. Steps that must happen one after another go in one call, in order. When they ask for every open GitHub issue to be fixed, say overnight, propose all_issues on its own. Proposing starts nothing unless the person lets this project start what you propose. Asked for something regular, or to pause, retime or stop a schedule, read ophio_schedules and propose it as ophio_propose's schedule; never unasked unless Øphio says they keep asking."
+        "Features, multi-file fixes and other changes worth a separate branch are work to propose with ophio_propose. Don't do them or request access here unless asked to do them here. Make each brief self-contained for a new agent and complete, up to 20,000 characters. In one call, list tasks in recommended order, prerequisites first. Set in_order to true for dependent steps. In one line, point to the card to start work. For several tasks, mention starting all in order or choosing independent ones. If asked to fix every open GitHub issue, propose all_issues alone. Proposals start nothing unless the person enabled that for this project. For recurring work or to pause, retime or stop a schedule, read ophio_schedules and propose via ophio_propose's schedule. Only do this on request or when Øphio says they keep asking."
     };
 }
 
@@ -287,7 +290,7 @@ macro_rules! checks {
 /// it. Read by the companion's `reported` module.
 macro_rules! outcome {
     () => {
-        "End the last message of every turn, after your summary for the person, with a report for Ophio: a fenced code block tagged ophio-outcome holding one JSON object. Ophio hides it from them and uses it to offer what comes next. Leave out what is empty:\n- status: \"done\" when what was asked is finished; \"needs_you\" when you can't go on without the person's answer, decision or action; \"unfinished\" when you stopped with work left that you could do yourself.\n- questions: what you need them to answer or do, each asked as above.\n- remaining: what is left undone, one short line each.\n- new_work: each separate piece of work this turn found or proposed that should be a task of its own, as {\"title\", \"brief\", \"mode\"}, the brief written for an agent that never saw this conversation; mode \"ask\" to find out, \"plan\" to show the choices first, \"work\" to change things; \"issue\": a GitHub issue's number; \"project\": only when the task belongs to another project on this computer, in any mode: a plan or a question about it runs there too; never just because it reads it. \"needs\" only what it must have: {\"internet\", \"local_network\", \"whole_computer\", \"desktop\": true, \"read\": [other projects]}. For project and read, use the project name as shown in Ophio, or the absolute path to its folder. Ask and plan stay read-only. Not a plan you were asked for: Ophio offers to carry that out. Each becomes a card they can start.\nFor example:\n```ophio-outcome\n{\"status\":\"needs_you\",\"questions\":[\"Keep the old export beside the new one, or remove it? I'd remove it: nothing has used it since March.\"]}\n```"
+        "End every turn's last message, after the person's summary, with one JSON object fenced as ophio-outcome. Ophio hides it and offers next steps. Omit empty fields:\n- status: \"done\" if the request is complete, \"needs_you\" if blocked on their answer, decision or action, \"unfinished\" if you stopped with work you could still do.\n- questions: what they must answer or do, worded as above. Use strings or, for choices, objects with ask, 2 to 4 short options and your pick copied from them.\n- remaining: one short line per unfinished item.\n- new_work: separate tasks found or proposed this turn, at most 8, each {\"title\", \"brief\", \"mode\"}. Brief an agent new to the conversation, completely, in up to 20,000 characters. Use \"ask\" to find out, \"plan\" to show choices first (both read-only), \"work\" to change things. \"issue\": GitHub issue number. \"project\": only when the task belongs to another project on this computer, never just to read it; a plan or a question about it runs there too. \"needs\": only essentials from {\"internet\", \"local_network\", \"whole_computer\", \"desktop\": true, \"read\": [other projects]}. For project and read, use the project name as shown in Ophio, or the absolute path to its folder. Omit a requested plan: Ophio offers to carry it out. Order these startable cards as recommended, prerequisites first.\n```ophio-outcome\n{\"status\":\"needs_you\",\"questions\":[{\"ask\":\"Keep the old export? I’d remove it because nobody uses it.\",\"options\":[\"Keep it\",\"Remove it\"],\"pick\":\"Remove it\"}]}\n```"
     };
 }
 
@@ -381,7 +384,7 @@ pub fn scratch_instruction(spec: &RunSpec) -> Option<String> {
         return None;
     }
     Some(format!(
-        "This task has a scratch folder, `{}` (also ${SCRATCH_ENV}). Put files nobody needs to keep there, not in the project or /tmp: screenshots, screen recordings, renders, downloads, test builds, logs. Ophio deletes it with everything in it once the task is archived or two days after it finishes, so save anything worth keeping in the project. To delete anything, write each path out in full, never built from a variable such as ${SCRATCH_ENV}, and cd out of a folder before deleting it or a folder that holds it: otherwise Claude Code stops to ask the person every time. Stop programs you started once nothing needs them, and don't start any that slip out of this run (systemd-run, a session of their own, containers) unless the person asks: Ophio can't end those for you.",
+        "This task has a scratch folder, `{}` (also ${SCRATCH_ENV}). Put files nobody needs to keep there, not in the project or /tmp: screenshots, screen recordings, renders, downloads, test builds, logs. Ophio deletes it with everything in it once the task is archived or two days after it finishes, so save anything worth keeping in the project. To delete anything, write each path out in full, never built from a variable such as ${SCRATCH_ENV}, and cd out of a folder before deleting it or a folder that holds it: an empty variable deletes far more than you meant, and nobody may be asked first. Stop programs you started once nothing needs them, and don't start any that slip out of this run (systemd-run, a session of their own, containers) unless the person asks: Ophio can't end those for you.",
         scratch.display()
     ))
 }
@@ -401,6 +404,17 @@ pub fn branch_instruction(branch: &TaskBranch) -> String {
             "The person wants this task's work done on the Git branch `{name}`. If another branch is checked out, switch only if that keeps every uncommitted change; otherwise tell them before changing anything."
         )
     }
+}
+
+/// When to call the companion's added tool, only in a run that has it: a
+/// Plan or Ask run reaches the bridge's own tools only as a read-only one.
+pub fn added_instruction(spec: &RunSpec) -> Option<&str> {
+    let bridge = spec.bridge.as_ref()?;
+    bridge.added_tool()?;
+    if spec.mode != TaskMode::Work && !bridge.read_only {
+        return None;
+    }
+    Some(&bridge.added.as_ref()?.instruction)
 }
 
 /// The project's enabled approved checks, only when this run can read them.
@@ -588,6 +602,14 @@ pub trait HarnessAdapter: Send + Sync + std::fmt::Debug + 'static {
     /// the adapter is ready to stream events; native acknowledgement arrives
     /// later as [`HarnessEvent::SessionStarted`].
     async fn start_run(&self, spec: RunSpec) -> Result<RunStarted, HarnessError>;
+
+    /// Start a Live turn with a fixed native model. Only adapters that can
+    /// confirm the selection before writing the prompt may opt in.
+    async fn start_live_run(&self, _spec: RunSpec) -> Result<RunStarted, HarnessError> {
+        Err(HarnessError::Unsupported(
+            "This agent cannot confirm the Live model.".into(),
+        ))
+    }
 }
 
 /// The exact native model and effort for one child of a managed run.
@@ -673,6 +695,41 @@ pub struct RunSpec {
 }
 
 impl RunSpec {
+    /// Validate the launch after Accounts supplied its final environment.
+    /// Native login and the sandbox's own local relay stay in charge; a
+    /// provider key, model endpoint or third-party billing override may not.
+    pub fn require_live_route(&self) -> Result<(), HarnessError> {
+        if self.started_by != RunStarter::Person
+            || self.model.as_deref().is_none_or(|m| m.trim().is_empty())
+        {
+            return Err(HarnessError::Unsupported(
+                "Live needs a person and a specific model.".into(),
+            ));
+        }
+        if self.env.0.iter().any(|(key, _)| {
+            let key = key.to_ascii_uppercase();
+            [
+                "ANTHROPIC_",
+                "CLAUDE_CODE_",
+                "OPENAI_",
+                "AZURE_OPENAI_",
+                "OPENROUTER_",
+                "CODEX_",
+                "GEMINI_",
+                "GOOGLE_",
+                "VERTEX_",
+                "ANTIGRAVITY_",
+            ]
+            .iter()
+            .any(|prefix| key.starts_with(prefix))
+        }) {
+            return Err(HarnessError::AccountNotReady(
+                "Live needs native sign-in without a provider key or account override.".into(),
+            ));
+        }
+        Ok(())
+    }
+
     /// Validate the first-run handoff contract before contacting a harness.
     pub fn fork_source(&self) -> Result<Option<&str>, HarnessError> {
         let Some(source) = self.fork_from.as_deref() else {
@@ -815,9 +872,27 @@ pub struct ToolBridge {
     /// Enabled approved check names for the run prompt, supplied by the service.
     /// Empty keeps the checks prompt out of projects with no enabled checks.
     pub check_names: Vec<String>,
+    /// A tool the companion adds to this run's own
+    /// ([`crate::bridge::AddedTool`]); set only on a run that takes it.
+    pub added: Option<AddedGuide>,
+}
+
+/// What a harness needs to know of the companion's added tool: its name, for
+/// the allowlist, and what the run is told about calling it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AddedGuide {
+    pub name: String,
+    pub instruction: String,
 }
 
 impl ToolBridge {
+    /// The added tool's name, for a run whose bridge lists it.
+    pub fn added_tool(&self) -> Option<&str> {
+        (self.added.as_ref())
+            .filter(|_| !self.computer_use && !self.checklist_answers)
+            .map(|added| added.name.as_str())
+    }
+
     /// Adjust the harness's allowlist without widening the rest of its tool set.
     /// The schedules tool goes with it, for a chat only.
     pub fn scope_proposal_tool(&self, tools: &mut Vec<&str>) {
@@ -849,6 +924,32 @@ impl ToolBridge {
 pub struct PromptInput {
     pub text: String,
     pub images: Vec<ImageInput>,
+    /// When present, every image is a frame from this recording.
+    pub feedback: Option<FeedbackInput>,
+    /// Sound and video attached to the message. The text already says where
+    /// each is, so an adapter gives its model what that model takes itself
+    /// and may leave the rest out.
+    pub media: Vec<MediaInput>,
+}
+
+/// Sound or video a message carries, as its content says rather than its
+/// sender. Its path ends in the extension for what it holds, which is what
+/// some programs go by.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MediaInput {
+    pub kind: MediaKind,
+    pub path: PathBuf,
+    /// Its name to show.
+    pub name: String,
+    pub media_type: String,
+    pub size: u64,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MediaKind {
+    Sound,
+    /// Moving pictures, with or without sound.
+    Video,
 }
 
 #[derive(Debug, Clone)]
@@ -877,7 +978,7 @@ impl std::fmt::Debug for RunStarted {
 #[serde(transparent)]
 pub struct MessageRef(pub CommandId);
 
-/// An opaque host-only identity for one observed computer-use turn. A run
+/// An opaque host-only identity for one observed native turn. A run
 /// can have several of these, including when a held message starts a turn.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ComputerTurn(CommandId);
@@ -916,6 +1017,29 @@ pub trait RunControl: Send + Sync + 'static {
         input: PromptInput,
         delivery: MessageDelivery,
     ) -> Result<DeliveryState, HarnessError>;
+
+    /// Whether `resume_turn` can work for this run at all. False means a
+    /// message sent after the parent turn ended waits for the process to end.
+    fn can_resume_turn(&self) -> bool {
+        false
+    }
+
+    /// After `HarnessEvent::ParentEnded`, while background work keeps the
+    /// process: give the agent this message now, as its next turn. The
+    /// background work goes on. Reports `HarnessEvent::TurnResumed` before
+    /// anything is written; the turn then ends like the parent's.
+    /// `NotActive` and `Unsupported` both promise that nothing was written and
+    /// no event was sent, so the caller may keep the message for later.
+    /// After any other error the message may have been written.
+    async fn resume_turn(
+        &self,
+        _message_ref: MessageRef,
+        _input: PromptInput,
+    ) -> Result<DeliveryState, HarnessError> {
+        Err(HarnessError::Unsupported(
+            "A new message while background work finishes".into(),
+        ))
+    }
 
     /// Native interrupt of the current turn. Must not wait behind any queue.
     /// Withdraws every held message first, each reported as
@@ -1037,6 +1161,9 @@ pub enum HarnessEvent {
         message_key: String,
         text: String,
     },
+    PlanUpdated {
+        steps: Vec<protocol::model::ProgressStep>,
+    },
     AgentMessage {
         message_key: String,
         text: String,
@@ -1097,7 +1224,8 @@ pub enum HarnessEvent {
     Results {
         outcome: RunOutcome,
     },
-    /// Parent turn ended, but native background work still needs this controller.
+    /// Parent turn ended, but native background work still needs this controller,
+    /// or finished and is about to be answered in a `LateTurnStarted` turn.
     /// Child events may follow; Exited remains the final process event.
     ParentEnded {
         exit: RunExit,
@@ -1105,8 +1233,17 @@ pub enum HarnessEvent {
     /// After `ParentEnded`, the agent began another turn by itself, as
     /// Claude Code does to answer background work that finished. That turn
     /// ends like the parent's: `ParentEnded` again while background work is
-    /// left, else `Exited`.
+    /// left, else `Exited`. It can happen any number of times, also twice in
+    /// a row when the first of them had nothing to say.
     LateTurnStarted,
+    /// After `ParentEnded`, the agent is being given this message by
+    /// `RunControl::resume_turn`: the run works again. Sent before the write,
+    /// so every event before it belongs to what the run did earlier and every
+    /// event after it to the turn that has the message. Ends with
+    /// `ParentEnded` again while background work is left, else `Exited`.
+    TurnResumed {
+        message_ref: MessageRef,
+    },
     /// The agent's process ended, but what the run started is not yet
     /// confirmed ended. The adapter keeps trying, sooner when asked to stop,
     /// and sends Exited once it is.
@@ -1114,6 +1251,11 @@ pub enum HarnessEvent {
     /// Native configuration prevents new work; also update readiness.
     ReadinessWarning {
         reason: String,
+    },
+    /// Last explicit native report of paid overage availability. Absence of a
+    /// report is not proof that the account has paid extras turned off.
+    PaidExtras {
+        enabled: bool,
     },
     /// The account behind this run reached its usage limit. A model reply on
     /// a later run is the proof that it lifted.
@@ -1153,6 +1295,7 @@ impl HarnessEvent {
         }
         match self {
             Self::SessionStarted { account_label, .. } => account_label.iter_mut().for_each(f),
+            Self::PlanUpdated { steps } => steps.iter_mut().for_each(|step| f(&mut step.text)),
             Self::AgentTextDelta { text, .. }
             | Self::AgentMessage { text, .. }
             | Self::Warning { text }
@@ -1188,11 +1331,13 @@ impl HarnessEvent {
             Self::ParentEnded { exit: e } => exit(e, f),
             Self::TurnStarted
             | Self::LateTurnStarted
+            | Self::TurnResumed { .. }
             | Self::ActivitiesNotExecuted { .. }
             | Self::ApprovalClosed { .. }
             | Self::MessageDelivery { .. }
             | Self::TurnCompleted { .. }
             | Self::CleanupPending
+            | Self::PaidExtras { .. }
             | Self::UsageLimited { .. } => {}
             Self::SignedOut { reason } => f(reason),
         }
@@ -1453,6 +1598,27 @@ mod tests {
     use super::*;
     use crate::bridge::{HelperExposure, PROPOSE_TOOL, ProposalExposure};
 
+    #[test]
+    fn the_outcome_example_offers_short_answers_and_picks_one() {
+        let (_, example) = outcome!().split_once("```ophio-outcome\n").unwrap();
+        let value: serde_json::Value =
+            serde_json::from_str(example.strip_suffix("\n```").unwrap()).unwrap();
+        let question = &value["questions"][0];
+        assert!(question["ask"].is_string());
+        let options = question["options"].as_array().unwrap();
+        assert!((2..=4).contains(&options.len()));
+        assert!(options.contains(&question["pick"]));
+    }
+
+    /// Both ways to suggest a task say how long its instructions may be,
+    /// since longer ones are refused.
+    #[test]
+    fn an_agent_is_told_how_long_a_brief_may_be() {
+        assert_eq!(crate::bridge::MAX_BRIEF, 20_000);
+        assert!(outcome!().contains("in up to 20,000 characters"));
+        assert!(proposing!().contains("up to 20,000 characters"));
+    }
+
     /// A GitHub-linked chat has no proposal tool, so telling it to propose
     /// work as cards sent it looking for a tool that isn't there.
     #[test]
@@ -1481,6 +1647,7 @@ mod tests {
                         chat,
                         checks: false,
                         check_names: Vec::new(),
+                        added: None,
                     };
                     let mut tools = Vec::new();
                     bridge.scope_proposal_tool(&mut tools);

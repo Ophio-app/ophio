@@ -13,8 +13,15 @@ import type { AnnotationBundle, DeliveryState, NotRun, ReceiptFact, Run, HumanCh
 
 export type ActivityItem = TimelineItem & { item: Extract<TimelineItem["item"], { kind: "activity" }> };
 /** A tool call as one row: its start, updated in place by later reports
- * with the same key; `output` is the finished call's detail. */
-export type Step = ActivityItem & { output?: string | null };
+ * with the same key; `output` is the finished call's detail, and
+ * `outputLeftOut` the report it is still to be read from. */
+export type Step = ActivityItem & { output?: string | null; outputLeftOut?: number };
+
+/** The reports whose long text the computer left out until someone looks. */
+export const leftOut = (step: Step): number[] => [
+  ...(step.item.detail_bytes != null && step.item.detail == null ? [step.seq] : []),
+  ...(step.outputLeftOut !== undefined ? [step.outputLeftOut] : []),
+];
 
 export type Row =
   /** `withdrawn`: Stop withdrew the message while it was held, so it was never sent.
@@ -29,7 +36,7 @@ export type Row =
   /** `withdrawn`: how many held messages Stop withdrew from this run. */
   /** `mode`: as the run recorded it, absent on runs recorded before it was kept. */
   /** `cutOff`: a chat's reply cut off whose agent and what it started have stopped; the next message carries on from it. */
-  | { kind: "run_ended"; key: string; at: number; runId: string; state: RunState; mode: TaskMode | undefined; withdrawn: number; cutOff?: boolean; struggle?: StruggleSummary }
+  | { kind: "run_ended"; key: string; at: number; runId: string; state: RunState; mode: TaskMode | undefined; withdrawn: number; cutOff?: boolean; struggle?: StruggleSummary; /** The same run went on to answer another message, and ended again below. */ resumed?: boolean }
   | { kind: "receipt"; key: string; at: number; summary: string; outcome: ReceiptOutcome; stopOf?: string }
   | { kind: "decision"; key: string; at: number; runId: string; decision: HumanResolution }
   | { kind: "helpers_checked"; key: string; at: number; runId: string; decision: HumanCheck }
@@ -79,7 +86,13 @@ function conversationRuns(items: TimelineItem[], runs: Run[]): { items: Timeline
 export function rows(items: TimelineItem[], runs: Run[] = [], conversation = false): Row[] {
   const out: Row[] = [];
   const calls = new Map<string, Step>();
-  const grouped = conversationRuns(applyDeliveries(items), [...runs]);
+  const grouped = conversationRuns(applyDeliveries(items), runs);
+  // A long chat can have a run per message. Index once rather than scanning
+  // all previous turns for each divider and every group of tool calls.
+  const byId = new Map(runs.map(run => [run.run_id, run]));
+  const numbers = new Map(grouped.ids.map((id, i) => [id, i + 1]));
+  const recorded = new Set(items.map(item => item.run_id));
+  const stepsByRun = new Map<string, Extract<Row, { kind: "steps" }>[]>();
   const withdrawn = withdrawnByStop(items),
     revoked = withdrawnByRevocation(items);
   const withdrawnFrom = new Map<string, number>();
@@ -91,9 +104,9 @@ export function rows(items: TimelineItem[], runs: Run[] = [], conversation = fal
     if (it.run_id && it.run_id !== currentRun && b.kind !== "delivery") {
       currentRun = it.run_id;
       calls.clear();
-      const number = grouped.ids.indexOf(currentRun) + 1;
+      const number = numbers.get(currentRun) ?? 0;
       if (number > 1 && b.kind !== "run_started") {
-        const run = runs.find(r => r.run_id === currentRun);
+        const run = byId.get(currentRun);
         out.push({ kind: "run_started", key: `run-${currentRun}`, at: run?.admitted_at ?? it.at, runId: currentRun, number });
         started.add(currentRun);
       }
@@ -108,6 +121,8 @@ export function rows(items: TimelineItem[], runs: Run[] = [], conversation = fal
           if (b.status !== "running") {
             call.item = { ...call.item, summary: b.summary, status: b.status, not_run: b.not_run };
             call.output = b.detail;
+            if (b.detail == null && b.detail_bytes != null) call.outputLeftOut = it.seq;
+            else delete call.outputLeftOut;
           }
           break;
         }
@@ -115,7 +130,15 @@ export function rows(items: TimelineItem[], runs: Run[] = [], conversation = fal
         if (b.key) calls.set(b.key, step);
         const last = out.at(-1);
         if (last?.kind === "steps") last.steps.push(step);
-        else out.push({ kind: "steps", key, at: it.at, steps: [step], ended: false });
+        else {
+          const row: Row = { kind: "steps", key, at: it.at, steps: [step], ended: false };
+          out.push(row);
+          if (it.run_id) {
+            const groups = stepsByRun.get(it.run_id) ?? [];
+            groups.push(row);
+            stepsByRun.set(it.run_id, groups);
+          }
+        }
         break;
       }
       case "user_message":
@@ -129,12 +152,15 @@ export function rows(items: TimelineItem[], runs: Run[] = [], conversation = fal
         out.push({ kind: "approval", key, at: it.at, approvalId: b.approval_id, runId: it.run_id });
         break;
       case "run_started":
-        if (!started.has(b.run_id)) out.push({ kind: "run_started", key, at: it.at, runId: b.run_id, number: grouped.ids.indexOf(b.run_id) + 1 });
+        if (!started.has(b.run_id)) out.push({ kind: "run_started", key, at: it.at, runId: b.run_id, number: numbers.get(b.run_id) ?? 0 });
         started.add(b.run_id);
         break;
       case "run_ended":
-        for (const r of out) if (r.kind === "steps" && r.steps[0]?.run_id === b.run_id) Object.assign(r, { ended: true }, b.state === "interrupted" && { stopped: true });
-        out.push({ kind: "run_ended", key, at: it.at, runId: b.run_id, state: b.state, mode: runs.find(r => r.run_id === b.run_id)?.mode, withdrawn: withdrawnFrom.get(b.run_id) ?? 0, ...(b.struggle && { struggle: b.struggle }) });
+        for (const group of stepsByRun.get(b.run_id) ?? []) {
+          group.ended = true;
+          if (b.state === "interrupted") group.stopped = true;
+        }
+        out.push({ kind: "run_ended", key, at: it.at, runId: b.run_id, state: b.state, mode: byId.get(b.run_id)?.mode, withdrawn: withdrawnFrom.get(b.run_id) ?? 0, ...(b.struggle && { struggle: b.struggle }) });
         break;
       case "receipt":
         out.push({ kind: "receipt", key, at: it.at, summary: b.receipt.summary, outcome: outcome(b.receipt.facts), ...(b.receipt.kind === "stop_task" && it.run_id ? { stopOf: it.run_id } : {}) });
@@ -153,17 +179,25 @@ export function rows(items: TimelineItem[], runs: Run[] = [], conversation = fal
       }
     }
   }
+  // An agent that took a message while helpers of its reply went on ends that
+  // run once more. What the whole run came to is said at its last end.
+  const lastEnds = new Set<string>();
+  for (const row of out.toReversed()) {
+    if (row.kind !== "run_ended") continue;
+    if (lastEnds.has(row.runId)) Object.assign(row, { resumed: true, withdrawn: 0 });
+    lastEnds.add(row.runId);
+  }
   // Run admission can arrive before its first timeline entry.
   for (const run of runs) {
-    const number = grouped.ids.indexOf(run.run_id) + 1;
-    if (number > 1 && !started.has(run.run_id) && !items.some(i => i.run_id === run.run_id))
-      out.push({ kind: "run_started", key: `run-${run.run_id}`, at: run.admitted_at, runId: run.run_id, number });
-  }
-  for (const row of out) {
-    const run = row.kind === "steps" ? runs.find(run => run.run_id === row.steps[0]?.run_id) : undefined;
-    if (row.kind === "steps" && run && ["interrupted", "completed", "failed", "reconciliation_required"].includes(run.state)) {
-      row.ended = true;
-      if (run.state === "interrupted") row.stopped = true;
+    const id = run.run_id;
+    const number = numbers.get(id) ?? 0;
+    if (number > 1 && !started.has(id) && !recorded.has(id))
+      out.push({ kind: "run_started", key: `run-${id}`, at: run.admitted_at, runId: id, number });
+    if (["interrupted", "completed", "failed", "reconciliation_required"].includes(run.state)) {
+      for (const group of stepsByRun.get(id) ?? []) {
+        group.ended = true;
+        if (run.state === "interrupted") group.stopped = true;
+      }
     }
   }
   // A confirmed Stop is said once, by its turn's “Stopped” line and the

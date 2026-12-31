@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-link-parkable"
+description = "Enables the link_parkable command without any pre-configured scope."
+commands.allow = ["link_parkable"]
+
+[[permission]]
+identifier = "deny-link-parkable"
+description = "Denies the link_parkable command without any pre-configured scope."
+commands.deny = ["link_parkable"]

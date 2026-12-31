@@ -23,18 +23,18 @@ import struct
 import subprocess
 import sys
 import tempfile
+import zipfile
 from xml.parsers.expat import ExpatError
+
+from release_common import ReleaseError, checked_web_build, personal_signing, require_embedded_web, require_standard
 
 ROOT = Path(__file__).resolve().parents[1]
 NATIVE = ROOT / "client/src-tauri"
+WEB_DIST = ROOT / "client/dist"
 PERMISSIONS = (
     "NSMicrophoneUsageDescription", "NSCameraUsageDescription",
     "NSFaceIDUsageDescription", "NSLocalNetworkUsageDescription",
 )
-
-
-class ReleaseError(Exception):
-    pass
 
 
 def read_plist(path: Path) -> dict:
@@ -77,6 +77,7 @@ def build_number(value: str) -> str:
 
 
 def check_sources() -> dict:
+    personal_signing()  # Reject conflicting or invalid settings, including during the build hook.
     info = read_plist(NATIVE / "Info.ios.plist")
     if any(not str(info.get(key, "")).strip() for key in PERMISSIONS):
         raise ReleaseError("The iOS permission descriptions are incomplete")
@@ -221,6 +222,10 @@ def checked_archive(archive: Path, prepared: Path | None) -> tuple[dict, Path]:
         answers = read_plist(prepared / "Info.release.plist")
         if answers.get("ITSAppUsesNonExemptEncryption") is not non_exempt or answers.get(code_key) != info.get(code_key):
             raise ReleaseError("The archive does not match the prepared export-compliance property list")
+    # Keep the exact dist folder from this build beside the source until export.
+    personal = personal_signing()
+    web = checked_web_build(WEB_DIST, personal)
+    require_embedded_web((app / executable).read_bytes(), personal, web)
     return record, app
 
 
@@ -264,6 +269,8 @@ def credentials(required: bool) -> list[str]:
 
 
 def export_archive(archive: Path, output: Path, *, prepared: Path, upload: bool, confirmed: bool) -> dict:
+    if personal_signing():
+        raise ReleaseError("A personal app cannot be exported to App Store Connect")
     if sys.platform != "darwin":
         raise ReleaseError("Export and upload run on a Mac with Xcode")
     if upload and not confirmed:
@@ -302,6 +309,17 @@ def export_archive(archive: Path, output: Path, *, prepared: Path, upload: bool,
     record["uploaded"] = upload
     record["packages"] = {}
     for package in packages:
+        executable = read_plist(app / "Info.plist")["CFBundleExecutable"]
+        web = checked_web_build(WEB_DIST, False)
+        with zipfile.ZipFile(package) as ipa:
+            binary = f"Payload/{app.name}/{executable}"
+            if ipa.namelist().count(binary) != 1:
+                raise ReleaseError("Missing or duplicate iPhone app executable in the exported IPA")
+            for member in ipa.infolist():
+                if member.filename == binary:
+                    require_embedded_web(ipa.read(member), False, web)
+                else:
+                    require_standard(ipa.read(member))
         digest = hashlib.sha256()
         with package.open("rb") as stream:
             for chunk in iter(lambda: stream.read(1024 * 1024), b""):
@@ -356,5 +374,5 @@ if __name__ == "__main__":
         sys.exit("iOS release preparation failed: a required file is missing; check your input paths and generated project")
     except OSError:
         sys.exit("iOS release preparation failed: could not read or write a file; check permissions and free space")
-    except (ValueError, KeyError, RuntimeError):
+    except (ValueError, KeyError, RuntimeError, zipfile.BadZipFile):
         sys.exit("iOS release preparation failed: invalid release data or input path")

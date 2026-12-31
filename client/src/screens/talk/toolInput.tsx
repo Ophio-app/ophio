@@ -8,7 +8,7 @@ const SHELL = ["bash", "shell", "shell_command", "exec_command", "commandexecuti
 const EDIT = ["edit", "multiedit", "edit_file", "write", "write_file", "notebookedit", "filechange"];
 const toolName = (tool: string) => tool.replace(/^functions\./, "").toLowerCase();
 
-export { OPHIO_TOOLS, toolLabel } from "../../design/toolNames";
+export { toolLabel } from "../../design/toolNames";
 
 /** Whether a step ran a command or changed files, by the tool names the
  *  harnesses report; other tools only read or talk. */

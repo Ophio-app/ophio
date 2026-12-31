@@ -22,11 +22,14 @@ from sign_android import public_mode
 from release_common import (
     ROOT,
     ReleaseError,
+    WebBuild,
+    checked_web_build,
     digest,
     identity,
     manifest,
     personal_signing,
     readable_output,
+    require_android_web,
     require_licences,
     release_environment,
 )
@@ -73,16 +76,30 @@ def public_destination(*, staging: Path | None = None, play: bool = False) -> Pa
     return destination
 
 
-def publish_candidates(paths: list[tuple[Path, str]], licences: Path, verification: str, *, public: bool = False, play: bool = False) -> None:
-    # Personal packaging retains its existing output and manifest behavior.
+def publish_candidates(paths: list[tuple[Path, str]], licences: Path, verification: str, *,
+                       web: WebBuild, public: bool = False, play: bool = False) -> None:
+    personal = personal_signing()
+    if personal and public:
+        raise ReleaseError("A public build cannot use OPHIO_PERSONAL_SIGNING")
+
+    def stage(staged: Path) -> None:
+        # Check the actual bytes we publish, not a path that might have been
+        # replaced between building, checking and copying the APK or bundle.
+        for path, name in paths:
+            candidate = staged / name
+            shutil.copyfile(path, candidate)
+            require_android_web(candidate.read_bytes(), personal, web, bundle=name.endswith(".aab"), play=play)
+        for name in ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt", "sbom.cdx.json", "license-report.json"):
+            shutil.copyfile(licences / name, staged / name)
+        (staged / "verification.txt").write_text(verification, encoding="utf-8")
+
     if not public:
         destination = ROOT / "dist/android"
         destination.mkdir(parents=True, exist_ok=True)
-        for path, name in paths:
-            shutil.copyfile(path, destination / name)
-        for name in ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt", "sbom.cdx.json", "license-report.json"):
-            shutil.copyfile(licences / name, destination / name)
-        (destination / "verification.txt").write_text(verification, encoding="utf-8")
+        with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".android-stage-") as temporary:
+            stage(Path(temporary))
+            for file in Path(temporary).iterdir():
+                os.replace(file, destination / file.name)
         print(manifest(), end="")
         return
 
@@ -93,11 +110,7 @@ def publish_candidates(paths: list[tuple[Path, str]], licences: Path, verificati
     with tempfile.TemporaryDirectory(dir=destination.parent, prefix=".android-public-stage-") as temporary:
         staged = Path(temporary) / "candidate"
         staged.mkdir()
-        for path, name in paths:
-            shutil.copyfile(path, staged / name)
-        for name in ("LICENSE", "NOTICE", "THIRD-PARTY-NOTICES.txt", "sbom.cdx.json", "license-report.json"):
-            shutil.copyfile(licences / name, staged / name)
-        (staged / "verification.txt").write_text(verification, encoding="utf-8")
+        stage(staged)
         # A caller may have changed dist while the copies were in progress.
         public_destination(staging=Path(temporary), play=play)
         original = Path(temporary) / "original-empty-directory"
@@ -213,6 +226,7 @@ def check_play_bundle(path: Path, bundletool: Path, project: Path, environment: 
 
 def main(*, play: bool = False) -> None:
     public = public_mode()
+    personal = personal_signing()
     if play and not public:
         raise ReleaseError("Use OPHIO_PUBLIC_RELEASE=1 to package a Play bundle")
     if public:
@@ -322,6 +336,7 @@ def main(*, play: bool = False) -> None:
     overlay.write_text(
         json.dumps({"build": {"beforeBuildCommand": ""}}), encoding="utf-8"
     )
+    web = checked_web_build(client / "dist", personal)
     command([*tauri, "--config", str(overlay)], client, environment)
     aabs = sorted((android / "app/build/outputs/bundle/universalRelease").glob("*.aab"))
     if play:
@@ -332,7 +347,7 @@ def main(*, play: bool = False) -> None:
         publish_candidates(
             [(aabs[0], f"{slug}-{version}-play-unsigned.aab")], licences,
             "UNSIGNED ONLY. A Play upload signature is still required.\n" + merged,
-            public=True, play=True,
+            web=web, public=True, play=True,
         )
         return
     apks = sorted(
@@ -362,6 +377,7 @@ def main(*, play: bool = False) -> None:
         raise ReleaseError(
             "Unsigned APK check did not establish absence of a valid signature"
         )
+    require_android_web(unsigned.read_bytes(), personal, web)
     verify_assets(unsigned, licences, "assets/licenses/")
     verify_assets(aabs[0], licences, "base/assets/licenses/")
     require_unsigned_bundle(aabs[0])
@@ -371,7 +387,7 @@ def main(*, play: bool = False) -> None:
             [(unsigned, unsigned.name), (aabs[0], f"{slug}-{version}-arm64-unsigned.aab")],
             licences,
             "UNSIGNED ONLY. Owner-operated offline signing is still required.\n" + badging,
-            public=True,
+            web=web, public=True,
         )
         return
     # All key material is temporary and only authenticates this local test copy.
@@ -443,6 +459,7 @@ def main(*, play: bool = False) -> None:
          (aabs[0], f"{slug}-{version}-arm64-unsigned.aab")],
         licences,
         "Unsigned APK: signature absent (expected).\n" + certificates + "\n" + badging,
+        web=web,
     )
 
 

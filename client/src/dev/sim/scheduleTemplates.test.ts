@@ -180,8 +180,10 @@ it("runs a whole-computer schedule in Home and keeps its facts out of the task's
   const saved = await save();
   if (saved.result?.kind !== "schedule_saved") throw new Error("Expected the saved schedule id");
   const { schedule_id } = saved.result;
-  // It follows Home's Next up, and never resumes it.
-  expect(host.talk.queue(ids.pHome).paused).toBe(true);
+  // It follows Home's Next up, which runs until someone pauses it, and never resumes it.
+  expect(host.talk.queue(ids.pHome).paused).toBe(false);
+  await host.command({ command_id: `schedule-template-test-${++id}`, issued_at: Date.now(), expires_at: null,
+    expected_revision: host.talk.queue(ids.pHome).revision, body: { command: "queue_pause", project_id: ids.pHome } }, () => allGrants);
   expect((await send({ command: "schedule", action: { action: "run_now", schedule_id } })).error).toMatchObject({
     code: "conflict", message: expect.stringContaining("Next up in Home is paused") });
   expect(host.talk.queue(ids.pHome).paused).toBe(true);

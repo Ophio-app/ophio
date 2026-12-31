@@ -7,11 +7,13 @@ import { rememberPr, rememberUsual } from "../../app/launchMemory";
 import { UiStore, type Route } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
+import { seeConversation } from "../../dev/sim/showFull";
 import { HostSession } from "../../host/session";
 import type { NewWork, WorkNeeds } from "../../protocol/types";
 import { Toasts } from "../../design/Toast";
 import { RouteProvider } from "../../shell/Screen";
 import Review from "./Review";
+import { resetPath } from "./pathState";
 import Talk from "./Talk";
 
 const feature = "cross_project_work_cards_v1";
@@ -23,7 +25,7 @@ const host = () => window.__sim!.host;
 const tick = async (ms = 300) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
 let app: App;
 beforeEach(async () => {
-  localStorage.clear(); vi.useFakeTimers();
+  localStorage.clear(); resetPath(); vi.useFakeTimers();
   window.history.replaceState(null, "", "/?cards=1");
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
@@ -46,7 +48,7 @@ const open = async (chatId: string, runId: string, suggestions: NewWork[]) => {
   host().runs.find((r) => r.run_id === runId)!.outcome!.report!.new_work = suggestions;
   app.ui.selectProject(ids.pTide);
   app.ui.selectTask(ids.pTide, chatId);
-  view(); await tick(900);
+  view(); await tick(900); seeConversation();
 };
 const card = () => document.querySelector<HTMLElement>(".work-cards")!;
 const noteTask: NewWork = { mode: "work", title: "Update the field notes", brief: "Update the README in field-notes.", needs: needs(notesPath) };
@@ -66,7 +68,7 @@ it("one-tap starts on the named target with the chat's agent and the target's ow
   const query = vi.spyOn(app.session, "query");
   expect(app.session.state.get().queues[ids.pNotes]).toBeUndefined();
   await open(ids.tOneCard, ids.rOneCard, [noteTask]);
-  expect(within(card()).getByText(/^In field-notes · Change · changes the project folder · .*starts now$/)).toBeTruthy();
+  expect(within(card()).getByText(/^Changes files in field-notes\. /)).toBeTruthy();
   expect(within(card()).queryByText(/More than usual/)).toBeNull();
   const command = vi.spyOn(app.session, "command");
   fireEvent.click(within(card()).getByRole("button", { name: "Start" })); await tick(900);
@@ -81,7 +83,7 @@ it("one-tap starts on the named target with the chat's agent and the target's ow
 it("one-tap starts an issue with the target project's saved reviewer", async () => {
   configureNotes("drafts", true);
   await open(ids.tOneCard, ids.rOneCard, [noteFix]);
-  expect(within(card()).getByText(/own branch and pull request, reviewed/)).toBeTruthy();
+  expect(within(card()).getByText(/on its own branch and opens a pull request\. The project’s reviewer checks it\./)).toBeTruthy();
   const command = vi.spyOn(app.session, "command");
   fireEvent.click(within(card()).getByRole("button", { name: "Start" })); await tick(900);
   expect(creates(command.mock.calls)[0]).toMatchObject({ project_id: ids.pNotes, github: { type: "issue", number: 219, review_with: reviewer } });
@@ -94,7 +96,7 @@ it.each([undefined, 219])("starts a read-only plan in the destination (issue %s)
   const title = issue ? "Plan the issue fix" : "Plan the notes update";
   await open(ids.tOneCard, ids.rOneCard, [{ ...noteTask, title, mode: "plan", issue }]);
   // Where it runs is said first, before the tap.
-  expect(within(card()).getByText(new RegExp(`^In field-notes · ${issue ? "Plan a fix for issue #219" : "Plan"} · read-only, then you decide`))).toBeTruthy();
+  expect(within(card()).getByText(`${issue ? "Plans a fix for issue #219" : "Plans it"} in field-notes and changes nothing until you decide.`)).toBeTruthy();
   const command = vi.spyOn(app.session, "command");
   fireEvent.click(within(card()).getByRole("button", { name: "Start" })); await tick(900);
   const requests = creates(command.mock.calls);
@@ -137,7 +139,8 @@ it("an older host returns to the chat's project in Review, not one-tap, after a 
   fireEvent.click(add()); await tick(1500);
   expect(app.ui.route()).toEqual({ screen: "talk" });
   const before = Object.values(app.session.state.get().tasks).find((t) => t.origin?.chat === ids.tSet)!;
-  expect(before.state).toBe("accepted");
+  // Its own project was free and its Next up had never been paused, so it started.
+  expect(before.state).toBe("working");
   cleanup(); view(); await tick(900);
   fireEvent.click(within(card()).getByRole("button", { name: "Review next task" })); await tick();
   cleanup(); view(app.ui.route()); await tick(900);
@@ -187,7 +190,8 @@ it("opens Review for the target's merge warning, then queues the cross-project r
   expect(commands.map((b) => b.origin?.index)).toEqual([0, 1, 2]);
   expect(commands.slice(1)).toMatchObject([
     { project_id: ids.pTide, placement: { mode: "queue", authorization: "auto_start" } },
-    { project_id: ids.pGarden, placement: { mode: "queue", authorization: "ask_before_start" } },
+    // Its Next up is paused: it keeps its go-ahead there, for when that is resumed.
+    { project_id: ids.pGarden, placement: { mode: "queue", authorization: "auto_start" } },
   ]);
   expect(commands[2]?.github).toBeFalsy();
   expect(command.mock.calls.some(([b]) => b.command === "resume_task" || b.command === "send_message")).toBe(false);
@@ -226,9 +230,10 @@ it("waits for missing queues before offering Start all and keeps newer queue eve
   fireEvent.click(set.getByRole("button", { name: "Start all" })); await tick(1500);
   expect(creates(command.mock.calls)).toHaveLength(2);
   expect(creates(command.mock.calls).map((b) => b.placement)).toEqual([
-    { mode: "queue", position: null, authorization: "ask_before_start" },
-    { mode: "queue", position: null, authorization: "ask_before_start" },
+    { mode: "queue", position: null, authorization: "auto_start" },
+    { mode: "queue", position: null, authorization: "auto_start" },
   ]);
+  expect(app.session.state.get().queues[ids.pNotes]?.paused).toBe(true);
 });
 
 it("starts the rest of six path-routed tasks after the reviewed task that is already working", async () => {

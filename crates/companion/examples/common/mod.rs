@@ -243,6 +243,7 @@ pub async fn connect(
         client_nonce: URL_SAFE_NO_PAD.encode([3; 32]),
         client_version: "bench".into(),
         channel: ConnectionKind::Control,
+        deflate: false,
     })))
     .await
     .unwrap();

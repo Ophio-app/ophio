@@ -7,8 +7,7 @@ import { useCallback, useMemo, useRef, useSyncExternalStore } from "react";
 import type { HostProfile, LinkState } from "../host/link";
 import type { HostSession } from "../host/session";
 import { freshness, type Freshness } from "../shell/freshness";
-import { emptyHostState, openAttention, reviewAttention, type HostState } from "../state/projection";
-import type { AttentionItem } from "../protocol/types";
+import { emptyHostState, type HostState } from "../state/projection";
 import { Store, useStore } from "../state/store";
 import { useApp } from "./context";
 
@@ -33,16 +32,6 @@ export function useComputerEntries(): ComputerEntry[] {
       return { profile: p, session: current ? session : sessions.get(p.profileId), current };
     });
   }, [profiles, profile, session, sessions]);
-}
-
-/** What All lists of a computer under Needs you, or with `review` under To
- * look at: each item of a task in a project it knows. The tab bar counts
- * the same. */
-export function listedEverywhere(s: HostState, review = false): AttentionItem[] {
-  return (review ? reviewAttention(s) : openAttention(s)).filter((a) => {
-    const task = a.task_id ? s.tasks[a.task_id] : undefined;
-    return !!task && !!s.projects[task.project_id];
-  });
 }
 
 /** Out of reach, as the header counts it: one trying again after it went

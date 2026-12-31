@@ -108,20 +108,22 @@ export function useCommandControl<T>(opts: ControlOptions<T>): CommandControl<T>
     l.sending = true; l.accepted = false;
     void latest.current.send(w.value, w.note).then(() => {
       l.sending = false;
-      if (l.queued) {
-        const next = l.queued;
-        l.queued = null;
-        run(next);
+      const latestChoice = l.queued ?? w;
+      l.queued = null;
+      // A quick on/off/on can end at the choice just confirmed. A second
+      // identical write only spends another round trip and revision.
+      if (latestChoice !== w && !equal(latestChoice.value, w.value)) {
+        run(latestChoice);
         return;
       }
-      if (w.note.said) announce(w.note.said);
-      if (w.note.done) toast(w.note.done);
+      if (latestChoice.note.said) announce(latestChoice.note.said);
+      if (latestChoice.note.done) toast(latestChoice.note.done);
       tell(true);
-      if (l.wanted !== w) return;
+      if (l.wanted !== latestChoice) return;
       l.accepted = true;
-      if (equal(latest.current.value, w.value)) clear();
+      if (equal(latest.current.value, latestChoice.value)) clear();
       // The computer's own state can lag its answer; stop waiting on it.
-      else later(SETTLE_MS, () => { if (l.wanted === w) clear(); });
+      else later(SETTLE_MS, () => { if (l.wanted === latestChoice) clear(); });
     }, (e: unknown) => {
       l.sending = false;
       clear();

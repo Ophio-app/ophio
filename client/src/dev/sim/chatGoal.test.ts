@@ -41,13 +41,18 @@ it("advertises goals and completes a chat after checking its first reply", async
 
   await waitForCheck(id);
   expect(task(id).goal).toMatchObject({ state: "checking", checks: 1 });
+  expect(task(id).goal!.judged).toMatchObject({ round: 1, judges: [{ satisfied: false }, { satisfied: true }] });
   expect(repliesAndNotes(id)).toEqual([
     expect.objectContaining({ kind: "agent_message", partial: false }),
     { kind: "note", text: checkNote },
   ]);
 
-  await vi.advanceTimersByTimeAsync(5_000);
+  await vi.advanceTimersByTimeAsync(500);
+  expect(task(id).goal!.judged).toMatchObject({ round: 1 });
+  expect(task(id).goal!.judged!.judges).toHaveLength(3); // The last judge joined the same round.
+  await vi.advanceTimersByTimeAsync(4_500);
   expect(task(id).state).toBe("completed");
+  expect(task(id).goal!.judged).toMatchObject({ round: 2 });
   expect(task(id).goal).toMatchObject({ state: "done", checks: 1, note: expect.stringMatching(/\S/) });
   expect(repliesAndNotes(id).map(({ kind }) => kind)).toEqual(["agent_message", "note", "agent_message"]);
   expect(timeline(id).filter(({ kind }) => kind === "user_message")).toHaveLength(1);

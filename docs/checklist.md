@@ -4,8 +4,8 @@ Whatever an agent needs you to do yourself goes on the project's checklist,
 not into the chat: signing up or in somewhere, granting access, making a key,
 paying, approving, choosing, installing, or checking something only you can.
 A chat scrolls away and a file gets lost; the checklist stays with the project
-until it is done, and ticking off what an agent waits on starts that agent
-again at once.
+until it is done, and ticking off what an agent waits on tells that agent to
+start again.
 
 ## Where it is
 
@@ -75,8 +75,10 @@ will do once it is done, does everything else it can and ends its turn. The
 task shows "Waiting for you to finish “…” on the checklist", and the project
 is free for other work meanwhile.
 
-The moment you finish that item, the agent starts again with what you did and
-anything you answered, even with the rest of the checklist still open. When a
+When you finish that item, the agent starts again with what you did and
+anything you answered, even with the rest of the checklist still open. If the
+project's checks are running, or another task is using the project, it waits for
+them first. When a
 turn is already running, it gets the news as its next message. **Stop** on the
 task ends the wait: the checklist keeps its items, and ticking them off no
 longer starts that agent. With the item still open after 30 days, Øphio

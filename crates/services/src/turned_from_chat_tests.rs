@@ -31,6 +31,7 @@ async fn a_task_only_hears_a_valid_conversation_in_its_project() {
                     chat: chat_id,
                     run: RunId::new(),
                     index: 0,
+                    after: None,
                     auto: false,
                     reviewed: false,
                 });

@@ -1614,6 +1614,8 @@ async fn serve(paths: &Paths, factory: &dyn HubFactory) -> Result<()> {
         deps.owner = Some(application.owner.clone());
         deps.addresses = discovery.offer_addresses(&config)?.into();
         deps.push = open_push(paths);
+        #[cfg(ophio_personal_signing)]
+        deps.enable_trouble_log(&paths.data);
         let mut server = Server::bind(deps.clone(), &discovery.listen_addresses(&config)?).await?;
         let (listening, later) = (server.local_addresses()?, server.later());
         let local = crate::local::LocalServer::bind(&paths.socket(), started).await?;
@@ -2482,6 +2484,8 @@ async fn uninstall_data(
         "artifacts",
         "staging",
         "logs",
+        #[cfg(ophio_personal_signing)]
+        "trouble",
         "library",
         "desktop-consent",
         "voice-browser",
@@ -3621,6 +3625,8 @@ mod uninstall_tests {
             "artifacts/ab/synthetic",
             "staging/synthetic",
             "logs/service.synthetic",
+            #[cfg(ophio_personal_signing)]
+            "trouble/2026-01-01.jsonl",
             "voice/tiny.en/config.json",
             "channels/state",
             "library/trash/synthetic/content",

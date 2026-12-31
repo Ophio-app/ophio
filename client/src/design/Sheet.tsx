@@ -12,7 +12,6 @@ import { useBackLayer } from "./back";
 import { IconButton } from "./Button";
 import { UrgentSlot, type UrgentExcept } from "./urgent";
 import { SurfaceActive } from "./surface";
-import "./paneLayers.css";
 
 interface OpenSheet {
   id: string;

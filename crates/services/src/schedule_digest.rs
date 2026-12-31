@@ -979,6 +979,7 @@ mod tests {
         scheduled: Option<protocol::model::ScheduledRunSummary>,
     ) -> protocol::model::RunReport {
         protocol::model::RunReport {
+            question_options: Vec::new(),
             status: protocol::model::ReportStatus::Done,
             questions: Vec::new(),
             remaining: Vec::new(),

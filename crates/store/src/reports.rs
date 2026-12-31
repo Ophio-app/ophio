@@ -41,11 +41,10 @@ pub struct ReportDelivery {
 }
 impl crate::Store {
     /// Secure deletion clears the main database; truncating the WAL removes
-    /// earlier committed copies of withdrawn bundles too.
+    /// earlier committed copies of withdrawn bundles too. An error means the
+    /// log may still hold them.
     pub fn forget_report_bytes(&mut self) -> Result<()> {
-        self.connection
-            .execute_batch("PRAGMA wal_checkpoint(TRUNCATE)")?;
-        Ok(())
+        crate::flush::copy_all(&self.connection)
     }
 }
 impl Read<'_> {

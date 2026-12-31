@@ -3,6 +3,85 @@
 Each public release of Øphio is listed here, newest first. A release's version
 matches the `vX.Y.Z` tag on the commit it was built from.
 
+## 0.5.0 — Live, recorded feedback and a shorter view
+
+Talk to the agent in a chat or task and show it what's on your phone. Record
+a problem and send it. Let Summary show one thing at a time that needs you.
+[What's new](docs/whats-new.md) shows where to find these features.
+
+**Before updating from 0.4.0**, [back up the computer's data and
+settings](docs/upgrading.md#going-back-to-040) so you have a way back. The
+update doesn't make a backup, and 0.4.0 drops details it doesn't know. Work
+waiting in Next up, and schedules that 0.4.0 was skipping, [may start by
+themselves after updating](docs/upgrading.md#work-that-may-start-after-updating).
+Pause or remove any you don't want first. Update the computer first, then
+choose **Settings › Versions › Update now** on Android.
+[The upgrade guide](docs/upgrading.md#updating-to-050) explains what works
+while the versions differ.
+
+### New
+
+- **[Live](docs/live.md).** Talk to the agent already working in a chat or
+  task. A question can include recent pictures of your screen or from the
+  camera, and on Android a few seconds of the phone's sound. It works with
+  Claude Code, Codex and Antigravity when they are signed in with a
+  subscription or a Google account, not with an API key. It sends samples
+  with each question, not a continuous video.
+- **[Record feedback](docs/recorded-feedback.md) on Android.** Record a
+  private preview, picture, file or live view of the computer while you talk.
+  Review it, then send it to a chat or task. The agent gets timed pictures
+  and either your voice or a transcript, depending on the model. The computer
+  keeps the full video.
+- **[Summary](docs/run-results.md#summary-mode).** Chats and tasks open on
+  the conversation and what needs you, one thing at a time. Switch it off to
+  see the full history. Tap one of an agent's suggested answers instead of
+  typing it.
+- **[Start all in order](docs/suggested-work.md#a-set-of-tasks-in-order).**
+  Start up to eight separate suggested tasks with one tap. Each waits for the
+  one before it to succeed.
+- **[Continue](docs/run-results.md#summary-mode).** Pick up a task that was
+  cut off when the computer restarted. The agent checks what is already done
+  before carrying on.
+- **New projects.** Tap **New** beside the project search to make an empty
+  folder in the computer's Projects folder and start working in it.
+- **Pictures and downloads.** Swipe between pictures, save pictures and
+  videos to the phone, and save files from a private preview.
+
+### Improved and fixed
+
+- The app opens on what the phone already has and asks only for what
+  changed. The phone tries every address of a computer when connecting. Quick
+  reconnects no longer flash a warning, and an Android phone can say quietly
+  when it can't reach a computer to receive alerts.
+- A message to Claude Code in Chat reaches it while helpers it started still
+  work. It used to wait until every helper had finished.
+- **Start by itself** and your own answers last a week instead of a day.
+  Next up in a new project no longer starts paused.
+- When an agent fails to start or stops early, the task says why in plain
+  words. A reminder whose agent closed before doing anything is sent once
+  more a minute later.
+- Claude Code no longer asks about requests your own settings already allow.
+  With Claude Code signed in to Anthropic, helpers set to use another
+  company's model are no longer offered to it.
+- A read-only Antigravity chat can open the files you attached to it. Codex
+  models that take sound can listen to an attached recording, and Codex
+  models that take video can watch one.
+- Suggested tasks keep long instructions whole. A password or key an agent
+  wrote in an unusual form is now hidden there too.
+- On GitHub, a pull request says when checks can't run because of a billing
+  problem, and Øphio no longer sends an agent to fix that. A job that got no
+  machine can be run again once. Linked pull requests share one notice.
+- If the agent that checked a pull request's findings had read content from
+  outside the project, the pull request now waits for you instead of merging
+  by itself.
+- Updated the libraries that talk to Linux desktops, after security notices.
+
+### Availability
+
+The beta targets Android on 64-bit ARM and Linux on x86-64. Windows 11 on
+x86-64 and Apple silicon Macs remain experimental. There is no iPhone or
+app store download in this release. See [support and testing limits](SUPPORT.md).
+
 ## 0.4.0 — scheduled tasks, Chat results and help with the screen
 
 Ask for a weekly check once, or start several tasks in a chat and come back

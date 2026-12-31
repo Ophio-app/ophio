@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { openHow, showFull } from "../../dev/sim/showFull";
 import { act, cleanup, fireEvent, render, screen, within } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../../app/context";
@@ -15,6 +16,7 @@ import Review from "./Review";
 import { missionFrom } from "./intent";
 import { takeSendAsk } from "./sendOnOpen";
 import Receipt from "../work/Receipt";
+import { expectQueue } from "../work/useQueue";
 import Annotate from "../annotate/Annotate";
 import { QUEUE_MARKUP_FEATURE, QUEUE_MARKUP_UPDATE } from "../../app/queueMarkupFeature";
 
@@ -150,7 +152,7 @@ it("names no agent in the message placeholder where the text is large for the sc
     act(() => { window.dispatchEvent(new Event("resize")); });
   }
 });
-it("names how the arrow sends in the chip above it, and starts the next message from Steer now", async () => {
+it("names how a typed message sends above the box, and starts the next one from Steer now", async () => {
   HTMLDialogElement.prototype.showModal = function () { this.open = true; };
   HTMLDialogElement.prototype.close = function () { this.open = false; };
   const state = app.session.state.get();
@@ -161,10 +163,16 @@ it("names how the arrow sends in the chip above it, and starts the next message 
     fireEvent.click(screen.getAllByRole("button", { name: /^How to send:/ })[0]!);
     fireEvent.click(screen.getByRole("radio", { name: way }));
   };
+  const type = (value: string) => fireEvent.change(screen.getByRole("textbox"), { target: { value } });
+  expect(screen.queryByRole("button", { name: /^How to send:/ })).toBeNull();
+  type("Also");
   expect(screen.getByRole("button", { name: "How to send: Steer now" })).toBeTruthy();
   pick(/^Stop the turn and send/);
   expect(screen.getByRole("button", { name: /^How to send: Stop the turn and send/ })).toBeTruthy();
-  fireEvent.change(screen.getByRole("textbox"), { target: { value: "Also add the p95 line" } });
+  // Stopping the turn is said even with nothing typed: the arrow stops it.
+  type("");
+  expect(screen.getByRole("button", { name: /^How to send: Stop the turn and send/ })).toBeTruthy();
+  type("Also add the p95 line");
   expect(screen.getByRole("button", { name: "Stop and send" })).toBeTruthy();
   pick(/^After this turn/);
   expect(screen.getByRole("button", { name: "How to send: After this turn" })).toBeTruthy();
@@ -172,6 +180,7 @@ it("names how the arrow sends in the chip above it, and starts the next message 
   fireEvent.click(screen.getByRole("button", { name: "Send" }));
   await tick(700);
   expect(command).toHaveBeenCalledWith(expect.objectContaining({ command: "send_message", text: "Also add the p95 line", delivery: "next_turn" }), expect.anything());
+  type("And the p99 line");
   expect(screen.getByRole("button", { name: "How to send: Steer now" })).toBeTruthy();
 });
 it("reviews and edits the persisted queue prompt before explicitly starting", async () => {
@@ -302,7 +311,7 @@ it("receipt Continue replaces a previous new-task choice without adding scaffold
   const { task, project, harness } = endedTask();
   app.ui.saveDraft(task.project_id, task.task_id, { text: "Keep my words" });
   view(<Composer project={project} task={task} run={null} harness={harness} agent={null} />);
-  fireEvent.click(screen.getByRole("button", { name: "Continue this task" }));
+  openHow();
   fireEvent.click(screen.getByRole("radio", { name: /Start a new task/ }));
   expect(screen.queryByLabelText("What should it do next?")).toBeNull();
   const receipt = view(<Receipt route={{ screen: "receipt", taskId: task.task_id }} />);
@@ -393,6 +402,7 @@ it("retains a denial reason in the decision line and the selected run receipt", 
   cleanup();
   view(<Receipt route={{ screen: "receipt", taskId: approval.task_id, runId: approval.run_id }} />);
   await tick(600);
+  showFull();
   expect(screen.getByText("Approval decisions")).toBeTruthy();
   expect(screen.getByText("Reason: Please wait for the maintainer.")).toBeTruthy();
 });
@@ -410,7 +420,7 @@ it.each(["composer", "receipt"])("%s opens Review in Work with the plan; only St
   if (source === "composer") {
     view(<Composer project={project} task={task} run={app.session.state.get().runs[task.current_run!]!} harness={harness} agent={null} />);
     await tick(500);
-    fireEvent.click(screen.getByRole("button", { name: "Continue this task" }));
+    openHow();
   } else {
     view(<Receipt route={{ screen: "receipt", taskId: task.task_id }} />);
     await tick(500);
@@ -531,12 +541,30 @@ it.each(["ask_before_start", "auto_start"] as const)("queued first message waits
     if (event.type === "timeline_appended" && event.task_id === task.task_id) host.journal.splice(i, 1);
   }
   host.emit({ type: "timeline_appended", task_id: task.task_id, item: { seq: host.seq + 1, at: Date.now(), run_id: null, item: { kind: "user_message", text: "Review tomorrow", bundle: null, delivery: "host_accepted" } } });
-  host.emit({ type: "queue_changed", queue: { ...host.queue, project_id: task.project_id, paused: true, items: [{ ...host.queue.items[0]!, task_id: task.task_id, authorization, authorization_expires_at: Date.now() + 60000, state: { state: "waiting" } }] } });
+  const item = { ...host.queue.items[0]!, position: 0, task_id: task.task_id, authorization, authorization_expires_at: Date.now() + 60000, state: { state: "waiting" as const } };
+  const other = { ...host.queue.items[1]!, position: 1, state: { state: "waiting" as const } };
+  const queue = { ...host.queue, project_id: task.project_id, paused: true, items: [item, other] };
+  host.emit({ type: "queue_changed", queue });
   const mounted = view(<Transcript task={task} agent="Codex" />);
   await tick(500);
   expect(screen.getByText("Waiting in Next up")).toBeTruthy();
-  expect(screen.getByText(authorization === "ask_before_start" ? /Will ask before starting/ : /Can start without asking again/)).toBeTruthy();
+  const permission = authorization === "ask_before_start" ? /Asks you first/ : /Starts by itself/;
+  expect(screen.getByText(permission)).toBeTruthy();
   expect(screen.queryByText(/Handed to/)).toBeNull();
+  // Next up can change order in another pane. Even a successful command
+  // receipt isn't proof that automatic start permission has been withdrawn.
+  act(() => {
+    const move = expectQueue(app.session.state, task.project_id, { command: "queue_move", item_id: item.item_id, position: 1 }, queue.revision);
+    move.settled(true);
+  });
+  expect(app.session.state.get().queues[task.project_id]?.items[1]?.item_id).toBe(item.item_id);
+  expect(screen.getByText(permission)).toBeTruthy();
+  host.emit({ type: "queue_changed", queue: { ...queue, revision: queue.revision + 1, items: [
+    { ...other, position: 0 }, { ...item, position: 1, authorization: "ask_before_start", authorization_expires_at: undefined },
+  ] } });
+  await tick();
+  expect(screen.getByText(/Asks you first/)).toBeTruthy();
+  expect(screen.queryByText(/Starts by itself/)).toBeNull();
   mounted.rerender(<AppProvider app={app}><Transcript task={{ ...task, state: "dispatching", current_run: "started" }} agent="Codex" /></AppProvider>);
   expect(screen.queryByText("Waiting in Next up")).toBeNull();
   expect(screen.getByText(/Handed to/)).toBeTruthy();

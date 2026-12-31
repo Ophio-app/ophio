@@ -86,6 +86,43 @@ export const cutOffIds = {
 };
 
 /**
+ * A task cut off when the computer restarted mid-turn. The computer has
+ * checked that nothing it started is still running, so it holds no files and
+ * waits for the person to continue it.
+ */
+export function cutOffTask(host: SimHost, over: { mode?: Task["mode"]; run?: Partial<Run>; projectId?: string } = {}) {
+  const now = Date.now(), began = now - 3 * 86_400_000, cut = began + 14 * 60_000;
+  const device = { kind: "device" as const, device_id: ids.device }, mode = over.mode ?? "work", project = over.projectId ?? ids.pTide;
+  const run: Run = {
+    run_id: cutOffIds.run, task_id: cutOffIds.task, harness: "claude_code", requested_model: "claude-opus-5-5", actual_model: "claude-opus-5-5",
+    requested_effort: "high", actual_effort: "high", account_label: "Personal", native_session: "c7a2e90b", state: "reconciliation_required", mode,
+    admitted_at: began, dispatched_at: began + 300, acknowledged_at: began + 1_200, ended_at: cut,
+    children: [{ child_id: "looked", native_ref: null, label: "Find the callers", state: "completed", started_at: began + 9_000, ended_at: began + 70_000, provenance: "native" }],
+    outcome: { summary: "", changed_files: [], checks: [], still_active: [], unknowns: ["Some native tools have no recorded result."], usage: null },
+    holds_writer: false, nothing_running: true, ...over.run,
+  };
+  const task: Task = {
+    task_id: cutOffIds.task, project_id: project, kind: "coding", mode, title: "Move the rollup job to its own table",
+    state: "reconciliation_required", revision: 3, harness: "claude_code", model: "claude-opus-5-5", effort: "high", created_by: device,
+    created_at: began, updated_at: cut, current_run: run.run_id, target_id: null, mission: null, attention_count: 1, status_line: null,
+  };
+  const item: AttentionItem = {
+    attention_id: cutOffIds.attention, kind: "reconciliation_required", title: "The computer restarted and cut this off",
+    body: "Its work so far is saved. Tap Continue and the same agent checks what’s done, then carries on.", task_id: task.task_id,
+    run_id: run.run_id, approval_id: null, created_at: now - 20 * 60_000, resolved_at: null, priority: 8,
+  };
+  host.tasks = [...host.tasks.filter(t => t.task_id !== task.task_id), task];
+  host.runs = [...host.runs.filter(r => r.run_id !== run.run_id), run];
+  host.attention = [...host.attention.filter(a => a.attention_id !== item.attention_id), item];
+  host.emit({ type: "run_upserted", run }); host.emit({ type: "task_upserted", task }); host.emit({ type: "attention_upserted", item });
+  append(host, task.task_id, run.run_id, began, { kind: "user_message", text: "Move the rollup job to its own table, and keep the old one readable until the dashboard has moved over.", bundle: null, delivery: "native_delivered" });
+  append(host, task.task_id, run.run_id, began + 1_200, { kind: "run_started", run_id: run.run_id });
+  append(host, task.task_id, run.run_id, began + 40_000, { kind: "agent_message", text: "The new table is in place and the job writes to it. The dashboard query is next.", partial: false });
+  append(host, task.task_id, run.run_id, cut, { kind: "run_ended", run_id: run.run_id, state: "reconciliation_required" });
+  return task.task_id;
+}
+
+/**
  * A chat whose reply was cut off when the computer restarted mid-turn.
  * `confirmed`: the computer has checked that nothing the turn started is
  * still running, so the person's next message carries on from it.

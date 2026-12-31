@@ -2,6 +2,7 @@
 //
 // A suggestion card's Start: one tap flips it at once and starts exactly one
 // task, however fast a second tap follows.
+import { Profiler } from "react";
 import { act, cleanup, render, screen } from "@testing-library/react";
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { AppProvider, type App } from "../../app/context";
@@ -9,13 +10,16 @@ import { rememberUsual } from "../../app/launchMemory";
 import { UiStore } from "../../app/ui";
 import { createSimPlatform } from "../../dev/sim/platform";
 import { ids } from "../../dev/sim/scenario";
+import { seeConversation } from "../../dev/sim/showFull";
 import { HostSession } from "../../host/session";
 import { RouteProvider } from "../../shell/Screen";
 import Talk from "./Talk";
+import { resetPath } from "./pathState";
+import { WorkCard } from "./WorkCard";
 
 let app: App;
 beforeEach(async () => {
-  localStorage.clear(); vi.useFakeTimers();
+  localStorage.clear(); resetPath(); vi.useFakeTimers();
   window.history.replaceState(null, "", "/?cards=1");
   vi.stubGlobal("ResizeObserver", class { observe() {} disconnect() {} });
   vi.spyOn(HTMLCanvasElement.prototype, "getContext").mockReturnValue(null);
@@ -34,16 +38,37 @@ afterEach(() => {
 });
 const tick = async (ms = 300) => { await act(async () => { await vi.advanceTimersByTimeAsync(ms); }); };
 
+it("does not redraw a previous suggestion for each letter typed into Chat", async () => {
+  const state = app.session.state.get();
+  const rendered = vi.fn();
+  render(<AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: 0, active: true, route: { screen: "talk" } }}>
+    <Profiler id="suggestion" onRender={rendered}>
+      <WorkCard chat={state.tasks[ids.tOneCard]!} project={state.projects[ids.pTide]!} run={state.runs[ids.rOneCard]!} />
+    </Profiler>
+  </RouteProvider></AppProvider>);
+  await tick(600);
+  expect(screen.getByRole("button", { name: "Start" })).toBeTruthy();
+  expect(rendered).toHaveBeenCalled();
+  rendered.mockClear();
+  let text = "";
+  for (const letter of "Tell me more about this") {
+    text += letter;
+    act(() => app.ui.saveDraft(ids.pTide, ids.tOneCard, { text }));
+  }
+  expect(rendered).not.toHaveBeenCalled();
+});
+
 it("starts one task for two fast taps on Start, and says Starting at once", async () => {
   app.ui.selectProject(ids.pTide);
   app.ui.selectTask(ids.pTide, ids.tOneCard);
   render(<AppProvider app={app}><RouteProvider value={{ tab: "talk", depth: 0, active: true, route: { screen: "talk" } }}><Talk route={{ screen: "talk" }} /></RouteProvider></AppProvider>);
   await tick(600);
+  seeConversation(); await tick(600);
   const command = vi.spyOn(app.session, "command");
   const start = screen.getByRole<HTMLButtonElement>("button", { name: "Start" });
   // Both taps reach the same rendered handler before React re-renders the card.
   act(() => { start.click(); start.click(); });
-  expect(screen.getByText("Starting")).toBeTruthy();
+  expect(screen.getByText("Starting").closest("[data-status='starting']")).toBeTruthy();
   await tick(3000);
   const starts = command.mock.calls.map((c) => c[0]).filter((b) => b.command === "create_task");
   expect(starts).toHaveLength(1);

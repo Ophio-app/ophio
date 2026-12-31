@@ -285,16 +285,20 @@ impl CompanionHub {
         // Adding work keeps what was already let start by itself, and one to
         // start by itself resumes a paused Next up: queued work starts as
         // soon as it's ready. A review's verifier is Ophio carrying on by
-        // itself, so it waits for a paused Next up like the rest.
+        // itself, so it waits for a paused Next up like the rest. So does a
+        // new task from a chat's card: one Start is for that task alone,
+        // not for everything else held there. It keeps its go-ahead, so
+        // resuming Next up starts it without asking again.
         crate::runs::bump_queue_revision(tx, &mut q)?;
         let verifier =
             (task.review.as_ref()).is_some_and(|r| r.role == protocol::review::ReviewRole::Verify);
+        let from_card = task.origin.is_some() && task.current_run.is_none();
         let item_id = QueueItemId::new();
         let expires_at = (authorization == QueueAuthorization::AutoStart).then_some(
             protocol::time::Timestamp(now.0 + crate::runs::QUEUE_PERMIT_MS),
         );
         if authorization == QueueAuthorization::AutoStart {
-            if !verifier {
+            if !verifier && !from_card {
                 q.paused = false;
                 q.pause_reason = None;
             }
@@ -356,10 +360,15 @@ impl CompanionHub {
         }
         let mut task: Task = tx.read().require("task", task_id)?;
         domain::revision(expected, task.revision)?;
-        if !matches!(
-            task.state,
-            TaskState::Interrupted | TaskState::Completed | TaskState::Failed
-        ) {
+        // Continuing what a restart cut off is the person's to do.
+        let cut_off =
+            !task.conversation && from_person && crate::cut_off::carryable(&tx.read(), &task)?;
+        if !cut_off
+            && !matches!(
+                task.state,
+                TaskState::Interrupted | TaskState::Completed | TaskState::Failed
+            )
+        {
             return Err(error(
                 ErrorCode::Conflict,
                 "Only a task that has stopped waits in Next up for its next message. Send it to the task instead.",
@@ -386,8 +395,21 @@ impl CompanionHub {
             .into());
         }
         let now = self.inner.clock.now();
+        // It was at work before anything still waiting, so it goes first.
+        let mut position = None;
+        let was = task.current_run.filter(|_| cut_off);
+        if cut_off {
+            let note = crate::cut_off::context(&tx.read(), &task, None)?;
+            tx.put(crate::cut_off::WAITING, task_id, &note)?;
+            self.carry_on_cut_off(tx, &mut task, caller.principal, now)?;
+            let queue: QueueView = tx.read().require("queue", task.project_id)?;
+            position = (queue.items.iter())
+                .position(|item| item.is_pending())
+                .map(|at| at as u32);
+        }
         task.revision += 1;
         task.updated_at = now;
+        task.attention_count = crate::runs::blocking_attention_count(&tx.read(), task_id)?;
         tx.put("task", task_id, &task)?;
         tx.emit(Event::TaskUpserted { task: task.clone() })?;
         tx.put(CONTINUATION, task_id, &text.to_owned())?;
@@ -396,17 +418,20 @@ impl CompanionHub {
             tx.put(CONTINUATION_BUNDLE, task_id, reviewed)?;
             crate::results::link_bundle(tx, task_id, None, reviewed)?;
         }
-        self.enqueue(
+        let item = self.enqueue(
             tx,
             caller,
             &task,
-            None,
+            position,
             authorization,
             QueuedRequest {
                 prompt: text.to_owned(),
                 bundle: bundle.clone(),
             },
         )?;
+        if let Some(run) = was {
+            self.followers_wait_for(tx, run, crate::cut_off::Next::Item(item), now)?;
+        }
         let seq = tx.emit(Event::TimelineAppended {
             task_id,
             item: TimelineItem {

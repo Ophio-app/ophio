@@ -78,10 +78,13 @@ pub(crate) struct StreamState {
     plan_reply: bool,
     message_keys: HashMap<String, String>,
     tools: HashMap<String, String>,
+    /// What each of those calls is doing, in words.
+    said: HashMap<String, String>,
     /// Helpers started by a Task/Agent call still waiting for its result.
     helpers: HashMap<String, String>,
     unknown: std::collections::HashSet<String>,
     limited: Option<String>,
+    paid_extras: Option<bool>,
     /// The sign-in was refused, and said so once.
     signed_out: bool,
     results: crate::results::Results,
@@ -293,13 +296,17 @@ impl StreamState {
                             });
                         }
                         self.tools.insert(key.clone(), tool.clone());
+                        let words = ports::step_words::step_words(&tool, &block["input"]);
+                        if let Some(words) = &words {
+                            self.said.insert(key.clone(), words.clone());
+                        }
                         out.push(HarnessEvent::Activity {
                             key: key.clone(),
                             tool: tool.clone(),
                             summary: if self.plan_reply && tool == "ExitPlanMode" {
                                 "Plan proposed".into()
                             } else {
-                                tool.clone()
+                                words.unwrap_or_else(|| tool.clone())
                             },
                             status: if self.plan_reply && tool == "ExitPlanMode" {
                                 ActivityStatus::Succeeded
@@ -342,6 +349,7 @@ impl StreamState {
                     for block in content.iter().filter(|b| b["type"] == "tool_result") {
                         let key = string(block, "tool_use_id");
                         let tool = self.tools.remove(&key).unwrap_or_else(|| "Tool".into());
+                        let words = self.said.remove(&key);
                         if self.plan_reply && tool == "ExitPlanMode" {
                             // The proposal already contains its readable plan. Refusing
                             // this callback does not turn that proposal into a failed step.
@@ -350,7 +358,8 @@ impl StreamState {
                         let failed = block["is_error"] == true;
                         let evidence = failed.then(|| {
                             let text = crate::results::raw_text_of(&block["content"]);
-                            let not_executed = crate::results::pre_tool_hook_stopped(&text, failed);
+                            let not_executed = crate::results::pre_tool_hook_stopped(&text, failed)
+                                || crate::results::permission_tool_missing(&text, failed);
                             ActivityEvidence {
                                 command: None,
                                 output: (!not_executed && !text.is_empty()).then_some(text),
@@ -360,7 +369,7 @@ impl StreamState {
                         out.push(HarnessEvent::Activity {
                             key: key.clone(),
                             tool: tool.clone(),
-                            summary: format!("{tool} finished"),
+                            summary: words.unwrap_or_else(|| format!("{tool} finished")),
                             status: if failed {
                                 ActivityStatus::Failed
                             } else {
@@ -442,9 +451,9 @@ impl StreamState {
                     .or_else(|| self.tools.get(&key).cloned())
                     .unwrap_or_else(|| "Tool".into());
                 out.push(HarnessEvent::Activity {
+                    summary: self.said.get(&key).unwrap_or(&tool).clone(),
                     key,
-                    tool: tool.clone(),
-                    summary: tool,
+                    tool,
                     status: ActivityStatus::Running,
                     detail: None,
                     evidence: None,
@@ -469,6 +478,14 @@ impl StreamState {
                     Some(
                         "hook_started" | "status" | "compact_boundary" | "background_tasks_changed"
                     )
+                ) => {}
+            // A redraw of Claude Code's own UI and a retry in progress (also
+            // during auto-compaction) are not failures. A terminal error still
+            // arrives as an API error message or an unsuccessful result.
+            "system"
+                if matches!(
+                    value["subtype"].as_str(),
+                    Some("ui_invalidate" | "api_retry")
                 ) => {}
             // An estimate of how much the agent has thought so far in this
             // turn. Nothing in the app shows thinking progress; the turn's
@@ -522,6 +539,22 @@ impl StreamState {
     /// that paid overage does not cover also marks the account limited, with
     /// the reset time Claude Code gives in epoch seconds.
     fn rate_limit(&mut self, info: &Value, out: &mut Vec<HarnessEvent>) {
+        // A normal plan status can coincide with enabled paid fallback. An
+        // absent field (or simply not *using* it yet) never clears a warning.
+        let extras = match (
+            info["isUsingOverage"].as_bool(),
+            info["overageStatus"].as_str(),
+        ) {
+            (Some(true), _) | (_, Some("allowed" | "allowed_warning")) => Some(true),
+            (_, Some("rejected" | "disabled")) => Some(false),
+            _ => None,
+        };
+        if let Some(enabled) = extras
+            && self.paid_extras != extras
+        {
+            self.paid_extras = extras;
+            out.push(HarnessEvent::PaidExtras { enabled });
+        }
         let status = info["status"].as_str().unwrap_or("allowed");
         let window = match info["rateLimitType"].as_str() {
             Some("five_hour") => "five-hour".to_owned(),
@@ -545,12 +578,7 @@ impl StreamState {
             _ => format!("Claude Code reports the {window} usage limit is reached"),
         };
         out.push(HarnessEvent::UsageNotice { text });
-        let overage = info["isUsingOverage"] == true
-            || matches!(
-                info["overageStatus"].as_str(),
-                Some("allowed" | "allowed_warning")
-            );
-        if status == "rejected" && !overage {
+        if status == "rejected" && extras != Some(true) {
             out.push(HarnessEvent::UsageLimited {
                 resets_at: info["resetsAt"]
                     .as_i64()
@@ -573,6 +601,7 @@ impl StreamState {
             .into_iter()
             .map(|(native_ref, label)| {
                 self.tools.remove(&native_ref);
+                self.said.remove(&native_ref);
                 HarnessEvent::Child {
                     lifetime: Some(protocol::model::ChildLifetime::InProcess),
                     native_ref,
@@ -635,6 +664,42 @@ mod quiet_lines {
     }
 
     #[test]
+    fn retrying_a_checkpoint_neither_replies_nor_finishes_the_turn() {
+        let mut state = StreamState::new(TaskMode::Work);
+        for frame in [
+            json!({"type":"system","subtype":"ui_invalidate","event":"ui.render"}),
+            json!({"type":"system","subtype":"status","status":"compacting"}),
+            json!({"type":"system","subtype":"api_retry","attempt":1,"error":"unknown"}),
+            json!({"type":"system","subtype":"compact_boundary"}),
+            json!({"type":"user","isSynthetic":true,"message":{"role":"user","content":[{"type":"text","text":"private checkpoint"}]}}),
+        ] {
+            for event in state.parse(&frame) {
+                assert!(
+                    matches!(event, HarnessEvent::Results { outcome } if outcome.summary.is_none())
+                );
+            }
+        }
+        let reply = state.parse(
+            &json!({"type":"assistant","message":{"content":[{"type":"text","text":"All done"}]}}),
+        );
+        assert!(
+            matches!(&reply[..], [HarnessEvent::AgentMessage { text, .. }, HarnessEvent::Results { outcome }] if text == "All done" && outcome.summary.as_deref() == Some("All done"))
+        );
+        let mut failed = StreamState::new(TaskMode::Ask);
+        assert!(
+            failed
+                .parse(&json!({"type":"system","subtype":"api_retry","attempt":1}))
+                .is_empty()
+        );
+        let result = json!({"type":"result","is_error":true,"result":"Request failed"});
+        assert!(!notes(&mut failed, result.clone()).is_empty());
+        assert!(matches!(
+            result_exit(&result, false),
+            ports::RunExit::Failed { .. }
+        ));
+    }
+
+    #[test]
     fn hooks_status_and_allowed_limits_stay_out_of_the_transcript() {
         let mut state = StreamState::new(TaskMode::Work);
         for line in [
@@ -661,6 +726,23 @@ mod quiet_lines {
             ),
             ["Claude Code hook Stop did not succeed"]
         );
+    }
+
+    #[test]
+    fn live_detects_paid_extras_on_a_normal_limit_and_absence_does_not_clear_them() {
+        let mut stream = StreamState::new(TaskMode::Work);
+        let mut report =
+            |info| stream.parse(&json!({"type":"rate_limit_event", "rate_limit_info":info}));
+        assert!(matches!(
+            report(json!({"status":"allowed", "overageStatus":"allowed"})).as_slice(),
+            [HarnessEvent::PaidExtras { enabled: true }]
+        ));
+        assert!(report(json!({"status":"allowed", "isUsingOverage":false})).is_empty());
+        assert!(report(json!({"status":"allowed", "isUsingOverage":true})).is_empty());
+        assert!(matches!(
+            report(json!({"status":"allowed", "overageStatus":"disabled"})).as_slice(),
+            [HarnessEvent::PaidExtras { enabled: false }]
+        ));
     }
 
     #[test]
@@ -791,6 +873,14 @@ mod quiet_lines {
             events.as_slice(),
             [HarnessEvent::Activity { evidence: Some(evidence), .. }, HarnessEvent::Results { .. }]
                 if evidence.not_executed && evidence.output.is_none()
+        ));
+        // Claude Code couldn't ask whether it may: Ophio's tools never connected.
+        let events = stream.parse(&json!({"type":"user","message":{"content":[
+            {"type":"tool_result","tool_use_id":"nobody-to-ask","is_error":true,"content":"<tool_use_error>Error calling tool (Bash): Error: MCP tool mcp__computer__permission_prompt (passed via --permission-prompt-tool) not found. Available MCP tools: none</tool_use_error>"}
+        ]}}));
+        assert!(matches!(
+            events.as_slice(),
+            [HarnessEvent::Activity { evidence: Some(evidence), .. }, ..] if evidence.not_executed
         ));
         let events = stream.parse(
             &json!({"type":"result","subtype":"success","permission_denials":[
@@ -955,7 +1045,7 @@ mod quiet_lines {
                 {"type":"tool_use","id":"helper","name":"Task","input":{}},
                 {"type":"tool_use","id":"shell","name":"Bash","input":{}}]}}))
             ),
-            ["Task", "Helper task", "Bash"]
+            ["Start a helper", "Helper task", "Run a command"]
         );
         assert_eq!(
             summaries(
@@ -963,11 +1053,17 @@ mod quiet_lines {
                     &json!({"type":"tool_progress","tool_use_id":"shell","tool_name":"Bash"})
                 )
             ),
-            ["Bash"]
+            ["Run a command"]
         );
         assert_eq!(
             summaries(state.parse(&json!({"type":"tool_progress","tool_use_id":"shell"}))),
-            ["Bash"]
+            ["Run a command"]
+        );
+        assert_eq!(
+            summaries(state.parse(&json!({"type":"user","message":{"content":[
+                {"type":"tool_result","tool_use_id":"shell","content":"ok"}]}}))),
+            ["Run a command"],
+            "a finished step keeps the words it started with"
         );
         assert_eq!(
             summaries(state.parse(&json!({"type":"tool_progress","tool_use_id":"unseen"}))),

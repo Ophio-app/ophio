@@ -11,6 +11,8 @@ import { createContext, type ComponentType } from "react";
 export interface UrgentExcept {
   targetId?: string;
   taskId?: string;
+  /** The sheet lists every running task but this one, each with its own Stop. */
+  listsAllBut?: string;
 }
 
 export const UrgentSlot = createContext<ComponentType<{ dismiss?: () => void; except?: UrgentExcept }> | null>(null);

@@ -6,6 +6,45 @@ to the software and setup named in that section. It does not establish
 support for every distribution, graphics card or subsequent release.
 **Unrun** means the check did not produce a result.
 
+## 0.5.0 checks
+
+We tested the final 0.5.0 Linux download, including the signed Android app,
+in clean Ubuntu 24.04 GNOME virtual machines. In one, an ordinary user
+installed the published 0.4.0 release, updated to 0.5.0, rolled back to
+0.4.0 and updated again. In another, the user installed 0.5.0 directly.
+We then reinstalled 0.5.0 in both without removing user data.
+
+After each change, the service ran the expected version and the installed
+programs and bundled phone app matched the corresponding download. The
+computer identity, registered project, settings and a test file survived.
+The database passed integrity checks.
+
+We also installed the signed 0.5.0 app on a clean Android 15 emulator,
+paired it with a fresh 0.5.0 Ubuntu installation and opened the sample
+project. Both sides showed the same pairing code. The app showed a live
+connection and the expected versions.
+
+In a separate Android 15 emulator, we paired the published 0.4.0 app with
+0.4.0 on Ubuntu, updated the computer and chose **Settings → Versions →
+Update now** in the app. After we allowed installs from Øphio, Android
+installed the exact signed 0.5.0 app from the computer. Android reported
+Øphio as the installer and kept the original installation time.
+
+The updated app reconnected to the same project without pairing again.
+We left the app on 0.5.0 and rolled the computer back to 0.4.0, then
+updated the computer to 0.5.0 again. After each change, we reopened the
+app and verified the live connection, original pairing and project.
+
+These checks cover installing, updating and connecting. The sample project
+had no chats or tasks, so they do **not** show that 0.4.0 can read
+everything 0.5.0 saves, or what waiting work does after an update. We did
+not use a physical phone or a real agent account, and did not try Live,
+recorded feedback or Summary with these files.
+
+In a separate test with made-up data, the 0.4.0 and 0.5.0 storage code could
+each open and read what the other had saved. That was not a test of the
+complete programs. [Back up before updating](../upgrading.md#updating-to-050).
+
 ## 0.4.0 checks
 
 We tested the final 0.4.0 Linux download, including the signed Android app,

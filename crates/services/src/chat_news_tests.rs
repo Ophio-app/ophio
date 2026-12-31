@@ -28,6 +28,7 @@ pub(super) fn outcome(summary: Option<&str>, new_work: Vec<NewWork>) -> RunOutco
         unknowns: vec![],
         usage: None,
         report: (!new_work.is_empty()).then(|| RunReport {
+            question_options: Vec::new(),
             scheduled: None,
             status: ReportStatus::Done,
             questions: vec![],
@@ -92,6 +93,7 @@ pub(super) fn card_start(
             chat,
             run,
             index,
+            after: None,
             auto: false,
             reviewed: false,
         }),
@@ -435,61 +437,13 @@ async fn a_task_turned_from_a_chat_tells_the_chat_and_alerts_as_any_task() {
 }
 
 /// A card's Start is a go-ahead for its task alone: it never resumes a
-/// Next up the person paused, whatever the phone sends.
+/// Next up the person paused, whatever the phone sends. It keeps that
+/// go-ahead, so resuming is all that is left to do.
 #[tokio::test]
-async fn a_card_start_never_resumes_a_paused_next_up() {
-    let f = Fixture::new().await;
-    let w = plan("Waits");
-    let (project, chat, turn) = chat_with(&f, vec![w.clone()]).await;
-    f.hub
-        .write(|tx| {
-            let mut q: QueueView = tx.read().require("queue", project)?;
-            q.paused = true;
-            tx.put("queue", project, &q)
-        })
-        .unwrap();
-    let placed = |authorization| {
-        let mut c = card_start(project, chat, turn, 0, &w);
-        if let Command::CreateTask { placement, .. } = &mut c {
-            *placement = TaskPlacement::Queue {
-                position: None,
-                authorization,
-            };
-        }
-        CommandEnvelope::new(c)
-    };
-    let owner = Caller::local_owner();
-    let refused = f
-        .hub
-        .submit(&owner, placed(QueueAuthorization::AutoStart))
-        .await;
-    let error = refused.error.expect("a paused Next up stays paused");
-    assert_eq!(error.code, ErrorCode::Conflict);
-    assert_eq!(error.message, crate::work_card_binding::PAUSED);
-    let paused = |f: &Fixture| {
-        f.hub
-            .read(|r| r.require::<QueueView>("queue", project))
-            .unwrap()
-            .paused
-    };
-    assert!(paused(&f));
-    let waits = f
-        .hub
-        .submit(&owner, placed(QueueAuthorization::AskBeforeStart))
-        .await;
-    assert_eq!(waits.error, None, "{waits:?}");
-    assert!(paused(&f));
-    f.close().await;
-}
-
-/// A phone may finish storing or sending its request after someone pauses
-/// Next up. Both card and reviewed origins are checked at admission, before
-/// any task, origin binding or automatic-start permit is committed.
-#[tokio::test]
-async fn a_delayed_card_or_review_request_cannot_resume_newly_paused_next_up() {
+async fn a_card_start_waits_in_a_paused_next_up_and_starts_once_it_resumes() {
     for reviewed in [false, true] {
         let f = Fixture::new().await;
-        let w = plan("Delayed request");
+        let w = plan("Waits");
         let (project, chat, turn) = chat_with(&f, vec![w.clone()]).await;
         let owner = Caller::local_owner();
         let queue = || {
@@ -497,11 +451,7 @@ async fn a_delayed_card_or_review_request_cannot_resume_newly_paused_next_up() {
                 .read(|r| r.require::<QueueView>("queue", project))
                 .unwrap()
         };
-        let mut resume = CommandEnvelope::new(Command::QueueResume {
-            project_id: project,
-        });
-        resume.expected_revision = Some(queue().revision);
-        assert_eq!(f.hub.submit(&owner, resume).await.error, None);
+        // Sent while Next up ran, and paused before it arrived.
         assert!(!queue().paused);
         let mut body = card_start(project, chat, turn, 0, &w);
         if let Command::CreateTask {
@@ -514,69 +464,184 @@ async fn a_delayed_card_or_review_request_cannot_resume_newly_paused_next_up() {
                 authorization: QueueAuthorization::AutoStart,
             };
         }
-        let pending = CommandEnvelope::new(body.clone());
-        let mut pause = CommandEnvelope::new(Command::QueuePause {
-            project_id: project,
-        });
-        pause.expected_revision = Some(queue().revision);
-        assert_eq!(f.hub.submit(&owner, pause).await.error, None);
-        let paused = queue();
-        let tasks = f.hub.read(|r| r.list::<Task>("task")).unwrap().len();
-        let permits = f
-            .hub
-            .read(|r| r.entries::<serde_json::Value>("queue_permit"))
-            .unwrap();
+        let start = CommandEnvelope::new(body);
+        super::schedules_tests::set_next_up(&f, project, true).await;
+        let tasks = || f.hub.read(|r| r.list::<Task>("task")).unwrap().len();
+        let before = tasks();
+        let mut made = None;
         for _ in 0..2 {
-            let receipt = f.hub.submit(&owner, pending.clone()).await;
-            let error = receipt.error.expect("stale auto-start must be refused");
-            assert_eq!(error.code, ErrorCode::Conflict);
-            assert_eq!(error.message, crate::work_card_binding::PAUSED);
-            assert!(queue().paused);
-            assert_eq!(queue().revision, paused.revision);
-            assert_eq!(queue().items.len(), paused.items.len());
-            assert_eq!(f.hub.read(|r| r.list::<Task>("task")).unwrap().len(), tasks);
-            assert_eq!(
-                f.hub
-                    .read(|r| r.entries::<serde_json::Value>("queue_permit"))
-                    .unwrap(),
-                permits
-            );
-            assert_eq!(
-                f.hub
-                    .read(|r| r.get::<TaskId>("task_origin", format!("{chat}/{turn}/0")))
-                    .unwrap(),
-                None
-            );
+            let receipt = f.hub.submit(&owner, start.clone()).await;
+            assert_eq!(receipt.error, None, "{receipt:?}");
+            let Some(CommandResult::TaskCreated { task_id, .. }) = receipt.result else {
+                panic!("{receipt:?}")
+            };
+            // The same request again is the same task.
+            assert_eq!(*made.get_or_insert(task_id), task_id);
+            assert_eq!(tasks(), before + 1);
         }
-        if let Command::CreateTask { placement, .. } = &mut body {
+        let task_id = made.unwrap();
+        settle(&f.hub, start.command_id).await;
+        f.hub.advance_queues().await.unwrap();
+        let held = queue();
+        assert!(held.paused);
+        let [item] = &held.items[..] else {
+            panic!("{held:?}")
+        };
+        assert_eq!(item.task_id, task_id);
+        assert_eq!(item.authorization, QueueAuthorization::AutoStart);
+        let task = || -> Task { f.hub.read(|r| r.require("task", task_id)).unwrap() };
+        assert_eq!(task().current_run, None);
+
+        super::schedules_tests::set_next_up(&f, project, false).await;
+        f.hub.advance_queues().await.unwrap();
+        run_started(&f, task_id).await;
+        f.close().await;
+    }
+}
+
+/// "Ask me first" is kept as chosen while Next up is paused, and resuming
+/// asks instead of starting.
+#[tokio::test]
+async fn a_card_set_to_ask_first_joins_a_paused_next_up_and_asks_once_it_resumes() {
+    let f = Fixture::new().await;
+    let w = plan("Asks first");
+    let (project, chat, turn) = chat_with(&f, vec![w.clone()]).await;
+    super::schedules_tests::set_next_up(&f, project, true).await;
+    let mut body = card_start(project, chat, turn, 0, &w);
+    if let Command::CreateTask { placement, .. } = &mut body {
+        *placement = TaskPlacement::Queue {
+            position: None,
+            authorization: QueueAuthorization::AskBeforeStart,
+        };
+    }
+    let receipt = f
+        .hub
+        .submit(&Caller::local_owner(), CommandEnvelope::new(body))
+        .await;
+    assert_eq!(receipt.error, None, "{receipt:?}");
+    let Some(CommandResult::TaskCreated { task_id, .. }) = receipt.result else {
+        panic!("{receipt:?}")
+    };
+    let queue = || -> QueueView { f.hub.read(|r| r.require("queue", project)).unwrap() };
+    assert!(queue().paused);
+    super::schedules_tests::set_next_up(&f, project, false).await;
+    f.hub.advance_queues().await.unwrap();
+    let held = queue();
+    assert!(!held.paused);
+    assert_eq!(held.items.len(), 1);
+    assert_eq!(
+        held.items[0].authorization,
+        QueueAuthorization::AskBeforeStart
+    );
+    let task: Task = f.hub.read(|r| r.require("task", task_id)).unwrap();
+    assert_eq!(task.current_run, None);
+    f.close().await;
+}
+
+/// What starts with no tap, on the project's standing go-ahead, still never
+/// goes into a paused Next up: nobody asked for that one to start.
+#[tokio::test]
+async fn work_nobody_tapped_is_still_refused_by_a_paused_next_up() {
+    let f = Fixture::new().await;
+    let w = plan("Nobody tapped this");
+    let (project, chat, turn) = chat_with(&f, vec![w.clone()]).await;
+    super::schedules_tests::set_next_up(&f, project, true).await;
+    let mut body = card_start(project, chat, turn, 0, &w);
+    if let Command::CreateTask {
+        origin, placement, ..
+    } = &mut body
+    {
+        origin.as_mut().unwrap().auto = true;
+        *placement = TaskPlacement::Queue {
+            position: None,
+            authorization: QueueAuthorization::AutoStart,
+        };
+    }
+    let tasks = || f.hub.read(|r| r.list::<Task>("task")).unwrap().len();
+    let before = tasks();
+    let receipt = f
+        .hub
+        .submit(&Caller::local_owner(), CommandEnvelope::new(body))
+        .await;
+    assert!(receipt.error.is_some(), "{receipt:?}");
+    assert_eq!(tasks(), before);
+    f.close().await;
+}
+
+/// Five suggestions started together in a project nobody has paused run one
+/// after another with no further tap.
+#[tokio::test]
+async fn an_ordered_set_runs_by_itself_in_a_new_project() {
+    let f = Fixture::new().await;
+    let set: Vec<NewWork> = (1..=5).map(|n| plan(&format!("Step {n}"))).collect();
+    let (project, chat, turn) = chat_with(&f, set.clone()).await;
+    let owner = Caller::local_owner();
+    let mut made: Vec<TaskId> = vec![];
+    for (i, w) in set.iter().enumerate() {
+        let mut body = card_start(project, chat, turn, i as u32, w);
+        if let Command::CreateTask {
+            origin, placement, ..
+        } = &mut body
+        {
+            origin.as_mut().unwrap().after = (i as u32).checked_sub(1);
             *placement = TaskPlacement::Queue {
                 position: None,
-                authorization: QueueAuthorization::AskBeforeStart,
+                authorization: QueueAuthorization::AutoStart,
             };
         }
-        let fresh = CommandEnvelope::new(body);
-        assert_ne!(fresh.command_id, pending.command_id);
-        let receipt = f.hub.submit(&owner, fresh).await;
-        assert_eq!(receipt.error, None, "{receipt:?}");
+        let receipt = f.hub.submit(&owner, CommandEnvelope::new(body)).await;
         let Some(CommandResult::TaskCreated { task_id, .. }) = receipt.result else {
             panic!("{receipt:?}")
         };
-        assert!(queue().paused);
-        assert_eq!(queue().items.len(), paused.items.len() + 1);
-        assert_eq!(
-            f.hub
-                .read(|r| r.get::<TaskId>("task_origin", format!("{chat}/{turn}/0")))
-                .unwrap(),
-            Some(task_id)
-        );
-        assert_eq!(
-            f.hub
-                .read(|r| r.entries::<serde_json::Value>("queue_permit"))
-                .unwrap(),
-            permits
-        );
-        f.close().await;
+        made.push(task_id);
     }
+    let task = |id: TaskId| -> Task { f.hub.read(|r| r.require("task", id)).unwrap() };
+    for (i, id) in made.iter().enumerate() {
+        let mut more = waiting();
+        while task(*id).current_run.is_none() {
+            assert!(more(), "step {} never started", i + 1);
+            tokio::time::sleep(Duration::from_millis(1)).await;
+        }
+        let run = run_started(&f, *id).await;
+        for later in &made[i + 1..] {
+            assert_eq!(task(*later).current_run, None, "step {} waits", i + 1);
+        }
+        f.hub.finish_run(run, RunState::Completed, None).unwrap();
+        f.hub.advance_queues().await.unwrap();
+    }
+    let queue: QueueView = f.hub.read(|r| r.require("queue", project)).unwrap();
+    assert!(!queue.paused);
+    f.close().await;
+}
+
+/// Next up once started paused in every new project. One still waiting on
+/// that is let run when Ophio starts; a pause anyone made stays.
+#[tokio::test]
+async fn only_a_next_up_nobody_paused_is_let_run() {
+    let f = Fixture::new().await;
+    let project = f.project().await;
+    let pause = |reason: Option<&str>| {
+        f.hub
+            .write(|tx| {
+                let mut q: QueueView = tx.read().require("queue", project)?;
+                q.paused = true;
+                q.pause_reason = reason.map(Into::into);
+                tx.put("queue", project, &q)?;
+                crate::commands::settle_next_up(tx, protocol::time::Timestamp(1))
+            })
+            .unwrap();
+        f.hub
+            .read(|r| r.require::<QueueView>("queue", project))
+            .unwrap()
+    };
+    let let_run = pause(Some("Next up starts paused. Resume it to let tasks start."));
+    assert!(!let_run.paused && let_run.pause_reason.is_none());
+    for kept in [None, Some("Paused by you"), Some("A task failed")] {
+        let q = pause(kept);
+        assert!(q.paused, "{kept:?}");
+        assert_eq!(q.pause_reason.as_deref(), kept);
+    }
+    f.close().await;
 }
 
 /// A project removed from the computer goes from what other projects'

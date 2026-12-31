@@ -86,8 +86,18 @@ fn every_run_names_the_choices_and_the_one_it_would_pick() {
             told.contains("without file names, internal names, ticket numbers or jargon"),
             "{told}"
         );
-        assert!(told.contains("each asked as above"), "{told}");
-        assert!(told.contains("or remove it? I'd remove it:"), "{told}");
+        assert!(
+            told.contains("what they must answer or do, worded as above"),
+            "{told}"
+        );
+        assert!(
+            told.contains("I’d remove it because nobody uses it."),
+            "{told}"
+        );
+        assert!(
+            told.contains(r#""options":["Keep it","Remove it"],"pick":"Remove it""#),
+            "{told}"
+        );
         assert!(told.contains("and the one you'd pick, pointing"), "{told}");
     }
 }
@@ -102,8 +112,10 @@ pub(super) fn fixture() -> (tempfile::TempDir, ClaudeAdapter, RunSpec) {
         task_id: TaskId::new(),
         cwd: dir.path().to_owned(),
         prompt: PromptInput {
+            feedback: None,
             text: "start".into(),
             images: vec![],
+            media: vec![],
         },
         model: Some("requested-model".into()),
         effort: Some("high".into()),
@@ -131,6 +143,7 @@ pub(super) fn fixture() -> (tempfile::TempDir, ClaudeAdapter, RunSpec) {
             github: false,
             checks: false,
             check_names: vec![],
+            added: None,
             checklist_answers: false,
             read_only: false,
             chat: false,
@@ -190,8 +203,10 @@ async fn replay_stream_followup_usage_and_resume() {
         .send_message(
             MessageRef(protocol::CommandId::new()),
             PromptInput {
+                feedback: None,
                 text: "follow-up".into(),
                 images: vec![],
+                media: vec![],
             },
             MessageDelivery::Steer,
         )
@@ -294,8 +309,10 @@ async fn stop_discards_a_held_followup() {
             .send_message(
                 MessageRef(protocol::CommandId::new()),
                 PromptInput {
+                    feedback: None,
                     text: "later".into(),
-                    images: vec![]
+                    images: vec![],
+                    media: vec![],
                 },
                 MessageDelivery::NextTurn
             )
@@ -345,8 +362,10 @@ async fn images_too_large_for_one_message_are_refused_without_ending_the_run() {
         .send_message(
             MessageRef(protocol::CommandId::new()),
             PromptInput {
+                feedback: None,
                 text: "look at these".into(),
                 images,
+                media: vec![],
             },
             MessageDelivery::Steer,
         )
@@ -406,8 +425,10 @@ async fn steer_echo_precedes_queued_followup_with_its_own_reference() {
                 .send_message(
                     message_ref,
                     PromptInput {
+                        feedback: None,
                         text: text.into(),
-                        images: vec![]
+                        images: vec![],
+                        media: vec![],
                     },
                     delivery
                 )
@@ -480,11 +501,13 @@ async fn image_blocks_contain_frozen_bytes() {
     let (dir, _, spec) = fixture();
     std::fs::write(dir.path().join("image.png"), [1, 2, 3]).unwrap();
     let input = PromptInput {
+        feedback: None,
         text: "image".into(),
         images: vec![ImageInput {
             path: "image.png".into(),
             media_type: "image/png".into(),
         }],
+        media: vec![],
     };
     let value = prompt(&input, &spec.cwd, "id").await.unwrap();
     assert_eq!(value["message"]["content"][1]["source"]["data"], "AQID");
@@ -530,8 +553,10 @@ async fn modes_probe_and_launch_enforce_read_tools_on_start_and_resume() {
                 .send_message(
                     MessageRef(protocol::CommandId::new()),
                     PromptInput {
+                        feedback: None,
                         text: "follow-up".into(),
                         images: vec![],
+                        media: vec![],
                     },
                     MessageDelivery::Steer,
                 )
@@ -1035,8 +1060,10 @@ async fn withdraw_held_message_but_never_recall_a_native_write() {
         run.control.send_message(
             reference,
             PromptInput {
+                feedback: None,
                 text: text.into(),
                 images: vec![],
+                media: vec![],
             },
             delivery,
         )
@@ -1104,8 +1131,10 @@ async fn held_follow_ups(run: &RunStarted) -> Vec<MessageRef> {
                 .send_message(
                     message_ref,
                     PromptInput {
+                        feedback: None,
                         text: text.into(),
                         images: vec![],
+                        media: vec![],
                     },
                     MessageDelivery::NextTurn,
                 )
@@ -1625,6 +1654,24 @@ fn disabled_resources_merge_into_one_final_settings_flag() {
 }
 
 #[test]
+fn unusable_subagents_join_the_hidden_ones() {
+    let (_dir, _adapter, mut spec) = fixture();
+    spec.disabled.agents.push(ports::DisabledEntry {
+        path: spec.cwd.join("agent.md"),
+        name: "hidden".into(),
+        harness: None,
+    });
+    let launch = Launch::build_without(&spec, &["builder".into()]).unwrap();
+    assert_eq!(launch.args.iter().filter(|a| *a == "--settings").count(), 1);
+    let settings: Value =
+        serde_json::from_slice(&std::fs::read(launch.args.last().unwrap()).unwrap()).unwrap();
+    assert_eq!(
+        settings["permissions"]["deny"],
+        json!(["Agent(hidden)", "Agent(builder)"])
+    );
+}
+
+#[test]
 fn empty_disabled_resources_add_no_settings_flag() {
     let (_dir, _adapter, mut spec) = fixture();
     spec.model = None;
@@ -2048,6 +2095,41 @@ fn enabled_checks_prompt_is_conditional_and_plan_never_promises_checks_tools() {
     assert!(!framing(&spec).contains("checks_read"));
 }
 
+/// The companion's own tool is allowed and explained together, or not at all.
+#[test]
+fn an_added_tool_is_allowed_and_explained_only_in_a_run_that_takes_it() {
+    let (_dir, _adapter, mut spec) = fixture();
+    let built = |spec: &RunSpec| Launch::build(spec).unwrap().args.join("\n");
+    assert!(!built(&spec).contains("fixture_tool"));
+    spec.bridge.as_mut().unwrap().added = Some(ports::harness::AddedGuide {
+        name: "fixture_tool".into(),
+        instruction: "Call it when it helps.".into(),
+    });
+    for (mode, read_only, special, takes) in [
+        (TaskMode::Work, false, "ordinary", true),
+        (TaskMode::Ask, true, "ordinary", true),
+        (TaskMode::Work, false, "computer", false),
+        (TaskMode::Ask, true, "checklist", false),
+    ] {
+        spec.mode = mode;
+        let bridge = spec.bridge.as_mut().unwrap();
+        bridge.read_only = read_only;
+        bridge.computer_use = special == "computer";
+        bridge.checklist_answers = special == "checklist";
+        let args = built(&spec);
+        assert_eq!(
+            args.contains("mcp__computer__fixture_tool"),
+            takes,
+            "{mode:?} {special}"
+        );
+        assert_eq!(
+            args.contains("Call it when it helps."),
+            takes,
+            "{mode:?} {special}"
+        );
+    }
+}
+
 /// A chat working toward a goal reports on it with ophio_goal, and neither
 /// suggests work nor schedules nor is told to; no other run has the tool.
 #[test]
@@ -2085,4 +2167,39 @@ fn only_a_goal_chat_may_report_on_its_goal_and_it_proposes_nothing() {
             }
         }
     }
+}
+
+#[tokio::test]
+async fn recorded_feedback_keeps_twenty_evenly_spaced_frames_with_speech_but_no_audio() {
+    let dir = tempfile::tempdir().unwrap();
+    let images = (0..24)
+        .map(|i| {
+            let path = dir.path().join(format!("{i}.jpg"));
+            std::fs::write(&path, [i]).unwrap();
+            ImageInput {
+                path,
+                media_type: "image/jpeg".into(),
+            }
+        })
+        .collect();
+    let input = PromptInput {
+        text: "recording".into(),
+        images,
+        feedback: Some(FeedbackInput {
+            live_playback: false,
+            audio: Some(dir.path().join("not-sent.wav")),
+            frame_times_ms: (0..24).map(|i| i * 1000).collect(),
+            transcript: vec![(500, "here".into())],
+        }),
+        media: vec![],
+    };
+    let message = prompt(&input, dir.path(), "id").await.unwrap();
+    let blocks = message["message"]["content"].as_array().unwrap();
+    assert_eq!(blocks.len(), 42);
+    assert_eq!(blocks[1]["text"], "[00:00.000] Frame 1:");
+    assert_eq!(blocks[2]["source"]["data"], "AA==");
+    assert_eq!(blocks[3]["text"], "[00:00.500] Speech: here");
+    assert_eq!(blocks[40]["text"], "[00:23.000] Frame 20:");
+    assert_eq!(blocks[41]["source"]["data"], "Fw==");
+    assert!(!message.to_string().contains("not-sent.wav"));
 }

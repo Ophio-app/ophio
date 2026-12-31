@@ -471,16 +471,26 @@ async fn stop_started(started: &mut RunStarted) -> bool {
     }
 }
 
+/// What the asking agent reads at the end of a reply too long to pass on
+/// whole, so it never takes half an answer for all of it.
+const CUT_REPLY: &str = "\n\n[Ophio left out the rest of this reply. Ask for a shorter one, or for the part missing here.]";
+
 fn bounded_text(text: &str) -> String {
     let mut plain = String::new();
-    for c in text.chars().take(MAX_REPLY_BYTES) {
-        if c.is_control() && !matches!(c, '\n' | '\t') {
-            continue;
-        }
+    // Where the reply is cut if it turns out not to fit.
+    let mut room = 0;
+    for c in text
+        .chars()
+        .filter(|c| !c.is_control() || matches!(c, '\n' | '\t'))
+    {
         if plain.len() + c.len_utf8() > MAX_REPLY_BYTES {
-            break;
+            plain.truncate(room);
+            return format!("{}{CUT_REPLY}", plain.trim());
         }
         plain.push(c);
+        if plain.len() + CUT_REPLY.len() <= MAX_REPLY_BYTES {
+            room = plain.len();
+        }
     }
     plain.trim().to_owned()
 }

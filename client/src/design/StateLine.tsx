@@ -3,7 +3,7 @@
 // The one vocabulary for where a draft, message or command is. Each phase is
 // a distinct fact; none is rounded up to a stronger one.
 
-import { Check, CheckCheck, CircleHelp, CircleX, Clock, HardDrive, Smartphone, type LucideIcon } from "lucide-react";
+import { StatusMark, type StatusKind } from "./StatusMark";
 import type { ReportContextInput } from "../diagnostics/bundle";
 import { openReport } from "../reports/request";
 import { Button } from "./Button";
@@ -24,20 +24,20 @@ export type DeliveryPhase =
   | "failed"
   | "saved_on_computer";
 
-const SPEC: Record<DeliveryPhase, { icon: LucideIcon | null; tone: string; label: (who: string) => string }> = {
-  saved_on_phone: { icon: Smartphone, tone: "neutral", label: () => "Saved on this device" },
-  sending: { icon: null, tone: "neutral", label: () => "Sending" },
-  host_accepted: { icon: Check, tone: "neutral", label: (who) => `Sent to ${who}` },
-  agent_unconfirmed: { icon: Check, tone: "neutral", label: (who) => `Handed to ${who} · not yet confirmed by the agent` },
-  waiting_in_next_up: { icon: Clock, tone: "neutral", label: () => "Waiting in Next up" },
-  queued_for_boundary: { icon: Clock, tone: "neutral", label: () => "Waiting for the next turn" },
-  native_delivered: { icon: CheckCheck, tone: "ok", label: () => "Delivered to the agent" },
-  unknown: { icon: CircleHelp, tone: "warn", label: () => "Outcome unknown" },
-  not_delivered: { icon: CircleX, tone: "neutral", label: () => "Not delivered" },
-  arrived_late: { icon: CircleX, tone: "neutral", label: () => "Arrived after the run ended; not applied" },
-  rejected: { icon: CircleX, tone: "stop", label: () => "Refused" },
-  failed: { icon: CircleX, tone: "stop", label: () => "Failed" },
-  saved_on_computer: { icon: HardDrive, tone: "ok", label: (who) => `Saved on ${who}` },
+const SPEC: Record<DeliveryPhase, { kind: StatusKind; explain?: boolean; tone: string; label: (who: string) => string }> = {
+  saved_on_phone: { kind: "local", tone: "neutral", label: () => "Saved on this device" },
+  sending: { kind: "sending", tone: "neutral", label: () => "Sending" },
+  host_accepted: { kind: "sent", tone: "neutral", label: (who) => `Sent to ${who}` },
+  agent_unconfirmed: { kind: "waiting", explain: true, tone: "neutral", label: (who) => `Handed to ${who} · not yet confirmed by the agent` },
+  waiting_in_next_up: { kind: "queued", tone: "neutral", label: () => "Waiting in Next up" },
+  queued_for_boundary: { kind: "waiting", tone: "neutral", label: () => "Waiting for the next turn" },
+  native_delivered: { kind: "delivered", tone: "ok", label: () => "Delivered to the agent" },
+  unknown: { kind: "unknown", explain: true, tone: "warn", label: () => "Outcome unknown" },
+  not_delivered: { kind: "failed", explain: true, tone: "neutral", label: () => "Not delivered" },
+  arrived_late: { kind: "stopped", explain: true, tone: "neutral", label: () => "Arrived after the run ended; not applied" },
+  rejected: { kind: "rejected", explain: true, tone: "stop", label: () => "Refused" },
+  failed: { kind: "failed", explain: true, tone: "stop", label: () => "Failed" },
+  saved_on_computer: { kind: "saved", tone: "ok", label: (who) => `Saved on ${who}` },
 };
 
 export function StateLine({
@@ -56,11 +56,11 @@ export function StateLine({
   reportDetails?: Partial<ReportContextInput>;
 }) {
   const s = SPEC[phase];
-  const Icon = s.icon;
+  const named = (phase === "host_accepted" || phase === "saved_on_computer") && computer !== "computer";
   return (
     <p className={["stateline", `stateline--${s.tone}`, className].filter(Boolean).join(" ")} role="status">
-      {Icon ? <Icon aria-hidden strokeWidth={2.2} /> : <span className="stateline__spinner" aria-hidden />}
-      <span>{s.label(computer)}</span>
+      <StatusMark kind={s.kind} label={s.label(computer)} showLabel={s.explain} />
+      {named && <bdi aria-hidden>{computer}</bdi>}
       {["rejected", "failed", "not_delivered"].includes(phase) && <Button size="sm" variant="quiet" onClick={() => openReport({ type: "error" }, { error: { code: phase, message: detail ?? undefined }, ...reportDetails })}>Report</Button>}
       {detail && <span className="stateline__detail">· {detail}</span>}
       {at != null && phase !== "sending" && (

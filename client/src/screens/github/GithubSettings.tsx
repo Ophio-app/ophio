@@ -209,7 +209,7 @@ function Details({ settings, disabled }: { settings: GithubSettingsControl; disa
         <TextField label="Branch prefix" value={prefix} onChange={setPrefix} autoComplete="off" autoCapitalize="off" spellCheck={false}
           hint="Branches the agent makes start with this." error={prefixError} disabled={disabled} />
         <TextField label="Issues per review" value={findings} onChange={setFindings} inputMode="numeric"
-          hint="What a new review in Find & fix starts at, and the most a review files when nobody chose." error={findingsError} disabled={disabled} />
+          hint="The most a review files, unless you’ve picked another number when starting one." error={findingsError} disabled={disabled} />
         <Button variant="primary" disabled={disabled || !changed || !!prefixError || !!findingsError}
           onClick={() => void save({ ...s, branch_prefix: prefix, workflow: { ...s.workflow, findings_per_run: +findings } }, "the branch prefix and issues per review", "GitHub settings saved")}>
           Save
@@ -227,7 +227,12 @@ function Details({ settings, disabled }: { settings: GithubSettingsControl; disa
         <Segmented label="After a review files issues" value={s.workflow.fix_findings}
           onChange={(v: FixFindings) => void save({ ...s, workflow: { ...s.workflow, fix_findings: v } }, "what follows a review")}
           options={(["by_itself", "ask_first", "file_only"] as const).map((v) => ({ value: v, label: FIX_WORDS[v], disabled }))} />
-        <p className="settings-meta">What a new review in Find & fix starts at. {FIX_HINT[s.workflow.fix_findings]} Issues anyone else wrote never start by themselves.</p>
+        <p className="settings-meta">
+          {s.workflow.fix_findings === "file_only"
+            // Review and fix always fixes, so it starts at the choice nearest this one (`NewReview`).
+            ? `For reviews started without choosing. ${FIX_HINT.file_only} Review and fix still starts at “${FIX_WORDS.ask_first}”.`
+            : `What Review and fix starts at. ${FIX_HINT[s.workflow.fix_findings]} Issues anyone else wrote never start by themselves.`}
+        </p>
         <label className="settings-check">
           <input type="checkbox" checked={s.workflow.check_before_merge} disabled={disabled} aria-describedby={checkHint}
             onChange={(e) => void save({ ...s, workflow: { ...s.workflow, check_before_merge: e.target.checked } }, "whether changes are checked before merging")} />

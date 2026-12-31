@@ -57,10 +57,25 @@ it("renames a task while its agent keeps working", async () => {
   agentStep(); agentStep(); agentStep();
   expect(screen.queryByText(/changed on the computer/)).toBeNull();
   expect(save().disabled).toBe(false);
+  // Delay delivery, not just the reply: the simulator normally emits the
+  // task update synchronously even with a slow link.
+  const command = app.session.command.bind(app.session);
+  vi.spyOn(app.session, "command").mockImplementationOnce(async (...args) => {
+    await new Promise((resolve) => setTimeout(resolve, 1200));
+    return command(...args);
+  });
   fireEvent.click(save());
+  const shown = () => app.session.state.get().tasks[ids.tDash]!;
+  const reported = () => app.session.state.base().tasks[ids.tDash]!;
+  expect(screen.queryByLabelText("Task title")).toBeNull();
+  expect(shown().title).toBe("Check the latency chart on staging");
+  expect(reported().title).toBe(task.title);
   agentStep();
-  await advance(1000);
-  expect(app.session.state.get().tasks[ids.tDash]!.title).toBe("Check the latency chart on staging");
+  expect(shown().revision).toBe(reported().revision);
+  expect(shown().title).toBe("Check the latency chart on staging");
+  await advance(5000);
+  expect(reported().title).toBe("Check the latency chart on staging");
+  expect(shown()).toBe(reported());
   expect(screen.queryByLabelText("Task title")).toBeNull();
 });
 
@@ -73,7 +88,10 @@ it("refuses a rename from a title that changed since, and says what it is now", 
   const host = window.__sim!.host;
   host.tasks = host.tasks.map((t) => t.task_id === ids.tDash ? { ...t, title: "Staging latency chart" } : t);
   fireEvent.click(save());
+  expect(screen.queryByLabelText("Task title")).toBeNull();
+  expect(app.session.state.get().tasks[ids.tDash]!.title).toBe("Check the latency chart on staging");
   await advance(1000);
+  expect(app.session.state.get().tasks[ids.tDash]!.title).toBe(task.title);
   expect(screen.getByText(/Not renamed: this task was renamed to “Staging latency chart” in the meantime\./)).toBeTruthy();
   expect(screen.getByLabelText<HTMLInputElement>("Task title").value).toBe("Check the latency chart on staging");
   // Once the phone hears of it, it says so before another attempt.

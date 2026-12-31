@@ -155,6 +155,7 @@ mod tests {
 
     fn bundle(marks: Vec<Mark>, comments: Vec<Comment>) -> AnnotationBundle {
         AnnotationBundle {
+            feedback: None,
             bundle_id: AnnotationBundleId::new(),
             revision: 2,
             sources: vec![AnnotationSource {

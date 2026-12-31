@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: Apache-2.0 -->
 # Preparing the iPhone app for TestFlight
 
-The iPhone package uses bundle identifier `app.ophio`, version `0.4.0`, and
+The iPhone package uses bundle identifier `app.ophio`, version `0.5.0`, and
 requires iOS 16 or later. Its file name is `Ophio`; the home-screen name is
 Øphio. Do not change the bundle identifier between builds: Apple uses it to
 identify the app, and changing it also changes the app's local storage and

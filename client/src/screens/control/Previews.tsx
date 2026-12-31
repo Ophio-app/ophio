@@ -1,4 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
+import { RecordVideo, usePreviewFeedback } from "../feedback/RecordVideo";
+import { useOnScreen } from "../../shell/Screen";
 import { RetryRequest } from "../work/RetryRequest";
 import { forwardRef, useEffect, useRef, useState } from "react";
 import { Camera, ChevronDown, ExternalLink, Link, MessageCircleQuestionMark, Plus, Trash2, X } from "lucide-react";
@@ -25,6 +27,7 @@ import { Notice } from "../../design/Notice";
 import { PicturePreview } from "../../design/PictureViewer";
 import { Sheet } from "../../design/Sheet";
 import { StateLine } from "../../design/StateLine";
+import { StatusMark } from "../../design/StatusMark";
 import { announce } from "../../design/Announcer";
 import { commandResult } from "../../host/commandResult";
 import { upload } from "../../host/transfer";
@@ -157,6 +160,9 @@ function reachability(p: PreviewEndpoint, project: string): string {
  * up to a minute for it, then says what it saw. */
 const STARTING_WAIT_MS = 75_000;
 
+/** The computer's refusal to open a page its latest check didn't reach. */
+const unreached = (e: unknown) => e instanceof Error && "code" in e && e.code === "conflict";
+
 /** `compact` makes the card one row with Open at its end; the screen it sits
  * on says once what Open does and when the computer is out of reach. */
 /** What the agent that showed a preview asks about it, answered beside the page. */
@@ -169,12 +175,16 @@ export interface PreviewQuestions {
 }
 
 /** `remove`, where previews are managed, offers taking it off the list. */
-export function PreviewCard({ preview: p, compact = false, ask, remove, feedbackChatId }: {
-  preview: PreviewEndpoint; compact?: boolean; ask?: PreviewQuestions; remove?: () => void; feedbackChatId?: string;
+export function PreviewCard({ preview: p, compact = false, ask, remove, feedbackChatId, sourceTaskId }: {
+  preview: PreviewEndpoint; compact?: boolean; ask?: PreviewQuestions; remove?: () => void; feedbackChatId?: string; sourceTaskId?: string;
 }) {
   const { platform, profile, session, ui } = useApp();
   const link = useLink();
-  const taskId = useUi((s) => feedbackChatId ?? s.taskByProject[p.project_id] ?? null);
+  const taskId = useUi((s) => feedbackChatId ?? sourceTaskId ?? s.taskByProject[p.project_id] ?? null);
+  const onScreen = useOnScreen();
+  const feedback = usePreviewFeedback();
+  const latest = useRef({ feedback, onScreen, preview: p });
+  latest.current = { feedback, onScreen, preview: p };
   const grants = useHost((s) => s.grants);
   const tasks = useHost(
     (s) => Object.values(s.tasks).filter((t) => t.project_id === p.project_id),
@@ -191,6 +201,7 @@ export function PreviewCard({ preview: p, compact = false, ask, remove, feedback
   const [unanswered, setUnanswered] = useState(false);
   const [handle, setHandle] = useState<PreviewHandle | null>(null);
   const activeHandle = useRef<PreviewHandle | null>(null);
+  const recordingStale = useRef<(() => boolean) | null>(null);
   const [drafts, setDrafts] = useState<PreviewDraft[]>([]);
   const [captured, setCaptured] = useState<PreviewDraft | null>(null);
   const [pictureCount, setPictureCount] = useState(0);
@@ -267,9 +278,15 @@ export function PreviewCard({ preview: p, compact = false, ask, remove, feedback
       void activeHandle.current?.close();
     };
   }, [profile.profileId, profile.name, p.preview_id]);
+  // A lost connection comes back by itself, and the page stays open for it.
+  // One the computer refuses for good doesn't.
+  useEffect(() => handle ? session.holdOpen() : undefined, [handle, session]);
+  const refused = link.state === "failed";
   useEffect(() => {
-    if (!online) void activeHandle.current?.close();
-  }, [online]);
+    // Android owns the recording button and any active take while the
+    // preview is showing. Dismissing its window stops both immediately.
+    if (refused || recordingStale.current?.()) void activeHandle.current?.close();
+  }, [refused, onScreen, !!feedback, p.preview_id, p.url]);
   const save = async (picture: PreviewPicture) => {
     const target = picture.taskId === undefined ? binding.current : picture.taskId;
     const draft: PreviewDraft = {
@@ -295,6 +312,7 @@ export function PreviewCard({ preview: p, compact = false, ask, remove, feedback
   const close = async () => {
     const current = activeHandle.current;
     activeHandle.current = null;
+    recordingStale.current = null;
     setHandle(null);
     if (current) await current.close();
   };
@@ -310,9 +328,17 @@ export function PreviewCard({ preview: p, compact = false, ask, remove, feedback
     await close();
     ui.push({ screen: "annotate", annotationId: id });
   };
+  /** Open also starts the page's server when nothing answers, with the
+   * command the card shows. One a limited chat may have given would run
+   * outside that chat's limits, so it is asked about first. */
+  const starts = address?.loopback && p.start_sandboxed === false && grants?.terminal ? p.start : undefined;
   /** `start` has the computer start the preview's server with the command
    * the agent that showed it gave, when nothing answers. */
-  const open = async (start = false) => {
+  const open = async (start = false, recordAgain = false): Promise<void> => {
+    const here = () => alive.current && latest.current.onScreen && latest.current.preview.preview_id === p.preview_id && latest.current.preview.url === p.url;
+    const receiver = latest.current.feedback?.({ projectId: p.project_id, taskId }, here, () => open(false, true));
+    if (recordAgain && !receiver) return;
+    const allowPark = session.holdOpen();
     setOpening(true);
     setStarting(start);
     setError(null);
@@ -329,7 +355,7 @@ export function PreviewCard({ preview: p, compact = false, ask, remove, feedback
       }
       if (!platform.preview)
         throw new Error("Private previews are unavailable on this device.");
-      await commandResult(
+      const check = async (start: boolean) => commandResult(
         session,
         await session.command(
           start
@@ -346,9 +372,16 @@ export function PreviewCard({ preview: p, compact = false, ask, remove, feedback
         ),
         start ? { waitMs: STARTING_WAIT_MS } : undefined,
       );
+      await check(start);
+      // Starting can take a minute, and the person may be doing something else.
+      if (start && !here()) return;
       let finished: Picked[] | null = null;
       const questions = asking.current;
-      const current = await platform.preview(
+      // A server check can outlive the card, the route, or permission to
+      // record. Never carry an earlier Record again tap onto another page.
+      const stale = () => !!receiver && (!here() || !latest.current.feedback);
+      if (stale()) return;
+      const connect = () => platform.preview!(
         profile.profileId,
         p.preview_id,
         parsed.url,
@@ -369,12 +402,24 @@ export function PreviewCard({ preview: p, compact = false, ask, remove, feedback
             if (submitted) finished = answers;
           },
         } : undefined,
+        receiver,
+        recordAgain,
       );
-      activeHandle.current = current;
-      if (!alive.current) {
+      const current = await connect().catch(async (e: unknown) => {
+        if (start || !starts || !unreached(e)) throw e;
+        if (!alive.current || stale()) return null;
+        setStarting(true);
+        announce(`Starting the server for ${p.label}`);
+        await check(true);
+        return here() && !stale() ? connect() : null;
+      });
+      if (!current) return;
+      if (!alive.current || stale()) {
         await current.close();
         return;
       }
+      activeHandle.current = current;
+      recordingStale.current = receiver && !current.document ? stale : null;
       setHandle(current);
       setOpening(false);
       if (!current.document) {
@@ -386,15 +431,18 @@ export function PreviewCard({ preview: p, compact = false, ask, remove, feedback
           if (picture.annotate) chosen = draft;
         }
         await close();
+        // Annotate and Submit can themselves dismiss the recording window.
+        // The recording review lives above the card, independent of both.
         if (chosen) await annotate(chosen);
         else if (finished) asking.current?.onSubmit(finished);
       }
     } catch (e) {
       // The computer opens only a preview its latest check reached.
-      if (e instanceof Error && "code" in e && e.code === "conflict") setUnanswered(true);
+      if (unreached(e)) setUnanswered(true);
       else setError(e);
       await close().catch(() => undefined);
     } finally {
+      allowPark();
       if (alive.current) {
         setOpening(false);
         setStarting(false);
@@ -436,7 +484,10 @@ export function PreviewCard({ preview: p, compact = false, ask, remove, feedback
         title={p.label}
         subtitle={
           <>
-            {reachability(p, project ?? "its project")}
+            {p.automatic ? <>
+              <StatusMark kind={p.reachable === false ? "stopped" : "working"} muted={link.state !== "online"}
+                label={reachability(p, project ?? "its project")} /> <bdi aria-hidden>{project ?? "its project"}</bdi>
+            </> : reachability(p, project ?? "its project")}
             {p.checked_at !== null && (
               <>
                 {" "}
@@ -448,16 +499,17 @@ export function PreviewCard({ preview: p, compact = false, ask, remove, feedback
       />
       <div className="preview-content">
         {address?.loopback &&
-          (platform.preview ? (!compact && (
+          (platform.preview ? ((!compact || starts) && (
             <p className="fine">
-              Opens a private connection to this web preview on {profile.name}.
+              {!compact && <>Opens a private connection to this web preview on {profile.name}. </>}
+              {starts && <>If its server has stopped, Open starts it with <span className="mono">{starts}</span>.</>}
             </p>
           )) : (
             <Notice tone="warn">
               Private previews are unavailable on this device.
             </Notice>
           ))}
-        {!online && !compact && (
+        {!online && !compact && !handle && (
           <Notice tone="warn">
             {link.state === "failed" && link.reason === "revoked"
               ? "This device’s access was revoked."
@@ -533,6 +585,13 @@ export function PreviewCard({ preview: p, compact = false, ask, remove, feedback
             computer
           </p>
         )}
+        {(state?.state === "reconnecting" || state?.state === "server_stopped") && (
+          <p role="status" className="fine">
+            Preview open · {state.state === "reconnecting"
+              ? `Reconnecting to ${profile.name}…`
+              : "Its server stopped answering. What’s already loaded still works."}
+          </p>
+        )}
         {!compact && <div className="preview-actions">
           {openButton}
           {closeButton}
@@ -583,6 +642,7 @@ export function PreviewCard({ preview: p, compact = false, ask, remove, feedback
                 catch (e) { setError(e); }
                 finally { setCapturing(false); }
               }}>Take picture</Button>
+              {!capturing && <RecordVideo projectId={p.project_id} taskId={binding.current} />}
               {captured && <Button variant="primary" disabled={capturing} onClick={async () => {
                 setCapturing(true); setError(null);
                 try { await annotate(captured); }
@@ -731,6 +791,7 @@ function PictureDraft({
       {url && <PicturePreview
         src={url}
         alt="Picture taken in this preview"
+        action={<RecordVideo variant="icon" projectId={draft.projectId} taskId={draft.taskId} />}
         buttonClassName="preview-draft__preview"
         imageClassName="preview-draft__image"
       />}

@@ -1,6 +1,6 @@
 # Updating and restoring an earlier version
 
-**Moving from 0.3.0 to 0.4.0?** [Back up the computer before you update](#updating-to-040).
+**Moving from 0.4.0 to 0.5.0?** [Back up the computer before you update](#updating-to-050).
 This update doesn't make an automatic backup.
 
 Download the computer package from the same trusted source as the installed
@@ -48,6 +48,12 @@ phone shows a notification, and Settings leads with an **Update now** card
 (also under Settings → Versions).
 Android installs the update only when it is signed with the same key as the
 installed app. Update a store-installed app through its store.
+
+A quick reconnect does not interrupt the work screen with a warning. If the
+computer stays out of reach, the app shows a connection notice after a short
+wait. Without a local copy of the computer’s details, it first says it is
+connecting and then offers **Retry connection**. Problems that require action,
+such as incompatible versions, are shown without that wait.
 
 A connection requires a protocol version supported by both installations. An
 incompatible connection leaves remote actions unavailable; phone drafts, Inbox
@@ -120,7 +126,7 @@ are in `crates/store/tests/compatibility.rs`.
 `ophio update --rollback` puts the earlier programs back and restarts Øphio.
 It does not restore your data. An older version can refuse the database if
 its schema changed **or** if it contains records the older version can't read.
-For 0.4.0, see [Going back to 0.3.0](#going-back-to-030). If a schema migration
+For 0.5.0, see [Going back to 0.4.0](#going-back-to-040). If a schema migration
 prevents an older version from starting, use its migration backup:
 
 1. Stop Øphio and confirm it is no longer running. Preserve the current
@@ -143,6 +149,167 @@ Android app, phone drafts, downloads or native agent accounts. Pairing and
 revocation records also return to their backup state: review device/channel
 access before reconnecting. Never assume a restored record proves an external
 action was undone.
+
+## Updating to 0.5.0
+
+Coming from 0.3.0 or earlier? Read [Updating to 0.4.0](#updating-to-040) as
+well. Its notes still apply.
+
+**Make a private backup before updating.** Wait for running work to finish,
+then [copy the computer's data and settings](#going-back-to-040). The update
+keeps the database format and makes no automatic backup. Restoring your own
+copy is the reliable way back.
+
+The [final Linux download](qualification/linux.md#050-checks) passed an
+update from 0.4.0, a rollback and a second update on Ubuntu with a sample
+project. On an Android 15 emulator, we updated from inside the 0.4.0 app.
+The updated app kept its pairing and reconnected after both the computer
+rollback and the second update. The sample project had no chats or tasks. We
+did not test updates on [Windows or Mac](qualification/windows-macos.md#050-checks)
+or an update on a physical phone.
+
+Update the computer first, with `ophio update
+ophio-0.5.0-x86_64-linux.tar.gz` (the Mac archive updates the same way; for
+Windows, see [above](#updating-and-restoring-an-earlier-version)).
+
+Then reconnect the existing Android app and open **Settings → Versions →
+Update now**. If the update is missing, check that the phone is online and
+that the computer's package includes the new phone app. If the button is
+disabled, check the phone's **File transfers** permission on the computer.
+If Android opens **Install unknown apps**, check that the screen names
+Øphio, turn on **Allow from this source** and go back to Øphio.
+
+For a direct download, you can also install `ophio-0.5.0-arm64.apk` from the
+release **over the existing app**. The matching release signature lets Android
+keep your pairings and settings. If Android says the signature doesn't match,
+stop: never uninstall the app to get past it.
+
+### Work that may start after updating
+
+In 0.4.0, Next up started paused in every new project, with the note "Next up
+starts paused. Resume it to let tasks start." 0.5.0 no longer does that. When
+it first starts, it also resumes Next up in projects that still have that
+note. A pause that you made stays, and so does one Øphio made after a Stop or
+a failure.
+
+So if a project's Next up was never resumed, **work there can start by itself
+as soon as the computer runs 0.5.0**, with nobody watching:
+
+- **Schedules in that project start running.** 0.4.0 skipped their times
+  while Next up was paused. From 0.5.0 they run at their next time. If a time
+  passes while the computer is being updated, the latest one can run as soon
+  as 0.5.0 starts. Before updating, open **Tasks**, then **Scheduled**, and
+  pause any schedule you don't want to run. Emptying Next up doesn't stop
+  them.
+- **Items in Next up start** if you had already allowed them to start by
+  themselves and that go-ahead still lasts. In 0.4.0 it lasted a day. Other
+  items still wait for you. Before updating, take out anything you don't want
+  to start.
+- **Start what the agent proposes without asking** starts working in that
+  project, if you had turned it on. To stop that, turn off **Allow in this
+  project** before updating.
+
+What else to expect:
+
+- **A go-ahead lasts longer.** When you choose **Start by itself** in 0.5.0,
+  it holds for a week instead of a day. Go-aheads you gave earlier keep their
+  original end. Your answers to an agent are kept for a week too.
+- **Tasks an earlier restart cut off are settled.** Some could stay stuck as
+  if they were still running. They now offer **Continue**, and Øphio never
+  marks them completed. Other work in that project that was going to start by
+  itself waits until you continue, finish or archive the task.
+- **Summary is on.** Chats and tasks open in the shorter view. To see
+  everything, open **⋯** and switch **Summary** off.
+- **Everything else carries over.** Projects, tasks, chats, paired phones,
+  settings and permissions stay as they were. You don't need to pair again.
+  [What's new in 0.5.0](whats-new.md) describes the new features.
+
+### While one end still runs 0.4.0
+
+The protocol version hasn't changed, so the two still connect. Update both
+ends before using new features.
+
+**A 0.4.0 phone with a 0.5.0 computer** works as it did before. It doesn't
+have Live, recording, Summary, **Continue** or **New** projects. To carry on a
+task that a restart cut off, write to it instead.
+
+**A 0.5.0 phone with a 0.4.0 computer:**
+
+- The buttons for Live and for recording feedback don't appear until the
+  computer is updated. Making a new project and **Start all in order**
+  for separate tasks also need 0.5.0 on the computer.
+- Summary works, and you can tap answers the phone recognizes in an agent's
+  message. Task progress, reasons for a failure and judges' scores need
+  0.5.0 on the computer.
+- Connecting and opening conversations gain less speed until both are updated.
+
+## Going back to 0.4.0
+
+`ophio update --rollback` switches the programs, not the data. It doesn't
+undo work in your projects or downgrade the Android app. A 0.5.0 phone app can
+stay as it is and connect to the older computer.
+
+In a test with made-up data, 0.4.0's storage code could open and read what
+0.5.0 had saved. We haven't tested a complete return with real use, so for a
+reliable way back use the backup below. Without one:
+
+- **Let running work finish first.** Send no new messages while helpers are
+  still working. 0.4.0 doesn't know that a message was already given to an
+  agent working beside its helpers, and could send it again.
+- **Some details are lost.** When 0.4.0 saves a change to a chat or task, it
+  drops what it doesn't know, such as a goal's scores, a task's progress, the
+  reason it failed and suggested answers.
+- **After using Live, reopen any app still on 0.4.0.** 0.4.0 can't read the
+  record of a Live question. If you used Live from one phone while another
+  phone or tablet with the 0.4.0 app was out of reach but still open, that
+  one can keep reconnecting. Close its app completely and open it again. A
+  0.5.0 app loads everything afresh by itself.
+- **Requests that were still under way** when you went back, such as a Live
+  question or making a new project, are listed as having an unknown outcome.
+  0.4.0 doesn't send them again. Check what happened before you repeat one.
+
+1. **Before updating to 0.5.0,** let running tasks finish. Stopping Øphio
+   interrupts them. Stop Øphio and copy its data and settings
+   folders into a new folder only you can read. On Linux, with Øphio running
+   as a service:
+
+   ```sh
+   backup="$HOME/ophio-before-0.5.0"
+   mkdir -m 700 "$backup" &&
+     systemctl --user stop ophio &&
+     cp -a ~/.local/share/ophio "$backup/data" &&
+     cp -a ~/.config/ophio "$backup/config" &&
+     systemctl --user start ophio
+   ```
+
+   Check that both copies succeeded before updating. If a copy fails, the
+   service stays stopped. Fix the problem or restart it without updating.
+   On Linux, restore `data` to `~/.local/share/ophio` and `config` to
+   `~/.config/ophio`, not one on top of the other.
+
+   If you start Øphio another way, stop it that way instead. On a Mac, data
+   and settings share one folder, `~/Library/Application Support/ophio`. On
+   Windows they are `%LOCALAPPDATA%\ophio` and `%APPDATA%\ophio`. The copy
+   includes Øphio's own copies of the agents, up to about 2 GB.
+
+   **Keep both the backup and any folders you set aside private.** They can
+   contain unencrypted passwords and setup keys, including on a Mac or on
+   Linux without an unlocked keyring. Restoring these folders doesn't restore
+   a separate system keyring. You may need to sign in again.
+2. **To go back,** stop Øphio, move the current data and settings folders
+   somewhere safe together, and put the copies from step 1 in their place.
+3. **Put the 0.4.0 programs back** with `ophio update --rollback`, then start
+   Øphio again. If 0.4.0 isn't kept, use its original download instead: on
+   Linux, run `ophio update ophio-0.4.0-x86_64-linux.tar.gz`. On Mac use the
+   Mac archive; on Windows use the
+   [extracted folder](#updating-and-restoring-an-earlier-version).
+4. **Then check** that the phone is still paired and that tasks show what you
+   expect.
+
+Restoring that copy loses everything the computer recorded after you made
+it, and returns pairings and permissions to how they were then, as
+[above](#updating-and-restoring-an-earlier-version) describes. Keep the
+newer folders you moved aside until you are sure you don't need them.
 
 ## Updating to 0.4.0
 
@@ -199,7 +366,7 @@ What to expect after updating:
 - **Everything else carries over.** Projects, tasks, chats, paired phones,
   settings and permissions stay as they were. New features, such as schedules
   and Antigravity, stay off until you set them up;
-  [What's new in 0.4.0](whats-new.md) describes them.
+  the [list of changes](../CHANGELOG.md) describes them.
 
 ### While one end still runs 0.3.0
 
@@ -493,7 +660,7 @@ Other things 0.1.1 doesn't know about:
 
 Once a day, Øphio on the computer asks GitHub whether a newer Øphio has been
 released. When one has, your paired phones get one notification, such as
-"Øphio 0.4.0 is available", and **Settings → Versions** shows the new version, a
+"Øphio 0.5.0 is available", and **Settings → Versions** shows the new version, a
 **What's new** button that opens its release page in the phone's browser, and
 how to update that computer. On the computer, `ophio update` with nothing
 after it says the same, and `ophio update --json` includes it under

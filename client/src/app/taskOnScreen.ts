@@ -9,19 +9,23 @@ import { talkAll } from "./talkScope";
 import { CHAT_GOAL_FEATURE } from "../screens/talk/goal";
 
 export function talkProject(state: HostState, chosen: string | null): Project | null {
-  const recent = Object.values(state.tasks).sort((a, b) => b.updated_at - a.updated_at)[0];
-  return (chosen ? state.projects[chosen] : undefined)
-    ?? (recent ? state.projects[recent.project_id] : undefined)
-    ?? Object.values(state.projects)[0] ?? null;
+  if (chosen && Object.hasOwn(state.projects, chosen)) return state.projects[chosen]!;
+  let recent: Task | undefined;
+  for (const task of Object.values(state.tasks)) {
+    if (!recent || task.updated_at > recent.updated_at) recent = task;
+  }
+  return (recent ? state.projects[recent.project_id] : undefined) ?? Object.values(state.projects)[0] ?? null;
 }
 
 /** Undefined means no choice yet, and Talk picks up a conversation still
  * going; null is an intentional new-task or new-conversation draft. */
 export function talkTask(state: HostState, projectId: string, selected: string | null | undefined): Task | null {
-  const tasks = projectTasks(state, projectId);
-  return selected === undefined
-    ? tasks.find((t) => t.conversation && ["working", "awaiting_decision", "dispatching"].includes(t.state)) ?? null
-    : tasks.find((t) => t.task_id === selected) ?? null;
+  if (selected === null) return null;
+  if (selected !== undefined) {
+    const task = state.tasks[selected];
+    return task?.project_id === projectId ? task : null;
+  }
+  return projectTasks(state, projectId).find((t) => t.conversation && ["working", "awaiting_decision", "dispatching"].includes(t.state)) ?? null;
 }
 
 /** What Talk's root shows: its conversations, one of them, or a task or new

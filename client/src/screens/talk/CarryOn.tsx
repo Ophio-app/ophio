@@ -45,6 +45,7 @@ function CarryOnChat({ preview }: { preview: OutsidePreview }) {
   const { ref, sent } = useStickToBottom(c.native_session);
   const title = outsideTitle(c, messages);
   const openLink = outsideOpenLink(c.open_link);
+  const agent = harness?.display_name ?? "the agent";
   // The shared native opener allows web links, not app-specific schemes.
   // Leave the link usable on the computer instead of offering a broken tap.
   const canOpen = !!openLink && (platform.kind === "simulated" || /^https?:/.test(openLink));
@@ -52,7 +53,7 @@ function CarryOnChat({ preview }: { preview: OutsidePreview }) {
   return <Screen className="talk outside-carry" title={pending ? "New conversation" : title} subtitle={project?.name} bodyRef={ref}
     footer={<div className="talk-foot">
       {project ? <>
-        {c.busy && !pending && <p className="outside-copy-note talk-muted">This conversation is still open on the computer. You'll carry on with a copy; what's added there later won't appear here.</p>}
+        {(c.busy || c.status === "waiting_for_you") && !pending && <p className="outside-copy-note talk-muted">Reply here and {agent} carries on in a copy. The conversation on the computer stays as it is and won’t see your reply.</p>}
         <div hidden={!!pending}>
           <Composer project={project} task={null} run={null} harness={harness} agent={outsideAgent(project, c.harness)} conversation continueOutside={outside} onSent={sent} />
         </div>

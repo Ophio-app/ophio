@@ -9,7 +9,7 @@ use crate::{
 #[path = "admitted_followups.rs"]
 mod admitted_followups;
 pub(crate) use admitted_followups::{fail_undispatched_followup, steered_followup};
-pub(crate) use chat_message_queue::fail_undispatched_chat_turn;
+pub(crate) use chat_message_queue::{fail_undispatched_chat_turn, settle_handed};
 #[path = "chat_handover.rs"]
 mod chat_handover;
 #[path = "chat_message_queue.rs"]
@@ -100,7 +100,7 @@ impl RunTrigger {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
-struct RunIntent {
+pub(crate) struct RunIntent {
     command_id: CommandId,
     #[serde(default)]
     started_by: RunStarter,
@@ -108,12 +108,12 @@ struct RunIntent {
     /// transient side-turn marker is removed, so old receipts can be filtered.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     side_turn: Option<bool>,
-    resume: Option<String>,
+    pub(crate) resume: Option<String>,
     #[serde(default)]
     fork_from: Option<String>,
     #[serde(default)]
     resume_from_mode: Option<TaskMode>,
-    text: Option<String>,
+    pub(crate) text: Option<String>,
     #[serde(default)]
     bundle: Option<Box<AnnotationBundle>>,
     /// Frozen with admission, never rebuilt when a launch is retried.
@@ -218,6 +218,9 @@ fn ophio_round(r: &store::Read<'_>, run_id: RunId, task: &Task) -> store::Result
 /// ended, until that turn ends.
 const LATE_TURN: &str = "late_turn";
 
+/// How far a working task's stored time may lag its latest step.
+const TOUCH_EVERY_MS: i64 = 30_000;
+
 /// Whether run `id` may still have a turn Claude Code began by itself to
 /// finish: its end isn't final yet.
 pub(crate) fn late_turn_pending(r: &store::Read<'_>, id: RunId) -> store::Result<bool> {
@@ -248,6 +251,53 @@ fn ended_task_state(state: RunState) -> TaskState {
         RunState::Interrupted => TaskState::Interrupted,
         _ => TaskState::ReconciliationRequired,
     }
+}
+
+/// The note keeps the adapter's detail. The run and its notice need only
+/// the explanation, never a command's output or a private path or key.
+fn failure_reason(agent: protocol::capability::HarnessKind, why: &str) -> Option<String> {
+    let mut reason = why.trim();
+    for prefix in [
+        "The agent stopped with an error.",
+        "The agent didn’t start.",
+        "native protocol error:",
+    ] {
+        reason = reason.strip_prefix(prefix).unwrap_or(reason).trim_start();
+    }
+    let reason = reason.lines().next()?.trim();
+    if reason.contains("event receiver stalled or closed") {
+        return Some("Ophio lost touch with the agent, so the turn was stopped.".into());
+    }
+    if reason.contains("native request acknowledgement timed out") {
+        return Some("The agent didn’t answer in time, so the turn couldn’t start.".into());
+    }
+    if let Some((_, code)) = reason.split_once(" exited with exit status: ")
+        && code.trim().parse::<i32>().is_ok()
+    {
+        return Some(format!("{} closed unexpectedly.", agent.display_name()));
+    }
+    let reason = reason
+        .strip_prefix("app-server rejected the request: ")
+        .map_or_else(
+            || reason.to_owned(),
+            |why| format!("Codex refused to start: {why}"),
+        );
+    let text = crate::reported::plain(&reason, 239);
+    let lower = text.to_ascii_lowercase();
+    let credentials = [
+        "bearer ",
+        "authorization:",
+        "password:",
+        "api key:",
+        "token:",
+        "secret:",
+    ]
+    .iter()
+    .any(|key| lower.contains(key));
+    if !credentials && let Some(label) = crate::template_facts::safe_label(&text, 240) {
+        return Some(label);
+    }
+    Some("The agent stopped with an error. Open the task for details.".into())
 }
 
 /// The alert for the end of run `id`'s turn.
@@ -281,6 +331,30 @@ pub(crate) fn end_attention(
         schedule_digest: false,
         schedule_digest_deferred: false,
     }
+}
+
+/// Decide whether this end deserves its own alert before adding a simple
+/// result. A chat, schedule or batch still tells the person only once.
+fn turn_attention(
+    r: &store::Read<'_>,
+    task: &Task,
+    run: &Run,
+    kind: AttentionKind,
+    now: protocol::time::Timestamp,
+    scrub: &impl Fn(&str) -> String,
+) -> store::Result<AttentionItem> {
+    let body = match kind {
+        AttentionKind::Completed => crate::watching::waiting_body(r, task, run.run_id, now)?
+            .or_else(|| crate::reported::important(run)),
+        AttentionKind::Failure => run.failure.clone(),
+        _ => None,
+    };
+    let mut item = end_attention(task, run.run_id, kind, body, now);
+    item.quiet = quiet_end(r, run.run_id, task, &item)?;
+    if item.kind == AttentionKind::Completed && item.body.is_none() {
+        item.body = crate::reported::result(run, scrub);
+    }
+    Ok(item)
 }
 
 /// Done, with nothing for the person, as part of something that alerts as
@@ -318,6 +392,35 @@ pub(crate) fn stopped(r: &store::Read<'_>, id: RunId) -> store::Result<bool> {
             | RunState::AwaitingApproval
             | RunState::AwaitingInput
     ) || r.get::<bool>("stopped", id)?.unwrap_or(false))
+}
+
+/// Whether run `id`'s turn has ended while its agent carries on by itself:
+/// helpers it started still run in its process, and it answers each as it
+/// ends. It keeps the tools that show, note and look things up. The person
+/// was told the turn ended, so it asks them for nothing and takes no screen.
+pub(crate) fn carrying_on(r: &store::Read<'_>, id: RunId) -> store::Result<bool> {
+    let run: Run = r.require("run", id)?;
+    let task: Task = r.require("task", run.task_id)?;
+    carries_on(r, &run, &task)
+}
+
+/// [`carrying_on`], for a turn's end that is still being written.
+fn carries_on(r: &store::Read<'_>, run: &Run, task: &Task) -> store::Result<bool> {
+    let id = run.run_id;
+    Ok(run.ended_at.is_some()
+        && matches!(run.state, RunState::Completed | RunState::Failed)
+        && task.current_run == Some(id)
+        && !r.get::<bool>("stopped", id)?.unwrap_or(false)
+        && !r.get::<bool>("run_process_ended", id)?.unwrap_or(false)
+        && r.get::<crate::bridge::TokenRecord>("run_token", id)?
+            .is_some())
+}
+
+/// Whether run `id` can no longer use the tools an agent carrying on by
+/// itself keeps. Checked again in the write that acts for it, as
+/// [`stopped`] is.
+pub(crate) fn tools_closed(r: &store::Read<'_>, id: RunId) -> store::Result<bool> {
+    Ok(stopped(r, id)? && !carrying_on(r, id)?)
 }
 
 /// The mode `run` works in. A read-only turn runs in Ask while its task
@@ -397,8 +500,18 @@ fn confirm_correction(
         return Ok(());
     };
     if !(work.pending || work.stage == CommandStage::ReconciliationRequired)
-        || !matches!(work.envelope.body, Command::SendMessage { task_id, delivery: MessageDelivery::Steer, .. } if task_id == task)
-        || tx.read().require::<Task>("task", task)?.kind != TaskKind::ComputerUse
+        || !match work.envelope.body {
+            Command::LiveTurn { task_id, .. } => task_id == task,
+            Command::SendMessage {
+                task_id,
+                delivery: MessageDelivery::Steer,
+                ..
+            } => {
+                task_id == task
+                    && tx.read().require::<Task>("task", task)?.kind == TaskKind::ComputerUse
+            }
+            _ => false,
+        }
     {
         return Ok(());
     }
@@ -457,11 +570,12 @@ fn unsent(tx: &store::Write<'_>, id: RunId, message_seq: u64) -> store::Result<T
     })
 }
 
-/// How long "Start by itself" holds for an item a person put in Next up:
-/// long enough to wait behind a day of earlier work, as an agent's and a
-/// review's fixes do, and bounded so a computer that was off a while doesn't
-/// start old work by itself.
-pub(crate) const QUEUE_PERMIT_MS: i64 = 24 * 3_600_000;
+/// How long "Start by itself" holds for an item in Next up, whoever queued
+/// it: the person, or an agent or a review they let start work. Long enough
+/// to wait out a busy project, a weekend away or a pause without asking the
+/// person again for what they already allowed, and bounded so a computer that
+/// was off for weeks doesn't start old work by itself.
+pub(crate) const QUEUE_PERMIT_MS: i64 = 7 * 24 * 3_600_000;
 /// A decision that reaches the computer once the run that asked has ended or
 /// is stopping: no agent is left to act on it.
 pub(crate) const ARRIVED_LATE: &str = "Arrived after the run ended; not applied";
@@ -817,7 +931,8 @@ impl CompanionHub {
         let continuation = tx
             .read()
             .get::<String>(crate::runs::queue_completion::CONTINUATION, task.task_id)?;
-        let leaves_queue = !(read_only && continuation.is_some());
+        let waited = continuation.is_some();
+        let leaves_queue = !(read_only && waited);
         let carried = continuation.is_some() && (text.is_some() || bundle.is_some());
         let waiting_markup = tx
             .read()
@@ -884,6 +999,7 @@ impl CompanionHub {
             carried_on: None,
             helpers_checked: None,
             force_stoppable: false,
+            failure: None,
             cleanup_pending: false,
             nothing_running: false,
             run_id,
@@ -910,6 +1026,7 @@ impl CompanionHub {
             follow_up: None,
             reported: Vec::new(),
             chat_report: false,
+            answered_by: None,
         };
         if holds_writer {
             project.active_writer = Some(run_id);
@@ -924,6 +1041,7 @@ impl CompanionHub {
         if !read_only && first {
             crate::schedules::prompt::mark_launch(tx, task, run_id)?;
         }
+        task.progress = None;
         task.current_run = Some(run_id);
         // Every turn of a chat working toward a goal starts here, however it
         // was started: the person, a queued message, a goal check, a grant
@@ -949,6 +1067,20 @@ impl CompanionHub {
             tx.put(crate::access::CHAT_WRITER_HOLD, run_id, &writer_hold)?;
         }
         tx.put("run_task_revision", run_id, &task.revision)?;
+        // Its last turn was cut off, and this one, which waited in Next up or
+        // for the task to come back from the archive, is the one told.
+        if !read_only
+            && let Some(mut note) = tx
+                .read()
+                .get::<String>(crate::cut_off::WAITING, task.task_id)?
+        {
+            if !waited && started_by != RunStarter::Person && !self.is_from_person(command_id) {
+                note = crate::cut_off::from_ophio(&note);
+            }
+            tx.put(crate::cut_off::CUT_OFF_TURN, run_id, &true)?;
+            tx.put(crate::cut_off::CONTEXT, run_id, &note)?;
+            tx.delete(crate::cut_off::WAITING, task.task_id)?;
+        }
         // A check of a pull request decides it by this run, however it was
         // started or run again, and holds its merge until that reports.
         crate::github_watch::asked_to_check(tx, task, Some(run_id), now)?;
@@ -1277,11 +1409,12 @@ impl CompanionHub {
         if *self.inner.shutdown.borrow() {
             return Ok(Ok(()));
         }
-        let tasks = self.write(|tx| {
+        let (tasks, joins) = self.write(|tx| {
             if *self.inner.shutdown.borrow() {
-                return Ok(Vec::new());
+                return Ok((Vec::new(), Vec::new()));
             }
-            let mut starts = self.advance_chat_turns(tx)?;
+            let chat_message_queue::ChatTurns { mut starts, joins } =
+                self.advance_chat_turns(tx)?;
             let now = self.inner.clock.now();
             // Propagate removals and failures all the way through a set
             // before admitting new work. A set can return to a queue visited
@@ -1348,6 +1481,13 @@ impl CompanionHub {
                         // queued after it may act on what it confirms.
                         if task.mode == TaskMode::Work
                             && crate::review_loop::holds_queue(&tx.read(), q.project_id)?
+                        {
+                            break;
+                        }
+                        // Nor on top of work a restart cut off, which the
+                        // person may want finished first.
+                        if task.mode == TaskMode::Work
+                            && crate::cut_off::holds_queue(&tx.read(), q.project_id)?
                         {
                             break;
                         }
@@ -1475,8 +1615,17 @@ impl CompanionHub {
                     }
                 }
             }
-            Ok(starts)
+            Ok((starts, joins))
         })?;
+        for message in joins {
+            let hub = self.clone();
+            self.spawn(async move {
+                if let Err(e) = hub.hand_to_running(message).await {
+                    // It is still waiting, and starts a turn once they end.
+                    tracing::warn!(code = ?e.code, "a message couldn't join a running agent");
+                }
+            });
+        }
         // Each start stands on its own. One the agent refuses has already
         // ended with its reason and must not strand the others admitted here.
         let mut outcome = Ok(());
@@ -1494,6 +1643,16 @@ impl CompanionHub {
         task_id: TaskId,
         id: RunId,
     ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ProtocolError>> + Send + '_>>
+    {
+        self.dispatch_with_live(task_id, id, None)
+    }
+
+    pub(crate) fn dispatch_with_live<'a>(
+        &'a self,
+        task_id: TaskId,
+        id: RunId,
+        live: Option<crate::live_turn::Live<'a>>,
+    ) -> std::pin::Pin<Box<dyn std::future::Future<Output = Result<(), ProtocolError>> + Send + 'a>>
     {
         Box::pin(async move {
             let access_lock = self.access_lock(task_id);
@@ -1585,6 +1744,9 @@ impl CompanionHub {
             // reconcile.
             let mut model_launch_frozen = false;
             let prepared = async {
+                if let Some(live) = live {
+                    self.read(|r| live.check(self, r, Some(id)))?;
+                }
                 // A native tool started in a missing folder fails in ways that
                 // hide the cause (Claude Code then reads as signed out).
                 if !tokio::fs::metadata(&project.host_path)
@@ -1604,6 +1766,15 @@ impl CompanionHub {
                     // folder, with the source still owned by the outside app.
                     self.outside_for_folder(&project.host_path, run.harness, source).await?;
                 }
+                // Read while the rest is prepared. Where that can change the
+                // folder, it is read once it has.
+                let revision = (task.github.is_none() && task.kind != TaskKind::ComputerUse)
+                    .then(|| {
+                        let (path, now) = (project.host_path.clone(), self.inner.clock.now());
+                        tokio::spawn(async move {
+                            crate::results::repository_revision(&path, now).await
+                        })
+                    });
                 self.capture_checks_start(id).await?;
                 let (github_data, outside) = self.github_start_content(&task, &project).await?;
                 let task = self.hold_github_content(&task, run.run_id, outside, intent.resume.is_some()).await?;
@@ -1660,7 +1831,9 @@ impl CompanionHub {
                     .ok_or_else(|| unsupported("Selected harness"))?;
                 // What the person wrote to start this turn, in their words.
                 let person_words = intent.text.clone().unwrap_or_else(|| prompt.0.clone());
-                let mut input = if intent.text.is_some() || intent.bundle.is_some() {
+                let mut input = if let Some(live) = live {
+                    live.prompt(self).await?
+                } else if intent.text.is_some() || intent.bundle.is_some() {
                     self.prompt_for(
                         task_id,
                         intent.text.as_deref().unwrap_or_default(),
@@ -1780,7 +1953,12 @@ impl CompanionHub {
                     && task.review.is_none()
                     && mode != TaskMode::Plan
                     && (acts || asks);
-                let model_launch = self.plan_model_tools(run.run_id, &task, managed_helpers_allowed)?;
+                let model_launch = self.plan_model_tools(
+                    run.run_id,
+                    &task,
+                    managed_helpers_allowed,
+                    live.map(|v| v.model),
+                )?;
                 model_launch_frozen = model_launch.frozen;
                 let bridge = if self.inner.bridge.is_some() && (acts || answers || asks) && !github_held {
                     Some(self.spawn_config(run.run_id).await?)
@@ -1815,7 +1993,7 @@ impl CompanionHub {
                     .await?;
                 }
                 let (mut env, mut given) = self
-                    .accounts_for_run(run.run_id, task_id, task.harness)
+                    .accounts_for_run(run.run_id, task_id, task.harness, live.is_some())
                     .await?;
                 if github_held {
                     // Accounts ordinarily gives every signed-in service to
@@ -1855,6 +2033,18 @@ impl CompanionHub {
                         None => None,
                     }
                 };
+                // Keep advice in the existing framing. A chat without GitHub
+                // tools must not acquire them just to hear this notice.
+                let mut github = github;
+                if self.read(|r| crate::github_billing::affected(r, &task))? {
+                    let advice = crate::github_billing::ADVICE;
+                    if let Some(framing) = &mut github {
+                        framing.push_str(&format!("\n\n{advice}"));
+                        env.0.push((ports::github::BILLING_ENV.into(), "1".into()));
+                    } else {
+                        input.text = format!("{advice}\n\n{}", input.text);
+                    }
+                }
                 if let Some(app) = app.as_deref().filter(|_| github.is_none()) {
                     input.text = format!("{app}\n\n{}", input.text);
                 }
@@ -1891,7 +2081,7 @@ impl CompanionHub {
                 if let Some((note, _)) = &writer_told {
                     input.text = format!("{note}\n\n{}", input.text);
                 }
-                // The turn that carries a cut-off chat on, and only it.
+                // The turn that carries on what was cut off, and only it.
                 if self
                     .read(|r| r.get::<bool>(crate::cut_off::CUT_OFF_TURN, run.run_id))?
                     .unwrap_or(false)
@@ -1929,7 +2119,7 @@ impl CompanionHub {
                     resume_session: intent.resume.clone(),
                     fork_from: intent.fork_from.clone(),
                     resume_from_mode: if controlled || intent.fork_from.is_some() { None } else { intent.resume_from_mode },
-                    mission: task.mission.clone(),
+                    mission: task.mission.as_deref().cloned(),
                     branch: task.branch.clone(),
                     bridge,
                     project_settings: self
@@ -1959,7 +2149,21 @@ impl CompanionHub {
                 if spec.attached.is_none() {
                     self.write(|tx| tx.put(crate::attached::NO_FOLDER, run.run_id, &true))?;
                 }
-                self.record_repository_revision(run.run_id, true).await?;
+                match revision {
+                    Some(revision) => self.keep_repository_revision(
+                        run.run_id,
+                        true,
+                        revision.await.unwrap_or_default(),
+                    )?,
+                    None => self.record_repository_revision(run.run_id, true).await?,
+                }
+                if let Some(live) = live {
+                    live.account(self).await?;
+                    self.read(|r| live.check(self, r, Some(id)))?;
+                    if spec.model.as_deref() != Some(live.model) {
+                        return Err(error(ErrorCode::Conflict, "The selected Live model changed. Open Live again."));
+                    }
+                }
                 Ok::<_, ProtocolError>(Some((adapter, spec, told.map(|(_, access)| access), (news, reported, report_turn))))
             }
             .await;
@@ -1987,8 +2191,12 @@ impl CompanionHub {
                     .unwrap()
                     .insert(run.run_id, sandbox.clone());
             }
-            let started =
-                tokio::time::timeout(Duration::from_secs(30), adapter.start_run(spec)).await;
+            let start = if live.is_some() {
+                adapter.start_live_run(spec)
+            } else {
+                adapter.start_run(spec)
+            };
+            let started = tokio::time::timeout(Duration::from_secs(30), start).await;
             if !matches!(started, Ok(Ok(_))) {
                 self.inner.sandbox_runs.lock().unwrap().remove(&run.run_id);
                 self.revoke_failed_start(run.run_id, model_launch_frozen)
@@ -2155,6 +2363,7 @@ impl CompanionHub {
                 // comes later finds nothing to stop. The watchdog must not
                 // interrupt a finished agent while its exit waits for storage.
                 hub.inner.runs.lock().await.remove(&run.run_id);
+                hub.inner.resting_helpers.lock().unwrap().remove(&run.run_id);
                 hub.inner.sandbox_runs.lock().unwrap().remove(&run.run_id);
                 hub.unguard_run(run.run_id);
                 hub.release_accounts(run.run_id);
@@ -2204,7 +2413,7 @@ impl CompanionHub {
         }
     }
     /// Ends a run the agent refused before its prompt was written, saying why.
-    fn refuse_start(
+    pub(crate) fn refuse_start(
         &self,
         task_id: TaskId,
         run_id: RunId,
@@ -2243,13 +2452,20 @@ impl CompanionHub {
             })?;
             Ok(())
         })?;
-        self.finish_run(run_id, RunState::Failed, None)?;
+        self.end_run(run_id, RunState::Failed, None, false, Some(reason.clone()))?;
         Err(error(code, reason).with_update(update))
     }
     pub(crate) fn run_stopped(&self, id: RunId) -> Result<bool, ProtocolError> {
         self.read(|r| stopped(r, id))
     }
-    async fn harness_event(&self, id: RunId, mut event: HarnessEvent) -> Result<(), ProtocolError> {
+    pub(crate) fn run_tools_closed(&self, id: RunId) -> Result<bool, ProtocolError> {
+        self.read(|r| tools_closed(r, id))
+    }
+    pub(crate) async fn harness_event(
+        &self,
+        id: RunId,
+        mut event: HarnessEvent,
+    ) -> Result<(), ProtocolError> {
         self.conversation_block_event(id, &event)?;
         // Masked before it is cut to fit, so no part of a value survives.
         self.mask_run_event(id, &mut event);
@@ -2259,6 +2475,21 @@ impl CompanionHub {
             event @ HarnessEvent::AgentMessage { .. } => event,
             other => crate::native_text::fitted(other),
         };
+        if let HarnessEvent::PlanUpdated { steps } = &mut event {
+            let scrub = self.receipt_masking(id);
+            let dropped = steps.is_empty();
+            steps.truncate(20);
+            for step in steps.iter_mut() {
+                step.text = scrub(&crate::reported::plain(&step.text, 160))
+                    .chars()
+                    .take(160)
+                    .collect();
+            }
+            steps.retain(|s| !s.text.is_empty());
+            if steps.is_empty() && !dropped {
+                return Ok(());
+            }
+        }
         if let HarnessEvent::ApprovalRequested(native) = &event
             && !crate::native_text::native_approval_fits(native)
         {
@@ -2280,6 +2511,16 @@ impl CompanionHub {
         }
         if let HarnessEvent::ReadinessWarning { reason } = &event {
             self.native_readiness_warning(id, reason)?;
+        }
+        if let HarnessEvent::PaidExtras { enabled } = event {
+            return self.write(|tx| {
+                if tx.read().require::<Run>("run", id)?.harness
+                    == protocol::capability::HarnessKind::ClaudeCode
+                {
+                    tx.put("meta", crate::live_turn::PAID_EXTRAS, &enabled)?;
+                }
+                Ok(())
+            });
         }
         if let HarnessEvent::UsageLimited { resets_at } = event {
             let run: Run = self.read(|r| r.require("run", id))?;
@@ -2311,6 +2552,13 @@ impl CompanionHub {
         }
         if matches!(event, HarnessEvent::LateTurnStarted) {
             return self.write(|tx| late_turn_started(tx, id));
+        }
+        if let HarnessEvent::TurnResumed { message_ref } = event {
+            let now = self.inner.clock.now();
+            if self.write(|tx| chat_message_queue::turn_resumed(tx, id, message_ref, now))? {
+                self.resume_model_helpers(id);
+            }
+            return Ok(());
         }
         let parent_ended = matches!(event, HarnessEvent::ParentEnded { .. });
         let event = match event {
@@ -2437,6 +2685,9 @@ impl CompanionHub {
             // Keep the writer until controlled helpers have stopped, before
             // taking the final project snapshot, running checks, or advancing
             // the queue. This also covers natural completion during a call.
+            if parent_ended {
+                self.rest_model_helpers(id);
+            }
             if let Err(err) = self.stop_model_helpers(id).await {
                 return self.model_helpers_unconfirmed(id, err);
             }
@@ -2570,6 +2821,30 @@ impl CompanionHub {
         // The same request a switch to Work allowed, asked again by the
         // turn in Work: allowed once more, without asking.
         let mut preapproved = None;
+        let reports_progress = matches!(
+            event,
+            HarnessEvent::AgentMessage { .. } | HarnessEvent::PlanUpdated { .. }
+        );
+        // Read the same masked message as the timeline, before complete_reply
+        // removes the prefix already shown while it streamed.
+        let saying = match &event {
+            HarnessEvent::AgentMessage { text, .. } => {
+                crate::progress::excerpt(text, 280, usize::MAX, &self.receipt_masking(id))
+            }
+            _ => None,
+        };
+        let doing = match &event {
+            HarnessEvent::Activity {
+                summary,
+                status: ActivityStatus::Running,
+                ..
+            } => Some(crate::reported::plain(
+                &self.receipt_masking(id)(summary),
+                160,
+            ))
+            .filter(|s| !s.is_empty()),
+            _ => None,
+        };
         // What a request would do is worked out before the store is held,
         // so nothing in it can hold up or take down the store.
         let mut request_facts = match &event {
@@ -2656,7 +2931,13 @@ impl CompanionHub {
                         task.state = TaskState::Working;
                     }
                 }
+                HarnessEvent::PlanUpdated { steps } => {
+                    crate::progress::update(&mut task, &run, now, |p| p.steps = steps);
+                }
                 HarnessEvent::AgentMessage { message_key, text } => {
+                    if let Some(saying) = saying {
+                        crate::progress::update(&mut task, &run, now, |p| p.saying = Some(saying));
+                    }
                     crate::usage_limits::usage_returned(tx, run.harness)?;
                     crate::sign_in_watch::proven(tx, run.harness, run.admitted_at, now)?;
                     let completed = self.complete_reply(tx, &run, &message_key, text)?;
@@ -2692,6 +2973,7 @@ impl CompanionHub {
                         summary,
                         status,
                         detail,
+                        detail_bytes: None,
                         key: Some(key).filter(|k| !k.is_empty()),
                         not_run,
                         call: evidence.and_then(crate::run_struggle::capture),
@@ -2850,6 +3132,10 @@ impl CompanionHub {
                 HarnessEvent::Results { mut outcome } => {
                     outcome.usage = run.outcome.as_ref().and_then(|o| o.usage.clone());
                     outcome.struggle = run.outcome.as_mut().and_then(|o| o.struggle.take());
+                    // Helpers may work on after the turn's end: what it asked
+                    // and suggested stays until a later one says otherwise.
+                    outcome.report =
+                        (outcome.report).or(run.outcome.as_mut().and_then(|o| o.report.take()));
                     run.outcome = Some(outcome);
                 }
                 HarnessEvent::AgentTextDelta { .. }
@@ -2857,7 +3143,9 @@ impl CompanionHub {
                 | HarnessEvent::MessageDelivery { .. }
                 | HarnessEvent::ParentEnded { .. }
                 | HarnessEvent::LateTurnStarted
+                | HarnessEvent::TurnResumed { .. }
                 | HarnessEvent::CleanupPending
+                | HarnessEvent::PaidExtras { .. }
                 | HarnessEvent::UsageLimited { .. }
                 | HarnessEvent::SignedOut { .. } => unreachable!(),
             }
@@ -2894,28 +3182,42 @@ impl CompanionHub {
             // say, only moves its time. Counted as revisions, those refused
             // the person's next reply as out of date several times a second.
             let kept = Task {
+                progress: task.progress.clone(),
                 revision: task.revision,
                 updated_at: task.updated_at,
                 ..stored.clone()
             };
-            task.revision = if task == kept {
-                stored.revision
-            } else {
-                task.revision.max(stored.revision) + 1
-            };
-            task.updated_at = now;
-            tx.put("task", task.task_id, &task)?;
-            tx.emit(Event::TaskUpserted { task })?;
-            tx.put("run", id, &run)?;
-            tx.emit_from(
-                Event::RunUpserted {
-                    run: Box::new(run.clone()),
-                },
-                EventSource::Harness {
+            let unchanged = task == kept;
+            // Its time orders lists and starts idle clocks, for which half a
+            // minute is close enough. Storing and sending the task for each
+            // step's time alone was most of what a phone coming back replayed.
+            let touch = !reports_progress && now.0.saturating_sub(stored.updated_at.0) >= TOUCH_EVERY_MS;
+            // The first step, and then only the one each of those times
+            // finds, so a silent agent's steps don't store the task more.
+            if let Some(doing) = doing.filter(|_| touch || !unchanged || task.progress.is_none()) {
+                crate::progress::update(&mut task, &run, now, |p| p.doing = Some(doing));
+            }
+            if !unchanged || touch || task.progress != stored.progress {
+                task.revision = if unchanged {
+                    stored.revision
+                } else {
+                    task.revision.max(stored.revision) + 1
+                };
+                task.updated_at = if !unchanged || touch { now } else { stored.updated_at };
+                tx.put("task", task.task_id, &task)?;
+                tx.emit(Event::TaskUpserted { task })?;
+            }
+            // Most steps leave the run as it was, tens of kilobytes of it.
+            if tx.put_changed("run", id, &run)? {
+                let source = EventSource::Harness {
                     harness: run.harness,
-                },
-                Provenance::Native,
-            )?;
+                };
+                tx.emit_from(
+                    Event::RunUpserted { run: Box::new(run) },
+                    source,
+                    Provenance::Native,
+                )?;
+            }
             Ok(())
         })?;
         if let Some((approval, by)) = preapproved {
@@ -3001,7 +3303,14 @@ impl CompanionHub {
     }
     /// Retryable even when the run's terminal record already committed.
     async fn after_run_exit(&self, id: RunId, state: RunState) -> Result<(), ProtocolError> {
-        if let Err(e) = self.revoke_run(id).await {
+        // An agent carrying on by itself lets go of any screen and of what it
+        // waited on, and keeps its tools until its process ends.
+        let revoked = match self.read(|r| carrying_on(r, id)) {
+            Ok(true) => self.release_run(id).await,
+            Ok(false) => self.revoke_run(id).await,
+            Err(e) => self.revoke_run(id).await.and(Err(e)),
+        };
+        if let Err(e) = revoked {
             // A goal it worked toward still goes on, or ends: nothing else
             // would act on this turn's end.
             if let Err(goal) = self.goal_turn_ended(id) {
@@ -3111,6 +3420,15 @@ impl CompanionHub {
                 return Ok((false, false, None, false, None, Vec::new()));
             }
             let mut task: Task = tx.read().require("task", run.task_id)?;
+            run.failure = match (state, why.as_deref()) {
+                (RunState::Failed, Some(reason)) => {
+                    failure_reason(run.harness, &scrub_receipt(reason))
+                }
+                _ => None,
+            };
+            if task.current_run == Some(id) {
+                task.progress = None;
+            }
             if finalizing {
                 task.checking = None;
                 tx.delete("check_deferred_end", task.task_id)?;
@@ -3136,11 +3454,12 @@ impl CompanionHub {
             } else if state != RunState::Completed {
                 self.partial_boundary(tx, &run)?;
             }
+            let refused_start = tx
+                .read()
+                .get::<bool>("run_start_refused", id)?
+                .unwrap_or(false);
             if !finalizing
-                && !tx
-                    .read()
-                    .get::<bool>("run_start_refused", id)?
-                    .unwrap_or(false)
+                && !refused_start
                 && self.defer_run_checks(
                     tx,
                     &mut run,
@@ -3178,8 +3497,9 @@ impl CompanionHub {
             // and again, whole, in its final message. A turn that did not
             // complete shows what there is and keeps count of it.
             // The explanation commits with the end, so a retried exit cannot
-            // repeat it after a later write in this transaction fails.
-            if let Some(text) = why {
+            // repeat it after a later write in this transaction fails. A
+            // refused start already has its note, with the update it needs.
+            if let Some(text) = why.filter(|_| !refused_start) {
                 tx.emit_from(
                     Event::TimelineAppended {
                         task_id: run.task_id,
@@ -3230,7 +3550,11 @@ impl CompanionHub {
             if state.is_terminal()
                 && let Some(outcome) = run.outcome.as_mut()
             {
-                crate::reported::keep(&tx.read(), task.task_id, id, outcome)?;
+                crate::reported::keep(&tx.read(), task.task_id, id, outcome, &scrub_receipt)?;
+                // Nobody answers a goal's questions: it works them out.
+                if state == RunState::Completed && !goal_turn {
+                    crate::reported::asked_on_page(&tx.read(), task.task_id, id, outcome)?;
+                }
             }
             let proposed = if state.is_terminal() {
                 crate::proposals::merge(tx, id, &mut run.outcome)?
@@ -3256,6 +3580,17 @@ impl CompanionHub {
                             .is_empty());
                 crate::reported::finish_scheduled(&mut run, scheduled, actionable, &scrub_receipt);
             }
+            let woken_again = crate::wake_retry::again(
+                tx,
+                &mut task,
+                &run,
+                &crate::wake_retry::Ended {
+                    state,
+                    helpers_running,
+                    checked: finalizing,
+                },
+                now,
+            )?;
             if state.is_terminal() {
                 let struggle = crate::run_struggle::finish(tx, &run, &scrub_receipt)?;
                 if struggle.is_some() || run.outcome.is_some() {
@@ -3279,7 +3614,11 @@ impl CompanionHub {
             }
             task.revision += 1;
             task.updated_at = now;
-            tx.delete("run_token", id)?;
+            // The agent carries on by itself once its helpers end, so its
+            // tools stay until its process goes: `after_run_exit` takes them.
+            if !(helpers_running && carries_on(&tx.read(), &run, &task)?) {
+                tx.delete("run_token", id)?;
+            }
             if let Some(intent) = tx.read().get::<RunIntent>("run_intent", id)?
                 && let Some(mut command) = tx.read().command(intent.command_id)?
             {
@@ -3313,6 +3652,8 @@ impl CompanionHub {
             let confirmed_chat_end = task.conversation && run.nothing_running;
             tx.put("run", id, &run)?;
             let ended_run = run.clone();
+            let report = ended_run.outcome.as_ref().and_then(|o| o.report.as_ref());
+            crate::reported::remember(tx, id, report.filter(|_| helpers_running))?;
             tx.emit(Event::RunUpserted { run: Box::new(run) })?;
             tx.emit(Event::TimelineAppended {
                 task_id: task.task_id,
@@ -3334,6 +3675,20 @@ impl CompanionHub {
                     },
                 },
             })?;
+            if woken_again {
+                tx.emit(Event::TimelineAppended {
+                    task_id: task.task_id,
+                    item: TimelineItem {
+                        seq: 0,
+                        at: now,
+                        run_id: Some(id),
+                        item: TimelineBody::Note {
+                            text: crate::wake_retry::NOTE.into(),
+                            update: None,
+                        },
+                    },
+                })?;
+            }
             // What its agent asked through Ophio's bridge and was still
             // waiting on when the turn ended stays open, unless the person
             // stopped it: kept before the end is told. Its own native
@@ -3378,9 +3733,11 @@ impl CompanionHub {
             // a fix waiting on it starts.
             let judged = crate::review_loop::local_verifier_ended(tx, &task, id, state, epoch)?;
             // An agent that asked to be woken goes on by itself: nothing
-            // is the person's until it says it is done or needs them.
-            let quiet = state == RunState::Completed
-                && (goal_turn || crate::watching::quietly_watching(&tx.read(), &task)?);
+            // is the person's until it says it is done or needs them. One
+            // that closed before it did anything is woken again first.
+            let quiet = woken_again
+                || (state == RunState::Completed
+                    && (goal_turn || crate::watching::quietly_watching(&tx.read(), &task)?));
             // Another agent asked it: what it answered goes back to that one.
             let replied =
                 state.is_terminal() && crate::asking::answered(tx, &task, id, state, now)?;
@@ -3422,19 +3779,11 @@ impl CompanionHub {
                     }
                 }
             }
-            let mut attention = if let Some(kind) = raised {
-                let body = match kind {
-                    AttentionKind::Completed => {
-                        crate::watching::ended_body(&tx.read(), &task, id, now)?
-                    }
-                    _ => None,
-                };
-                let mut attention = end_attention(&task, id, kind, body, now);
-                attention.quiet = quiet_end(&tx.read(), id, &task, &attention)?;
-                Some(attention)
-            } else {
-                None
-            };
+            let mut attention = raised
+                .map(|kind| {
+                    turn_attention(&tx.read(), &task, &ended_run, kind, now, &scrub_receipt)
+                })
+                .transpose()?;
             if state.is_terminal() {
                 let deferred = crate::schedule_digest::capture(
                     tx,
@@ -3459,7 +3808,7 @@ impl CompanionHub {
             if state.is_terminal() && !side && !quiet {
                 reported |= crate::chat_news::ended(tx, &task, &ended_run, state, held_quiet, now)?;
             }
-            if mode == TaskMode::Work && state == RunState::Failed {
+            if mode == TaskMode::Work && state == RunState::Failed && !woken_again {
                 self.pause_after_failure(tx, &task)?;
             }
             if held_writer && ((state.is_terminal() && !helpers_running) || confirmed_chat_end) {
@@ -3517,7 +3866,8 @@ impl CompanionHub {
             // the person lets this project's do.
             // A chat's report asked for: the guard passes it on, even with
             // nothing else running to wake it.
-            Ok((after, replied || reported, set_up, local, judged, proposed))
+            let pass_on = replied || reported || woken_again;
+            Ok((after, pass_on, set_up, local, judged, proposed))
         })?;
         if let Some(owner) = cleanup_owner {
             self.finish_cleanup(id, owner);
@@ -3583,6 +3933,7 @@ impl CompanionHub {
     /// the process take this turn's end instead.
     fn late_turn_ended(&self, id: RunId, exit: &RunExit) -> Result<(), ProtocolError> {
         let now = self.inner.clock.now();
+        let scrub = self.receipt_masking(id);
         self.write(|tx| {
             if tx.read().get::<bool>(LATE_TURN, id)?.is_none() {
                 return Ok(());
@@ -3628,8 +3979,19 @@ impl CompanionHub {
                 return tx.put(crate::check_lifecycle::HELPERS_END, id, &end);
             }
             if let Some(outcome) = run.outcome.as_mut() {
-                crate::reported::keep(&tx.read(), task.task_id, id, outcome)?;
+                crate::reported::keep(&tx.read(), task.task_id, id, outcome, &scrub)?;
+                if state == RunState::Completed
+                    && !(crate::goal::active(&task) && crate::goal::is_turn(&tx.read(), id)?)
+                {
+                    crate::reported::asked_on_page(&tx.read(), task.task_id, id, outcome)?;
+                }
             }
+            let report = run.outcome.as_ref().and_then(|o| o.report.as_ref());
+            crate::reported::remember(tx, id, report)?;
+            let failure = match (state, why.as_deref()) {
+                (RunState::Failed, Some(reason)) => failure_reason(run.harness, &scrub(reason)),
+                _ => None,
+            };
             if let Some(text) = why {
                 tx.emit_from(
                     Event::TimelineAppended {
@@ -3656,6 +4018,7 @@ impl CompanionHub {
                 return Ok(());
             }
             // This turn's end is the run's now, as if the run had ended so.
+            run.failure = failure;
             let task_before = task.state;
             if before != state {
                 if !state.is_terminal() {
@@ -3695,31 +4058,35 @@ impl CompanionHub {
                         attention_id: earlier.attention_id,
                     })?;
                 }
-                let body = match kind {
-                    AttentionKind::Completed => {
-                        crate::watching::ended_body(&tx.read(), &task, id, now)?
-                    }
-                    _ => None,
-                };
-                let mut attention = end_attention(&task, id, kind, body, now);
-                attention.quiet = quiet_end(&tx.read(), id, &task, &attention)?;
+                // One that asked to be woken goes on by itself: the news that
+                // it finished goes, and the wake's own turn brings the next.
+                let quiet = state == RunState::Completed
+                    && crate::watching::quietly_watching(&tx.read(), &task)?;
+                let mut attention = (!quiet)
+                    .then(|| turn_attention(&tx.read(), &task, &run, kind, now, &scrub))
+                    .transpose()?;
                 if state.is_terminal() {
                     // The overnight digest keeps one entry for the run, now this one.
-                    attention.schedule_digest_deferred = crate::schedule_digest::capture(
+                    let deferred = crate::schedule_digest::capture(
                         tx,
                         &task,
                         &run,
                         state,
                         now,
                         self.schedule_zone(),
-                        Some(&attention),
+                        attention.as_ref(),
                     )?;
+                    if let Some(item) = &mut attention {
+                        item.schedule_digest_deferred = deferred;
+                    }
                 } else {
                     // Left to check, it is told at once, as such an end is.
                     crate::schedule_digest::withdraw(tx, id)?;
                 }
-                tx.put("attention", attention.attention_id, &attention)?;
-                tx.emit(Event::AttentionUpserted { item: attention })?;
+                if let Some(item) = attention {
+                    tx.put("attention", item.attention_id, &item)?;
+                    tx.emit(Event::AttentionUpserted { item })?;
+                }
             } else if !state.is_terminal() {
                 crate::schedule_digest::withdraw(tx, id)?;
             }
@@ -3751,6 +4118,7 @@ impl CompanionHub {
     /// they kept is free.
     fn helpers_ended(&self, id: RunId) -> Result<(), ProtocolError> {
         let freed_chat = self.write(|tx| {
+            crate::reported::remember(tx, id, None)?;
             let mut run: Run = tx.read().require("run", id)?;
             let task: Task = tx.read().require("task", run.task_id)?;
             if task.current_run == Some(id) && task.checking.is_some() {
@@ -4158,8 +4526,10 @@ impl CompanionHub {
             control.as_ref(),
             MessageRef(CommandId::new()),
             PromptInput {
+                feedback: None,
                 text: text.into(),
                 images: Vec::new(),
+                media: vec![],
             },
             MessageDelivery::Steer,
             RunStarter::Ophio,
@@ -4185,7 +4555,7 @@ impl CompanionHub {
         bundle: Option<&AnnotationBundle>,
         delivery: MessageDelivery,
     ) -> Result<(), ProtocolError> {
-        self.send_message_with_followup(caller, command_id, id, text, bundle, delivery, None)
+        self.send_message_with_followup(caller, command_id, id, text, bundle, delivery, None, None)
             .await
     }
 
@@ -4199,6 +4569,7 @@ impl CompanionHub {
         bundle: Option<&AnnotationBundle>,
         delivery: MessageDelivery,
         followup: Option<&crate::followups::Followup>,
+        live: Option<crate::live_turn::Live<'_>>,
     ) -> Result<(), ProtocolError> {
         let lock = self.message_lock(id);
         let _message_guard = lock.lock().await;
@@ -4235,7 +4606,7 @@ impl CompanionHub {
                     "No agent is running for this task, so the message wasn’t sent. Start or continue the task, then send it again.",
                 )
             })?;
-        if bundle.is_some_and(|b| !b.files.is_empty())
+        if bundle.is_some_and(|b| !b.files.is_empty() || b.feedback.is_some())
             && self
                 .read(|r| r.get::<bool>(crate::attached::NO_FOLDER, id))?
                 .unwrap_or(false)
@@ -4249,7 +4620,10 @@ impl CompanionHub {
             // Reject changed reviewed revisions before delivering their contents.
             self.write(|tx| crate::results::link_bundle(tx, task_id, Some(id), bundle))?;
         }
-        let input = self.prompt_for(task_id, text, bundle).await?;
+        let input = match live {
+            Some(live) => live.prompt(self).await?,
+            None => self.prompt_for(task_id, text, bundle).await?,
+        };
         // Commands save their words during admission. Internally generated
         // answers and wakes enter here directly, still pinned to this run.
         let message: admitted_followups::Followup = self.write(|tx| {
@@ -4286,7 +4660,15 @@ impl CompanionHub {
                     .into());
                 }
             }
-            let turn = if computer && delivery == MessageDelivery::Steer && followup.is_none() {
+            if let Some(live) = live {
+                let task = live.check(self, &tx.read(), None)?;
+                if task.state != TaskState::Working || task.current_run != Some(id) {
+                    return Err(error(ErrorCode::Conflict, "That reply ended; ask again.").into());
+                }
+            }
+            let turn = if live.is_some()
+                || (computer && delivery == MessageDelivery::Steer && followup.is_none())
+            {
                 Some(tx.read().get("message_turn", command_id)?.ok_or_else(|| {
                     error(
                         ErrorCode::Conflict,
@@ -4322,7 +4704,11 @@ impl CompanionHub {
                 DeliveryState::Failed,
                 Some(error(
                     ErrorCode::Conflict,
-                    "That computer turn ended. The correction wasn’t sent.",
+                    if live.is_some() {
+                        "That reply ended. The Live question wasn’t sent."
+                    } else {
+                        "That computer turn ended. The correction wasn’t sent."
+                    },
                 )),
             ),
             Ok(Err(ports::HarnessError::NotActive)) => (
@@ -4739,6 +5125,9 @@ impl CompanionHub {
         bundle: &AnnotationBundle,
     ) -> Result<(), ProtocolError> {
         self.validate_bundle(bundle)?;
+        if let Some(recording) = &bundle.feedback {
+            self.read(|r| crate::feedback::check_sender(r, caller, bundle, recording))?;
+        }
         if !caller.grants.admin {
             for source in &bundle.sources {
                 let creator: Option<protocol::auth::Principal> =
@@ -4747,7 +5136,7 @@ impl CompanionHub {
                 let shown = matches!(source.origin, protocol::annotation::SourceOrigin::Shown { artifact_id } if artifact_id == source.artifact_id)
                     && creator == Some(protocol::auth::Principal::System)
                     && self.read(|r| {
-                        let meta: ArtifactMeta = r.require("artifact", source.artifact_id)?;
+                        let meta = bundle_image(r, source.artifact_id)?;
                         crate::CompanionHub::sees_artifact(r, caller, &meta)
                     })?;
                 if creator != Some(caller.principal) && !shown {
@@ -4776,15 +5165,26 @@ impl CompanionHub {
         self.read(|r| Ok(crate::attached::validate(r, &bundle.files)))??;
         let source_keys: std::collections::HashSet<_> =
             bundle.sources.iter().map(|s| &s.key).collect();
-        if source_keys.len() != bundle.sources.len() || bundle.sources.len() > 16 {
+        let max_sources = if let Some(recording) = &bundle.feedback {
+            crate::feedback::validate(bundle, recording)?;
+            crate::feedback::MAX_FRAMES
+        } else {
+            16
+        };
+        if source_keys.len() != bundle.sources.len() || bundle.sources.len() > max_sources {
             return Err(error(
                 ErrorCode::InvalidRequest,
                 "Annotation source keys must be unique and bounded",
             ));
         }
         for source in &bundle.sources {
-            let artifact: ArtifactMeta =
-                self.read(|r| r.require("artifact", source.artifact_id))?;
+            let artifact = self.read(|r| bundle_image(r, source.artifact_id))?;
+            if bundle.feedback.is_some() && !(1..=180 * 1024).contains(&artifact.size) {
+                return Err(error(
+                    ErrorCode::LimitExceeded,
+                    "A recording picture is too large or empty.",
+                ));
+            }
             if artifact.sha256 != source.sha256 || artifact.media_type != source.media_type {
                 return Err(error(
                     ErrorCode::StaleRevision,
@@ -4843,6 +5243,11 @@ impl CompanionHub {
             Some(bundle) => self.place_attached(task_id, &bundle.files).await?,
             None => Default::default(),
         };
+        if let Some(bundle) = bundle
+            && let Some(recording) = &bundle.feedback
+        {
+            return self.feedback_prompt(task_id, text, bundle, recording, &attached);
+        }
         self.prompt_input(text, bundle, &attached).await
     }
     async fn prompt_input(
@@ -4852,8 +5257,10 @@ impl CompanionHub {
         attached: &crate::attached::Attached,
     ) -> Result<PromptInput, ProtocolError> {
         let mut prompt = PromptInput {
+            feedback: None,
             text: text.into(),
             images: Vec::new(),
+            media: attached.media(),
         };
         if let Some(bundle) = bundle.filter(|b| crate::attached::has_markup(b)) {
             self.validate_bundle(bundle)?;
@@ -4902,6 +5309,18 @@ impl CompanionHub {
         Ok(prompt)
     }
 }
+
+// Don't reveal whether an unavailable image ever existed before checking access.
+fn bundle_image(r: &store::Read<'_>, id: ArtifactId) -> store::Result<ArtifactMeta> {
+    r.get("artifact", id)?.ok_or_else(|| {
+        error(
+            ErrorCode::NotFound,
+            "An attached image is no longer available. Remove or replace it, then send again.",
+        )
+        .into()
+    })
+}
+
 /// A position in a video as a person reads it: 0:12, or 1:02:03.
 fn clock(ms: u64) -> String {
     let s = ms / 1000;
@@ -5079,6 +5498,7 @@ pub(crate) fn cleanup_unconfirmed(
         return Ok(());
     }
     run.state = RunState::ReconciliationRequired;
+    run.failure = None;
     tx.put("run", run.run_id, &*run)?;
     tx.emit(Event::RunUpserted {
         run: Box::new(run.clone()),
@@ -5121,6 +5541,7 @@ pub(crate) fn cleanup_unconfirmed(
     tx.put("attention", attention.attention_id, &attention)?;
     tx.emit(Event::AttentionUpserted { item: attention })?;
     task.state = TaskState::ReconciliationRequired;
+    task.progress = None;
     task.revision += 1;
     task.updated_at = now;
     task.attention_count = blocking_attention_count(&tx.read(), task.task_id)?;
@@ -5320,8 +5741,8 @@ pub(crate) fn settle_archived_attention(
     now: protocol::time::Timestamp,
 ) -> store::Result<()> {
     let mut archived = std::collections::BTreeSet::new();
-    for item in tx.read().list::<AttentionItem>("attention")? {
-        let Some(task_id) = item.task_id.filter(|_| item.resolved_at.is_none()) else {
+    for item in tx.read().unresolved_attention()? {
+        let Some(task_id) = item.task_id else {
             continue;
         };
         if !archived.contains(&task_id)
@@ -5343,15 +5764,7 @@ pub(crate) fn blocking_attention_count(
     read: &store::Read<'_>,
     task_id: TaskId,
 ) -> store::Result<u32> {
-    Ok(read
-        .task_attention::<AttentionItem>(task_id)?
-        .iter()
-        .filter(|a| {
-            a.task_id == Some(task_id)
-                && a.resolved_at.is_none()
-                && !matches!(a.kind, AttentionKind::Completed | AttentionKind::Failure)
-        })
-        .count() as u32)
+    Ok(read.task_blockers(task_id)?.len() as u32)
 }
 
 /// Stop fences on the run the person saw, not on the task's latest revision:
@@ -5444,6 +5857,318 @@ mod continuation_tests {
             .await
             .unwrap();
         (f, task.task_id, id)
+    }
+
+    #[tokio::test]
+    async fn progress_is_the_current_runs_words_without_an_edit_or_an_alert() {
+        let (f, task_id, id) = exit_failure_fixture().await;
+        let task = || f.hub.read(|r| r.require::<Task>("task", task_id)).unwrap();
+        let head = || f.hub.read(|r| r.head()).unwrap();
+        let before = task();
+        let text = "I’m **checking** it now.";
+        let message = |text: &str| HarnessEvent::AgentMessage {
+            message_key: "first".into(),
+            text: text.into(),
+        };
+        f.clock.advance(Duration::from_secs(35));
+        f.hub
+            .harness_event(
+                id,
+                HarnessEvent::AgentTextDelta {
+                    message_key: "first".into(),
+                    text: text.into(),
+                },
+            )
+            .await
+            .unwrap();
+        assert!(task().progress.is_none());
+        f.hub.harness_event(id, message(text)).await.unwrap();
+        f.hub
+            .harness_event(id, message("```ophio-outcome\n{}"))
+            .await
+            .unwrap();
+        let plan = HarnessEvent::PlanUpdated {
+            steps: vec![ProgressStep {
+                text: "Check the upload".into(),
+                state: ProgressState::Working,
+            }],
+        };
+        let weight = || f.hub.read(crate::history::live_weight).unwrap();
+        let before_plan = weight();
+        let seq = head();
+        f.hub.harness_event(id, plan.clone()).await.unwrap();
+        let current = task();
+        assert_eq!(before_plan, weight());
+        let progress = current.progress.as_ref().unwrap();
+        assert_eq!(progress.run_id, id);
+        assert_eq!(progress.saying.as_deref(), Some("I’m checking it now."));
+        assert_eq!(progress.steps.len(), 1);
+        assert_eq!(current.revision, before.revision);
+        assert_eq!(current.updated_at, before.updated_at);
+        assert_eq!(head(), seq + 1);
+        f.clock.advance(Duration::from_secs(35));
+        f.hub.harness_event(id, plan.clone()).await.unwrap();
+        assert_eq!(head(), seq + 1);
+        assert_eq!(task(), current);
+        // A plan it drops is no longer what it is doing.
+        let dropped = HarnessEvent::PlanUpdated { steps: Vec::new() };
+        f.hub.harness_event(id, dropped).await.unwrap();
+        assert!(task().progress.unwrap().steps.is_empty());
+        f.hub.harness_event(id, plan.clone()).await.unwrap();
+        let current = task();
+        assert!(end_alerts(&f, id).is_empty());
+        let QueryData::Task { records } = f
+            .hub
+            .query_with_origin(&Caller::local_owner(), Query::Task { task_id }, true)
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert!(records.tasks[0].progress.is_none());
+        let QueryData::Snapshot(snapshot) = f
+            .hub
+            .query_with_origin(
+                &Caller::local_owner(),
+                Query::Snapshot {
+                    reads_withheld: Some(true),
+                    account_items: true,
+                    schedule_digest: true,
+                },
+                false,
+            )
+            .await
+            .unwrap()
+        else {
+            panic!()
+        };
+        assert_eq!(
+            snapshot
+                .tasks
+                .iter()
+                .find(|t| t.task_id == task_id)
+                .unwrap()
+                .progress,
+            current.progress
+        );
+        f.hub.finish_run(id, RunState::Completed, None).unwrap();
+        assert_eq!(task().progress, None);
+        f.hub
+            .harness_event(id, message("Late helper"))
+            .await
+            .unwrap();
+        assert_eq!(task().progress, None);
+        let receipt = f
+            .hub
+            .submit(
+                &Caller::local_owner(),
+                f.resume(task_id, Some("More".into()), None),
+            )
+            .await;
+        assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+        let next = task().current_run.unwrap();
+        assert_ne!(id, next);
+        f.dispatched(next).await;
+        f.hub
+            .harness_event(next, message("New turn"))
+            .await
+            .unwrap();
+        let new = task();
+        f.hub.harness_event(id, plan).await.unwrap();
+        f.hub.harness_event(id, message("Old turn")).await.unwrap();
+        assert_eq!(task().progress, new.progress);
+        assert_eq!(new.progress.unwrap().saying.as_deref(), Some("New turn"));
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn a_silent_agents_step_is_kept_without_storing_the_task_for_each() {
+        let (f, task_id, id) = exit_failure_fixture().await;
+        let task = || f.hub.read(|r| r.require::<Task>("task", task_id)).unwrap();
+        let doing = || task().progress.and_then(|p| p.doing);
+        let step = |key: &str, summary: &str, status| HarnessEvent::Activity {
+            key: key.into(),
+            evidence: None,
+            tool: "Bash".into(),
+            summary: summary.into(),
+            status,
+            detail: None,
+        };
+        let running = ActivityStatus::Running;
+        f.hub
+            .harness_event(id, step("a", "Read the planner", running))
+            .await
+            .unwrap();
+        assert_eq!(doing().as_deref(), Some("Read the planner"));
+        let first = task();
+        f.clock.advance(Duration::from_secs(5));
+        for (key, status) in [("a", ActivityStatus::Succeeded), ("b", running)] {
+            f.hub
+                .harness_event(id, step(key, "Run the tests", status))
+                .await
+                .unwrap();
+        }
+        assert_eq!(task(), first, "steps close together don't store the task");
+        f.clock.advance(Duration::from_secs(31));
+        f.hub
+            .harness_event(id, step("c", "Change the page", running))
+            .await
+            .unwrap();
+        assert_eq!(doing().as_deref(), Some("Change the page"));
+        assert_eq!(task().revision, first.revision);
+        f.hub.finish_run(id, RunState::Completed, None).unwrap();
+        assert_eq!(task().progress, None);
+        f.close().await;
+    }
+
+    #[test]
+    fn failure_reasons_are_short_and_keep_private_details_out() {
+        let explain = |s: &str| failure_reason(HarnessKind::Codex, s).unwrap();
+        assert_eq!(
+            explain(
+                "The agent stopped with an error. native protocol error: event receiver stalled or closed; run stopped"
+            ),
+            "Ophio lost touch with the agent, so the turn was stopped."
+        );
+        assert_eq!(
+            explain("native request acknowledgement timed out; outcome unknown"),
+            "The agent didn’t answer in time, so the turn couldn’t start."
+        );
+        assert_eq!(
+            explain("Codex exited with exit status: 3"),
+            "Codex closed unexpectedly."
+        );
+        assert_eq!(
+            failure_reason(
+                HarnessKind::ClaudeCode,
+                "Claude Code exited with exit status: 127"
+            )
+            .unwrap(),
+            "Claude Code closed unexpectedly."
+        );
+        assert_eq!(
+            explain("native protocol error: app-server rejected the request: No such model."),
+            "Codex refused to start: No such model."
+        );
+        assert_eq!(
+            explain(
+                "The agent didn’t start. native protocol error: Update the agent.\ncommand output"
+            ),
+            "Update the agent."
+        );
+        assert_eq!(explain(&"é".repeat(400)).chars().count(), 240);
+        for private in [
+            "Folder /home/sam/private was missing.",
+            "Bearer example",
+            "token: example",
+        ] {
+            assert_eq!(
+                explain(private),
+                "The agent stopped with an error. Open the task for details."
+            );
+        }
+    }
+
+    #[tokio::test]
+    async fn a_failed_exit_explains_itself_on_the_run_and_in_the_notice() {
+        let (f, task_id, id) = exit_failure_fixture().await;
+        let reason = "native protocol error: event receiver stalled or closed; run stopped";
+        f.hub
+            .harness_event(
+                id,
+                HarnessEvent::Exited {
+                    exit: RunExit::Failed {
+                        reason: reason.into(),
+                    },
+                    outcome: None,
+                },
+            )
+            .await
+            .unwrap();
+        let run = f.hub.read(|r| r.require::<Run>("run", id)).unwrap();
+        assert_eq!(
+            run.failure.as_deref(),
+            Some("Ophio lost touch with the agent, so the turn was stopped.")
+        );
+        let alerts = end_alerts(&f, id);
+        assert_eq!(alerts.len(), 1);
+        assert_eq!(alerts[0].body, run.failure);
+        let notes = f.hub.read(|r| r.timeline(task_id, None, 50)).unwrap().0;
+        assert!(
+            notes.iter().any(
+                |i| matches!(&i.item, TimelineBody::Note { text, .. } if text.contains(reason))
+            )
+        );
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn an_unconfirmed_end_drops_the_earlier_failure_reason() {
+        let (f, _, id) = exit_failure_fixture().await;
+        f.hub
+            .harness_event(
+                id,
+                HarnessEvent::ParentEnded {
+                    exit: RunExit::Failed {
+                        reason: "The agent stopped.".into(),
+                    },
+                },
+            )
+            .await
+            .unwrap();
+        let run = || f.hub.read(|r| r.require::<Run>("run", id)).unwrap();
+        assert!(run().failure.is_some());
+        f.hub.events_lost(id).unwrap();
+        let open = run();
+        assert_eq!(open.state, RunState::ReconciliationRequired);
+        assert!(open.failure.is_none());
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn progress_is_not_left_running_after_a_crash() {
+        let (f, task_id, id) = exit_failure_fixture().await;
+        f.hub
+            .harness_event(
+                id,
+                HarnessEvent::AgentMessage {
+                    message_key: "before".into(),
+                    text: "Starting the checks.".into(),
+                },
+            )
+            .await
+            .unwrap();
+        let task = |f: &Fixture| f.hub.read(|r| r.require::<Task>("task", task_id)).unwrap();
+        assert!(task(&f).progress.is_some());
+        let f = restart_after_crash(f).await;
+        assert!(task(&f).progress.is_none());
+        f.close().await;
+    }
+
+    #[tokio::test]
+    async fn progress_ends_on_interruption_failure_or_an_unknown_outcome() {
+        for state in [
+            RunState::Interrupted,
+            RunState::Failed,
+            RunState::ReconciliationRequired,
+        ] {
+            let (f, task_id, id) = exit_failure_fixture().await;
+            let task = || f.hub.read(|r| r.require::<Task>("task", task_id)).unwrap();
+            f.hub
+                .harness_event(
+                    id,
+                    HarnessEvent::AgentMessage {
+                        message_key: "first".into(),
+                        text: "I’m checking it.".into(),
+                    },
+                )
+                .await
+                .unwrap();
+            assert!(task().progress.is_some());
+            f.hub.finish_run(id, state, None).unwrap();
+            assert_eq!(task().progress, None);
+            f.close().await;
+        }
     }
 
     fn refuse_exit_write(f: &Fixture, on: &str) -> rusqlite::Connection {
@@ -9130,6 +9855,68 @@ mod continuation_tests {
         f.close().await;
     }
 
+    /// The agent wakes again and again for work its own turns left. The run
+    /// keeps its project through every round, also while nothing runs and the
+    /// next turn has not begun, and frees it only once its process has ended.
+    #[tokio::test]
+    async fn every_round_the_agent_began_itself_is_heard_and_keeps_the_project() {
+        let f = Fixture::new().await;
+        let task = f.task(Some(TaskMode::Work)).await;
+        let run = task.current_run.unwrap();
+        parent_ended_with_background(&f, run).await;
+        let child = |name: &str, state| HarnessEvent::Child {
+            lifetime: Some(ChildLifetime::SeparateProcess),
+            native_ref: name.into(),
+            label: name.into(),
+            state,
+        };
+        let turn_ended = || HarnessEvent::ParentEnded {
+            exit: ports::RunExit::Completed,
+        };
+        let rounds = [
+            vec![
+                child("screens", ChildState::Completed),
+                child("watch", ChildState::Completed),
+                HarnessEvent::LateTurnStarted,
+                child("build", ChildState::Active),
+                turn_ended(),
+            ],
+            // This one ends as its work does, with another turn to come.
+            vec![
+                child("build", ChildState::Completed),
+                HarnessEvent::LateTurnStarted,
+                child("deploy", ChildState::Active),
+                child("deploy", ChildState::Completed),
+                turn_ended(),
+            ],
+            // An empty turn says nothing before the one that answers.
+            vec![HarnessEvent::LateTurnStarted, HarnessEvent::LateTurnStarted],
+        ];
+        for (round, events) in rounds.into_iter().enumerate() {
+            for event in events {
+                f.clock.advance(Duration::from_millis(1));
+                f.hub.harness_event(run, event).await.unwrap();
+                assert_writer(&f, Some(run));
+            }
+            assert_eq!(end_alerts(&f, run).len(), [2, 3, 3][round]);
+        }
+        f.clock.advance(Duration::from_millis(1));
+        let exited = HarnessEvent::Exited {
+            exit: ports::RunExit::Completed,
+            outcome: None,
+        };
+        f.hub.harness_event(run, exited).await.unwrap();
+        assert_writer(&f, None);
+        let alerts = end_alerts(&f, run);
+        assert_eq!(alerts.len(), 4, "{alerts:?}");
+        // Only the last is still open.
+        assert_eq!(alerts.iter().filter(|a| a.resolved_at.is_none()).count(), 1);
+        assert!(alerts[3].resolved_at.is_none());
+        let ended: Run = f.hub.read(|r| r.require("run", run)).unwrap();
+        assert_eq!(ended.state, RunState::Completed);
+        f.close().await;
+    }
+
     #[tokio::test]
     async fn a_late_turn_that_fails_says_so_and_one_left_with_background_work_alerts_once() {
         let f = Fixture::new().await;
@@ -9154,6 +9941,8 @@ mod continuation_tests {
         assert_eq!(alerts[1].kind, AttentionKind::Failure);
         let ended: Run = f.hub.read(|r| r.require("run", run)).unwrap();
         assert_eq!(ended.state, RunState::Failed);
+        assert_eq!(ended.failure.as_deref(), Some("It hit an error."));
+        assert_eq!(alerts[1].body, ended.failure);
         let task_now: Task = f.hub.read(|r| r.require("task", task.task_id)).unwrap();
         assert_eq!(task_now.state, TaskState::Failed);
         // The process ends later, with no turn of its own: nothing more.
@@ -10080,6 +10869,7 @@ mod continuation_tests {
             .write(|tx| {
                 let mut infos: Vec<HarnessInfo> = tx.read().require("meta", crate::CATALOG)?;
                 infos[0].models.push(ModelOption {
+                    input_modalities: Vec::new(),
                     id: model.into(),
                     label: "Fixture model".into(),
                     suggested_for_computer_use: false,
@@ -10178,6 +10968,7 @@ mod continuation_tests {
             .write(|tx| {
                 let mut infos: Vec<HarnessInfo> = tx.read().require("meta", crate::CATALOG)?;
                 infos[0].models.push(ModelOption {
+                    input_modalities: Vec::new(),
                     id: model.into(),
                     label: "Fixture model".into(),
                     suggested_for_computer_use: false,
@@ -10532,6 +11323,49 @@ mod continuation_tests {
         }
     }
 
+    /// What a run may start stops with its turn, and is its again when a
+    /// message makes its agent work once more.
+    #[tokio::test]
+    async fn a_resumed_turn_may_start_the_helpers_its_run_could() {
+        let f = Fixture::new().await;
+        set_managed_helper_fixture_rule(&f).await;
+        let (task, run) =
+            admit_managed_helper_fixture_run(&f, TaskMode::Ask, false, |_, _| Ok(())).await;
+        f.hub.dispatch_task(task, run).await.unwrap();
+        f.dispatched(run).await;
+        f.hub
+            .harness_event(run, HarnessEvent::TurnStarted)
+            .await
+            .unwrap();
+        let before = f.hub.run_model_helper(run, None, None).await.unwrap();
+        for _ in 0..2 {
+            for event in [
+                HarnessEvent::Child {
+                    lifetime: Some(ChildLifetime::InProcess),
+                    native_ref: "helper".into(),
+                    label: "Helper".into(),
+                    state: ChildState::Active,
+                },
+                HarnessEvent::ParentEnded {
+                    exit: ports::RunExit::Completed,
+                },
+            ] {
+                f.hub.harness_event(run, event).await.unwrap();
+            }
+            assert!(f.hub.run_model_helper(run, None, None).await.is_err());
+            let message_ref = ports::MessageRef(CommandId::new());
+            f.hub
+                .harness_event(run, HarnessEvent::TurnResumed { message_ref })
+                .await
+                .unwrap();
+            assert_eq!(
+                f.hub.run_model_helper(run, None, None).await.unwrap(),
+                before
+            );
+        }
+        f.close().await;
+    }
+
     #[tokio::test]
     async fn failed_run_starts_revoke_frozen_model_helper_policy_and_admission() {
         use ports::bridge::HelperExposure;
@@ -10761,6 +11595,7 @@ mod continuation_tests {
                 .await
                 .unwrap();
             Box::new(AnnotationBundle {
+                feedback: None,
                 bundle_id: AnnotationBundleId::new(),
                 revision: 1,
                 sources: vec![AnnotationSource {
@@ -11285,6 +12120,7 @@ mod continuation_tests {
                     default_effort: None,
                 });
                 infos[0].models = vec![ModelOption {
+                    input_modalities: Vec::new(),
                     id: "opus".into(),
                     label: "Opus".into(),
                     suggested_for_computer_use: false,
@@ -13106,6 +13942,90 @@ mod continuation_tests {
         }
     }
 
+    /// A finished turn's own background command holds the project, so the
+    /// person's next message waits for it. Stopping that command is how they
+    /// let the message go; it must not also withdraw its go-ahead.
+    #[tokio::test]
+    async fn stopping_what_a_finished_turn_left_lets_its_waiting_message_go() {
+        let f = Fixture::new().await;
+        let owner = Caller::local_owner();
+        let task = f.task(Some(TaskMode::Work)).await;
+        let run = task.current_run.unwrap();
+        f.dispatched(run).await;
+        let control = Arc::new(HelperControl::default());
+        f.hub.inner.runs.lock().await.insert(run, control.clone());
+        let child = |state| HarnessEvent::Child {
+            lifetime: Some(ChildLifetime::SeparateProcess),
+            native_ref: "preview".into(),
+            label: "Open the preview page".into(),
+            state,
+        };
+        for event in [
+            child(ChildState::Active),
+            HarnessEvent::ParentEnded {
+                exit: RunExit::Completed,
+            },
+        ] {
+            f.hub.harness_event(run, event).await.unwrap();
+        }
+        assert_writer(&f, Some(run));
+
+        let ended: Task = f.hub.read(|r| r.require("task", task.task_id)).unwrap();
+        assert_eq!(ended.state, TaskState::Completed);
+        let mut next = CommandEnvelope::new(Command::QueueContinuation {
+            task_id: task.task_id,
+            text: "done".into(),
+            bundle: None,
+            authorization: QueueAuthorization::AutoStart,
+        });
+        next.expected_revision = Some(ended.revision);
+        let receipt = f.hub.submit(&owner, next).await;
+        assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+
+        let waiting: Task = f.hub.read(|r| r.require("task", task.task_id)).unwrap();
+        assert_eq!(waiting.current_run, Some(run), "it waits for the command");
+        let left: Run = f.hub.read(|r| r.require("run", run)).unwrap();
+        let mut stop = CommandEnvelope::new(Command::StopChild {
+            run_id: run,
+            child_id: left.children[0].child_id,
+        });
+        stop.expected_revision = Some(waiting.revision);
+        let receipt = f.hub.submit(&owner, stop).await;
+        assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}");
+        tokio::time::timeout(Duration::from_secs(5), async {
+            while control.stops.load(Ordering::SeqCst) == 0 {
+                tokio::time::sleep(Duration::from_millis(1)).await;
+            }
+        })
+        .await
+        .expect("Stop never reached the command");
+        for event in [
+            child(ChildState::Stopped),
+            HarnessEvent::Exited {
+                exit: RunExit::Completed,
+                outcome: None,
+            },
+        ] {
+            f.hub.harness_event(run, event).await.unwrap();
+        }
+        let resumed = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                let task: Task = f.hub.read(|r| r.require("task", task.task_id)).unwrap();
+                if let Some(next) = task.current_run.filter(|next| *next != run) {
+                    return f.dispatched(next).await;
+                }
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let queue: QueueView = f.hub.read(|r| r.require("queue", f.project)).unwrap();
+        f.close().await;
+        let resumed =
+            resumed.unwrap_or_else(|_| panic!("the message never went to its agent: {queue:?}"));
+        assert_eq!(resumed.prompt.text, "done");
+        assert_eq!(control.stops.load(Ordering::SeqCst), 1);
+    }
+
     #[tokio::test]
     async fn stop_reaches_the_helpers_a_finished_turn_left_and_keeps_its_outcome() {
         // The agent's process ends once its helpers have, or it doesn't.
@@ -13616,6 +14536,36 @@ mod continuation_tests {
     }
 
     #[tokio::test]
+    async fn resume_rejects_missing_and_expired_images_without_sending_the_text() {
+        let f = Fixture::new().await;
+        let task = f.task(None).await;
+        let run = task.current_run.unwrap();
+        f.dispatched(run).await;
+        f.hub.finish_run(run, RunState::Completed, None).unwrap();
+        let mut bundle = f.bundle(task.task_id).await;
+        let expired = ArtifactId::new();
+        f.hub
+            .write(|tx| tx.put("artifact_expired", expired, &bundle.sources[0].captured_at))
+            .unwrap();
+        for artifact_id in [expired, ArtifactId::new()] {
+            bundle.sources[0].artifact_id = artifact_id;
+            bundle.sources[0].origin = SourceOrigin::Shown { artifact_id };
+            let request = f.resume(task.task_id, Some("Look here".into()), Some(bundle.clone()));
+            let receipt = f.hub.submit(&Caller::local_owner(), request).await;
+            assert_eq!(receipt.status, ReceiptStatus::Rejected);
+            let error = receipt.error.unwrap();
+            assert_eq!(error.code, ErrorCode::NotFound);
+            assert_eq!(
+                error.message,
+                "An attached image is no longer available. Remove or replace it, then send again."
+            );
+            assert!(error.detail.is_none());
+        }
+        assert_eq!(f.messages(task.task_id).await.len(), 1);
+        f.close().await;
+    }
+
+    #[tokio::test]
     async fn annotation_ownership_is_checked_for_create_send_and_resume() {
         let f = Fixture::new().await;
         let task = f.task(None).await;
@@ -13873,6 +14823,10 @@ mod continuation_tests {
         );
         let task: Task = f.hub.read(|r| r.require("task", task_id)).unwrap();
         assert_eq!(task.state, TaskState::Failed);
+        let run_id = task.current_run.unwrap();
+        let run = f.hub.read(|r| r.require::<Run>("run", run_id)).unwrap();
+        assert_eq!(run.failure.as_deref(), Some("Update the agent to use Ask."));
+        assert_eq!(end_alerts(&f, run_id)[0].body, run.failure);
         let items: Vec<TimelineItem> = f
             .hub
             .read(|r| r.list(&format!("timeline:{task_id}")))

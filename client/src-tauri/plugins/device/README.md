@@ -7,7 +7,8 @@ narrow root commands defined in the app's capability file; it cannot create,
 unwrap, or sign with keys directly.
 
 The QR scanner uses Camera2 and the Apache-2.0 ZXing decoder locally. Camera
-frames and microphone PCM remain in memory. Neither uses a cloud service.
+frames and live dictation samples remain in memory. Neither uses a cloud service.
+Video feedback stores temporary media as described below.
 
 Run `KeyChecks` from the library's Android test APK to exercise the real Keystore.
 It checks non-exportability, wrapping, tamper rejection, and deletion without
@@ -35,6 +36,33 @@ saved alongside its original computer, preview and task binding. Recovery accept
 older metadata without this timestamp and labels the capture time as unrecorded.
 PNG and metadata files remain pending until the app has durably saved each draft
 and calls `previewPictureAck`; closing the dialog never acknowledges a picture.
+
+## Android video feedback
+
+The packaged Android interface can ask for a recording of its own window. A
+private preview can offer the same choice in its native toolbar when the app
+has a destination for the result. The hosted page gets no access to the
+recorder or its files. Both entry points require a choice in a native prompt.
+The microphone is optional; refusing permission offers silent recording. A
+retake opens the native prompt again, never the microphone automatically.
+
+The timer and Stop button sit in a separate, non-focusable panel, not in the
+video. Tap the timer to move it. Recording stops at five minutes, when the
+window closes, loses focus, the activity pauses or locks, or when a recording
+with voice loses audio focus. Neither a return to the app nor a new window
+restarts it. `feedbackStop` applies only to the app window. A preview closes
+with `recording` or `recordingError` alongside its existing pictures and
+answers; cancelling its prompt leaves the preview open.
+
+The app's private cache holds the MP4, optional mono 16 kHz WAV and at most
+24 timestamped JPEGs per take. Up to four unfinished reviews can be retained.
+The result contains sizes, dimensions, timestamps, a lowercase SHA-256 of the
+finished video and a random handle, never file paths or the media itself.
+`feedbackPlay` uses Android's local player. `feedbackRead` takes a video,
+voice or frame selector and returns at most 256 KiB. Discarding a take removes
+all its files. Handles expire on screen replacement or process exit; the next
+startup clears any files left after a process death. Unlike pending preview
+pictures, recordings are not durable drafts.
 
 ## Problem report diagnostics
 

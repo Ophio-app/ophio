@@ -20,11 +20,13 @@ pub mod harness;
 pub mod library;
 pub mod media;
 pub mod model_name;
+pub mod program_facts;
 pub mod releases;
 pub mod request_facts;
 pub mod sandbox;
 pub mod servers;
 pub mod speech;
+pub mod step_words;
 pub mod system;
 pub mod tailscale;
 pub mod terminal;
@@ -36,10 +38,11 @@ pub use desktop::{
     PixelFormat, PlatformError, UnlockOutcome,
 };
 pub use harness::{
-    ActivityEvidence, Containment, Disabled, DisabledEntry, HELPER_STEP, HarnessAdapter,
-    HarnessError, HarnessEvent, ImageInput, MessageRef, NativeApproval, NativeEntry, NativeHelper,
-    PromptInput, RunControl, RunEnv, RunExit, RunSpec, RunStart, RunStarted, RunStarter,
-    SCRATCH_ENV, TASK_ENV, TerminalBlock, ToolBridge,
+    ActivityEvidence, Containment, Disabled, DisabledEntry, FeedbackInput, HELPER_STEP,
+    HarnessAdapter, HarnessError, HarnessEvent, ImageInput, MediaInput, MediaKind, MessageRef,
+    NativeApproval, NativeEntry, NativeHelper, PromptInput, PromptPart, RunControl, RunEnv,
+    RunExit, RunSpec, RunStart, RunStarted, RunStarter, SCRATCH_ENV, TASK_ENV, TerminalBlock,
+    ToolBridge,
 };
 pub use library::{LibraryChange, LibraryError, LibraryFs, RootSpec, SaveRequest, TrashEntry};
 pub use media::{

@@ -37,8 +37,9 @@ import { describeError, shallowEqual, useApp, useHost, useLink, useUi } from "..
 import { draftNewTask, useGithubProjectViews, useGithubSupported } from "../../app/github";
 import { chatsAgent, rememberedPr, rememberUsual, usualAgent } from "../../app/launchMemory";
 import { draftKey, type AgentChoice, type Draft } from "../../app/ui";
+import { ExternalMarkdown } from "../../app/Markdown";
 import { Button } from "../../design/Button";
-import { Pill } from "../../design/Chip";
+import { StatusBadge, StatusMark } from "../../design/StatusMark";
 import { ListRow } from "../../design/ListRow";
 import { toast } from "../../design/Toast";
 import { commandResult } from "../../host/commandResult";
@@ -49,14 +50,21 @@ import { goalKey } from "../control/computerReview";
 import { useSignInOn } from "../settings/signIn";
 import { accessHeld, covers, heldAccess, normalizedAccess } from "./access";
 import { isTaskRunning } from "../../state/projection";
+import { useStore } from "../../state/store";
+import { setAsideStore } from "../work/setAside";
+import { ResumeNextUp } from "../work/NextUpPausedNotice";
 import { useOpenTask } from "../work/shared";
 import { cardLive } from "./cardLive";
+import { fromTurn } from "./fromChat";
+import { useSuggestionOpen } from "./talkPosition";
 import { AgentChip } from "./AgentChip";
 import { AgentSheet } from "./AgentSheet";
 import { agentLabel, writerHold } from "./intent";
-import { REVIEWED_FEATURE, SETS_FEATURE, cardKind, groups, kindMode, leastAccess, planCard, places, type CardKind, type CardPlan, type Suggestion } from "./workCards";
+import { REVIEWED_FEATURE, SETS_FEATURE, START_IN_ORDER_FEATURE, START_WAITS_FEATURE, cardKind, groups, kindMode, leastAccess, planCard, places, type CardKind, type CardPlan, type Suggestion } from "./workCards";
 import { RunAllCard } from "./RunAllCard";
+import { keepTurn, markSettled, markStarting, sayStep, suggestionKey } from "./pathState";
 import { ScheduleCard } from "./ScheduleCard";
+import { Brief } from "./Brief";
 import "./workCards.css";
 import { updateAction } from "../../app/updates";
 
@@ -69,27 +77,41 @@ const sameChoice = (a: AgentChoice, b: AgentChoice) => a.harness === b.harness &
 /** The cards for one turn's suggestions, or nothing when it suggested none:
  * one for those that stand alone, one for each ordered set, and one for
  * each proposal to fix every issue. */
-export function WorkCard({ chat, run, project, scheduled = false }: { chat: Task; run: Run; project: Project; scheduled?: boolean }) {
+export function WorkCard({ chat, run, project, scheduled = false, summary = false }: {
+  chat: Task; run: Run; project: Project; scheduled?: boolean;
+  /** Leaves out what the person skipped, which Summary mode offers back by itself. */
+  summary?: boolean;
+}) {
   const all = (run.outcome?.report?.new_work ?? NO_WORK) as Suggestion[];
-  const g = useMemo(() => groups(all), [all]);
+  const aside = useStore(setAsideStore(), (x) => summary && chat.conversation
+    ? all.flatMap((_, i) => (suggestionKey(run.run_id, i) in x ? [i] : [])).join() : "");
+  const g = useMemo(() => {
+    const skipped = new Set(aside.split(",").filter(Boolean).map(Number));
+    const kept = (list: number[]) => (skipped.size ? list.filter((i) => !skipped.has(i)) : list);
+    const { sets, loose, allIssues, schedules } = groups(all);
+    return { sets: sets.filter((set) => kept(set).length), loose: kept(loose), allIssues: kept(allIssues), schedules: kept(schedules) };
+  }, [all, aside]);
   if (!all.length || chat.state === "archived") return null;
   // A scheduled result never offers Start all or Do it here: send one
   // confirmation at a time, using each item's original report index.
   if (scheduled) {
-    const indices = all.flatMap((w, i) => w.all_issues || w.schedule ? [] : [i]);
-    return indices.length ? <Card chat={chat} run={run} project={project} all={all} indices={indices} ordered={false} scheduled /> : null;
+    const indices = [...g.sets.flat(), ...g.loose].sort((a, b) => a - b);
+    return indices.length ? <SuggestionCard chat={chat} run={run} project={project} all={all} indices={indices} ordered={false} scheduled /> : null;
   }
   return <>
-    {g.sets.map((set) => <Card key={`set-${set[0]}`} chat={chat} run={run} project={project} all={all} indices={set} ordered />)}
-    {g.loose.length > 0 && <Card chat={chat} run={run} project={project} all={all} indices={g.loose} ordered={false} />}
+    {g.sets.map((set) => <SuggestionCard key={`set-${set[0]}`} chat={chat} run={run} project={project} all={all} indices={set} ordered />)}
+    {g.loose.length > 0 && <SuggestionCard chat={chat} run={run} project={project} all={all} indices={g.loose} ordered={false} />}
     {g.allIssues.map((i) => <RunAllCard key={`all-${i}`} chat={chat} run={run} project={project} index={i} />)}
     {g.schedules.map((i) => <ScheduleCard key={`schedule-${i}`} chat={chat} run={run} project={project} index={i} />)}
   </>;
 }
 const NO_WORK: Suggestion[] = [];
 
-function Card({ chat, run, project, all, indices, ordered, scheduled = false }: {
+/** The card for some of a turn's suggestions, by their places in its list. */
+export function SuggestionCard({ chat, run, project, all, indices, ordered, scheduled = false, step = false }: {
   chat: Task; run: Run; project: Project; all: Suggestion[]; indices: number[]; ordered: boolean; scheduled?: boolean;
+  /** Shown as the one thing to decide: the list and what each does are open. */
+  step?: boolean;
 }) {
   const suggestions = useMemo(() => indices.map((i) => all[i]!), [all, indices]);
   const app = useApp();
@@ -116,11 +138,14 @@ function Card({ chat, run, project, all, indices, ordered, scheduled = false }: 
     return out;
   }, shallowEqual);
   const paused = useHost((s) => Object.fromEntries(targetIds.map((id) => [id, s.queues[id]?.paused])), shallowEqual);
+  // What this card starts in a paused Next up needs only that resumed, where
+  // the computer keeps its go-ahead.
+  const startWaits = features.includes(START_WAITS_FEATURE);
   // A task already started from one of these, on this phone or another; one
   // the computer put away before it started doesn't count.
   const started = useHost((s) => {
     const out: Record<number, string> = {};
-    for (const t of Object.values(s.tasks)) {
+    for (const t of fromTurn(s.tasks, run.run_id)) {
       if (t.origin?.chat !== chat.task_id || t.origin.run !== run.run_id || putAway(t)) continue;
       const k = indices.indexOf(t.origin.index);
       if (k >= 0) out[k] = t.task_id;
@@ -130,23 +155,37 @@ function Card({ chat, run, project, all, indices, ordered, scheduled = false }: 
   const startedProjects = useHost((s) => Object.fromEntries(
     Object.entries(started).map(([k, id]) => [k, s.tasks[id]?.project_id]),
   ), shallowEqual);
+  // How many of them wait, with their go-ahead, in each paused Next up.
+  const waitingIn = useHost((s) => {
+    const out: Record<string, number> = {};
+    const ids = new Set(Object.values(started));
+    for (const id of targetIds) {
+      const queue = s.queues[id];
+      if (queue?.paused) out[id] = queue.items.filter((q) => ids.has(q.task_id) && q.state.state !== "started" && q.authorization === "auto_start").length;
+    }
+    return out;
+  }, shallowEqual);
   // Those the computer put away before they started: their ids, and places.
   const away = useHost((s) => {
     const out: Record<string, number> = {};
-    for (const t of Object.values(s.tasks)) {
+    for (const t of fromTurn(s.tasks, run.run_id)) {
       if (t.origin?.chat !== chat.task_id || t.origin.run !== run.run_id || !putAway(t)) continue;
       const k = indices.indexOf(t.origin.index);
       if (k >= 0) out[t.task_id] = k;
     }
     return out;
   }, shallowEqual);
+  // Keep each independent Start. Only the batch action asks the computer
+  // to bind otherwise independent suggestions to the preceding row.
+  const optionalOrder = !ordered && !scheduled && suggestions.length > 1
+    && features.includes(START_IN_ORDER_FEATURE) && suggestions.every((w) => w.after == null);
   // The first step of a set that didn't succeed: nothing after it starts in order.
   const stopped = useHost((s) => {
-    if (!ordered) return null;
+    if (!ordered && !optionalOrder) return null;
     for (let k = 0; k < indices.length; k++) {
-      const t = Object.values(s.tasks).find((t) => t.origin?.chat === chat.task_id && t.origin.run === run.run_id && t.origin.index === indices[k] && !putAway(t));
+      const t = fromTurn(s.tasks, run.run_id).find((t) => t.origin?.chat === chat.task_id && t.origin.run === run.run_id && t.origin.index === indices[k] && !putAway(t));
       if (t && !succeeded(t, s.runs)) return k;
-      if (!t && Object.values(s.tasks).some((t) => t.origin?.chat === chat.task_id && t.origin.run === run.run_id && t.origin.index === indices[k])) return k;
+      if (!t && fromTurn(s.tasks, run.run_id).some((t) => t.origin?.chat === chat.task_id && t.origin.run === run.run_id && t.origin.index === indices[k])) return k;
     }
     return null;
   });
@@ -157,15 +196,15 @@ function Card({ chat, run, project, all, indices, ordered, scheduled = false }: 
     return target?.vcs?.kind === "git" && (w.issue != null || w.mode === "work") ? [target.project_id] : [];
   }));
   const prs = targets.map((target) => rememberedPr(profile.profileId, target.project_id));
-  const drafts = useUi((s) => s.drafts);
-  const savedDrafts = useUi((s) => s.savedDrafts);
-  const draftFor = (i: number): Draft | undefined => {
-    const key = draftKey(targets[i]!.project_id, null);
+  // Typing in Chat doesn't change any of the task drafts on these cards.
+  const drafts = useUi(s => targets.map((target, i) => {
+    const key = draftKey(target.project_id, null);
     const matches = (d: Draft) => d.review?.origin?.chat === chat.task_id
       && d.review.origin.run === run.run_id && d.review.origin.index === indices[i];
-    const active = drafts[key];
-    return active && matches(active) ? active : [...(savedDrafts[key] ?? [])].reverse().find(matches);
-  };
+    const active = s.drafts[key];
+    return active && matches(active) ? active : s.savedDrafts[key]?.findLast(matches);
+  }), shallowEqual);
+  const draftFor = (i: number) => drafts[i];
   // The chat's own agent, or the kind's usual one where it can't do that
   // kind; what the person picks here wins.
   const chatAgent = useMemo(() => ({ harness: chat.harness, model: chat.model, effort: chat.effort }), [chat.harness, chat.model, chat.effort]);
@@ -186,10 +225,11 @@ function Card({ chat, run, project, all, indices, ordered, scheduled = false }: 
     if (l && !(l.phase === "started" && l.taskId && l.taskId in away)) return l;
     return started[i] ? { phase: "started", taskId: started[i]! } : null;
   };
-  const [open, setOpen] = useState(false);
+  const [opened, setOpen] = useSuggestionOpen(run.run_id, indices[0]!);
+  const open = step || opened;
   const [picking, setPicking] = useState<Picking>(null);
   // The computer knows each suggestion by its place in the turn's list.
-  const plans: CardPlan[] = suggestions.map((w, k) => {
+  const planFor = (w: Suggestion, k: number, asSet: boolean): CardPlan => {
     const target = targets[k]!;
     const id = target.project_id;
     const read = github[id];
@@ -202,8 +242,9 @@ function Card({ chat, run, project, all, indices, ordered, scheduled = false }: 
       githubError, reviewer: view?.settings.workflow.review_with ?? null,
       writer: id in writers ? { title: writers[id]! } : null, paused: paused[id], features, canStart: online && mayStart, signInOn,
       // Past a step that didn't succeed, each starts on its own.
-      ...(ordered && stopped === null ? {
+      ...(asSet ? {
         inSet: true,
+        ...(optionalOrder && k > 0 ? { after: indices[k - 1]! } : {}),
         follows: k > 0 ? suggestions[k - 1]!.title : null,
         followsInOtherProject: k > 0 && (startedProjects[k - 1] ?? targets[k - 1]!.project_id) !== id,
       } : {}),
@@ -211,11 +252,25 @@ function Card({ chat, run, project, all, indices, ordered, scheduled = false }: 
     return plan.start && draftFor(k)
       ? { ...plan, start: null, review: "Your changes are kept in Review. Continue there before creating this task." }
       : plan;
-  });
+  };
+  const plans = suggestions.map((w, k) => planFor(w, k, ordered && stopped === null));
+  const rest = suggestions.map((_, i) => i).filter((i) => !stateOf(i));
+  const prefix = suggestions.length - rest.length;
+  // A retry can continue a started prefix, but never pretend to order a
+  // task already started out of sequence, or one taken over by the chat.
+  // If two earlier tasks started separately, waiting on just the last one
+  // wouldn't guarantee both had finished. Only resume an actual chain.
+  const linked = useHost((s) => !optionalOrder || indices.slice(1, prefix).every((_, k) => {
+    const id = started[k + 1];
+    return id != null && s.tasks[id]?.origin?.after === indices[k];
+  }));
+  const offerOrder = optionalOrder && stopped === null && rest[0] === prefix && linked
+    && suggestions.slice(0, prefix).every((_, i) => stateOf(i)?.phase === "started");
+  const batchPlans = offerOrder ? suggestions.map((w, k) => planFor(w, k, true)) : plans;
 
   // A new snapshot doesn’t carry queues. Read only missing destinations for
   // tasks that still need a place in Next up (including ordered Review).
-  const missingQueues = [...new Set(plans.flatMap((plan, i) => {
+  const missingQueues = [...new Set(batchPlans.flatMap((plan, i) => {
     const id = targets[i]!.project_id;
     return plan.queued && !stateOf(i) && paused[id] === undefined ? [id] : [];
   }))].sort().join(",");
@@ -230,20 +285,25 @@ function Card({ chat, run, project, all, indices, ordered, scheduled = false }: 
     return next;
   });
 
+  const keyOf = (i: number) => suggestionKey(run.run_id, indices[i]!);
   // Two taps can land before the card re-renders as Starting: one start each.
   const inFlight = useRef(new Set<number>());
-  const start = async (i: number, fresh = false): Promise<boolean> => {
-    const plan = plans[i]!;
-    if (!plan.start) { review(i); return false; }
-    if (inFlight.current.has(i) || (!fresh && stateOf(i))) return false;
+  const start = async (i: number, batch = false): Promise<boolean> => {
+    const plan = (batch ? batchPlans : plans)[i]!;
+    if (!plan.start) { if (!batch) review(i); return false; }
+    if (inFlight.current.has(i) || (!batch && (startingSet.current || stateOf(i)))) return false;
     inFlight.current.add(i);
     set(i, { phase: "starting" });
+    if (!batch) markStarting([keyOf(i)], true);
     try {
       const made = await commandResult(session, await session.command(plan.start, { label: `Start “${suggestions[i]!.title}”` }));
       set(i, { phase: "started", taskId: made?.kind === "task_created" ? made.task_id : null });
+      // As a step its card has left, so what became of it is said.
+      if (step && !batch) sayStep(plan.queued ? `“${suggestions[i]!.title.trim()}” is in Next up.` : `Started “${suggestions[i]!.title.trim()}”.`);
       return true;
     } catch (e) {
       set(i, null);
+      markStarting([keyOf(i)], false);
       toast(describeError(e, profile.name), { tone: "stop", action: updateAction(e, ui) });
       return false;
     } finally {
@@ -256,10 +316,13 @@ function Card({ chat, run, project, all, indices, ordered, scheduled = false }: 
   const [startingAll, setStartingAll] = useState(false);
   const startingSet = useRef(false);
   const startAll = async () => {
-    if (startingSet.current || inFlight.current.size) return;
+    if (startingSet.current || inFlight.current.size || (!ordered && !offerOrder)
+      || rest.some((k) => !batchPlans[k]!.start)) return;
     startingSet.current = true;
+    if (offerOrder) setOpen(true);
     setStartingAll(true);
-    const todo = suggestions.map((_, k) => k).filter((k) => !stateOf(k));
+    const todo = rest;
+    markStarting(todo.map(keyOf), true);
     // Every row flips at once; each settles as the computer takes it.
     setLocal((l) => {
       const next = { ...l };
@@ -268,7 +331,11 @@ function Card({ chat, run, project, all, indices, ordered, scheduled = false }: 
     });
     try {
       for (const k of todo) {
-        if (await start(k, true)) continue;
+        if (await start(k, true)) {
+          if (step && k === todo.at(-1)) sayStep(todo.length === 1 ? "The last one is started." : `${todo.length} tasks will run in order.`);
+          continue;
+        }
+        markStarting(todo.filter((j) => j >= k).map(keyOf), false);
         setLocal((l) => {
           const next = { ...l };
           for (const j of todo) if (j > k && next[j]?.phase === "starting") delete next[j];
@@ -332,7 +399,7 @@ function Card({ chat, run, project, all, indices, ordered, scheduled = false }: 
         origin,
         ...(ordered && stopped === null ? {
           ordered: { step: i + 1, total: suggestions.length, after: i > 0 ? suggestions[i - 1]!.title : null },
-          paused: session.state.get().queues[target.project_id]?.paused ?? true,
+          paused: !startWaits && (session.state.get().queues[target.project_id]?.paused ?? true),
         } : {}),
       });
     } catch (e) {
@@ -340,17 +407,23 @@ function Card({ chat, run, project, all, indices, ordered, scheduled = false }: 
     }
   };
 
+  /** Doing it here first lets this chat change its own project, and it stays so. */
+  const widensHere = (i: number) => {
+    const { kind } = plans[i]!;
+    return (kind === "change" || kind === "fix") && !!held && !!chat.access && !chat.access.whole_write && !chat.access.write.includes(pid);
+  };
   /** The chat's own agent does it here: it may change the project first, once the computer says so. */
   const here = async (i: number) => {
     const w = suggestions[i]!;
-    const plan = plans[i]!;
     setPicking(null);
     set(i, { phase: "here" });
+    // The rest of this turn's suggestions are still open after it.
+    markStarting([keyOf(i)], true);
+    keepTurn(chat.task_id, run.run_id);
     const before = chat.access;
     let widened = false;
     try {
-      const changes = plan.kind === "change" || plan.kind === "fix";
-      if (changes && held && before && !before.whole_write && !before.write.includes(pid)) {
+      if (before && widensHere(i)) {
         const wider = normalizedAccess({ ...before, write: [...before.write, pid] });
         await commandResult(session, await session.command({ command: "set_conversation_access", task_id: chat.task_id, access: wider }, { label: "Let the agent change the project" }), { waitMs: 45_000 });
         widened = true;
@@ -360,8 +433,11 @@ function Card({ chat, run, project, all, indices, ordered, scheduled = false }: 
       const revision = session.state.get().tasks[chat.task_id]?.revision ?? chat.revision;
       const text = `Do this here in our conversation, not as a separate task.\n\n${w.title}\n\n${w.brief}`;
       await commandResult(session, await session.command({ command: "resume_task", task_id: chat.task_id, text }, { label: "Do it here", expectedRevision: revision }));
+      markSettled(keyOf(i));
+      if (step) sayStep("Asked the chat’s agent to do it here.");
     } catch (e) {
       set(i, null);
+      markStarting([keyOf(i)], false);
       if (!widened || !before) {
         toast(describeError(e, profile.name), { tone: "stop", action: updateAction(e, ui) });
         return;
@@ -408,10 +484,15 @@ function Card({ chat, run, project, all, indices, ordered, scheduled = false }: 
   const one = suggestions.length === 1 && !ordered;
   // Other projects are named on their own line below.
   const more = plans.filter((p) => p.beyond.length > 0).length;
-  const rest = suggestions.map((_, i) => i).filter((i) => !stateOf(i));
   // What keeps Start all from starting the rest: a step that didn't succeed,
   // or the first reason one still to start can't start from here.
-  const blocked = rest.map((i) => plans[i]!).find((p) => !p.start);
+  const blocked = rest.map((i) => batchPlans[i]!).find((p) => !p.start);
+  const pausedBatch = !startWaits && rest.some((i) => paused[targets[i]!.project_id]);
+  const pausedFor = !startWaits ? [] : targetIds.filter((id) => paused[id]).flatMap((id) => {
+    const waiting = waitingIn[id] ?? 0;
+    const toStart = !scheduled && rest.some((i) => targets[i]!.project_id === id && !batchPlans[i]!.refused && batchPlans[i]!.queued);
+    return waiting || toStart ? [{ id, waiting }] : [];
+  });
   const stopWhy = stopped === null ? null
     : `“${suggestions[stopped]!.title.trim()}” ${started[stopped] ? "didn’t succeed" : "didn’t start"}, so the rest don’t start after it. ${open ? "Start" : "Open the list to start"} any of them on its own if you still want it.`;
   const restWhy = stopWhy ?? (!blocked ? null : blocked.refused ? "One of them can’t start as written. Open the list to see which." : blocked.review);
@@ -434,12 +515,10 @@ function Card({ chat, run, project, all, indices, ordered, scheduled = false }: 
   const lineOf = (i: number): string | null => {
     const plan = plans[i]!;
     if (plan.refused || what === null) return plan.refused ?? plan.line;
-    const when = plan.line.slice(plan.what.length + 3);
-    if (inOrder && paused[targets[i]!.project_id]) return when || null;
-    return inOrder || !when || when === "starts now" ? null : when;
+    return inOrder && (startWaits || !paused[targets[i]!.project_id]) ? null : plan.when;
   };
   const rows = suggestions.map((w, i) => (
-    <Row key={i} w={w} plan={plans[i]!} local={stateOf(i)} lead={!scheduled && i === 0} n={ordered ? i + 1 : null} scheduledNumber={scheduled ? indices[i]! + 1 : undefined}
+    <Row key={i} step={step} brief={suggestions.length > 1 ? "short" : "open"} w={w} plan={plans[i]!} local={stateOf(i)} lead={!scheduled && i === 0} n={ordered ? i + 1 : null} scheduledNumber={scheduled ? indices[i]! + 1 : undefined}
       own={!inOrder} line={lineOf(i)} chip={!(ordered && shared !== null)} chatProjectId={pid}
       onChip={() => setPicking({ scope: "row", i })}
       onStart={() => void start(i)} onReview={() => review(i)} />
@@ -453,7 +532,8 @@ function Card({ chat, run, project, all, indices, ordered, scheduled = false }: 
   const after = pickerFor !== null && !ordered && !plans[pickerFor]!.refused ? (
     <div className="group work-card__more">
       <ListRow icon={SlidersHorizontal} title="More options" subtitle={plans[pickerFor]!.kind === "desktop" ? "Choose the screen and the rest" : "Mode, permission prompts and the rest, in Review"} chevron onClick={() => review(pickerFor)} />
-      {canHere(pickerFor) && <ListRow icon={MessageSquare} title="Do it here instead" subtitle="This chat’s agent does it, in this chat" chevron onClick={() => void here(pickerFor)} />}
+      {canHere(pickerFor) && <ListRow icon={MessageSquare} title={widensHere(pickerFor) ? "Allow changes and do it here" : "Do it here instead"}
+        subtitle={widensHere(pickerFor) ? `This chat’s agent does it, and can change ${project.name} from then on` : "This chat’s agent does it, in this chat"} chevron onClick={() => void here(pickerFor)} />}
     </div>
   ) : null;
 
@@ -466,21 +546,36 @@ function Card({ chat, run, project, all, indices, ordered, scheduled = false }: 
         <h3 id={heading} className="visually-hidden">Suggested task</h3>
         {rows}
       </> : <>
-        <button type="button" className="work-cards__opener" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
+        {step ? <h3 id={heading} className="work-cards__count work-cards__count--step">
+          {ordered && <ListOrdered aria-hidden className="work-cards__order" strokeWidth={2.1} />}
+          {ordered ? `${suggestions.length} tasks, in order` : `${suggestions.length} suggested tasks`}
+        </h3> : <button type="button" className="work-cards__opener" aria-expanded={open} onClick={() => setOpen((o) => !o)}>
           <span className="work-cards__count" id={heading}>
             {ordered && <ListOrdered aria-hidden className="work-cards__order" strokeWidth={2.1} />}
             {ordered ? `${suggestions.length} tasks, in order` : `${suggestions.length} suggested tasks`}
           </span>
           <span className="work-cards__titles">{suggestions.map((w) => w.title).join(" · ")}</span>
           <ChevronDown aria-hidden className="work-cards__chevron" strokeWidth={2.1} />
-        </button>
+        </button>}
         {/* Name the other destinations even before the list is opened. */}
         {!open && destinations.length > 0 && <p className="work-card__beyond">{`Also works in ${new Intl.ListFormat("en", { type: "conjunction" }).format(destinations)}.`}</p>}
         {!open && more > 0 && <p className="work-card__beyond">{more === 1 ? "One asks for more than usual. Open to see what." : `${more} ask for more than usual. Open to see what.`}</p>}
         {/* Opened, tasks that stand alone each show the agent they share, so
             the set's own chip would only say it once more. */}
         {live.length > 0 && !(open && !ordered && shared !== null) && <AgentChip label={shared ?? "Each task’s own agent"} lead="Agent for these tasks:" onClick={() => setPicking({ scope: "set" })} />}
-        {open && what && <p className="work-cards__line">{inOrder ? `${what} · each starts after the one before` : what}</p>}
+        {open && what && <p className="work-cards__line">{inOrder ? `${what} Each starts after the one before.` : what}</p>}
+        {offerOrder && !blocked && <>
+          {pausedBatch && <p className="work-cards__line">Next up is paused. Tasks there will wait for you to start them.</p>}
+          {open && !pausedBatch && <p className="work-cards__line">In order, each task waits for the one before it to succeed.</p>}
+          {!open && (more > 0 || destinations.length > 0)
+            ? <Button className="work-cards__all" size="sm" variant="secondary" icon={ListOrdered} onClick={() => setOpen(true)}>Review order and access</Button>
+            : <Button className="work-cards__all" size="sm" variant="primary" icon={ListOrdered} disabled={startingAll} onClick={() => void startAll()}>
+              {pausedBatch ? "Queue" : "Start"} {rest.length === suggestions.length ? "all" : "the rest"} in order
+            </Button>}
+        </>}
+        {offerOrder && blocked && (!open || rest.every((i) => plans[i]!.start)) && (
+          <p className="work-card-item__why">{restWhy}</p>
+        )}
         {ordered && rest.length > 0 && <>
           {setWhy && <p className="work-card-item__why">{setWhy}</p>}
           {stopped === null && (reviewSet
@@ -495,10 +590,20 @@ function Card({ chat, run, project, all, indices, ordered, scheduled = false }: 
               {rest.length < suggestions.length ? "Start the rest" : "Start all"}
             </Button>)}
         </>}
-        {open && (ordered
+        {open && (ordered || optionalOrder
           ? <ol className="work-cards__list work-cards__list--ordered">{rows.map((r, i) => <li key={i}>{r}</li>)}</ol>
           : <div className="work-cards__list">{rows}</div>)}
       </>}
+      {pausedFor.map(({ id, waiting }) => (
+        <div className="work-cards__paused" key={id}>
+          <p className="work-cards__line">
+            Next up{id === pid ? "" : <> in <bdi>{projects[id]?.name ?? "another project"}</bdi></>} is paused. {
+              waiting === 0 ? "What you start here waits until you resume it."
+              : waiting === 1 ? "This task starts once you resume it." : "These tasks start once you resume it."}
+          </p>
+          <ResumeNextUp projectId={id} />
+        </div>
+      ))}
       {picking && pickerValue && (
         <AgentSheet
           open
@@ -560,7 +665,11 @@ export function planned(task: Task): string | null {
     : null;
 }
 
-function Row({ w, plan, local, lead, n, own, line, chip, chatProjectId, onChip, onStart, onReview, scheduledNumber }: {
+function Row({ step, brief, w, plan, local, lead, n, own, line, chip, chatProjectId, onChip, onStart, onReview, scheduledNumber }: {
+  /** Its brief is read here without opening it. */
+  step?: boolean;
+  /** Among several, only its start, so all of them are seen at once. */
+  brief: "open" | "short";
   w: Suggestion; plan: CardPlan; local: Local | null; lead: boolean;
   /** Its place in an ordered set, which starts as a whole. */
   n: number | null;
@@ -576,20 +685,30 @@ function Row({ w, plan, local, lead, n, own, line, chip, chatProjectId, onChip, 
 }) {
   const startedId = local?.phase === "started" ? local.taskId : null;
   const startedTask = useHost((s) => (startedId ? s.tasks[startedId] : undefined));
+  const [reading, setReading] = useState(false);
+  const briefId = useId();
+  const said = w.brief.trim();
   // Once the computer has the task, the row is that task, as Tasks lists it.
   if (startedTask) return <LiveRow task={startedTask} chatProjectId={chatProjectId} />;
   return (
-    <div className={`work-card-item${local ? ` is-${local.phase}` : ""}${chip ? "" : " work-card-item--setchip"}`}>
+    <div className={`work-card-item${step ? " work-card-item--step" : ""}${local ? ` is-${local.phase}` : ""}${chip ? "" : " work-card-item--setchip"}`}>
       <div className="work-card-item__text">
         <h4 className="work-card-item__title">{scheduledNumber !== undefined && <span className="work-card-item__number">{scheduledNumber}. </span>}{w.title}</h4>
-        {scheduledNumber !== undefined && w.brief && <p className="work-card-item__brief">{w.brief}</p>}
+        {scheduledNumber !== undefined && said && <Brief text={said} />}
+        {step && scheduledNumber === undefined && said && said !== w.title.trim() && <Brief text={said} short={brief === "short"} />}
         {line && <p className="work-card-item__line">{line}</p>}
         {!plan.refused && plan.beyond.length > 0 && <p className="work-card__beyond">{`More than usual: ${new Intl.ListFormat("en", { type: "conjunction" }).format(plan.beyond)}.`}</p>}
         {!local && !plan.refused && plan.review && <p className="work-card-item__why">{plan.review}</p>}
+        {/* The very words the task's agent gets, so nothing starts unseen. */}
+        {!step && scheduledNumber === undefined && said && said !== w.title.trim() && <>
+          <button type="button" className="work-card-item__more" aria-expanded={reading} aria-controls={briefId}
+            aria-label={`What it will do: ${w.title}`} onClick={() => setReading((r) => !r)}>What it will do <ChevronDown aria-hidden /></button>
+          <div id={briefId} className="work-card-item__brief" hidden={!reading}>{reading && <ExternalMarkdown text={said} />}</div>
+        </>}
       </div>
-      {local?.phase === "starting" && <Pill tone="accent">Starting</Pill>}
-      {local?.phase === "here" && <Pill tone="accent">Asked here</Pill>}
-      {local?.phase === "started" && <Pill tone="ok">{plan.queued ? "In Next up" : "Started"}</Pill>}
+      {local?.phase === "starting" && <StatusMark kind="starting" label="Starting" />}
+      {local?.phase === "here" && <span className="work-card-item__line">Asked here</span>}
+      {local?.phase === "started" && <StatusBadge label={plan.queued ? "In Next up" : "Started"} />}
       {!local && (plan.refused
         ? (n === null || own) && <Button size="sm" variant="secondary" onClick={onReview}>Open in Review</Button>
         : (chip || n === null || own) && <div className="work-card-item__go">
@@ -606,17 +725,26 @@ function Row({ w, plan, local, lead, n, own, line, chip, chatProjectId, onChip, 
 function LiveRow({ task, chatProjectId }: { task: Task; chatProjectId: string }) {
   const open = useOpenTask();
   const live = useHost((s) => cardLive(s, task), shallowEqual);
+  const online = useLink().state === "online";
   const destination = useHost((s) => task.project_id === chatProjectId ? null : s.projects[task.project_id]?.name);
   // Started on the project's go-ahead rather than a tap, it says so, and
   // Stop is on the task this opens. A fix started as a plan says why.
-  const line = [destination ? `In ${destination}.` : null, planned(task), task.origin?.auto ? "Started without asking." : null, live.why].filter(Boolean).join(" ");
+  const line = [destination ? `In ${destination}.` : null, planned(task), task.origin?.auto ? "Started without asking." : null].filter(Boolean).join(" ");
+  const state = live.why ?? live.now;
   return (
     <button type="button" className="work-card-item work-card-item--live is-started" onClick={() => open(task)}>
       <span className="work-card-item__text">
         <span className="work-card-item__title">{task.title}</span>
         {line && <span className="work-card-item__line">{line}</span>}
+        {state && <span className={`work-card-item__line${live.why || live.tone === "stop" || live.tone === "warn" ? " work-card-item__line--needs" : ""}`}>{state}</span>}
       </span>
-      <Pill tone={live.tone}>{live.label}</Pill>
+      <span className="work-card-item__state">
+        {!online && "Last reported "}
+        {live.label === "Merged" || live.label === "Pull request open"
+          ? <StatusMark kind={live.label === "Merged" ? "merged" : "open"} label={live.label} muted={!online} />
+          : <StatusBadge label={live.label} tone={live.tone} muted={!online} />}
+        {live.helpers && <StatusBadge label={live.helpers} muted={!online} />}
+      </span>
       <ChevronRight className="work-card-item__chev" aria-hidden />
     </button>
   );

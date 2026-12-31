@@ -264,8 +264,10 @@ mod confirmation_tests {
         .await
         .unwrap();
         let followup = PromptInput {
+            feedback: None,
             text: "held-private-followup".into(),
             images: vec![],
+            media: vec![],
         };
         assert_eq!(
             run.control

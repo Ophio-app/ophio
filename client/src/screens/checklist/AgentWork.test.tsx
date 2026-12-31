@@ -3,7 +3,7 @@ import { cleanup, fireEvent, render, screen } from "@testing-library/react";
 import { afterEach, expect, it } from "vitest";
 import { AppProvider, type App } from "../../app/context";
 import { UiStore } from "../../app/ui";
-import type { AttentionItem, Checklist, ChecklistItem, QueueItem, QueueView, Task } from "../../protocol/types";
+import type { AttentionItem, Checklist, ChecklistItem, Project, QueueItem, QueueView, Task } from "../../protocol/types";
 import { emptyHostState } from "../../state/projection";
 import { AgentWorkEntry, deriveAgentWork } from "./AgentWork";
 
@@ -18,7 +18,7 @@ const item = (id: string, taskId: string, extra: Partial<ChecklistItem> = {}): C
 const list = (...items: ChecklistItem[]): Checklist => ({
   project_id: "project", title: "To-Do", sections: [{ section_id: "first", title: "", items }], created_at: 1, updated_at: 1, revision: 1,
 });
-const state = (...tasks: Task[]) => ({ ...emptyHostState, tasks: Object.fromEntries(tasks.map(t => [t.task_id, t])) });
+const state = (...tasks: Task[]) => ({ ...emptyHostState, projects: { project: { project_id: "project", name: "Kitchen" } as Project }, tasks: Object.fromEntries(tasks.map(t => [t.task_id, t])) });
 
 it("drops a checklist-blocked task on an optimistic person tick, including agent prerequisites", () => {
   const a = task("writer");
@@ -66,6 +66,10 @@ it("matches Needs you decisions and suppresses duplicate Next up rows", () => {
   const host = { ...state(a), attention: { ask: alert }, queues: { project: queue } };
   const entries = deriveAgentWork(host, "project", null, queue);
   expect(entries).toMatchObject([{ id: "attention:ask", tier: 0, kind: "attention", feedback: false }]);
+  render(<AppProvider app={{ ui: new UiStore("test-profile") } as App}><ul><AgentWorkEntry entry={entries[0]!} onChecklist={() => {}} /></ul></AppProvider>);
+  const row = screen.getByRole("button", { name: /^writer\s*Needs you$/ });
+  expect(row.querySelector('[data-status="attention"] svg')).toBeTruthy();
+  expect(row.querySelector(".row__subtitle")).toBeNull();
   expect(deriveAgentWork({ ...host, attention: {} }, "project", null, queue)).toMatchObject([
     { id: "next:queued", tier: 2, kind: "next", detail: "Not started", feedback: false },
   ]);

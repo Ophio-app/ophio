@@ -2,8 +2,9 @@
 //
 // What agents showed in a project, for the capture inbox, however long ago
 // their tasks ended: the pictures and videos, and the project's pages. The
-// computer keeps each a week after the person last opened it; a page the
-// person added stays until they remove it.
+// computer keeps what a chat showed while the chat is open, and anything else
+// a week after the person last opened it; a page the person added stays until
+// they remove it.
 
 import type { ArtifactMeta, PreviewEndpoint, TaskArtifactHistory } from "../../protocol/types";
 import { useEffect, useState } from "react";

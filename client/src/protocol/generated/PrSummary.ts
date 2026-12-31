@@ -16,4 +16,4 @@ unresolved: number,
 /**
  * GitHub reports a merge conflict.
  */
-conflict: boolean, };
+conflict: boolean, billing_blocked?: boolean, runner_unavailable?: number, };

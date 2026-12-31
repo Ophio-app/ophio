@@ -12,9 +12,10 @@
 
 import { useId, useState } from "react";
 import { CircleDashed, CircleSlash, GitMerge, ShieldAlert, ShieldCheck } from "lucide-react";
-import { useHost } from "../../app/context";
+import { CHECKS_NOT_RUNNING } from "../../app/githubBilling";
+import { useApp, useHost } from "../../app/context";
 import {
-  SET_ASIDE_WORDS, confirmed, counted, dispositionWords, findingWhere, numberWord, reviewResult, reviewerReasons, rulesWords, uncheckedReasons,
+  SET_ASIDE_WORDS, billingDetails, confirmed, counted, dispositionWords, findingWhere, numberWord, reviewResult, reviewerReasons, rulesWords, uncheckedReasons,
   setAside, shortCommit, taskReviewInput, unchecked, useSensitiveRounds, verdictWords, cap, areaWords, type Fact, type ReviewResult,
 } from "../../app/review";
 import { Button } from "../../design/Button";
@@ -22,7 +23,9 @@ import { Pill } from "../../design/Chip";
 import { ListRow } from "../../design/ListRow";
 import { Notice } from "../../design/Notice";
 import { Sheet } from "../../design/Sheet";
+import { StatusMark, type StatusKind } from "../../design/StatusMark";
 import type { ApprovalNeed, LaunchChoice, PrReview, PrSummary, ReviewFinding, Task, TaskReview } from "../../protocol/types";
+import { isActiveTask } from "../../state/projection";
 import { agentLabel } from "../talk/intent";
 import "./github.css";
 
@@ -44,20 +47,41 @@ const FACTS: { key: "review" | "checks" | "evidence" | "approval"; label: string
  * A pull request's review result, from its task. Nothing when the computer
  * recorded no review and no need for approval.
  */
-export function ReviewResultCard({ task, pr }: { task: Task; pr?: PrSummary | null }) {
+export function ReviewResultCard({ task, pr, brief, onLeave }: {
+  task: Task; pr?: PrSummary | null;
+  /** Closes the sheet it is in, before going to the reviewer's report. */
+  onLeave?: () => void;
+  /** The verdict alone, with the rest folded; a review that needs the person never is. */
+  brief?: boolean;
+}) {
   const result = taskReviewOf(task, pr, useSensitiveRounds());
   const github = task.github;
   const heading = useId();
+  const { ui } = useApp();
+  // Its pull request waits for the person: what its reviewer wrote says why.
+  const report = useHost((s) => {
+    const by = github?.stage === "capped" && github.review?.task ? s.tasks[github.review.task] : undefined;
+    return by && !isActiveTask(by) ? by.task_id : null;
+  });
   const checker = useAgent(github?.checked_by ?? github?.review?.reviewer);
-  if (!result || !github) return null;
+  const summary = pr ?? github?.pr;
+  const blocked = summary?.billing_blocked;
+  if (!result || !github) return blocked ? <ChecksPaused failed={summary.failed} /> : null;
   const review = github.review ?? null;
   const escalated = result.needsYou === "escalated" ? review?.escalated?.trim() : null;
-  const tone = result.needsYou ? "warn" : result.review.tone === "ok" && result.checks.tone !== "stop" ? "ok" : "neutral";
+  const unavailable = !!summary?.runner_unavailable;
+  const tone = blocked || unavailable || result.needsYou ? "warn" : result.review.tone === "ok" && result.checks.tone !== "stop" ? "ok" : "neutral";
+  const facts = <>
+    <dl className="review-facts">
+      {FACTS.map(({ key, label }) => <FactRow key={key} label={label} fact={result[key]} />)}
+    </dl>
+    <ReviewDetails review={review} approval={github.approval ?? null} head={pr?.head ?? github.pr?.head ?? null} maxRounds={result.maxRounds} />
+  </>;
   return (
     <section className={`review-result review-result--${tone}`} aria-labelledby={heading}>
       <h3 id={heading} className="review-result__eyebrow">Review result</h3>
       <p className="review-result__headline">{result.headline.join(" ")}</p>
-      {result.clear && (
+      {result.clear && !blocked && !unavailable && (
         <p className="review-result__verdict">
           <ShieldCheck size={16} aria-hidden />
           <span>{`${checker ? `Checked by ${checker}` : "Checked"} in ${counted(result.rounds, "round")}, nothing left to fix.`}</span>
@@ -66,19 +90,30 @@ export function ReviewResultCard({ task, pr }: { task: Task; pr?: PrSummary | nu
       {escalated && (
         <Notice tone="warn" report={false} icon={ShieldAlert} title="Why it needs you">{escalated}</Notice>
       )}
-      <dl className="review-facts">
-        {FACTS.map(({ key, label }) => <FactRow key={key} label={label} fact={result[key]} />)}
-      </dl>
-      <ReviewDetails review={review} approval={github.approval ?? null} head={pr?.head ?? github.pr?.head ?? null} maxRounds={result.maxRounds} />
+      {report && <Button size="sm" onClick={() => { onLeave?.(); ui.push({ screen: "receipt", taskId: report, taskEntry: true }); }}>Read the reviewer’s report</Button>}
+      {brief && !result.needsYou ? <details className="review-more"><summary>More about the review</summary>{facts}</details> : facts}
     </section>
   );
 }
 
+/** For tasks and pull requests without a review to explain the pause. */
+export function ChecksPaused({ failed }: { failed: number }) {
+  return <Notice tone="warn" report={false} title={CHECKS_NOT_RUNNING}>{billingDetails(failed)}</Notice>;
+}
+
+// Facts have no state code. Only shorten these exact labels; evidence, failure
+// counts and approval requirements stay explicit alongside their explanations.
+const FACT_MARKS = new Map<string, StatusKind>([
+  ["Done", "done"], ["Stopped", "stopped"], ["Under way", "working"], ["Unknown", "unknown"],
+  ["Running", "checking"], ["Passed", "done"], ["Being checked", "checking"], ["Merged", "merged"], ["Closed", "closed"],
+]);
+
 function FactRow({ label, fact }: { label: string; fact: Fact }) {
+  const mark = FACT_MARKS.get(fact.word);
   return (
     <div className="review-fact">
       <dt className="review-fact__label">{label}</dt>
-      <dd className="review-fact__word"><Pill tone={fact.tone}>{fact.word}</Pill></dd>
+      <dd className="review-fact__word">{mark ? <StatusMark kind={mark} label={fact.word} /> : <Pill tone={fact.tone}>{fact.word}</Pill>}</dd>
       <dd className="review-fact__text">{fact.text}</dd>
     </div>
   );
@@ -144,6 +179,16 @@ function ReviewDetails({ review, approval, head, maxRounds }: { review: PrReview
   );
 }
 
+function FindingStatus({ disposition }: { disposition: ReviewFinding["disposition"] }) {
+  const label = dispositionWords(disposition);
+  switch (disposition.state) {
+    case "corrected": return <StatusMark kind="done" label={label} />;
+    case "fixing": return <StatusMark kind="working" label={label} />;
+    case "open": return <StatusMark kind="unfinished" label={label} />;
+    default: return <Pill tone="neutral">{label}</Pill>;
+  }
+}
+
 /** Findings by what became of them: confirmed first, then still being checked, then set aside with why. */
 function FindingGroups({ findings, filedHere = false, reviewed = true }: { findings: ReviewFinding[]; filedHere?: boolean; reviewed?: boolean }) {
   const [shown, setShown] = useState<ReviewFinding | null>(null);
@@ -161,7 +206,7 @@ function FindingGroups({ findings, filedHere = false, reviewed = true }: { findi
         </>}
         meta={sideways
           ? <Pill tone="neutral">{f.verdict === "uncertain" ? SET_ASIDE_WORDS.uncertain : f.verdict === "rejected" ? SET_ASIDE_WORDS.rejected : "Set aside"}</Pill>
-          : f.verdict === "confirmed" && <Pill tone={f.disposition.state === "corrected" ? "ok" : f.disposition.state === "open" ? "warn" : "neutral"}>{dispositionWords(f.disposition)}</Pill>} />
+          : f.verdict === "confirmed" && <FindingStatus disposition={f.disposition} />} />
     );
   };
   if (!findings.length && !reviewed) return <p className="settings-meta">No round of review has finished, so there is nothing to report.</p>;

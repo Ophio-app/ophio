@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { RecordVideo } from "../feedback/RecordVideo";
 import { useCallback, useEffect, useRef, useState } from "react";
 import {
   ArrowLeft,
@@ -73,7 +74,7 @@ const linkedComments = (count: number) =>
  * draft's lists and options one tap away in the Draft sheet. Steps keeps a
  * scrolling page. */
 export default function Annotate({ route }: RouteProps<"annotate">) {
-  const { profile, ui, session } = useApp(),
+  const { profile, ui, session, platform } = useApp(),
     store = annotationStore(profile.profileId),
     draft = useAnnotation(store, route.annotationId);
   const persistence = useStore(store.persistence, (s) => s),
@@ -413,6 +414,7 @@ export default function Annotate({ route }: RouteProps<"annotate">) {
     return (
       <Screen
         title="Annotate"
+        actions={!route.handBack && !recording && <RecordVideo variant="icon" projectId={d.projectId} taskId={d.taskId} />}
         subtitle={`${projectName ?? "Annotation"} · Draft kept on back`}
         className="an-screen"
         backLabel="Back and keep draft"
@@ -616,7 +618,7 @@ export default function Annotate({ route }: RouteProps<"annotate">) {
         <div className="an-room" ref={setRoom}>
           {video && (
             <div className="an-watch">
-              <Watch draft={d} store={store} source={video} composing={composing} />
+              <Watch draft={d} store={store} source={video} composing={composing} canSave={!!platform.saveToPhone} />
             </div>
           )}
         </div>
@@ -691,6 +693,7 @@ export default function Annotate({ route }: RouteProps<"annotate">) {
             />
           )}
           <div className="an-bar__row">
+            {source && !route.handBack && !recording && !composing && <RecordVideo variant="overlay" projectId={d.projectId} taskId={d.taskId} />}
             <Speech
               compact
               draft={d}

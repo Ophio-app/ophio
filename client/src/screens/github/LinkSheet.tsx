@@ -56,7 +56,7 @@ export function LinkSheet({ open, onClose, projectId, repo, value, stackOn, fixW
             checked={kind === "check"} onClick={() => setStep("check")} />
         </div>
       ) : step === "find" ? (
-        <FindStep value={value?.type === "find" ? value : null} fixWith={fixWith} onPick={pick} />
+        <FindStep repo={repo} value={value?.type === "find" ? value : null} fixWith={fixWith} onPick={pick} />
       ) : (
         <ItemStep list={step === "issue" ? "issues" : "prs"} projectId={projectId} repo={repo}
           onPick={(number) => pick(step === "issue" ? { type: "issue", number } : step === "pr" ? { type: "pr", number } : { type: "check", number })} />
@@ -65,17 +65,35 @@ export function LinkSheet({ open, onClose, projectId, repo, value, stackOn, fixW
   );
 }
 
+/**
+ * The number typed, or why it can't be used. A link has to be to this kind
+ * of item in this repository: its number names something else anywhere else.
+ */
+function readNumber(typed: string, list: GithubItemKind, repo: GithubRepo | null): { number: number; why?: undefined } | { number: null; why: string } {
+  const number = parseNumber(typed);
+  const what = list === "issues" ? "issue" : "pull request";
+  const here = repo ? `${repo.owner}/${repo.name}` : "this repository";
+  if (number === null) return { number, why: `Type #12, 12, or a link to a ${what} in ${here}` };
+  const link = /^\s*https?:\/\/[^/]+\/[^/]+\/[^/]+\/(issues|pull)\//i.exec(typed);
+  if (!link) return { number };
+  if (!repo) return { number: null, why: "Type the number instead. The repository isn’t known yet, so a link can’t be checked." };
+  if (parseNumber(typed, repo) === null) return { number: null, why: `That link is to another repository, not ${here}` };
+  if ((link[1]!.toLowerCase() === "issues") !== (list === "issues"))
+    return { number: null, why: list === "issues" ? "That link is to a pull request, not an issue" : "That link is to an issue, not a pull request" };
+  return { number };
+}
+
 const STEP_TITLE: Record<Step, string> = { issue: "Fix an issue", pr: "Take over a pull request", check: "Check a pull request", find: "Find issues" };
 
 function ItemStep({ list, projectId, repo, onPick }: { list: GithubItemKind; projectId: string; repo: GithubRepo | null; onPick: (n: number) => void }) {
   const { items, error, loading } = useGithubItems(projectId, list);
   const [typed, setTyped] = useState("");
-  const number = parseNumber(typed, repo ?? undefined);
+  const { number, why } = readNumber(typed, list, repo);
   const what = list === "issues" ? "issue" : "pull request";
   return (
     <div className="settings-stack">
       <TextField label={`The ${what}’s number or link`} value={typed} onChange={setTyped} inputMode="text" autoComplete="off" autoCapitalize="off" spellCheck={false}
-        error={typed.trim() && number === null ? `Type #12, 12, or a link to a ${what} in ${repo ? `${repo.owner}/${repo.name}` : "this repository"}` : null} />
+        error={typed.trim() && why ? why : null} />
       <Button variant="primary" disabled={number === null} onClick={() => number !== null && onPick(number)}>
         {number === null ? "Use it" : `Use #${number}`}
       </Button>
@@ -98,17 +116,16 @@ function ItemStep({ list, projectId, repo, onPick }: { list: GithubItemKind; pro
 type ScopeKind = FindScope["scope"];
 const SCOPE_WORDS: Record<ScopeKind, string> = { project: "Whole project", folder: "A folder", since_last_run: "Since its last run", pr: "One pull request" };
 
-function FindStep({ value, fixWith, onPick }: { value: Extract<GithubLink, { type: "find" }> | null; fixWith: LaunchChoice | null; onPick: (link: GithubLink) => void }) {
+function FindStep({ repo, value, fixWith, onPick }: { repo: GithubRepo | null; value: Extract<GithubLink, { type: "find" }> | null; fixWith: LaunchChoice | null; onPick: (link: GithubLink) => void }) {
   const [scope, setScope] = useState<ScopeKind>(value?.scope.scope ?? "project");
   const [path, setPath] = useState(value?.scope.scope === "folder" ? value.scope.path : "");
   const [pr, setPr] = useState(value?.scope.scope === "pr" ? String(value.scope.number) : "");
   const [focus, setFocus] = useState<FindFocus | null>(value?.focus ?? null);
   const focusLabel = useId();
   const focuses = focusesFor(useGithubReviewSupported());
-  const prNumber = parseNumber(pr);
+  const { number: prNumber, why: prWhy } = readNumber(pr, "prs", repo);
   const folder = path.trim().replace(/^\.?\/+/, "");
   const folderError = scope === "folder" && (folder === "" || folder.split("/").includes("..")) ? "A folder inside the project, like src/web" : null;
-  const prError = scope === "pr" && prNumber === null ? "The pull request’s number" : null;
   const chosen: FindScope | null = scope === "project" ? { scope: "project" } : scope === "since_last_run" ? { scope: "since_last_run" }
     : scope === "folder" ? (folderError ? null : { scope: "folder", path: folder }) : prNumber === null ? null : { scope: "pr", number: prNumber };
   const fix = value?.fix_with ?? fixWith;
@@ -117,7 +134,7 @@ function FindStep({ value, fixWith, onPick }: { value: Extract<GithubLink, { typ
       <Segmented label="What it reads" value={scope} onChange={setScope}
         options={(["project", "folder", "since_last_run", "pr"] as const).map((s) => ({ value: s, label: SCOPE_WORDS[s] }))} />
       {scope === "folder" && <TextField label="Folder" value={path} onChange={setPath} autoComplete="off" autoCapitalize="off" spellCheck={false} error={path ? folderError : null} />}
-      {scope === "pr" && <TextField label="Pull request number" value={pr} onChange={setPr} inputMode="numeric" error={pr ? prError : null} />}
+      {scope === "pr" && <TextField label="Pull request number" value={pr} onChange={setPr} inputMode="numeric" error={pr.trim() && prWhy ? prWhy : null} />}
       <div className="field">
         <span className="field__label" id={focusLabel}>Reviewer</span>
         <div className="github-focus" role="group" aria-labelledby={focusLabel}>

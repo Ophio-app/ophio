@@ -68,6 +68,13 @@ reuse a consumed run token for concurrent or replacement bridge processes.
 - Native interrupt has an independent control queue and correlated response.
   A stalled pipe write fails after two seconds; shutdown closes stdin, waits
   three seconds, and then kills the process (and its owned Unix process group).
+- After the parent turn, Claude Code answers background work that finishes in a
+  turn it starts by itself. That turn ends like the parent's: work it left is
+  kept, for any number of rounds. Once the last work finishes, its input stays
+  open for at most ten seconds for the turn that answers it. Stopped work gets
+  no such turn, and neither does work a turn already under way read about; the
+  process is then let go at once. Observed with 2.1.358: of two tasks that
+  finish together, the first gets an empty turn and the next turn answers both.
 - The event queue is bounded. If its receiver stalls, the run is stopped with
   a failed exit instead of silently losing approval/lifecycle events.
 - Images are read once, size bounded, and encoded as base64 content blocks.

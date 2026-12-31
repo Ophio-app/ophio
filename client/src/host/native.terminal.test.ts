@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: Apache-2.0
 import { afterEach, beforeEach, expect, it, vi } from "vitest";
-import { createNativePlatform, LINK_CHECK_MS } from "./native";
+import { createNativePlatform, LINK_CHECK_MS, TRANSFER_LINKS } from "./native";
 
 const native = vi.hoisted(() => ({
   invoke: vi.fn(),
@@ -67,6 +67,67 @@ it("releases the terminal native slot before opening its replacement", async () 
   finishClose(); await tick();
   expect(native.invoke.mock.calls.filter(([name]) => name === "link_open")).toHaveLength(2);
   next.close(); await tick(); finishClose(); await tick();
+});
+
+it("makes files past the native limit wait their turn instead of failing", async () => {
+  const platform = createNativePlatform();
+  let next = 0;
+  let finishClose: () => void = () => {};
+  const closes: unknown[] = [];
+  native.invoke.mockImplementation((command: string, args?: Record<string, unknown>) => {
+    if (command === "link_open") return Promise.resolve(++next);
+    if (command === "link_close") {
+      closes.push(args?.linkId);
+      return new Promise<void>((resolve) => { finishClose = resolve; });
+    }
+    return Promise.resolve();
+  });
+  const opens = () => native.invoke.mock.calls.filter(([name]) => name === "link_open").length;
+  const links = Array.from({ length: TRANSFER_LINKS + 3 }, () => platform.transfer("transfer-turns"));
+  const states = links.map((link) => {
+    const seen: string[] = [];
+    link.listen((e) => { if (e.type === "state") seen.push(e.state.state); });
+    return seen;
+  });
+  // Another computer's files have their own limit.
+  const elsewhere = platform.transfer("another-computer");
+  await tick();
+  expect(opens()).toBe(TRANSFER_LINKS + 1);
+  expect(links.map((l) => l.queued!())).toEqual([...Array(TRANSFER_LINKS).fill(false), true, true, true]);
+  // One leaves the line before its turn: nothing was opened, nothing closes.
+  links[TRANSFER_LINKS]!.close(); await tick();
+  expect(closes).toEqual([]);
+  // A place is free once the native side has let go of the link, not before.
+  links[0]!.close(); links[0]!.close(); await tick();
+  expect(opens()).toBe(TRANSFER_LINKS + 1);
+  finishClose(); await tick();
+  expect(opens()).toBe(TRANSFER_LINKS + 2);
+  expect(links.slice(-2).map((l) => l.queued!())).toEqual([false, true]);
+  expect(states.at(-2)).toEqual(["connecting"]);
+  expect(states.at(-1)).toEqual([]);
+  // Every place comes back: a full set opens at once again.
+  for (const link of [...links, elsewhere]) { link.close(); await tick(); finishClose(); await tick(); }
+  const before = opens();
+  const again = Array.from({ length: TRANSFER_LINKS }, () => platform.transfer("transfer-turns"));
+  await tick();
+  expect(opens()).toBe(before + TRANSFER_LINKS);
+  for (const link of again) { link.close(); await tick(); finishClose(); await tick(); }
+});
+
+it("gives a file's place to the next when the native side refuses to open it", async () => {
+  const platform = createNativePlatform();
+  let refuse = true;
+  native.invoke.mockImplementation(async (command: string) => {
+    if (command === "link_open") { if (refuse) throw { message: "The native connection failed." }; return 1; }
+    return undefined;
+  });
+  const refused = Array.from({ length: TRANSFER_LINKS }, () => platform.transfer("transfer-refused"));
+  const waiting = platform.transfer("transfer-refused");
+  await tick(); await tick();
+  refuse = false;
+  refused.forEach((l) => l.close()); await tick();
+  expect(waiting.queued!()).toBe(false);
+  waiting.close(); await tick();
 });
 
 it("opens with its page, and Retry connection opens again after a refusal", async () => {

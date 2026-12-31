@@ -301,6 +301,7 @@ impl CompanionHub {
             )
             .await?;
         Ok(Some(AnnotationBundle {
+            feedback: None,
             bundle_id: protocol::ids::AnnotationBundleId::new(),
             revision: 1,
             sources: vec![AnnotationSource {

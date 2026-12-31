@@ -43,6 +43,78 @@ fn download_library() -> Arc<FakeLibrary> {
     library
 }
 
+/// What becomes of the requests behind a command that is still at work.
+async fn commands_behind_the_download(
+    client: &mut Client,
+    library: &FakeLibrary,
+    clock: &FakeClock,
+    accepted: CommandEnvelope,
+) {
+    // An ordinary command's TTL starts at socket ingestion, not after file I/O.
+    let expiring: Vec<_> = (0..128)
+        .map(|_| {
+            let mut command = CommandEnvelope::new(Command::RunReadinessCheck);
+            command.expires_in_ms = Some(10);
+            command
+        })
+        .collect();
+    for command in &expiring {
+        send(client, ClientFrame::Command(Box::new(command.clone()))).await;
+    }
+    // A query waits for the commands before it.
+    let query_id = QueryId::new();
+    let query = Query::Devices;
+    send(
+        client,
+        ClientFrame::Query(QueryEnvelope { query_id, query }),
+    )
+    .await;
+    send(client, ClientFrame::Ping { nonce: 1 }).await;
+    assert_eq!(receive(client).await, ServerFrame::Pong { nonce: 1 });
+    // Saturation must not falsely reject an already accepted command ID.
+    send(client, ClientFrame::Command(Box::new(accepted))).await;
+    assert!(
+        matches!(receive(client).await, ServerFrame::Receipt(receipt)
+        if receipt.status == ReceiptStatus::Duplicate && receipt.error.is_none())
+    );
+    let excess = CommandEnvelope::new(Command::RunReadinessCheck);
+    send(client, ClientFrame::Command(Box::new(excess.clone()))).await;
+    assert!(
+        matches!(receive(client).await, ServerFrame::Receipt(receipt)
+        if receipt.command_id == excess.command_id && receipt.status == ReceiptStatus::Rejected
+            && receipt.error.as_ref().unwrap().code == ErrorCode::LimitExceeded)
+    );
+    clock.advance(Duration::from_millis(20));
+    library.read_gate.close();
+    assert!(
+        matches!(receive(client).await, ServerFrame::Receipt(receipt)
+        if receipt.status == ReceiptStatus::Accepted)
+    );
+    for command in &expiring {
+        assert!(
+            matches!(receive(client).await, ServerFrame::Receipt(receipt)
+            if receipt.command_id == command.command_id
+                && receipt.error.as_ref().unwrap().code == ErrorCode::Expired)
+        );
+    }
+    assert!(
+        matches!(receive(client).await, ServerFrame::QueryResult(result)
+        if result.query_id == query_id && result.result.is_ok())
+    );
+    send(client, ClientFrame::Command(Box::new(excess))).await;
+    assert!(
+        matches!(receive(client).await, ServerFrame::Receipt(receipt)
+        if receipt.status == ReceiptStatus::Duplicate
+            && receipt.error.as_ref().unwrap().code == ErrorCode::LimitExceeded)
+    );
+    // Receipt time never rewrites the envelope, so retries still deduplicate.
+    send(client, ClientFrame::Command(Box::new(expiring[0].clone()))).await;
+    assert!(
+        matches!(receive(client).await, ServerFrame::Receipt(receipt)
+        if receipt.status == ReceiptStatus::Duplicate && receipt.error.as_ref().unwrap().code == ErrorCode::Expired)
+    );
+}
+
 async fn stop_during_file_work(download: bool) {
     let dir = tempfile::tempdir().unwrap();
     let project_path = dir.path().join("project");
@@ -228,69 +300,33 @@ async fn stop_during_file_work(download: bool) {
     );
     assert_eq!(harness.controls.interrupts.load(Ordering::SeqCst), 1);
 
-    // An ordinary command's TTL starts at socket ingestion, not after file I/O.
-    let mut expiring = CommandEnvelope::new(Command::RunReadinessCheck);
-    expiring.expires_in_ms = Some(10);
-    send(
-        &mut client,
-        ClientFrame::Command(Box::new(expiring.clone())),
-    )
-    .await;
-    send(&mut client, ClientFrame::Ping { nonce: 1 }).await;
-    assert_eq!(receive(&mut client).await, ServerFrame::Pong { nonce: 1 });
-    // Saturation must not falsely reject an already accepted command ID.
-    for _ in 0..127 {
-        send(
-            &mut client,
-            ClientFrame::Query(QueryEnvelope {
-                query_id: QueryId::new(),
-                query: Query::Devices,
-            }),
-        )
-        .await;
-    }
-    send(&mut client, ClientFrame::Command(Box::new(add))).await;
-    assert!(
-        matches!(receive(&mut client).await, ServerFrame::Receipt(receipt)
-        if receipt.status == ReceiptStatus::Duplicate && receipt.error.is_none())
-    );
-    let excess = CommandEnvelope::new(Command::RunReadinessCheck);
-    send(&mut client, ClientFrame::Command(Box::new(excess.clone()))).await;
-    assert!(
-        matches!(receive(&mut client).await, ServerFrame::Receipt(receipt)
-        if receipt.command_id == excess.command_id && receipt.status == ReceiptStatus::Rejected
-            && receipt.error.as_ref().unwrap().code == ErrorCode::LimitExceeded)
-    );
-    clock.advance(Duration::from_millis(20));
-    library.read_gate.close();
-    match receive(&mut client).await {
-        ServerFrame::Receipt(receipt) if download => {
-            assert_eq!(receipt.status, ReceiptStatus::Accepted, "{receipt:?}")
-        }
-        ServerFrame::QueryResult(result) if !download => assert!(result.result.is_ok()),
-        frame => panic!("unexpected file response: {frame:?}"),
-    }
-    assert!(
-        matches!(receive(&mut client).await, ServerFrame::Receipt(receipt)
-        if receipt.command_id == expiring.command_id && receipt.error.as_ref().unwrap().code == ErrorCode::Expired)
-    );
-    for _ in 0..127 {
+    if download {
+        commands_behind_the_download(&mut client, &library, &clock, add).await;
+    } else {
+        // Nothing waits for a query: a command sent behind it is carried out,
+        // and another query answered, while it still reads.
+        let check = CommandEnvelope::new(Command::RunReadinessCheck);
+        send(&mut client, ClientFrame::Command(Box::new(check.clone()))).await;
         assert!(
-            matches!(receive(&mut client).await, ServerFrame::QueryResult(result) if result.result.is_ok())
+            matches!(receive(&mut client).await, ServerFrame::Receipt(receipt)
+            if receipt.command_id == check.command_id && receipt.error.is_none())
+        );
+        let quick = QueryId::new();
+        let devices = QueryEnvelope {
+            query_id: quick,
+            query: Query::Devices,
+        };
+        send(&mut client, ClientFrame::Query(devices)).await;
+        assert!(
+            matches!(receive(&mut client).await, ServerFrame::QueryResult(result)
+            if result.query_id == quick && result.result.is_ok())
+        );
+        library.read_gate.close();
+        assert!(
+            matches!(receive(&mut client).await, ServerFrame::QueryResult(result)
+            if result.query_id != quick && result.result.is_ok())
         );
     }
-    send(&mut client, ClientFrame::Command(Box::new(excess))).await;
-    assert!(
-        matches!(receive(&mut client).await, ServerFrame::Receipt(receipt)
-        if receipt.status == ReceiptStatus::Duplicate
-            && receipt.error.as_ref().unwrap().code == ErrorCode::LimitExceeded)
-    );
-    // Receipt time never rewrites the envelope, so retries still deduplicate.
-    send(&mut client, ClientFrame::Command(Box::new(expiring))).await;
-    assert!(
-        matches!(receive(&mut client).await, ServerFrame::Receipt(receipt)
-        if receipt.status == ReceiptStatus::Duplicate && receipt.error.as_ref().unwrap().code == ErrorCode::Expired)
-    );
     drop(client);
     shutdown.cancel();
     task.await.unwrap().unwrap();

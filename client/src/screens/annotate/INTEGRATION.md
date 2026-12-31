@@ -28,6 +28,11 @@ After the accepted send, call `markSent` with the same store and ID.
 Expected/Actual and mark descriptions go into `general_note`. Serialize sends
 for each draft: the prepared bundle cache keeps its most recent pending revision.
 
+**Record video** opens a separate [recording review](../../../../docs/recorded-feedback.md),
+not a new source in this draft. Only that flow creates a `feedback` bundle
+and can offer the reviewed voice track as model input. The annotation draft
+and its edited comments are not sent or replaced by recording.
+
 Connections uses existing commands and readiness UI. Access changes wait for
 receipts; an interrupted receipt remains unknown. Export uses an explicit
 allowlist of annotation metadata, Chat draft text/attachments and voice settings.

@@ -105,15 +105,16 @@
 }
 .chat-results .talk-shown__picture img,
 .chat-results .talk-shown__poster[role="status"] {
-  max-height: 10rem;
+  max-height: 15rem;
 }
-@container (min-width: 17rem) {
-  .chat-results figure.talk-shown {
-    grid-template-columns: minmax(0, 1fr) auto;
+/* Captions need the full image width, even when both drawing and recording
+   are available. Only an unplayed clip can pair its play and reply buttons. */
+@container (min-width: 21rem) {
+  .chat-results .talk-shown--play {
+    grid-template-columns: minmax(8.5rem, 1fr) auto;
     align-items: center;
   }
-  .chat-results figure.talk-shown > :not(.talk-shown__caption, .talk-shown__actions),
-  .chat-results .talk-shown--play > .talk-shown__caption { grid-column: 1 / -1; }
+  .chat-results .talk-shown--play > :not(.talk-shown__poster, .talk-shown__actions) { grid-column: 1 / -1; }
   .chat-results .talk-shown--play > button.talk-shown__poster { grid-column: 1; }
   .chat-results .talk-shown--play > .talk-shown__actions { grid-area: 1 / 2; }
 }
@@ -130,6 +131,53 @@
 .chat-results .talk-shown__text {
   font-size: var(--text-sm);
 }
+
+/* Several pictures, each whole and with its words, two across on a phone. */
+.picture-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(min(8rem, 100%), 1fr));
+  gap: var(--s3) var(--s2);
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+.picture-grid__item {
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  align-content: start;
+  gap: var(--s1);
+}
+.picture-grid__tile {
+  display: grid;
+  grid-template: minmax(0, 1fr) / minmax(0, 1fr);
+  place-items: center;
+  width: 100%;
+  aspect-ratio: var(--tile, 4 / 3);
+  overflow: hidden;
+  border: 1px solid var(--line);
+  border-radius: var(--r-md);
+  background: var(--surface-sunken);
+  color: var(--ink-2);
+}
+button.picture-grid__tile { cursor: zoom-in; }
+.picture-grid__tile img {
+  width: 100%;
+  height: 100%;
+  object-fit: contain;
+}
+.picture-waiting {
+  padding: var(--s2);
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  text-align: center;
+  overflow-wrap: anywhere;
+}
+.picture-grid__caption {
+  color: var(--ink-2);
+  font-size: var(--text-sm);
+  overflow-wrap: anywhere;
+}
+.picture-grid__more { justify-self: start; }
 
 /* The task's pictures and videos. */
 .talk-media {

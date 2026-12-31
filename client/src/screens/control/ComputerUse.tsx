@@ -1,4 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
+import { RecordVideo } from "../feedback/RecordVideo";
 import { taskActivity, taskStatus } from "../work/taskActivity";
 import { useEffect, useRef, useState } from "react";
 import { Shield, EyeOff, Hourglass, Lock } from "lucide-react";
@@ -189,6 +190,8 @@ export default function ComputerUse({ route }: RouteProps<"computer_use">) {
               The computer has not reported a current display for this task.
             </Notice>
           )}
+          {target && !accessUnavailable && !lockReason && !privateStep && !footerResumes && grants?.view &&
+            <RecordVideo projectId={task.project_id} taskId={task.task_id} />}
           {resumeError && <Notice tone="unknown">{resumeError}</Notice>}
           {control.error && <Notice tone="warn">{control.error}</Notice>}
           {caps && (

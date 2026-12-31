@@ -4,7 +4,9 @@ import type { TaskId } from "./TaskId";
 
 /**
  * The chat, its turn (run), and the position in that turn's suggested work
- * (`RunReport.new_work`) from which this task was started.
+ * (`RunReport.new_work`) from which this task was started. `after` is the
+ * index of an earlier task the person chose to wait for with Start all in
+ * order. It never replaces a prerequisite from the suggestion.
  */
 export type TaskOrigin = { chat: TaskId, run: RunId, index: number, 
 /**
@@ -17,4 +19,4 @@ auto?: boolean,
  * it, rather than from the card's own Start: not compared with the
  * suggestion, and it may go to another project.
  */
-reviewed?: boolean, };
+reviewed?: boolean, after?: number, };

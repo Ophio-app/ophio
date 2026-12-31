@@ -570,6 +570,16 @@ impl Android {
     }
 }
 
+/// The service's ownership is separate from an activity-only watcher.
+#[unsafe(no_mangle)]
+pub extern "system" fn Java_app_ophio_device_AlertWatcher_serviceRunning(
+    _: JNIEnv,
+    _: JClass,
+    running: jboolean,
+) {
+    super::service_running(running == JNI_TRUE);
+}
+
 #[unsafe(no_mangle)]
 pub extern "system" fn Java_app_ophio_device_AlertWatcher_stop(_: JNIEnv, _: JClass) {
     super::stop();

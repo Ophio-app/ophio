@@ -13,21 +13,9 @@ async fn interventions_during_slow_request(download: bool) {
     *fixture.hub.slow_request.lock().unwrap() = Some(gate.clone());
     let mut client = fixture.authenticated(ConnectionKind::Control).await;
     let slow = if download {
-        ClientFrame::Command(Box::new(CommandEnvelope::new(Command::CreateDownload {
-            source: protocol::command::DownloadSource::ProjectFile {
-                project_id: protocol::ProjectId::new(),
-                path: "large.bin".into(),
-            },
-            shown_in_task: None,
-        })))
+        download_command()
     } else {
-        ClientFrame::Query(protocol::QueryEnvelope {
-            query_id: protocol::QueryId::new(),
-            query: protocol::Query::LibraryRead {
-                root_id: protocol::LibraryRootId::new(),
-                path: "slow.md".into(),
-            },
-        })
+        library_query()
     };
     client.send(&slow).await;
     tokio::time::timeout(Duration::from_secs(2), gate.entered.acquire())
@@ -85,6 +73,16 @@ async fn slow_library_query_does_not_block_interventions() {
     interventions_during_slow_request(false).await;
 }
 
+/// Both wait at the fake hub's gate.
+fn download_command() -> ClientFrame {
+    ClientFrame::Command(Box::new(CommandEnvelope::new(Command::CreateDownload {
+        source: protocol::command::DownloadSource::ProjectFile {
+            project_id: protocol::ProjectId::new(),
+            path: "large.bin".into(),
+        },
+        shown_in_task: None,
+    })))
+}
 fn library_query() -> ClientFrame {
     ClientFrame::Query(protocol::QueryEnvelope {
         query_id: protocol::QueryId::new(),
@@ -101,7 +99,7 @@ async fn a_full_request_queue_refuses_excess_work_and_keeps_stop_available() {
     let gate = std::sync::Arc::new(RequestGate::default());
     *fixture.hub.slow_request.lock().unwrap() = Some(gate.clone());
     let mut client = fixture.authenticated(ConnectionKind::Control).await;
-    client.send(&library_query()).await;
+    client.send(&download_command()).await;
     tokio::time::timeout(Duration::from_secs(2), gate.entered.acquire())
         .await
         .unwrap()
@@ -123,6 +121,18 @@ async fn a_full_request_queue_refuses_excess_work_and_keeps_stop_available() {
             && receipt.status == protocol::ReceiptStatus::Rejected
             && receipt.error.as_ref().unwrap().code == protocol::ErrorCode::LimitExceeded)
     );
+    // Questions wait for the commands before them: eight are taken up, and as
+    // many as commands wait behind those.
+    for nonce in [10, 11] {
+        for _ in 0..if nonce == 10 { 8 } else { 128 } {
+            client.send(&library_query()).await;
+        }
+        client.send(&ClientFrame::Ping { nonce }).await;
+        assert_eq!(
+            client.receive::<ServerFrame>().await,
+            ServerFrame::Pong { nonce }
+        );
+    }
     let query = library_query();
     client.send(&query).await;
     let ClientFrame::Query(query) = query else {
@@ -153,13 +163,54 @@ async fn a_full_request_queue_refuses_excess_work_and_keeps_stop_available() {
     gate.release.close();
     assert!(matches!(
         client.receive::<ServerFrame>().await,
-        ServerFrame::QueryResult(_)
+        ServerFrame::Receipt(_)
     ));
     for id in queued {
         assert!(matches!(client.receive::<ServerFrame>().await,
             ServerFrame::Receipt(receipt) if receipt.command_id == id
                 && receipt.status == protocol::ReceiptStatus::Accepted));
     }
+    for _ in 0..136 {
+        assert!(matches!(
+            client.receive::<ServerFrame>().await,
+            ServerFrame::QueryResult(_)
+        ));
+    }
+    drop(client);
+    fixture.stop().await;
+}
+
+/// Commands have their own queue: however many questions wait, none is
+/// refused for them.
+#[tokio::test]
+async fn a_full_queue_of_questions_refuses_no_command() {
+    let fixture = Fixture::new().await;
+    let gate = std::sync::Arc::new(RequestGate::default());
+    *fixture.hub.slow_request.lock().unwrap() = Some(gate.clone());
+    let mut client = fixture.authenticated(ConnectionKind::Control).await;
+    // Eight are being answered and 128 wait, so the next is refused.
+    for (nonce, count) in [(1, 8), (2, 128)] {
+        for _ in 0..count {
+            client.send(&library_query()).await;
+        }
+        client.send(&ClientFrame::Ping { nonce }).await;
+        assert_eq!(
+            client.receive::<ServerFrame>().await,
+            ServerFrame::Pong { nonce }
+        );
+    }
+    client.send(&library_query()).await;
+    assert!(matches!(client.receive::<ServerFrame>().await,
+        ServerFrame::QueryResult(result)
+            if result.result.as_ref().unwrap_err().code == protocol::ErrorCode::LimitExceeded));
+    let command = CommandEnvelope::new(Command::RunReadinessCheck);
+    client
+        .send(&ClientFrame::Command(Box::new(command.clone())))
+        .await;
+    assert!(matches!(client.receive::<ServerFrame>().await,
+        ServerFrame::Receipt(receipt) if receipt.command_id == command.command_id
+            && receipt.status == protocol::ReceiptStatus::Accepted));
+    gate.release.close();
     drop(client);
     fixture.stop().await;
 }
@@ -170,7 +221,7 @@ async fn revocation_during_slow_work_discards_queued_commands() {
     let gate = std::sync::Arc::new(RequestGate::default());
     *fixture.hub.slow_request.lock().unwrap() = Some(gate.clone());
     let mut client = fixture.authenticated(ConnectionKind::Control).await;
-    client.send(&library_query()).await;
+    client.send(&download_command()).await;
     tokio::time::timeout(Duration::from_secs(2), gate.entered.acquire())
         .await
         .unwrap()
@@ -208,6 +259,7 @@ async fn backlog_caught_up_live_filter_and_resubscribe() {
             after_seq: Some(0),
             account_items: false,
             schedule_digest: false,
+            brief: false,
         }))
         .await;
     for seq in 1..=3 {
@@ -229,6 +281,7 @@ async fn backlog_caught_up_live_filter_and_resubscribe() {
             after_seq: Some(3),
             account_items: false,
             schedule_digest: false,
+            brief: false,
         }))
         .await;
     assert!(
@@ -285,6 +338,7 @@ async fn only_opted_in_phones_receive_digest_events() {
                 after_seq: Some(0),
                 account_items: true,
                 schedule_digest,
+                brief: false,
             }))
             .await;
         if schedule_digest {
@@ -323,6 +377,7 @@ async fn queued_event_frames_leave_together_each_its_own_message() {
             after_seq: None,
             account_items: false,
             schedule_digest: false,
+            brief: false,
         }))
         .await;
     assert_eq!(
@@ -354,6 +409,7 @@ async fn one_hundred_thousand_events_do_not_block_receipts() {
             after_seq: None,
             account_items: false,
             schedule_digest: false,
+            brief: false,
         }))
         .await;
     assert_eq!(
@@ -411,6 +467,7 @@ async fn overflowing_event_queue_resyncs_without_closing_control() {
             after_seq: Some(0),
             account_items: false,
             schedule_digest: false,
+            brief: false,
         }))
         .await;
     assert_eq!(
@@ -443,6 +500,7 @@ async fn overflowing_event_queue_resyncs_without_closing_control() {
             after_seq: Some(8),
             account_items: false,
             schedule_digest: false,
+            brief: false,
         }))
         .await;
     assert_eq!(
@@ -469,6 +527,7 @@ async fn a_long_backlog_replays_in_order_a_page_at_a_time() {
             after_seq: Some(10),
             account_items: false,
             schedule_digest: false,
+            brief: false,
         }))
         .await;
     let mut seen = vec![];
@@ -501,6 +560,7 @@ async fn broadcast_lag_replays_retained_events() {
             after_seq: Some(0),
             account_items: false,
             schedule_digest: false,
+            brief: false,
         }))
         .await;
     assert_eq!(
@@ -1123,6 +1183,7 @@ async fn unsafe_cursor_is_rejected_before_hub_and_maximum_is_exact() {
             after_seq: Some(protocol::MAX_SAFE_INTEGER + 1),
             account_items: false,
             schedule_digest: false,
+            brief: false,
         }))
         .await;
     assert!(matches!(client.receive::<ServerFrame>().await,
@@ -1146,6 +1207,7 @@ async fn unsafe_cursor_is_rejected_before_hub_and_maximum_is_exact() {
             after_seq: Some(protocol::MAX_SAFE_INTEGER),
             account_items: false,
             schedule_digest: false,
+            brief: false,
         }))
         .await;
     assert_eq!(
@@ -1245,6 +1307,7 @@ async fn an_event_too_large_to_send_is_a_gap_and_the_connection_stays() {
             after_seq: Some(0),
             account_items: false,
             schedule_digest: false,
+            brief: false,
         }))
         .await;
     assert!(
@@ -1270,6 +1333,7 @@ async fn an_event_too_large_to_send_is_a_gap_and_the_connection_stays() {
             after_seq: Some(3),
             account_items: false,
             schedule_digest: false,
+            brief: false,
         }))
         .await;
     assert_eq!(
@@ -1293,6 +1357,7 @@ async fn an_event_too_large_to_send_is_a_gap_and_the_connection_stays() {
             after_seq: Some(4),
             account_items: false,
             schedule_digest: false,
+            brief: false,
         }))
         .await;
     assert!(

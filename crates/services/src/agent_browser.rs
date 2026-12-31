@@ -911,7 +911,7 @@ impl CompanionHub {
             {
                 return Err(error(
                     ErrorCode::AlreadyResolved,
-                    "Approval decision already admitted",
+                    "This request has already been answered",
                 )
                 .into());
             }

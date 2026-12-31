@@ -4,9 +4,9 @@ import { reachesRunStart, runShown, type RunShown } from "../work/outcome";
 import { fromChatId } from "./fromChat";
 
 export type Visual = Extract<Shown, { what: "media" | "preview" }>;
-export type ResultItem = RunShown & { shown: Visual };
+export type ResultItem = Omit<RunShown, "seq"> & { shown: Visual };
 export const isVisual = (shown: Shown): shown is Visual => shown.what === "media" || shown.what === "preview";
-export const isResult = (item: RunShown): item is ResultItem => isVisual(item.shown);
+export const isResult = (item: RunShown): item is RunShown & { shown: Visual } => isVisual(item.shown);
 
 // A page can be shared again with different questions. The copy in Chat
 // carries the same timestamp as the original in Tasks.
@@ -65,7 +65,7 @@ export function reportShown(items: TimelineItem[], task: Task, run: Run, chat: C
         break;
       }
       if (!run_id || run_id === run.run_id || at > run.admitted_at || at > window.through) continue;
-      if (item.kind === "shown" && isVisual(item.shown)) earlier.push({ key: `s${seq}`, at, shown: item.shown });
+      if (item.kind === "shown" && isVisual(item.shown)) earlier.push({ key: `s${seq}`, seq, at, shown: item.shown });
     }
   }
   const seen = new Set<string>();

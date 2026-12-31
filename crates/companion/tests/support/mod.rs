@@ -36,6 +36,8 @@ use tokio_tungstenite::{WebSocketStream, tungstenite::Message};
 
 /// The task whose reusable draft is large but fits in a control frame.
 pub const FITS: &str = "00000000-0000-0000-0000-000000000001";
+/// The task whose reusable draft nearly fills a control frame.
+pub const HUGE: &str = "00000000-0000-0000-0000-000000000002";
 
 #[derive(Debug)]
 pub struct FakeClock {
@@ -148,6 +150,7 @@ pub struct FakeHub {
     pub handled: Mutex<Vec<AttentionId>>,
     pub slow_request: Mutex<Option<Arc<RequestGate>>>,
     pub commands: Mutex<Vec<CommandEnvelope>>,
+    pub queries: AtomicUsize,
 }
 
 pub struct RequestGate {
@@ -216,6 +219,7 @@ impl FakeHub {
             handled: Mutex::new(vec![]),
             slow_request: Mutex::new(None),
             commands: Mutex::new(vec![]),
+            queries: AtomicUsize::new(0),
         }
     }
     /// Journals `event` as the next seq and sends it live.
@@ -440,7 +444,11 @@ impl Hub for FakeHub {
         }
     }
     async fn query(&self, _: &Caller, query: Query) -> Result<QueryData, ProtocolError> {
-        if matches!(query, Query::LibraryRead { .. }) {
+        self.queries.fetch_add(1, Ordering::SeqCst);
+        if matches!(
+            query,
+            Query::LibraryRead { .. } | Query::Snapshot { .. } | Query::Resume { .. }
+        ) {
             let gate = self.slow_request.lock().unwrap().clone();
             if let Some(gate) = gate {
                 gate.wait().await;
@@ -455,6 +463,11 @@ impl Hub for FakeHub {
             Query::ReusableDraft { task_id } if task_id.to_string() == FITS => {
                 Ok(QueryData::ReusableDraft {
                     text: "a".repeat(200 * 1024),
+                })
+            }
+            Query::ReusableDraft { task_id } if task_id.to_string() == HUGE => {
+                Ok(QueryData::ReusableDraft {
+                    text: "a".repeat(1000 * 1024),
                 })
             }
             // An answer larger than one control frame.
@@ -911,6 +924,7 @@ impl<S: AsyncRead + AsyncWrite + Unpin> Client<S> {
             client_nonce: URL_SAFE_NO_PAD.encode(self.nonce),
             client_version: "test".into(),
             channel: self.kind,
+            deflate: false,
         }))
         .await;
         match self.receive::<ServerFrame>().await {

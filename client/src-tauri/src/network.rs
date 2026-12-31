@@ -7,22 +7,28 @@ use crate::{
 };
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use bytes::Bytes;
-use futures_util::{SinkExt, StreamExt};
+use futures_util::{SinkExt, StreamExt, stream::FuturesUnordered};
 use http_body_util::{BodyExt, Full};
 use hyper::{Request, client::conn::http1};
 use hyper_util::rt::TokioIo;
-use protocol::{ClientFrame, ProtocolVersion, ServerFrame, auth::*};
+use protocol::{
+    ClientFrame, ProtocolVersion, ServerFrame,
+    auth::*,
+    fast_load::{CHALLENGE_HEADER, DEFLATE_TAG, HELLO_HEADER},
+};
 use rustls::{
     DigitallySignedStruct, SignatureScheme,
     client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier},
     pki_types::{CertificateDer, ServerName, UnixTime},
 };
 use std::{
+    collections::{BTreeMap, HashSet},
     io,
-    net::{IpAddr, Ipv4Addr, Ipv6Addr, UdpSocket},
+    net::{IpAddr, Ipv4Addr, Ipv6Addr, SocketAddr, UdpSocket},
+    path::PathBuf,
     pin::Pin,
     sync::{
-        Arc,
+        Arc, Mutex, PoisonError,
         atomic::{AtomicBool, AtomicU64, Ordering},
     },
     task::{Context, Poll},
@@ -36,14 +42,14 @@ use tokio::{
 use tokio_rustls::client::TlsStream;
 use tokio_tungstenite::{
     WebSocketStream,
-    tungstenite::{Message, protocol::WebSocketConfig},
+    tungstenite::{Message, client::IntoClientRequest, protocol::WebSocketConfig},
 };
 
 pub const MAX_TEXT: usize = 1024 * 1024;
 // TDV1 can contain several JPEG tiles; all other binary channels are smaller.
 pub const MAX_MEDIA: usize = 16 * 1024 * 1024;
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(5);
-pub type Socket = WebSocketStream<TlsStream<HeardStream<TcpStream>>>;
+pub type Socket = WebSocketStream<Tls>;
 
 /// When bytes last arrived from the computer. A message can be 1 MiB and a
 /// network slow, so a link that is still receiving one is not silent even
@@ -392,10 +398,24 @@ impl Address {
     }
 }
 
-pub async fn dial(
-    addresses: &[String],
-    pin: &str,
-) -> Result<(TlsStream<HeardStream<TcpStream>>, Address)> {
+pub type Tls = TlsStream<HeardStream<TcpStream>>;
+
+/// How long one address has to answer, its name's lookup included.
+const DIAL_TIMEOUT: Duration = Duration::from_secs(4);
+/// How long an address is given before the next is tried beside it. Longer
+/// than a round trip on a home network, so the address that worked last is
+/// usually the only one tried there.
+const STAGGER: Duration = Duration::from_millis(150);
+/// Attempts under way at once, by address and by what one name resolves to.
+/// Together they stay within the connections the companion lets one network
+/// address hold before signing in.
+const RACING: usize = 6;
+const RACING_PER_NAME: usize = 4;
+
+/// Reaches the computer at whichever of `addresses` first proves to hold the
+/// pinned certificate. The one that worked last starts, and the others join
+/// at intervals, or at once when one fails.
+pub async fn dial(addresses: &[String], pin: &str) -> Result<(Tls, Address)> {
     dial_with_local_network(addresses, pin, local_network_allowed()).await
 }
 
@@ -403,8 +423,8 @@ async fn dial_with_local_network(
     addresses: &[String],
     pin: &str,
     allowed: bool,
-) -> Result<(TlsStream<HeardStream<TcpStream>>, Address)> {
-    let parsed = parse_addresses(addresses)?;
+) -> Result<(Tls, Address)> {
+    let mut parsed = parse_addresses(addresses)?;
     let verifier = Arc::new(PinVerifier::new(pin)?);
     let mut config = rustls::ClientConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
@@ -418,45 +438,68 @@ async fn dial_with_local_network(
     config.resumption = rustls::client::Resumption::disabled();
     config.alpn_protocols = vec![b"http/1.1".to_vec()];
     let connector = tokio_rustls::TlsConnector::from(Arc::new(config));
-    let mut blocked = false;
-    let mut tried = false;
-    for addr in &parsed {
-        if !allowed && addr.needs_local_network() {
-            blocked = true;
-            continue;
-        }
-        let result = tokio::time::timeout(Duration::from_secs(4), async {
-            let target = (addr.host.as_str(), addr.port);
-            let tcp = if !allowed && addr.host.parse::<IpAddr>().is_err() {
-                // The name itself need not be local. Filter what it resolves
-                // to, while still trying any address Android allows.
-                let sockets = lookup_host(target).await.map_err(|_| Error::Unreachable)?;
-                let usable: Vec<_> = sockets
-                    .filter(|s| {
-                        let skip = address_needs_local_network(s.ip(), s.port());
-                        blocked |= skip;
-                        !skip
-                    })
-                    .collect();
-                tried |= !usable.is_empty();
-                TcpStream::connect(usable.as_slice()).await
-            } else {
-                tried = true;
-                TcpStream::connect(target).await
-            }
-            .map_err(|_| Error::Unreachable)?;
-            tcp.set_nodelay(true).map_err(|_| Error::Unreachable)?;
-            let name = ServerName::try_from(addr.host.clone())
-                .map_err(|_| Error::Invalid("Invalid computer address."))?;
-            connector
-                .connect(name, HeardStream::new(tcp))
-                .await
-                .map_err(|_| Error::Unreachable)
+    if let Some(last) = REACHED.last(pin) {
+        // Stable, so the others keep the order the computer gave them in.
+        parsed.sort_by_key(|addr| addr.authority != last);
+    }
+    let blocked = AtomicBool::new(false);
+    let tried = AtomicBool::new(false);
+    // Two names, or a name and an address, can lead to one socket.
+    let taken = Mutex::new(HashSet::new());
+    let usable: Vec<&Address> = parsed
+        .iter()
+        .filter(|addr| {
+            let skip = !allowed && addr.needs_local_network();
+            blocked.fetch_or(skip, Ordering::Relaxed);
+            !skip
         })
-        .await;
-        if let Ok(Ok(tls)) = result {
-            return Ok((tls, addr.clone()));
+        .collect();
+    let reached = first(usable, RACING, |addr| {
+        let (connector, blocked, tried, taken) = (&connector, &blocked, &tried, &taken);
+        async move {
+            let sockets = async {
+                let mut sockets: Vec<SocketAddr> = match addr.host.parse::<IpAddr>() {
+                    Ok(ip) => vec![SocketAddr::new(ip, addr.port)],
+                    Err(_) => lookup_host((addr.host.as_str(), addr.port))
+                        .await
+                        .ok()?
+                        .collect(),
+                };
+                if !allowed {
+                    // A name itself need not be local. Filter what it resolves
+                    // to, while still trying any address Android allows.
+                    sockets.retain(|s| {
+                        let skip = address_needs_local_network(s.ip(), s.port());
+                        blocked.fetch_or(skip, Ordering::Relaxed);
+                        !skip
+                    });
+                }
+                tried.fetch_or(!sockets.is_empty(), Ordering::Relaxed);
+                let name = ServerName::try_from(addr.host.clone()).ok()?;
+                first(sockets, RACING_PER_NAME, |socket| {
+                    let name = name.clone();
+                    async move {
+                        // Taken once tried, not once looked up: one still
+                        // waiting its turn behind this name's others may be
+                        // reached first by another entry that leads to it.
+                        if !(taken.lock().unwrap_or_else(PoisonError::into_inner)).insert(socket) {
+                            return None;
+                        }
+                        let tcp = TcpStream::connect(socket).await.ok()?;
+                        tcp.set_nodelay(true).ok()?;
+                        connector.connect(name, HeardStream::new(tcp)).await.ok()
+                    }
+                })
+                .await
+            };
+            let tls = tokio::time::timeout(DIAL_TIMEOUT, sockets).await.ok()??;
+            Some((tls, addr.clone()))
         }
+    })
+    .await;
+    if let Some((tls, addr)) = reached {
+        reached_at(pin, &addr.authority);
+        return Ok((tls, addr));
     }
     // Whoever answers at one address with another certificate must not stop
     // the paired computer being reached at the next. The mismatch is reported
@@ -464,8 +507,97 @@ async fn dial_with_local_network(
     Err(if verifier.mismatch.load(Ordering::Relaxed) {
         Error::CertificateMismatch
     } else {
-        unreachable(blocked, tried, || off_tailscale(&parsed, local_route))
+        unreachable(blocked.into_inner(), tried.into_inner(), || {
+            off_tailscale(&parsed, local_route)
+        })
     })
+}
+
+/// What the first of `candidates` to succeed gave; the attempts it beat are
+/// dropped. The next candidate starts [`STAGGER`] after the one before it, or
+/// at once when an attempt fails, with at most `racing` under way.
+async fn first<C, T, F: Future<Output = Option<T>>>(
+    candidates: Vec<C>,
+    racing: usize,
+    attempt: impl Fn(C) -> F,
+) -> Option<T> {
+    let mut waiting = candidates.into_iter();
+    let mut running = FuturesUnordered::new();
+    loop {
+        if running.len() < racing
+            && let Some(candidate) = waiting.next()
+        {
+            running.push(attempt(candidate));
+        }
+        let ended = if running.len() < racing && waiting.len() > 0 {
+            match tokio::time::timeout(STAGGER, running.next()).await {
+                Ok(ended) => ended,
+                Err(_) => continue,
+            }
+        } else {
+            running.next().await
+        };
+        // Nothing left running means nothing left to try.
+        if let Some(reached) = ended? {
+            return Some(reached);
+        }
+    }
+}
+
+/// The address each computer, by its certificate, was last reached at. Tried
+/// first, it spares a phone away from home waiting on its home address each
+/// time. Kept between app starts beside the profiles that list the addresses.
+struct Reached {
+    at: Mutex<BTreeMap<String, String>>,
+    /// Where they are kept, held while they are written.
+    file: Mutex<Option<PathBuf>>,
+}
+static REACHED: Reached = Reached {
+    at: Mutex::new(BTreeMap::new()),
+    file: Mutex::new(None),
+};
+impl Reached {
+    fn known(&self) -> std::sync::MutexGuard<'_, BTreeMap<String, String>> {
+        self.at.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+    fn last(&self, pin: &str) -> Option<String> {
+        self.known().get(pin).cloned()
+    }
+    fn open(&self, path: PathBuf) {
+        if let Some(kept) = std::fs::read(&path)
+            .ok()
+            .filter(|bytes| bytes.len() <= 64 * 1024)
+            .and_then(|bytes| serde_json::from_slice(&bytes).ok())
+        {
+            *self.known() = kept;
+        }
+        *self.file.lock().unwrap_or_else(PoisonError::into_inner) = Some(path);
+    }
+    fn save(&self) {
+        let file = self.file.lock().unwrap_or_else(PoisonError::into_inner);
+        let json = serde_json::to_vec(&*self.known());
+        if let (Some(path), Ok(json)) = (&*file, json) {
+            // Only a head start is lost with it.
+            let _ = crate::profiles::write_private(path, &json);
+        }
+    }
+}
+fn reached_at(pin: &str, authority: &str) {
+    let before = REACHED.known().insert(pin.to_owned(), authority.to_owned());
+    if before.as_deref() != Some(authority) {
+        // Written to disk apart from the connection that waits on nothing else.
+        tokio::task::spawn_blocking(|| REACHED.save());
+    }
+}
+/// Remembers where computers were last reached in the app's private folder.
+pub fn remember_in(data: &std::path::Path) {
+    REACHED.open(data.join("reached.json"));
+}
+/// Forgets where a computer no longer paired was last reached.
+pub fn forget(pin: &str) {
+    if REACHED.known().remove(pin).is_some() {
+        REACHED.save();
+    }
 }
 
 fn unreachable(blocked: bool, tried: bool, tailscale_off: impl FnOnce() -> bool) -> Error {
@@ -666,12 +798,42 @@ pub fn channel_name(kind: ConnectionKind) -> &'static str {
     }
 }
 
+/// A connection signed in to the computer.
+pub struct Connected {
+    pub socket: Socket,
+    pub challenge: Challenge,
+    pub auth: Authenticated,
+    /// The opening frames were sent, so their answers follow.
+    pub opened: bool,
+    /// How long the computer took to answer the WebSocket request.
+    pub round_trip: Duration,
+}
+
+/// The largest `Challenge` header accepted; one is about 200 bytes.
+const MAX_CHALLENGE_HEADER: usize = 4 * 1024;
+
 pub async fn authenticate(
     record: &Record,
     kind: ConnectionKind,
     vault: &dyn KeyVault,
     connected: impl FnOnce(),
 ) -> Result<(Socket, Challenge, Authenticated)> {
+    let signed_in = connect(record, kind, vault, false, connected, |_| None).await?;
+    Ok((signed_in.socket, signed_in.challenge, signed_in.auth))
+}
+
+/// Signs in to the computer. `connected` runs once it is reached. `opening`
+/// gives the frames to send directly behind the signature to a computer in
+/// the boot its challenge names. `deflate` says the caller reads compressed
+/// frames.
+pub async fn connect(
+    record: &Record,
+    kind: ConnectionKind,
+    vault: &dyn KeyVault,
+    deflate: bool,
+    connected: impl FnOnce(),
+    opening: impl FnOnce(&protocol::BootEpoch) -> Option<Vec<String>>,
+) -> Result<Connected> {
     let (tls, addr) = dial(&record.profile.addresses, &record.profile.cert_sha256).await?;
     connected();
     let exporter = zeroize::Zeroizing::new(
@@ -681,42 +843,54 @@ pub async fn authenticate(
             .map_err(|_| Error::Unauthenticated)?,
     );
     tokio::time::timeout(Duration::from_secs(9), async {
+        let nonce = keys::random::<32>()?;
+        let hello = Hello {
+            supported: vec![ProtocolVersion::CURRENT],
+            device_id: record.profile.device_id,
+            client_nonce: URL_SAFE_NO_PAD.encode(*nonce),
+            client_version: env!("CARGO_PKG_VERSION").into(),
+            channel: kind,
+            deflate,
+        };
+        let mut request = format!("wss://{}/v1/{}", addr.authority, channel_name(kind))
+            .into_client_request()
+            .map_err(|_| Error::Invalid("Invalid computer address."))?;
+        request.headers_mut().insert(
+            HELLO_HEADER,
+            serde_json::to_vec(&hello)
+                .ok()
+                .and_then(|json| URL_SAFE_NO_PAD.encode(json).parse().ok())
+                .ok_or(Error::Invalid("Invalid protocol frame."))?,
+        );
         let config = WebSocketConfig::default()
             .max_message_size(Some(MAX_MEDIA))
             .max_frame_size(Some(MAX_MEDIA))
             .write_buffer_size(0)
             .max_write_buffer_size(MAX_MEDIA + 1024);
-        let (mut ws, _) = tokio_tungstenite::client_async_with_config(
-            format!("wss://{}/v1/{}", addr.authority, channel_name(kind)),
-            tls,
-            Some(config),
-        )
-        .await
-        .map_err(|e| match e {
-            // A computer whose Øphio predates this channel has no such route.
-            tokio_tungstenite::tungstenite::Error::Http(response)
-                if response.status()
-                    == tokio_tungstenite::tungstenite::http::StatusCode::NOT_FOUND =>
-            {
-                Error::Incompatible
+        let asked = Instant::now();
+        let (mut ws, response) =
+            tokio_tungstenite::client_async_with_config(request, tls, Some(config))
+                .await
+                .map_err(|e| match e {
+                    // A computer whose Øphio predates this channel has no such route.
+                    tokio_tungstenite::tungstenite::Error::Http(response)
+                        if response.status()
+                            == tokio_tungstenite::tungstenite::http::StatusCode::NOT_FOUND =>
+                    {
+                        Error::Incompatible
+                    }
+                    _ => Error::Closed,
+                })?;
+        let round_trip = asked.elapsed();
+        let challenge = match challenge_header(response.headers())? {
+            Some(challenge) => challenge,
+            None => {
+                send_json(&mut ws, &ClientFrame::Hello(hello)).await?;
+                match receive_auth(&mut ws).await? {
+                    ServerFrame::Challenge(c) => c,
+                    _ => return Err(Error::Unauthenticated),
+                }
             }
-            _ => Error::Closed,
-        })?;
-        let nonce = keys::random::<32>()?;
-        send_json(
-            &mut ws,
-            &ClientFrame::Hello(Hello {
-                supported: vec![ProtocolVersion::CURRENT],
-                device_id: record.profile.device_id,
-                client_nonce: URL_SAFE_NO_PAD.encode(*nonce),
-                client_version: env!("CARGO_PKG_VERSION").into(),
-                channel: kind,
-            }),
-        )
-        .await?;
-        let challenge = match receive_auth(&mut ws).await? {
-            ServerFrame::Challenge(c) => c,
-            _ => return Err(Error::Unauthenticated),
         };
         if challenge.host_id != record.profile.host_id {
             return Err(Error::Unauthenticated);
@@ -737,6 +911,7 @@ pub async fn authenticate(
         ));
         let signature =
             keys::sign(vault, &record.profile.profile_id, &record.key, &transcript).await?;
+        let opening = opening(&challenge.boot_epoch);
         send_json(
             &mut ws,
             &ClientFrame::Authenticate(Authenticate {
@@ -744,6 +919,14 @@ pub async fn authenticate(
             }),
         )
         .await?;
+        let opened = opening.is_some();
+        for frame in opening.into_iter().flatten() {
+            // A computer that refused the signature may already have hung up.
+            // What it said is read below.
+            if send(&mut ws, Message::Text(frame.into())).await.is_err() {
+                break;
+            }
+        }
         let auth = match receive_auth(&mut ws).await? {
             ServerFrame::Authenticated(a) => a,
             _ => return Err(Error::Unauthenticated),
@@ -751,10 +934,68 @@ pub async fn authenticate(
         if auth.host_id != record.profile.host_id || auth.device_id != record.profile.device_id {
             return Err(Error::Unauthenticated);
         }
-        Ok((ws, challenge, auth))
+        Ok(Connected {
+            socket: ws,
+            challenge,
+            auth,
+            opened,
+            round_trip,
+        })
     })
     .await
     .map_err(|_| Error::Timeout)?
+}
+/// The challenge a computer that read `Hello` from the request answers with;
+/// `None` from one that didn't.
+fn challenge_header(headers: &hyper::HeaderMap) -> Result<Option<Challenge>> {
+    let mut values = headers.get_all(CHALLENGE_HEADER).iter();
+    let Some(value) = values.next() else {
+        return Ok(None);
+    };
+    if values.next().is_some() || value.len() > MAX_CHALLENGE_HEADER {
+        return Err(Error::Unauthenticated);
+    }
+    URL_SAFE_NO_PAD
+        .decode(value)
+        .ok()
+        .and_then(|json| serde_json::from_slice(&json).ok())
+        .map(Some)
+        .ok_or(Error::Unauthenticated)
+}
+/// The text inside a compressed control frame. Its sender says nothing of the
+/// size, and inflating stops at the limit an uncompressed frame has.
+pub fn inflate(frame: &[u8]) -> Result<String> {
+    let bad = || Error::Invalid("The computer sent an unexpected binary frame.");
+    let (&DEFLATE_TAG, deflated) = frame.split_first().ok_or_else(bad)? else {
+        return Err(bad());
+    };
+    if deflated.len() > MAX_TEXT {
+        return Err(bad());
+    }
+    let mut inflater = flate2::Decompress::new(false);
+    let mut text = Vec::with_capacity((deflated.len() * 4).clamp(4096, MAX_TEXT + 1));
+    loop {
+        let read = usize::try_from(inflater.total_in()).map_err(|_| bad())?;
+        let status = inflater
+            .decompress_vec(&deflated[read..], &mut text, flate2::FlushDecompress::None)
+            .map_err(|_| bad())?;
+        if text.len() > MAX_TEXT {
+            return Err(Error::Invalid("The computer sent an oversized text frame."));
+        }
+        if status == flate2::Status::StreamEnd {
+            break;
+        }
+        if text.len() == text.capacity() {
+            text.reserve_exact(text.len().min(MAX_TEXT + 1 - text.len()));
+        } else if inflater.total_in() == deflated.len() as u64 {
+            // The stream was cut short.
+            return Err(bad());
+        }
+    }
+    if inflater.total_in() != deflated.len() as u64 {
+        return Err(bad());
+    }
+    String::from_utf8(text).map_err(|_| bad())
 }
 async fn receive_auth(ws: &mut Socket) -> Result<ServerFrame> {
     match ws
@@ -1306,5 +1547,133 @@ mod tests {
                 &[3; 32]
             )
         );
+    }
+    #[tokio::test]
+    async fn a_dead_address_does_not_hold_up_the_one_that_answers() {
+        let computer = rcgen::generate_simple_self_signed(vec!["computer".into()]).unwrap();
+        let pin = fingerprint(computer.cert.der());
+        let paired = tls_server(&computer).await;
+        let dead = crate::fake_computer::dead_address().await;
+        let addresses = [dead.clone(), dead, paired.clone()];
+        let start = Instant::now();
+        let (_, reached) = dial(&addresses, &pin).await.unwrap();
+        let took = start.elapsed();
+        eprintln!("two dead addresses first: {took:?}");
+        assert_eq!(reached.authority, paired);
+        assert!(took < Duration::from_secs(2), "{took:?}");
+        // The address that answered goes first now.
+        let start = Instant::now();
+        dial(&addresses, &pin).await.unwrap();
+        eprintln!("the same again: {:?}", start.elapsed());
+        assert_eq!(REACHED.last(&pin), Some(paired.clone()));
+        forget(&pin);
+        assert_eq!(REACHED.last(&pin), None);
+        // An impostor that answers sooner doesn't win.
+        let other = rcgen::generate_simple_self_signed(vec!["computer".into()]).unwrap();
+        let impostor = tls_server(&other).await;
+        let (_, reached) = dial(&[impostor, paired.clone()], &pin).await.unwrap();
+        assert_eq!(reached.authority, paired);
+    }
+    #[tokio::test]
+    async fn no_address_answering_is_known_in_the_time_one_takes() {
+        let mut dead = Vec::new();
+        for _ in 0..3 {
+            dead.push(crate::fake_computer::dead_address().await);
+        }
+        let start = Instant::now();
+        let error = dial(&dead, &"ab".repeat(32)).await.err().unwrap();
+        let took = start.elapsed();
+        eprintln!("three dead addresses: {took:?}");
+        assert!(matches!(error, Error::Unreachable), "{error:?}");
+        assert!(took >= DIAL_TIMEOUT && took < DIAL_TIMEOUT * 2, "{took:?}");
+    }
+    #[tokio::test(start_paused = true)]
+    async fn attempts_join_at_intervals_or_when_one_fails() {
+        let start = Instant::now();
+        let started = Mutex::new(Vec::new());
+        let ms = Duration::from_millis;
+        // How long each takes, and whether it succeeds.
+        let run = |plan: Vec<(u64, bool)>, racing| {
+            started.lock().unwrap().clear();
+            let base = start.elapsed();
+            let started = &started;
+            async move {
+                first(plan, racing, |(takes, succeeds)| async move {
+                    started.lock().unwrap().push(start.elapsed() - base);
+                    tokio::time::sleep(ms(takes)).await;
+                    succeeds.then_some(takes)
+                })
+                .await
+            }
+        };
+        // The third starts when the first fails, not an interval later.
+        let won = run(vec![(200, false), (900, true), (500, true)], 8).await;
+        assert_eq!(won, Some(500));
+        assert_eq!(*started.lock().unwrap(), [ms(0), ms(150), ms(200)]);
+        // A quick first answer starts nothing else.
+        assert_eq!(run(vec![(100, true), (0, true)], 8).await, Some(100));
+        assert_eq!(started.lock().unwrap().len(), 1);
+        // At most so many at once.
+        assert_eq!(run(vec![(1000, false); 3], 2).await, None);
+        assert_eq!(*started.lock().unwrap(), [ms(0), ms(150), ms(1000)]);
+        assert_eq!(run(Vec::new(), 2).await, None);
+    }
+    #[test]
+    fn where_a_computer_was_reached_is_kept_between_app_starts() {
+        let folder = tempfile::tempdir().unwrap();
+        let path = folder.path().join("reached.json");
+        let reached = || Reached {
+            at: Mutex::default(),
+            file: Mutex::default(),
+        };
+        let first = reached();
+        first.open(path.clone());
+        first.known().insert("pin".into(), "10.0.2.2:9".into());
+        first.save();
+        let next = reached();
+        next.open(path.clone());
+        assert_eq!(next.last("pin").as_deref(), Some("10.0.2.2:9"));
+        // Unreadable, it is only a head start lost.
+        std::fs::write(&path, b"[").unwrap();
+        let next = reached();
+        next.open(path);
+        assert_eq!(next.last("pin"), None);
+    }
+    #[test]
+    fn a_compressed_frame_is_inflated_within_the_limit_of_a_plain_one() {
+        use std::io::Write as _;
+        let deflate = |text: &[u8]| {
+            let mut frame = vec![DEFLATE_TAG];
+            let mut encoder =
+                flate2::write::DeflateEncoder::new(&mut frame, flate2::Compression::fast());
+            encoder.write_all(text).unwrap();
+            encoder.finish().unwrap();
+            frame
+        };
+        for text in [
+            String::new(),
+            "{\"type\":\"event\"}".into(),
+            "größer ".repeat(20_000),
+            "a".repeat(MAX_TEXT),
+        ] {
+            assert!(inflate(&deflate(text.as_bytes())).unwrap() == text);
+        }
+        // One byte more than a plain frame may have, and far more.
+        assert!(inflate(&deflate(&vec![b'a'; MAX_TEXT + 1])).is_err());
+        let bomb = deflate(&vec![0; 256 * 1024 * 1024]);
+        assert!(bomb.len() < 2 * MAX_TEXT);
+        let start = std::time::Instant::now();
+        assert!(inflate(&bomb[..bomb.len().min(MAX_TEXT)]).is_err());
+        assert!(start.elapsed() < Duration::from_secs(1));
+        let frame = deflate(b"{\"type\":\"event\"}");
+        assert!(inflate(&frame[..frame.len() - 1]).is_err(), "cut short");
+        assert!(inflate(&[&frame[..], b"more"].concat()).is_err());
+        assert!(inflate(&deflate(&[0xff, 0xfe])).is_err(), "not text");
+        assert!(
+            inflate(&[&[2], &frame[1..]].concat()).is_err(),
+            "another tag"
+        );
+        assert!(inflate(&[DEFLATE_TAG]).is_err());
+        assert!(inflate(&[]).is_err());
     }
 }

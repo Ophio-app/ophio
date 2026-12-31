@@ -84,9 +84,8 @@ impl CompanionHub {
             let current = Self::current_caller(r, caller)?;
             let settings = Self::notification_settings(r)?;
             let head = r.head()?;
-            let mut open: Vec<AttentionItem> = (r.list::<AttentionItem>("attention")?.into_iter())
-                .filter(|item| item.resolved_at.is_none() && item.kind.alerts())
-                .collect();
+            let mut open = r.unresolved_attention()?;
+            open.retain(|item| item.kind.alerts());
             open.sort_by_key(|item| (item.created_at, item.attention_id));
             let mut alerts = Vec::new();
             for item in open.into_iter().rev() {
@@ -223,7 +222,8 @@ impl CompanionHub {
                 follow: false,
             }));
         }
-        if crate::report_inbox::is_inbox(&item) {
+        let billing = crate::github_billing::notice(&item);
+        if billing || crate::report_inbox::is_inbox(&item) {
             if item.resolved_at.is_some()
                 || !Self::visible(r, caller, &Event::AttentionUpserted { item: item.clone() })?
             {
@@ -233,14 +233,18 @@ impl CompanionHub {
                 attention_id: item.attention_id,
                 kind: item.kind,
                 project_id: ProjectId(uuid::Uuid::nil()),
-                project: "Problem reports".into(),
+                project: if billing { "GitHub" } else { "Problem reports" }.into(),
                 task_id: TaskId(uuid::Uuid::nil()),
                 task: String::new(),
                 harness: protocol::capability::HarnessKind::ClaudeCode,
                 created_at: item.created_at,
                 headline: Some(alert_text(&plain_tool_title(&item.title))),
                 question: None,
-                topic: Some(AlertTopic::Reports),
+                topic: if billing {
+                    item.topic
+                } else {
+                    Some(AlertTopic::Reports)
+                },
                 // In no project: only each phone's own choice applies.
                 quiet: quiet(&item, false),
                 bundle: false,
@@ -465,7 +469,12 @@ impl CompanionHub {
             project_tier: alert_type.and_then(|t| settings.project_tier(project.project_id, t)),
             schedule_digest_held: deferred,
             follow,
-            bundle: settings.bundles(project.project_id),
+            // Pull requests that need the person show as one for the project,
+            // unless it is set to show each alert on its own.
+            bundle: match settings.project(project.project_id).and_then(|p| p.bundle) {
+                Some(own) => own,
+                None => settings.bundle || alert_type == Some(AlertType::PrNeedsYou),
+            },
             attention_id: item.attention_id,
             kind: item.kind,
             project_id: project.project_id,

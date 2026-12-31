@@ -7,7 +7,6 @@ import { Sheet } from "../design/Sheet";
 import { reports, type ReportDraft, type ReportService } from "../diagnostics/reports";
 import { MAX_REPORT_WORDS } from "../diagnostics/constants";
 import type { ReportExtra, ReportScreenshot } from "../protocol/types";
-import { progressWords } from "./words";
 import { BundleDescription } from "./BundleDescription";
 import { Markup, pictureUrl } from "./Markup";
 import "./reports.css";
@@ -30,11 +29,11 @@ export function ReportSheet({ draft, taskId, onClose, onSent, speech, requiredEx
   };
   const queued = useStore(service, s => s.queued.some(q => q.bundle.report_id === draft.id));
   const picture = draft.bundle.screenshot;
-  return <><Sheet open title={sent ? "Got it" : "Report a problem"} onClose={onClose} className="report-sheet" footer={!sent && <Button variant="primary" block disabled={recording || changing > 0} onClick={() => {
+  return <><Sheet open title={sent ? queued ? "Saved, not sent yet" : "Got it" : "Report a problem"} onClose={onClose} className="report-sheet" footer={!sent && <Button variant="primary" block disabled={recording || changing > 0} onClick={() => {
     if (requiredExtra && !draft.bundle.extras.some(e => e.type === requiredExtra.type)) { setError("Include the requested extra before sending this follow-up, or close the sheet."); return; }
     try { service.send(draft); setSent(true); onSent?.(); } catch (e) { setError(e instanceof Error ? e.message : "The report couldn’t be saved. Try again."); }
   }}>Send</Button>}>
-    {sent ? <div className="report-stack" role="status"><p className="report-receipt">Got it, report <strong>{draft.reference}</strong>. You’ll hear back here.</p>{queued && <p>{progressWords({ state: "queued" })}</p>}<Button block onClick={onClose}>Done</Button></div> : <div className="report-stack">
+    {sent ? <div className="report-stack" role="status">{queued ? <p className="report-receipt">Report <strong>{draft.reference}</strong> is saved on this phone. It hasn’t been sent yet, and goes when it can.</p> : <p className="report-receipt">Got it, report <strong>{draft.reference}</strong>. You’ll hear back here.</p>}<Button block onClick={onClose}>Done</Button></div> : <div className="report-stack">
       {picture && <div>
         <PicturePreview src={pictureUrl(picture)} alt="Ophio’s screen when this report started" title="Report screenshot" buttonClassName="report-picture" imageClassName="report-picture__image" />
         <div className="report-picture__actions">

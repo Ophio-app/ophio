@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: Apache-2.0
-import { lazy, Suspense, useCallback, useEffect, useMemo, useRef, useState, type ReactNode } from "react";
+import { lazy, Suspense, useCallback, useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from "react";
 import { createPortal } from "react-dom";
 import { announce } from "../design/Announcer";
 import { PaneFrame, PaneContext, usePane } from "../shell/pane";
@@ -11,6 +11,7 @@ import { useCheckWriters } from "./checkWriters";
 import "./split.css";
 import { openReport } from "../reports/request";
 import { reports } from "../diagnostics/reports";
+import { observe } from "../diagnostics/trouble";
 import { trail } from "../diagnostics/trail";
 import { loadPlatform } from "../host";
 import type { HostProfile, Platform } from "../host/link";
@@ -19,6 +20,7 @@ import { Button } from "../design/Button";
 import { LiveRegions } from "../design/Announcer";
 import { Welcome, type OpenedLink } from "../screens/welcome/Welcome";
 import { Shell } from "../shell/Shell";
+import { FeedbackProvider, type LeaveGuard } from "../screens/feedback/RecordVideo";
 import { PAIRING_SCHEME } from "../brand";
 import { AppProvider, type App as AppValue } from "./context";
 import { carryOver, keepWork } from "./keptWork";
@@ -55,6 +57,7 @@ import { TaskAlerts } from "../shell/AlertsOffer";
 import { AlertsSetup } from "../shell/AlertsSetup";
 import { LoginUseNotices } from "../shell/LoginUseNotices";
 import { isActiveTask } from "../state/projection";
+import { taskOnScreen } from "./taskOnScreen";
 
 const ConnectedReports = lazy(() => import("../reports/ReportsOverlay").then(m => ({ default: m.ConnectedReports })));
 const ReportsOverlay = lazy(() => import("../reports/ReportsOverlay").then(m => ({ default: m.ReportsOverlay })));
@@ -65,7 +68,12 @@ export function App() {
   const [error, setError] = useState<string | null>(null);
   const start = useCallback(async () => {
     setError(null);
-    try { const platform = await loadPlatform(); setBoot({ platform, profiles: await platform.profiles() }); }
+    try {
+      const platform = await loadPlatform();
+      // Both answers are needed before anything shows, so ask together.
+      appLock(platform).start();
+      setBoot({ platform, profiles: await platform.profiles() });
+    }
     catch (e) { setError(e instanceof Error ? e.message : "The app couldn’t load this device’s computers."); }
   }, []);
   useEffect(() => { void start(); }, [start]);
@@ -108,10 +116,13 @@ function PlatformApp({ platform, profiles: initialProfiles }: Boot) {
   };
   const held = useRef<Handoffs | null>(null);
   const named = useRef<(id: string, name: string) => void>(() => {});
+  const onScreen = useRef<(id: string) => string[]>(() => []);
   // One session per paired computer for as long as the app runs.
   const computers = useMemo(() => new Computers(platform, initialProfiles, {
     held: (id) => held.current?.get().some((r) => r.profileId === id) ?? false,
+    watchHeld: (update) => held.current?.subscribe(update) ?? (() => {}),
     named: (id, name) => named.current(id, name),
+    onScreen: (id) => onScreen.current(id),
   }), [platform, initialProfiles]);
   const handoffs = useMemo(() => new Handoffs(platform, initialProfiles, (id) => computers.session(id)), [platform, initialProfiles, computers]);
   held.current = handoffs;
@@ -147,12 +158,20 @@ function PlatformApp({ platform, profiles: initialProfiles }: Boot) {
     for (const ui of uis.values()) for (const view of ui.navigationStores())
       view.navigationRetained.set(openSides.some(side => side === view.navigationSide()));
   });
+  onScreen.current = (id) => {
+    const state = computers.peek(id)?.state.get();
+    if (!state || pairing) return [];
+    const tasks = visibleSides.flatMap(side => workspace.sides[side].profileId === id ? taskOnScreen(state, uiFor(id, side).get())?.task_id ?? [] : []);
+    return [...new Set(tasks)];
+  };
   const shownIds = new Set((pairing || lock ? [] : visibleSides).flatMap(side => workspace.sides[side].profileId ? [workspace.sides[side].profileId!] : []));
   handoffs.activeProfileId = profile?.profileId ?? null;
   handoffs.visibleProfileIds = shownIds;
   useEffect(() => {
     const connected = !pairing && !lock;
     computers.view(connected ? profile?.profileId ?? null : null);
+    if (__PERSONAL_BUILD__) observe(log => log.show(connected && profile
+      ? { session: computers.session(profile.profileId), ui: uiFor(profile.profileId, activeSide) } : undefined));
     setActiveBackPane(connected ? activeSide : null);
   }, [computers, profile?.profileId, activeSide, pairing, lock]);
   const announcedSide = useRef(activeSide);
@@ -180,7 +199,8 @@ function PlatformApp({ platform, profiles: initialProfiles }: Boot) {
   useEffect(() => { if (pairing) { trail.record({ type: "route", route: "/welcome" }); trail.record({ type: "connection", state: "unpaired" }); } }, [pairing]);
   useEffect(() => controller.start(), [controller]);
   useEffect(() => { handoffs.restore(); return () => handoffs.dispose(); }, [handoffs]);
-  useEffect(() => {
+  // Before the first paint: a link may already be waiting when this shows.
+  useLayoutEffect(() => {
     const receive = (url: string) => {
       if (url.startsWith(CONTRIBUTION_LINK_PREFIX)) {
         const parsed = parseContributionLink(url);
@@ -232,6 +252,7 @@ function PlatformApp({ platform, profiles: initialProfiles }: Boot) {
   const extras = () => !lock && <><PlatformNotices />
       {link && <LinkPreview link={link} profiles={profiles} platform={platform} existingSession={linked ? computers.session(linked.profileId) : undefined} onClose={() => setLink(null)} onOpen={(next, route) => {
         setLink(null);
+        if (__PERSONAL_BUILD__) observe(log => log.via("link"));
         if (profile && !pairing) setNavigation({ profile: next, route });
         else { choose(next); setNavigation({ profile: next, route }); }
       }} />}
@@ -241,6 +262,7 @@ function PlatformApp({ platform, profiles: initialProfiles }: Boot) {
     <PlatformEvents platform={platform} profileId={profile?.profileId ?? null} onOpen={(route) => {
       const computer = profiles.find((p) => p.profileId === route.profileId);
       if (!computer) { setLinkError("This computer is no longer paired with this device."); return; }
+      if (__PERSONAL_BUILD__) observe(log => log.via("link"));
       // "Tap to sign in again": the sign-in starts once its screen shows, if still needed.
       if (route.kind === "sign_in") startWhenShown(computer.profileId, route.accountId, "if_signed_out");
       // The app's own alerts open straight from what the phone already holds;
@@ -276,7 +298,8 @@ function PlatformApp({ platform, profiles: initialProfiles }: Boot) {
         if (!split.get().sides[side].profileId) split.choose(side, next.profileId);
       }} />
     </div></UrgentSlot.Provider>}
-    {[...uis.entries()].filter(([id]) => profiles.some(p => p.profileId === id)).map(([id, ui]) => <ComputerWork key={id} platform={platform} profile={profiles.find(p => p.profileId === id)!} ui={ui} computers={computers} />)}
+    {[...uis.entries()].filter(([id]) => profiles.some(p => p.profileId === id)).map(([id, ui]) => <ComputerWork key={id} platform={platform} profile={profiles.find(p => p.profileId === id)!} ui={ui} computers={computers}
+      visible={() => visibleSides.filter(side => shownIds.has(id) && workspace.sides[side].profileId === id).map(side => uiFor(id, side))} onReturn={returnTo} />)}
     {profile && !pairing && <div className="split-frame" style={layout.geometry.safeHorizontal ? { height: layout.geometry.safeHorizontal.height, marginTop: layout.geometry.safeHorizontal.top, maxHeight: `calc(100dvh - ${layout.geometry.safeHorizontal.top}px)` } : undefined}>
       <div ref={setGlobalRoot} className="split-global" />
       <div className={`split-space${twoVisible ? " split-space--open" : ""}`} style={{ gridTemplateColumns: layout.geometry.fold || twoVisible ? `${layout.geometry.left}px ${layout.geometry.gap}px minmax(0, 1fr)` : undefined }}>
@@ -361,7 +384,10 @@ function ConnectedPane({ children, platform, profile, ui, profiles, locked, comp
     const risk = switchRisk(current.state.get(), current.commands.get(), computer.deviceId);
     return hasRisk(risk) ? [{ computer, session: current, risk }] : [];
   });
+  const unsent = useRef<LeaveGuard["current"]>(null);
   const request = (next: Navigation) => {
+    const leaves = next.pair || next.close || next.profile.profileId !== profile.profileId;
+    if (leaves && unsent.current?.({ to: next.pair || next.close ? null : next.profile.name, go: () => latest.current(next), stay: onNavigated })) return;
     if (next.pair) {
       // Pairing is app-wide: it hides both sides, not just the requesting one.
       if (riskyComputers().length) warn.ask(() => setPending(next), () => leave(next)); else perform(next);
@@ -373,6 +399,8 @@ function ConnectedPane({ children, platform, profile, ui, profiles, locked, comp
     const risk = switchRisk(session.state.get(), session.commands.get(), profile.deviceId);
     if (hasRisk(risk)) warn.ask(() => setPending(next), () => leave(next)); else perform(next);
   };
+  const latest = useRef(request);
+  latest.current = request;
   const leave = (next: Navigation) => {
     const targets = next.pair ? riskyComputers() : [{ computer: profile, session, risk: switchRisk(session.state.get(), session.commands.get(), profile.deviceId) }];
     for (const target of targets) handoffs.retain(target.computer, target.session, target.risk);
@@ -461,6 +489,7 @@ function ConnectedPane({ children, platform, profile, ui, profiles, locked, comp
   </UrgentSlot.Provider></PaneContext.Provider>;
   return <AppProvider app={app}><SplitControls.Provider value={{ ...splitControls, close: () => request({ profile, close: true }) }}><UrgentSlot.Provider value={Urgent}>
     {globalRoot && globalContent && createPortal(globalContent, globalRoot)}
+    <FeedbackProvider locked={locked} guard={unsent}>
     {!locked && <div className="connected-frame">
     {notices && <><TaskAlerts /><LoginUseNotices onOpenTask={task => onReturn(profile.profileId, undefined, target => {
       if (isActiveTask(task)) target.openTask(task.project_id, task.task_id);
@@ -480,24 +509,39 @@ function ConnectedPane({ children, platform, profile, ui, profiles, locked, comp
       }}>Stop on {computer.name}</Button>)}
       {warn.check}
     </Sheet>
-  </div>}</UrgentSlot.Provider></SplitControls.Provider></AppProvider>;
+  </div>}</FeedbackProvider></UrgentSlot.Provider></SplitControls.Provider></AppProvider>;
 }
 
 /** These effects belong to a computer, never to either navigation side. */
-function ComputerWork({ platform, profile, ui, computers }: { platform: Platform; profile: HostProfile; ui: UiStore; computers: Computers }) {
+type WorkPlace = { visible(): UiStore[]; onReturn(profileId: string, route?: Route, then?: Navigation["then"]): void };
+function ComputerWork({ platform, profile, ui, computers, visible, onReturn }: { platform: Platform; profile: HostProfile; ui: UiStore; computers: Computers } & WorkPlace) {
   // Observing shared work must not reconnect a deliberately parked computer
   // during render. Connection ownership remains with Computers and shown sides.
   const session = useStore(computers, state => state.get(profile.profileId));
   useEffect(() => platform.outbox ? keepOutbox(platform.outbox, profile.profileId, profile.name, ui) : undefined, [platform, profile.profileId, profile.name, ui]);
   useEffect(() => { const hold = () => holdUnanswered(annotationStore(profile.profileId), ui); hold(); return ui.subscribe(hold); }, [profile.profileId, ui]);
   useEffect(() => resumeRemovedMarkup(ui, annotationStore(profile.profileId)), [profile.profileId, ui]);
-  return session ? <ConnectedComputerWork platform={platform} profile={profile} ui={ui} session={session} /> : null;
+  return session ? <ConnectedComputerWork platform={platform} profile={profile} ui={ui} session={session} visible={visible} onReturn={onReturn} /> : null;
 }
-function ConnectedComputerWork({ platform, profile, ui, session }: { platform: Platform; profile: HostProfile; ui: UiStore; session: HostSession }) {
+function ConnectedComputerWork({ platform, profile, ui, session, visible, onReturn }: { platform: Platform; profile: HostProfile; ui: UiStore; session: HostSession } & WorkPlace) {
+  const place = useRef({ visible, onReturn });
+  place.current = { visible, onReturn };
   useCheckWriters(session);
   useEffect(() => reports.watch(session), [session]);
   useEffect(() => keepLaunchDefaults(session), [session]);
   useEffect(() => { transferManager({ platform, profile, session }); }, [platform, profile.profileId, session]);
+  // A message left in doubt is settled wherever the person is. Loaded after
+  // the first screen, which needs none of it.
+  useEffect(() => {
+    let stop: (() => void) | null = null, stopped = false;
+    void import("../screens/talk/send").then(m => {
+      if (!stopped) stop = m.watchDoubts({ platform, profile, ui, session }, {
+        visible: () => place.current.visible(),
+        open: (projectId, taskId) => place.current.onReturn(profile.profileId, undefined, target => target.openTask(projectId, taskId)),
+      });
+    }).catch(() => {});
+    return () => { stopped = true; stop?.(); };
+  }, [platform, profile, ui, session]);
   useEffect(() => {
     if (import.meta.env.MODE !== "sim") return;
     let stopped = false;

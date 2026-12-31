@@ -163,5 +163,5 @@ it("toggles the terminal keyboard from actual viewport visibility and hides the 
   expect(screen.getByRole("button", { name: "Show keyboard" })).toBeTruthy();
 });
 it("gives an empty work brief a complete sentence", () => {
-  expect(digestSentences(buildBrief("project", 0, [], [], [])).lead).toBe("No new task results to show.");
+  expect(digestSentences(buildBrief("project", 0, [], [])).lead).toBe("Nothing new since you last looked.");
 });

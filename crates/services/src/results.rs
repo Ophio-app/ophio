@@ -166,6 +166,9 @@ pub(crate) fn link_bundle(
     }
     // Files belong to the conversation they were sent in, within its limit.
     crate::attached::record(tx, task_id, &bundle.files)?;
+    if let Some(recording) = &bundle.feedback {
+        crate::feedback::reserve(tx, task_id, bundle, recording)?;
+    }
     for file in &bundle.files {
         let mut artifact: ArtifactMeta = tx.read().require("artifact", file.artifact_id)?;
         let link = ArtifactLink {
@@ -264,6 +267,16 @@ impl CompanionHub {
             read.require("project", task.project_id)
         })?;
         let revision = repository_revision(&project.host_path, self.inner.clock.now()).await;
+        self.keep_repository_revision(run_id, before, revision)
+    }
+
+    /// [`Self::record_repository_revision`] with a revision already read.
+    pub(crate) fn keep_repository_revision(
+        &self,
+        run_id: RunId,
+        before: bool,
+        revision: Option<RepositoryRevision>,
+    ) -> Result<(), ProtocolError> {
         self.write(|tx| {
             let mut run: Run = tx.read().require("run", run_id)?;
             let revisions = run.revisions.get_or_insert(RunRevisions {
@@ -338,17 +351,20 @@ pub(crate) async fn repository_revision(
     }
     // A single file named is enough: a tree with thousands of changes is
     // dirty, not of unknown state.
-    let mut dirty = Some(false);
-    for args in [&crate::git::CHANGED[..], &crate::git::UNTRACKED] {
-        dirty = match git_read(path, args, 0).await {
-            Some(GitRead::Longer) => Some(true),
-            Some(GitRead::Done(true, _)) => dirty,
-            _ => None,
-        };
-        if dirty != Some(false) {
-            break;
-        }
-    }
+    let some = |read| match read {
+        Some(GitRead::Longer) => Some(true),
+        Some(GitRead::Done(true, _)) => Some(false),
+        _ => None,
+    };
+    // An agent waits for this before it starts, so both are asked at once.
+    let (changed, untracked) = tokio::join!(
+        git_read(path, &crate::git::CHANGED, 0),
+        git_read(path, &crate::git::UNTRACKED, 0),
+    );
+    let dirty = match some(changed) {
+        Some(false) => some(untracked),
+        settled => settled,
+    };
     Some(RepositoryRevision {
         commit: commit.into(),
         observed_at: at,

@@ -9,8 +9,9 @@ import { useCallback, useRef, useState } from "react";
 import { useCommandControl, type CommandControl } from "../../app/commandControl";
 import { CircleDot, GitPullRequest, GitPullRequestDraft, ShieldAlert } from "lucide-react";
 import { describeError, useApp, useHost } from "../../app/context";
-import { shownLabels, useNeed } from "../../app/githubNeed";
-import { STATUS_WORDS, choiceOf, draftGithubTask, lastRole, useGithubAct, useGithubSupported, warningText } from "../../app/github";
+import { BILLING_REASON, CHECKS_NOT_RUNNING } from "../../app/githubBilling";
+import { shownLabels, useNeed, type NeedKind } from "../../app/githubNeed";
+import { CHECK_WORDS, STATUS_WORDS, choiceOf, draftGithubTask, lastRole, useGithubAct, useGithubSupported, warningText } from "../../app/github";
 import type { AgentChoice } from "../../app/ui";
 import { PRODUCT_NAME } from "../../brand";
 import { announce } from "../../design/Announcer";
@@ -20,6 +21,7 @@ import { InlineCode } from "../../design/InlineCode";
 import { Pill, type Tone } from "../../design/Chip";
 import { ListRow } from "../../design/ListRow";
 import { Notice, availabilityText } from "../../design/Notice";
+import { StatusMark, type StatusKind } from "../../design/StatusMark";
 import { toast } from "../../design/Toast";
 import { commandResult } from "../../host/commandResult";
 import type {
@@ -29,6 +31,7 @@ import type { Platform } from "../../host/link";
 import { NotAllowed, useMay } from "../../shell/NotAllowed";
 import { agentChoiceBlocker, modeSupport, resolveAgent } from "../talk/intent";
 import { agentUnavailable, preferredComputerAgent } from "../control/computerReview";
+import { unconfirmed } from "./outcome";
 import "./github.css";
 import { updateAction } from "../../app/updates";
 
@@ -113,6 +116,10 @@ export const nextUp = (): TaskPlacement => ({ mode: "queue", position: null, aut
 /** Now, or into Next up while another agent works in the project. */
 export const startOrQueue = (waits: boolean): TaskPlacement => (waits ? nextUp() : { mode: "start_now" });
 
+/** What a task just put in Next up to start by itself does from there. Adding it resumed Next up if that was paused. */
+export const queuedWords = (what: string, waits: boolean): string =>
+  waits ? `${what} starts when the project is free` : `${what} is in Next up and starts by itself in its turn`;
+
 /** What a linked task is asked, with the person's own direction after it. */
 export const withDirection = (text: string, direction: string): string =>
   direction.trim() ? `${text}\n\n${direction.trim()}` : text;
@@ -192,12 +199,12 @@ const DEFAULT_SETTINGS: GithubSettings = {
 /**
  * Starts a task from GitHub without opening Review: sends it, waits for the
  * computer to make it, says how it went, with a way to open it, and reports
- * whether it did.
+ * whether it did. `maybe` is told when it isn't known whether it started.
  */
 export function useStartTask() {
   const { session, profile, platform, ui } = useApp();
   const [sending, setSending] = useState<string | null>(null);
-  const start = useCallback(async (body: Command, label: string, done: string): Promise<boolean> => {
+  const start = useCallback(async (body: Command, label: string, done: string, maybe?: () => void): Promise<boolean> => {
     platform.haptic?.("tap");
     setSending(label);
     try {
@@ -209,6 +216,7 @@ export function useStartTask() {
       return true;
     } catch (e) {
       toast(describeError(e, profile.name), { tone: "stop", action: updateAction(e, ui) });
+      if (unconfirmed(e)) maybe?.();
       return false;
     } finally { setSending(null); }
   }, [session, profile.name, platform, ui]);
@@ -236,12 +244,25 @@ export function useDraftGithub(projectId: string) {
   }, [ui, projectId]);
 }
 
-const STATUS_TONE: Record<ItemStatus, Tone> = { agent_working: "accent", queued: "neutral", stopped: "warn", waiting_for_you: "warn", green: "ok" };
+export function CheckingGithub() {
+  return <p className="settings-meta" role="status"><StatusMark kind="checking" label="Checking GitHub…" /></p>;
+}
+
+const STATUS_KIND: Record<ItemStatus, StatusKind> = { agent_working: "working", queued: "queued", stopped: "stopped", waiting_for_you: "attention", green: "done" };
+
+// The other needs ask the person to do something, so keep their words.
+const NEED_KIND: Partial<Record<NeedKind, StatusKind>> = { failed: "failed", stuck: "blocked", held: "paused" };
 
 const itemIcon = (item: GithubItem) => (!item.pr ? CircleDot : item.draft ? GitPullRequestDraft : GitPullRequest);
 
-const CHECK_PILL: Record<CheckState, string> = { pending: "Checks running", passed: "Checks pass", failed: "Checks fail", other: "Checks didn’t run" };
-const CHECK_TONE: Record<CheckState, Tone> = { pending: "neutral", passed: "ok", failed: "stop", other: "neutral" };
+const CHECK_SUMMARY: Record<CheckState, string> = { pending: "Checks running", passed: "Checks pass", failed: "Checks fail", other: "Checks didn’t run" };
+const CHECK_KIND: Record<CheckState, StatusKind> = { pending: "checking", passed: "done", failed: "failed", other: "skipped" };
+
+export function CheckMark({ state, summary = false }: { state: CheckState; summary?: boolean }) {
+  return <StatusMark kind={CHECK_KIND[state]} label={summary ? CHECK_SUMMARY[state] : CHECK_WORDS[state]} />;
+}
+
+// Checks passing is not permission to merge. Keep the merge decision explicit.
 export const MERGE_WORDS: Record<MergeState, string> = { ready: "Can merge", blocked: "Can’t merge yet", behind: "Out of date", conflict: "Conflicts" };
 const MERGE_TONE: Record<MergeState, Tone> = { ready: "ok", blocked: "warn", behind: "neutral", conflict: "stop" };
 
@@ -255,22 +276,26 @@ const MERGE_TONE: Record<MergeState, Tone> = { ready: "ok", blocked: "warn", beh
  */
 export function ItemRow({ item, onOpen, picked }: { item: GithubItem; onOpen: () => void; picked?: boolean }) {
   const need = useNeed(item);
-  const checks = item.pr && item.checks && item.status !== "green" ? item.checks : null;
-  const merge = item.pr && !item.draft ? item.merge ?? null : null;
+  const needKind = need && NEED_KIND[need.kind];
+  const blocked = item.billing_blocked;
+  const status = blocked && item.status === "green" ? null : item.status;
+  const checks = item.pr && status !== "green" && (!blocked || item.checks === "failed") ? item.checks : null;
+  const merge = item.pr && !item.draft && !(blocked && item.merge === "ready") ? item.merge : null;
   const labels = shownLabels(item.labels);
   return (
     <ListRow icon={itemIcon(item)} onClick={onOpen} chevron={picked === undefined} ticked={picked}
       title={`#${item.number} ${item.title}`}
       subtitle={<>
         @{item.author}{labels.length ? ` · ${labels.join(", ")}` : ""} · <Age at={item.updated_at} suffix=" ago" />
+        {blocked && <span className="github-item__note"><strong>{CHECKS_NOT_RUNNING}.</strong> {BILLING_REASON}</span>}
         {need ? <span className="github-item__note github-item__need">{need.row || need.headline}</span>
           : item.triage_note && <span className="github-item__note">{item.triage_note}</span>}
       </>}
-      meta={(need || item.status || checks || merge) && (
+      meta={(need || status || checks || merge) && (
         <span className="github-item__pills">
-          {need ? <Pill tone="warn">{need.pill}</Pill>
-            : item.status && <Pill tone={STATUS_TONE[item.status]}>{STATUS_WORDS[item.status]}</Pill>}
-          {checks && <Pill tone={CHECK_TONE[checks]}>{CHECK_PILL[checks]}</Pill>}
+          {need ? (needKind ? <StatusMark kind={needKind} label={need.pill} /> : <Pill tone="warn">{need.pill}</Pill>)
+            : status && <StatusMark kind={STATUS_KIND[status]} label={STATUS_WORDS[status]} />}
+          {checks && <CheckMark state={checks} summary />}
           {merge && <Pill tone={MERGE_TONE[merge]}>{MERGE_WORDS[merge]}</Pill>}
         </span>
       )} />

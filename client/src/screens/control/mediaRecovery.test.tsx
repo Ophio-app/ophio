@@ -8,8 +8,9 @@ import { useMedia } from "./useMedia";
 
 const fixture = vi.hoisted(() => ({ media: vi.fn(), close: vi.fn() }));
 const platform = { media: fixture.media };
+const session = { holdOpen: () => () => {} };
 vi.mock("../../app/context", () => ({
-  useApp: () => ({ platform, profile: { profileId: "recovery" } }),
+  useApp: () => ({ platform, session, profile: { profileId: "recovery" } }),
   useLink: () => ({ state: "online" }),
 }));
 vi.mock("../../platform/awake", () => ({ useKeepAwake: () => undefined }));
