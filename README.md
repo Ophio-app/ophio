@@ -3,6 +3,8 @@
 Supervise and direct the coding agents on your own computers from your Android
 phone.
 
+Made by [Chance Peragine](https://chanceperagine.com).
+
 - **Chat** things through with Claude Code, Codex or Google's Antigravity on
   your computer, in long-running conversations where you can switch model
   between messages. Give a chat a goal to work on by itself, or carry on a
